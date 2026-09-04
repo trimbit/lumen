@@ -1,0 +1,446 @@
+/**
+ * @file src/platform/macos/vd_helper.m
+ * @brief Helper process to create and hold a CGVirtualDisplay.
+ *
+ * Spawned by Sunshine to create virtual displays in a clean process context.
+ * Usage: vd_helper <stream_width> <stream_height> <fps> <logical_width>
+ *                    <logical_height> <backing_width> <backing_height> <product_id>
+ * Outputs: displayID on stdout (or "0" on failure)
+ * Stays alive holding the display until SIGTERM is received.
+ *
+ * CGVirtualDisplay creates the display object, then we:
+ *   1. SLSConfigureDisplayEnabled activates it in WindowServer's display list
+ *   2. CGConfigureDisplayMirrorOfDisplay(kCGNullDirectDisplay) forces extend mode
+ *      (macOS may auto-mirror new displays, hiding them from CGGetActiveDisplayList)
+ * Compiled with ARC (-fobjc-arc).
+ */
+#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <signal.h>
+#include <math.h>
+#include <unistd.h>
+
+// Private CGVirtualDisplay API interface declarations (macOS 14+)
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property (nonatomic) unsigned int hiDPI;
+@property (retain, nonatomic) NSArray *modes;
+@end
+
+@interface CGVirtualDisplayDescriptor : NSObject
+@property (retain, nonatomic) NSString *name;
+@property (nonatomic) unsigned int vendorID;
+@property (nonatomic) unsigned int productID;
+@property (nonatomic) unsigned int serialNum;
+@property (nonatomic) unsigned int maxPixelsWide;
+@property (nonatomic) unsigned int maxPixelsHigh;
+@property (nonatomic) CGSize sizeInMillimeters;
+@property (nonatomic) CGPoint whitePoint;
+@property (nonatomic) CGPoint redPrimary;
+@property (nonatomic) CGPoint greenPrimary;
+@property (nonatomic) CGPoint bluePrimary;
+@property (retain, nonatomic) dispatch_queue_t queue;
+@property (copy, nonatomic) void (^terminationHandler)(id, id);
+- (void)setDispatchQueue:(dispatch_queue_t)queue;
+@end
+
+@interface CGVirtualDisplay : NSObject
+@property (readonly, nonatomic) unsigned int displayID;
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@end
+
+// SkyLight private C functions for display configuration (linked directly)
+extern CGError SLSBeginDisplayConfiguration(CGDisplayConfigRef *);
+extern CGError SLSConfigureDisplayEnabled(CGDisplayConfigRef, CGDirectDisplayID, bool);
+extern CGError SLSConfigureDisplayOrigin(CGDisplayConfigRef, CGDirectDisplayID, int32_t, int32_t);
+extern CGError SLSCompleteDisplayConfiguration(CGDisplayConfigRef, CGConfigureOption, uint32_t);
+
+// Static storage to keep objects alive (ARC retains static references)
+static CGVirtualDisplay *keepAlive = nil;
+static CGVirtualDisplayDescriptor *keepDesc = nil;
+
+static volatile sig_atomic_t shouldExit = 0;
+
+static unsigned int roundToEven(double value) {
+  unsigned int rounded = (unsigned int)floor(value / 2.0 + 0.5) * 2;
+  return rounded < 2 ? 2 : rounded;
+}
+
+static void handle_signal(int sig) {
+  shouldExit = 1;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    CFRunLoopStop(CFRunLoopGetMain());
+  });
+}
+
+static BOOL checkDisplayInList(uint32_t targetID, uint32_t *outCount) {
+  CGDirectDisplayID activeDisplays[32];
+  uint32_t displayCount = 0;
+  if (CGGetActiveDisplayList(32, activeDisplays, &displayCount) == kCGErrorSuccess) {
+    if (outCount) *outCount = displayCount;
+    for (uint32_t i = 0; i < displayCount; i++) {
+      if (activeDisplays[i] == targetID) return YES;
+    }
+  }
+  return NO;
+}
+
+/**
+ * Force the virtual display into "extend" mode (not mirrored).
+ * macOS may auto-mirror new displays, which hides them from CGGetActiveDisplayList.
+ * This un-mirrors the display and positions it to the right of the main display.
+ */
+static void forceExtendMode(CGDirectDisplayID virtualID) {
+  CGDirectDisplayID mainDisplay = CGMainDisplayID();
+
+  // Check if main display is now mirroring our virtual display
+  CGDirectDisplayID mainMirrorTarget = CGDisplayMirrorsDisplay(mainDisplay);
+  if (mainMirrorTarget == virtualID) {
+    fprintf(stderr, "[vd_helper] Main display is mirroring us (%u), un-mirroring main\n", virtualID);
+    CGDisplayConfigRef config = NULL;
+    CGBeginDisplayConfiguration(&config);
+    if (config) {
+      CGConfigureDisplayMirrorOfDisplay(config, mainMirrorTarget, kCGNullDirectDisplay);
+      CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    }
+  }
+
+  // Check if our display is in a mirror set
+  if (CGDisplayIsInMirrorSet(virtualID)) {
+    fprintf(stderr, "[vd_helper] Display %u is in mirror set, un-mirroring\n", virtualID);
+    CGDisplayConfigRef config = NULL;
+    CGBeginDisplayConfiguration(&config);
+    if (config) {
+      CGConfigureDisplayMirrorOfDisplay(config, virtualID, kCGNullDirectDisplay);
+      CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    }
+  }
+
+  // Also check if virtual display is mirroring main
+  CGDirectDisplayID virtualMirrorTarget = CGDisplayMirrorsDisplay(virtualID);
+  if (virtualMirrorTarget != 0) {
+    fprintf(stderr, "[vd_helper] Display %u mirrors %u, un-mirroring\n", virtualID, virtualMirrorTarget);
+    CGDisplayConfigRef config = NULL;
+    CGBeginDisplayConfiguration(&config);
+    if (config) {
+      CGConfigureDisplayMirrorOfDisplay(config, virtualID, kCGNullDirectDisplay);
+      CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    }
+  }
+
+  // Position it to the right of main display
+  {
+    CGDisplayConfigRef config = NULL;
+    CGBeginDisplayConfiguration(&config);
+    if (config) {
+      CGRect mainBounds = CGDisplayBounds(mainDisplay);
+      int32_t originX = (int32_t)llround(mainBounds.origin.x + mainBounds.size.width);
+      int32_t originY = (int32_t)llround(mainBounds.origin.y);
+      CGConfigureDisplayOrigin(config, virtualID, originX, originY);
+      CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    }
+  }
+
+  // If the virtual display became the main display, restore the original
+  CGDirectDisplayID newMain = CGMainDisplayID();
+  if (newMain == virtualID && newMain != mainDisplay) {
+    fprintf(stderr, "[vd_helper] Virtual display became main, restoring original main %u\n", mainDisplay);
+    CGDisplayConfigRef config = NULL;
+    CGBeginDisplayConfiguration(&config);
+    if (config) {
+      CGRect mainBounds = CGDisplayBounds(mainDisplay);
+      CGConfigureDisplayOrigin(config, mainDisplay, (int32_t)llround(mainBounds.origin.x), (int32_t)llround(mainBounds.origin.y));
+      CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
+    }
+  }
+}
+
+static CGVirtualDisplay *createDisplay(CGVirtualDisplayDescriptor *desc, CGVirtualDisplaySettings *settings) {
+  CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
+  if (!display) {
+    fprintf(stderr, "[vd_helper] initWithDescriptor returned nil (trying background thread)\n");
+    __block CGVirtualDisplay *bgDisplay = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+      bgDisplay = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
+      if (bgDisplay && ![bgDisplay applySettings:settings]) {
+        bgDisplay = nil;
+      }
+      dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+    display = bgDisplay;
+  } else if (![display applySettings:settings]) {
+    fprintf(stderr, "[vd_helper] applySettings returned failure\n");
+    display = nil;
+  }
+  return display;
+}
+
+static void deactivateDisplay(CGDirectDisplayID displayID) {
+  CGDisplayConfigRef config = NULL;
+  if (SLSBeginDisplayConfiguration(&config) == kCGErrorSuccess && config) {
+    SLSConfigureDisplayEnabled(config, displayID, false);
+    SLSCompleteDisplayConfiguration(config, kCGConfigureForSession, 0);
+  }
+}
+
+static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidth, int expectedLogicalHeight,
+                            int expectedPixelWidth, int expectedPixelHeight, int expectedFPS, BOOL hidpi) {
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+  if (!mode) {
+    fprintf(stderr, "[vd_helper] Virtual display actual: no current display mode\n");
+    return NO;
+  }
+
+  const size_t logicalWidth = CGDisplayModeGetWidth(mode);
+  const size_t logicalHeight = CGDisplayModeGetHeight(mode);
+  const size_t pixelWidth = CGDisplayModeGetPixelWidth(mode);
+  const size_t pixelHeight = CGDisplayModeGetPixelHeight(mode);
+  const double refresh = CGDisplayModeGetRefreshRate(mode);
+  const size_t pixelsWide = CGDisplayPixelsWide(displayID);
+  const size_t pixelsHigh = CGDisplayPixelsHigh(displayID);
+  fprintf(stderr, "[vd_helper] Virtual display actual: logical=%zux%zu pixel=%zux%zu CGDisplayPixels=%zux%zu refresh=%.3f hidpi=%s\n",
+          logicalWidth, logicalHeight, pixelWidth, pixelHeight, pixelsWide, pixelsHigh, refresh, hidpi ? "yes" : "no");
+  CFRelease(mode);
+
+  const BOOL dimensionsMatch = logicalWidth == (size_t)expectedLogicalWidth && logicalHeight == (size_t)expectedLogicalHeight &&
+                               pixelWidth == (size_t)expectedPixelWidth && pixelHeight == (size_t)expectedPixelHeight &&
+                               pixelsWide == (size_t)expectedPixelWidth && pixelsHigh == (size_t)expectedPixelHeight;
+  const BOOL refreshMatches = refresh <= 0.0 || fabs(refresh - expectedFPS) < 0.5;
+  if (!dimensionsMatch || !refreshMatches) {
+    fprintf(stderr, "[vd_helper] Virtual display mode validation failed: requested logical=%dx%d pixel=%dx%d refresh=%d\n",
+            expectedLogicalWidth, expectedLogicalHeight, expectedPixelWidth, expectedPixelHeight, expectedFPS);
+    return NO;
+  }
+  return hidpi ? (pixelWidth != logicalWidth) : (pixelWidth == logicalWidth);
+}
+
+static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeight, int backingWidth, int backingHeight, int fps, BOOL hidpi) {
+  CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
+  settings.hiDPI = hidpi ? 1 : 0;
+  Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+  NSMutableArray *modes = [NSMutableArray array];
+
+  // The desired backing mode must be first: on macOS 26 this is the
+  // preferred mode and programmatic mode changes are unreliable/no-op.
+  [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)backingWidth
+                                              height:(unsigned int)backingHeight
+                                         refreshRate:(double)fps]];
+  if (hidpi) {
+    // Keep a rich, geometry-derived list so WindowServer synthesizes the
+    // HiDPI variants. This has no resolution whitelist; every entry derives
+    // from this session's requested backing geometry.
+    const double ratios[] = {0.9, 0.8, 0.75, 2.0 / 3.0, 0.5};
+    for (size_t i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
+      unsigned int width = roundToEven(backingWidth * ratios[i]);
+      unsigned int height = roundToEven(backingHeight * ratios[i]);
+      if (width == (unsigned int)backingWidth && height == (unsigned int)backingHeight) continue;
+      [modes addObject:[[modeClass alloc] initWithWidth:width height:height refreshRate:(double)fps]];
+    }
+    // Ensure the exact logical-size entry exists even where rounding makes it
+    // differ from the generic 0.5 ratio entry.
+    if (logicalWidth * 2 != backingWidth || logicalHeight * 2 != backingHeight) {
+      [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)logicalWidth
+                                                  height:(unsigned int)logicalHeight
+                                             refreshRate:(double)fps]];
+    }
+  }
+  settings.modes = modes;
+  return settings;
+}
+
+static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, uint32_t productID) {
+  CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
+  desc.name = @"Sunshine Virtual Display";
+  desc.vendorID = 0xF0F0;
+  desc.productID = productID;
+  desc.serialNum = arc4random();
+  desc.maxPixelsWide = (unsigned int)maxWidth;
+  desc.maxPixelsHigh = (unsigned int)maxHeight;
+  // Fixed 27" monitor physical size is metadata only. It prevents the
+  // density validation from rejecting normal 4K/8K virtual framebuffers.
+  desc.sizeInMillimeters = CGSizeMake(597, 336);
+  desc.whitePoint = CGPointMake(0.3127, 0.3290);
+  desc.redPrimary = CGPointMake(0.64, 0.33);
+  desc.greenPrimary = CGPointMake(0.30, 0.60);
+  desc.bluePrimary = CGPointMake(0.15, 0.06);
+  [desc setDispatchQueue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0)];
+  desc.terminationHandler = ^(id s, id d) {
+    fprintf(stderr, "[vd_helper] Virtual display terminated by system\n");
+  };
+  return desc;
+}
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    if (argc != 9) {
+      fprintf(stdout, "0\n");
+      fflush(stdout);
+      return 1;
+    }
+
+    int streamWidth = atoi(argv[1]);
+    int streamHeight = atoi(argv[2]);
+    int fps = atoi(argv[3]);
+    int logicalWidth = atoi(argv[4]);
+    int logicalHeight = atoi(argv[5]);
+    int backingWidth = atoi(argv[6]);
+    int backingHeight = atoi(argv[7]);
+    uint32_t productID = (uint32_t)strtoul(argv[8], NULL, 10);
+
+    if (streamWidth <= 0 || streamHeight <= 0 || logicalWidth <= 0 || logicalHeight <= 0 ||
+        backingWidth <= 0 || backingHeight <= 0 || fps <= 0 || productID == 0) {
+      fprintf(stdout, "0\n");
+      fflush(stdout);
+      return 1;
+    }
+
+    // Runtime availability check
+    if (!NSClassFromString(@"CGVirtualDisplay")) {
+      fprintf(stderr, "[vd_helper] CGVirtualDisplay API not available\n");
+      fprintf(stdout, "0\n");
+      fflush(stdout);
+      return 1;
+    }
+
+    // Initialize NSApplication
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+    // Set up signal handlers
+    signal(SIGTERM, handle_signal);
+    signal(SIGINT, handle_signal);
+    signal(SIGHUP, handle_signal);
+
+    const BOOL hidpi = backingWidth != streamWidth || backingHeight != streamHeight;
+    CGVirtualDisplayDescriptor *desc = makeDescriptor(backingWidth, backingHeight, productID);
+    CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+    CGVirtualDisplay *display = createDisplay(desc, settings);
+
+    if (display && display.displayID != 0) {
+      keepAlive = display;
+      keepDesc = desc;
+      uint32_t resultID = display.displayID;
+
+      fprintf(stderr, "[vd_helper] Requested: stream=%dx%d@%d scale geometry logical=%dx%d backing=%dx%d hidpi=%s\n",
+              streamWidth, streamHeight, fps, logicalWidth, logicalHeight, backingWidth, backingHeight, hidpi ? "yes" : "no");
+      fprintf(stderr, "[vd_helper] Display %u created, activating...\n", resultID);
+
+      CGDisplayConfigRef cgConfig = NULL;
+      CGError err = SLSBeginDisplayConfiguration(&cgConfig);
+      fprintf(stderr, "[vd_helper] SLSBeginDisplayConfiguration: %d\n", err);
+      if (err == kCGErrorSuccess && cgConfig) {
+        err = SLSConfigureDisplayEnabled(cgConfig, resultID, true);
+        fprintf(stderr, "[vd_helper] SLSConfigureDisplayEnabled(%u, true): %d\n", resultID, err);
+        CGDirectDisplayID mainDisplay = CGMainDisplayID();
+        CGRect mainBounds = CGDisplayBounds(mainDisplay);
+        SLSConfigureDisplayOrigin(cgConfig, resultID,
+                                  (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
+                                  (int32_t)llround(mainBounds.origin.y));
+        CGError completeErr = SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
+        fprintf(stderr, "[vd_helper] SLSCompleteDisplayConfiguration: %d\n", completeErr);
+      }
+
+      usleep(500000);
+      if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) {
+        fprintf(stderr, "[vd_helper] Mirror detected, forcing extend mode\n");
+        forceExtendMode(resultID);
+      }
+      usleep(500000);
+
+      BOOL valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+      if (!valid && !hidpi) {
+        // Compatibility fallback for older WindowServer versions. Never use
+        // this path for HiDPI: macOS 26 ignores/rejects virtual-display mode
+        // switching, so HiDPI must be selected during creation.
+        NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+        CFArrayRef allModes = CGDisplayCopyAllDisplayModes(resultID, (CFDictionaryRef)opts);
+        if (allModes) {
+          for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+            if (CGDisplayModeGetWidth(mode) == (size_t)streamWidth && CGDisplayModeGetHeight(mode) == (size_t)streamHeight &&
+                CGDisplayModeGetPixelWidth(mode) == (size_t)streamWidth && CGDisplayModeGetPixelHeight(mode) == (size_t)streamHeight) {
+              CGError modeErr = CGDisplaySetDisplayMode(resultID, mode, NULL);
+              fprintf(stderr, "[vd_helper] Native 1x compatibility mode switch: %d\n", modeErr);
+              break;
+            }
+          }
+          CFRelease(allModes);
+        }
+        usleep(500000);
+        valid = validateDisplay(resultID, streamWidth, streamHeight, streamWidth, streamHeight, fps, NO);
+      }
+
+      if (valid) {
+        uint32_t count = 0;
+        BOOL found = checkDisplayInList(resultID, &count);
+        fprintf(stderr, "[vd_helper] Display %u - %s in active list (%u total)\n", resultID, found ? "FOUND" : "NOT found", count);
+        fprintf(stdout, "%u\n", resultID);
+        fflush(stdout);
+
+        while (!shouldExit) {
+          CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+        }
+        fprintf(stderr, "[vd_helper] Shutting down, releasing display %u\n", resultID);
+        keepAlive = nil;
+        keepDesc = nil;
+        return 0;
+      }
+
+      fprintf(stderr, "[vd_helper] Requested display mode validation failed\n");
+      deactivateDisplay(resultID);
+      keepAlive = nil;
+      keepDesc = nil;
+      display = nil;
+    }
+
+    if (hidpi) {
+      fprintf(stderr, "[vd_helper] HiDPI virtual display creation failed: stream=%dx%d logical=%dx%d backing=%dx%d\n",
+              streamWidth, streamHeight, logicalWidth, logicalHeight, backingWidth, backingHeight);
+      fprintf(stderr, "[vd_helper] Falling back to native %dx%d 1x\n", streamWidth, streamHeight);
+      desc = makeDescriptor(streamWidth, streamHeight, 0x5678);
+      settings = makeSettings(streamWidth, streamHeight, streamWidth, streamHeight, fps, NO);
+      display = createDisplay(desc, settings);
+      if (display && display.displayID != 0) {
+        keepAlive = display;
+        keepDesc = desc;
+        uint32_t resultID = display.displayID;
+        CGDisplayConfigRef cgConfig = NULL;
+        if (SLSBeginDisplayConfiguration(&cgConfig) == kCGErrorSuccess && cgConfig) {
+          SLSConfigureDisplayEnabled(cgConfig, resultID, true);
+          CGDirectDisplayID mainDisplay = CGMainDisplayID();
+          CGRect mainBounds = CGDisplayBounds(mainDisplay);
+          SLSConfigureDisplayOrigin(cgConfig, resultID,
+                                    (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
+                                    (int32_t)llround(mainBounds.origin.y));
+          SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
+        }
+        usleep(1000000);
+        if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) forceExtendMode(resultID);
+        if (validateDisplay(resultID, streamWidth, streamHeight, streamWidth, streamHeight, fps, NO)) {
+          fprintf(stdout, "%u\n", resultID);
+          fflush(stdout);
+          while (!shouldExit) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+          keepAlive = nil;
+          keepDesc = nil;
+          return 0;
+        }
+        deactivateDisplay(resultID);
+        keepAlive = nil;
+        keepDesc = nil;
+      }
+    }
+
+    fprintf(stderr, "[vd_helper] Failed to create a validated virtual display\n");
+    fprintf(stdout, "0\n");
+    fflush(stdout);
+    return 1;
+  }
+  return 0;
+}

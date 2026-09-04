@@ -1,0 +1,87 @@
+/**
+ * @file tests/unit/test_virtual_display_geometry.cpp
+ * @brief Tests for dynamic virtual-display geometry calculation.
+ */
+#include "../tests_common.h"
+
+#include <cmath>
+#include <src/platform/macos/virtual_display_geometry.h>
+
+namespace {
+  using virtual_display::geometry_t;
+
+  void expectGeometry(const geometry_t &geometry, int streamWidth, int streamHeight, int logicalWidth, int logicalHeight,
+                      bool hidpi, double requestedScale) {
+    EXPECT_EQ(geometry.stream_width, streamWidth);
+    EXPECT_EQ(geometry.stream_height, streamHeight);
+    EXPECT_EQ(geometry.logical_width, logicalWidth);
+    EXPECT_EQ(geometry.logical_height, logicalHeight);
+    EXPECT_EQ(geometry.backing_width, logicalWidth * 2);
+    EXPECT_EQ(geometry.backing_height, logicalHeight * 2);
+    EXPECT_EQ(geometry.hidpi, hidpi);
+    EXPECT_NEAR(geometry.requested_scale, requestedScale, 1e-9);
+    EXPECT_NEAR(
+      (static_cast<double>(geometry.stream_width) / geometry.logical_width) *
+      (static_cast<double>(geometry.stream_height) / geometry.logical_height),
+      geometry.effective_scale * geometry.effective_scale,
+      1e-9
+    );
+    EXPECT_EQ(geometry.logical_width % 2, 0);
+    EXPECT_EQ(geometry.logical_height % 2, 0);
+  }
+
+  struct geometry_case_t {
+    int stream_width;
+    int stream_height;
+    double scale;
+    int logical_width;
+    int logical_height;
+  };
+}  // namespace
+
+TEST(VirtualDisplayGeometry, RequestedResolutions) {
+  const geometry_case_t cases[] {
+    {1920, 1080, 1.0, 1920, 1080},
+    {1920, 1080, 1.25, 1536, 864},
+    {1920, 1080, 1.5, 1280, 720},
+    {2560, 1440, 1.0, 2560, 1440},
+    {2560, 1440, 1.25, 2048, 1152},
+    {2560, 1440, 1.5, 1706, 960},
+    {3840, 2160, 1.0, 3840, 2160},
+    {3840, 2160, 1.25, 3072, 1728},
+    {3840, 2160, 1.5, 2560, 1440},
+    {3440, 1440, 1.25, 2752, 1152},
+    {1920, 1200, 1.25, 1536, 960},
+    {2880, 1800, 1.25, 2304, 1440},
+  };
+
+  for (const auto &test : cases) {
+    const auto first = virtual_display::calculate(test.stream_width, test.stream_height, 120, test.scale);
+    const auto second = virtual_display::calculate(test.stream_width, test.stream_height, 120, test.scale);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    expectGeometry(*first, test.stream_width, test.stream_height, test.logical_width, test.logical_height,
+                   test.scale > 1.0, test.scale);
+    EXPECT_EQ(first->logical_width, second->logical_width);
+    EXPECT_EQ(first->logical_height, second->logical_height);
+    EXPECT_EQ(virtual_display::product_id(*first), virtual_display::product_id(*second));
+  }
+}
+
+TEST(VirtualDisplayGeometry, InvalidScaleFallsBackToNative) {
+  const double invalid[] {0.0, -1.0, 0.5, 2.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()};
+  for (const auto scale : invalid) {
+    const auto geometry = virtual_display::calculate(2560, 1440, 60, scale);
+    ASSERT_TRUE(geometry.has_value());
+    expectGeometry(*geometry, 2560, 1440, 2560, 1440, false, 1.0);
+  }
+}
+
+TEST(VirtualDisplayGeometry, ProductIdentityChangesWithHiDpiGeometry) {
+  const auto qhd = virtual_display::calculate(2560, 1440, 60, 1.25);
+  const auto uhd = virtual_display::calculate(3840, 2160, 60, 1.25);
+  ASSERT_TRUE(qhd.has_value());
+  ASSERT_TRUE(uhd.has_value());
+  EXPECT_NE(virtual_display::product_id(*qhd), virtual_display::product_id(*uhd));
+  EXPECT_EQ(virtual_display::product_id(*virtual_display::calculate(2560, 1440, 60, 1.0)), 0x5678u);
+}

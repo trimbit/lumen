@@ -1,0 +1,48 @@
+/**
+ * @file src/platform/macos/virtual_display_geometry.h
+ * @brief Shared virtual-display geometry calculation.
+ */
+#pragma once
+
+#include <cstdint>
+#include <optional>
+
+namespace virtual_display {
+
+  struct geometry_t {
+    int stream_width;
+    int stream_height;
+    int logical_width;
+    int logical_height;
+    int backing_width;
+    int backing_height;
+    int refresh_rate;
+    double requested_scale;
+    double effective_scale;
+    bool hidpi;
+  };
+
+  /**
+   * @brief Normalize an untrusted configuration value to the supported range.
+   */
+  double normalize_scale(double scale);
+
+  /**
+   * @brief Calculate the display geometry from one client request.
+   *
+   * The width is the normalization anchor. Height is then derived from the
+   * original aspect ratio and normalized once, so the two dimensions cannot
+   * independently drift to different aspect ratios.
+   */
+  std::optional<geometry_t> calculate(int stream_width, int stream_height, int refresh_rate, double scale);
+
+  /**
+   * @brief Return a stable product ID for this geometry.
+   *
+   * macOS keys virtual-display mode preferences by vendor/product, not by
+   * serial number. The legacy native geometry keeps Lumen's old identity;
+   * HiDPI geometries receive deterministic identities derived from geometry.
+   */
+  std::uint32_t product_id(const geometry_t &geometry);
+
+}  // namespace virtual_display
