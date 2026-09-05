@@ -52,6 +52,7 @@ namespace platf {
     img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
     img->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
     img->pixel_pitch = img->row_pitch / img->width;
+    img->frame_timestamp = std::chrono::steady_clock::now();
 
     old_data_retainer = nullptr;
     return true;
@@ -129,9 +130,10 @@ namespace platf {
       NSDictionary *attrs = @{
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
       };
+      OSType pixelFormat = av_capture.pixelFormat ? av_capture.pixelFormat : kCVPixelFormatType_32BGRA;
       CVReturn status = CVPixelBufferCreate(
         kCFAllocatorDefault, w, h,
-        kCVPixelFormatType_32BGRA,
+        pixelFormat,
         (__bridge CFDictionaryRef)attrs,
         &pixelBuffer);
 
@@ -141,8 +143,20 @@ namespace platf {
       }
 
       CVPixelBufferLockBaseAddress(pixelBuffer, 0);
-      void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
-      memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+      if (CVPixelBufferIsPlanar(pixelBuffer)) {
+        size_t planeCount = CVPixelBufferGetPlaneCount(pixelBuffer);
+        void *yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+        size_t yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+        memset(yBase, 0, yBytes);
+        if (planeCount > 1) {
+          void *uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+          size_t uvBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+          memset(uvBase, 0x80, uvBytes);
+        }
+      } else {
+        void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
+        memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+      }
       CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
 
       auto av_img = (av_img_t *)img;
@@ -264,9 +278,10 @@ namespace platf {
       NSDictionary *attrs = @{
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
       };
+      OSType pixelFormat = sc_capture.pixelFormat ? sc_capture.pixelFormat : kCVPixelFormatType_32BGRA;
       CVReturn status = CVPixelBufferCreate(
         kCFAllocatorDefault, w, h,
-        kCVPixelFormatType_32BGRA,
+        pixelFormat,
         (__bridge CFDictionaryRef)attrs,
         &pixelBuffer);
 
@@ -275,10 +290,22 @@ namespace platf {
         return 1;
       }
 
-      // Fill with black
+      // Fill with black (or neutral chroma for YUV)
       CVPixelBufferLockBaseAddress(pixelBuffer, 0);
-      void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
-      memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+      if (CVPixelBufferIsPlanar(pixelBuffer)) {
+        size_t planeCount = CVPixelBufferGetPlaneCount(pixelBuffer);
+        void *yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+        size_t yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+        memset(yBase, 0, yBytes);
+        if (planeCount > 1) {
+          void *uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+          size_t uvBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+          memset(uvBase, 0x80, uvBytes);
+        }
+      } else {
+        void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
+        memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+      }
       CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
 
       auto av_img = (av_img_t *)img;

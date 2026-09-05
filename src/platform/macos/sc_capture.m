@@ -185,7 +185,7 @@ API_AVAILABLE(macos(12.3))
         config.height = self.frameHeight;
         config.minimumFrameInterval = CMTimeMake(1, self.frameRate);
         config.pixelFormat = self.pixelFormat;
-        config.queueDepth = 5;
+        config.queueDepth = 3;
         config.showsCursor = self.showsCursor;
         NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz",
               self.sourceWidth, self.sourceHeight, self.frameWidth, self.frameHeight, self.frameRate);

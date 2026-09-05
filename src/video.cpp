@@ -7,6 +7,11 @@
 #include <bitset>
 #include <list>
 #include <thread>
+#include <unordered_map>
+
+#ifdef __APPLE__
+#include <VideoToolbox/VideoToolbox.h>
+#endif
 
 // lib includes
 #include <boost/pointer_cast.hpp>
@@ -378,6 +383,8 @@ namespace video {
 
     // inject sps/vps data into idr pictures
     int inject;
+
+    std::unordered_map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   };
 
   class nvenc_encode_session_t: public encode_session_t {
@@ -1443,6 +1450,10 @@ namespace video {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
+    if (frame_timestamp) {
+      session.pts_to_timestamp[frame_nr] = *frame_timestamp;
+    }
+
     auto &ctx = session.avcodec_ctx;
 
     auto &sps = session.sps;
@@ -1501,8 +1512,18 @@ namespace video {
         );
       }
 
-      if (av_packet && av_packet->pts == frame_nr) {
-        packet->frame_timestamp = frame_timestamp;
+      if (av_packet) {
+        auto ts_it = session.pts_to_timestamp.find(av_packet->pts);
+        if (ts_it != session.pts_to_timestamp.end()) {
+          packet->frame_timestamp = ts_it->second;
+          session.pts_to_timestamp.erase(ts_it);
+        } else if (av_packet->pts == frame_nr) {
+          packet->frame_timestamp = frame_timestamp;
+        }
+      }
+
+      while (session.pts_to_timestamp.size() > 30) {
+        session.pts_to_timestamp.erase(session.pts_to_timestamp.begin());
       }
 
       packet->replacements = &session.replacements;
@@ -1852,6 +1873,33 @@ namespace video {
       break;
     }
 
+#ifdef __APPLE__
+    if (encoder.name == "videotoolbox") {
+      struct vt_priv_prefix_t {
+        void *av_class;
+        int codec_id;
+        int padding;
+        VTCompressionSessionRef session;
+      };
+      auto *vt_priv = (vt_priv_prefix_t *) ctx->priv_data;
+      if (vt_priv && vt_priv->session) {
+        int zero = 0;
+        CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
+        if (zero_num) {
+          OSStatus s = VTSessionSetProperty(vt_priv->session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero_num);
+          BOOST_LOG(info) << "VideoToolbox: set MaxFrameDelayCount=0: status="sv << s;
+          CFRelease(zero_num);
+        }
+        int fps = config.framerate;
+        CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
+        if (fps_num) {
+          VTSessionSetProperty(vt_priv->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
+          CFRelease(fps_num);
+        }
+      }
+    }
+#endif
+
     avcodec_frame_t frame {av_frame_alloc()};
     frame->format = ctx->pix_fmt;
     frame->width = ctx->width;
@@ -2033,7 +2081,7 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
       // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
+      if (!requested_idr_frame || images->peek() || frame_nr == 0) {
         if (auto img = images->pop(max_frametime)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
