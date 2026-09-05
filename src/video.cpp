@@ -2035,6 +2035,15 @@ namespace video {
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
+          // Drop stale frames: if the queue has backed up, always take the newest frame
+          // to eliminate multi-frame buffering latency
+          while (images->peek()) {
+            if (auto newer_img = images->pop(0ms)) {
+              img = std::move(newer_img);
+            } else {
+              break;
+            }
+          }
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
