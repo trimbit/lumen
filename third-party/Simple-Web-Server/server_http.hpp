@@ -261,6 +261,16 @@ namespace SimpleWeb {
         return asio::ip::tcp::endpoint();
       }
 
+      socket_type *get_socket() const noexcept {
+        try {
+          if(auto connection = this->connection.lock())
+            return connection->socket.get();
+        }
+        catch(...) {
+        }
+        return nullptr;
+      }
+
       asio::ip::tcp::endpoint local_endpoint() const noexcept {
         try {
           if(auto connection = this->connection.lock())

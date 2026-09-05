@@ -11,6 +11,7 @@ INSTALL_DIR="$HOME/.local/share/lumen"
 BIN_DIR="$HOME/.local/bin"
 CONFIG_DIR="$HOME/.config/sunshine"
 BUILD_DIR="$LUMEN_DIR/build"
+SIGNING_IDENTITY="Lumen Local Development"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -219,6 +220,23 @@ if [ -d "$LUMEN_DIR/scripts" ]; then
     ok "Installed example launch scripts"
 fi
 
+# Keep the application identity stable across rebuilds. macOS TCC permissions
+# are tied to the signed code requirement, so ad-hoc signing here would make
+# Screen Recording/Accessibility permissions disappear after every rebuild.
+if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Lumen Local Development"'; then
+    if [ -d "$INSTALL_DIR/Lumen.app" ]; then
+        codesign --force --deep --sign "$SIGNING_IDENTITY" --timestamp=none \
+            "$INSTALL_DIR/Lumen.app" 2>/dev/null || warn "Stable signing of Lumen.app failed"
+    else
+        codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
+            "$INSTALL_DIR/sunshine" 2>/dev/null || warn "Stable signing of sunshine failed"
+        if [ -f "$INSTALL_DIR/vd_helper" ]; then
+            codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
+                "$INSTALL_DIR/vd_helper" 2>/dev/null || warn "Stable signing of vd_helper failed"
+        fi
+    fi
+fi
+
 # Clean slate: always write fresh config and apps.json.
 # Old configs from previous Sunshine installs can have invalid options
 # (e.g. min_bitrate, wrong output_name) that cause confusing warnings.
@@ -295,7 +313,13 @@ cat > "$BIN_DIR/lumen" << 'LAUNCHER'
 #!/bin/bash
 INSTALL_DIR="$HOME/.local/share/lumen"
 ENTITLEMENTS="$INSTALL_DIR/hid_entitlements.plist"
-BINARY="$INSTALL_DIR/sunshine"
+APP="$INSTALL_DIR/Lumen.app"
+if [ -d "$APP" ] && [ -x "$APP/Contents/MacOS/sunshine" ]; then
+    BINARY="$APP/Contents/MacOS/sunshine"
+else
+    BINARY="$INSTALL_DIR/sunshine"
+fi
+SIGNING_IDENTITY="Lumen Local Development"
 
 YELLOW='\033[1;33m'
 GREEN='\033[0;32m'
@@ -315,13 +339,31 @@ if nvram boot-args 2>/dev/null | grep -q "amfi_get_out_of_my_way=1"; then
     AMFI_OFF=true
 fi
 
-if [ "$AMFI_OFF" = true ] && [ -f "$ENTITLEMENTS" ] && [ -f "$BINARY" ]; then
-    codesign --sign - --entitlements "$ENTITLEMENTS" --force "$BINARY" 2>/dev/null
-    # Also sign vd_helper (virtual display helper) — no HID entitlement needed,
-    # but ad-hoc signing is required for unsigned binaries when AMFI is disabled.
-    VD_HELPER="$INSTALL_DIR/vd_helper"
-    if [ -f "$VD_HELPER" ]; then
-        codesign --sign - --force "$VD_HELPER" 2>/dev/null
+if [ -f "$BINARY" ]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Lumen Local Development"'; then
+        # Sign the complete bundle with one persistent identity. This keeps
+        # the TCC code requirement stable when the executable is replaced.
+        if [ -d "$APP" ]; then
+            if [ "$AMFI_OFF" = true ] && [ -f "$ENTITLEMENTS" ]; then
+                codesign --sign "$SIGNING_IDENTITY" --entitlements "$ENTITLEMENTS" \
+                    --force --deep --timestamp=none "$APP" 2>/dev/null
+            else
+                codesign --sign "$SIGNING_IDENTITY" --force --deep \
+                    --timestamp=none "$APP" 2>/dev/null
+            fi
+        else
+            codesign --sign "$SIGNING_IDENTITY" --force --timestamp=none "$BINARY" 2>/dev/null
+            VD_HELPER="$INSTALL_DIR/vd_helper"
+            if [ -f "$VD_HELPER" ]; then
+                codesign --sign "$SIGNING_IDENTITY" --force --timestamp=none "$VD_HELPER" 2>/dev/null
+            fi
+        fi
+    elif [ "$AMFI_OFF" = true ] && [ -f "$ENTITLEMENTS" ]; then
+        codesign --sign - --entitlements "$ENTITLEMENTS" --force "$BINARY" 2>/dev/null
+        VD_HELPER="$INSTALL_DIR/vd_helper"
+        if [ -f "$VD_HELPER" ]; then
+            codesign --sign - --force "$VD_HELPER" 2>/dev/null
+        fi
     fi
 fi
 

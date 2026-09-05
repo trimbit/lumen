@@ -5,6 +5,9 @@
 #include "../tests_common.h"
 
 #include <cmath>
+#include <limits>
+#include <src/config.h>
+#include <src/nvhttp.h>
 #include <src/platform/macos/virtual_display_geometry.h>
 
 namespace {
@@ -16,8 +19,13 @@ namespace {
     EXPECT_EQ(geometry.stream_height, streamHeight);
     EXPECT_EQ(geometry.logical_width, logicalWidth);
     EXPECT_EQ(geometry.logical_height, logicalHeight);
-    EXPECT_EQ(geometry.backing_width, logicalWidth * 2);
-    EXPECT_EQ(geometry.backing_height, logicalHeight * 2);
+    if (hidpi) {
+      EXPECT_EQ(geometry.backing_width, logicalWidth * 2);
+      EXPECT_EQ(geometry.backing_height, logicalHeight * 2);
+    } else {
+      EXPECT_EQ(geometry.backing_width, streamWidth);
+      EXPECT_EQ(geometry.backing_height, streamHeight);
+    }
     EXPECT_EQ(geometry.hidpi, hidpi);
     EXPECT_NEAR(geometry.requested_scale, requestedScale, 1e-9);
     EXPECT_NEAR(
@@ -77,6 +85,15 @@ TEST(VirtualDisplayGeometry, InvalidScaleFallsBackToNative) {
   }
 }
 
+TEST(VirtualDisplayGeometry, InvalidScaleTextIsRejected) {
+  const std::string_view invalid[] {"0", "-1", "0.5", "2.5", "nan", "inf", "abc", "1.25x"};
+  for (const auto value : invalid) {
+    EXPECT_FALSE(virtual_display::parse_scale(value).has_value()) << value;
+  }
+  ASSERT_TRUE(virtual_display::parse_scale("1.25").has_value());
+  EXPECT_DOUBLE_EQ(*virtual_display::parse_scale("1.25"), 1.25);
+}
+
 TEST(VirtualDisplayGeometry, ProductIdentityChangesWithHiDpiGeometry) {
   const auto qhd = virtual_display::calculate(2560, 1440, 60, 1.25);
   const auto uhd = virtual_display::calculate(3840, 2160, 60, 1.25);
@@ -84,4 +101,46 @@ TEST(VirtualDisplayGeometry, ProductIdentityChangesWithHiDpiGeometry) {
   ASSERT_TRUE(uhd.has_value());
   EXPECT_NE(virtual_display::product_id(*qhd), virtual_display::product_id(*uhd));
   EXPECT_EQ(virtual_display::product_id(*virtual_display::calculate(2560, 1440, 60, 1.0)), 0x5678u);
+}
+
+TEST(VirtualDisplayGeometry, HiDpiSafeLimitCanFallBackToNative) {
+  // 30,000x30,000 at 1.25x would require a 48,000-pixel backing dimension.
+  EXPECT_FALSE(virtual_display::calculate(30000, 30000, 60, 1.25).has_value());
+
+  const auto native = virtual_display::calculate(30000, 30000, 60, 1.0);
+  ASSERT_TRUE(native.has_value());
+  expectGeometry(*native, 30000, 30000, 30000, 30000, false, 1.0);
+}
+
+TEST(VirtualDisplayGeometry, ClientScaleOverrideIsCaseInsensitiveAndFallsBack) {
+  const auto old_default = config::video.virtual_display_scale;
+  const auto old_overrides = config::video.virtual_display_scale_overrides;
+
+  config::video.virtual_display_scale = 1.25;
+  config::video.virtual_display_scale_overrides = {
+    {"0123456789abcdef", 1.5},
+    {"native-client", 1.0},
+    {"client-uuid-1234", 1.75},
+  };
+
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("0123456789ABCDEF"), 1.5);
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("native-client"), 1.0);
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("unconfigured-client"), 1.25);
+
+  // Test multi-identifier matching priority: client_uuid, unique_id, client_name
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("unknown-uniqueid", "client-uuid-1234", "MyClient"), 1.75);
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("0123456789abcdef", "nonexistent-uuid", "MyClient"), 1.5);
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client("unknown-uniqueid", "nonexistent-uuid", "native-client"), 1.0);
+
+  config::video.virtual_display_scale = old_default;
+  config::video.virtual_display_scale_overrides = old_overrides;
+}
+
+TEST(VirtualDisplayGeometry, SetClientScaleValidation) {
+  // Test invalid scale values are rejected by validator
+  EXPECT_FALSE(nvhttp::set_client_scale("nonexistent", 0.5));
+  EXPECT_FALSE(nvhttp::set_client_scale("nonexistent", 2.5));
+  // Valid scale range but nonexistent UUID returns false
+  EXPECT_FALSE(nvhttp::set_client_scale("nonexistent-uuid", 1.5));
+  EXPECT_FALSE(nvhttp::set_client_scale("nonexistent-uuid", 0.0));
 }

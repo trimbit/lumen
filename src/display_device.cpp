@@ -778,15 +778,28 @@ namespace display_device {
   void create_virtual_display([[maybe_unused]] const config::video_t &video_config, [[maybe_unused]] const rtsp_stream::launch_session_t &session) {
 #ifdef __APPLE__
     if (video_config.virtual_display == "enabled" && session.width > 0 && session.height > 0 && session.fps > 0) {
-      const auto geometry = virtual_display::calculate(session.width, session.height, session.fps, video_config.virtual_display_scale);
+      const auto requested_scale = config::virtual_display_scale_for_client(session.unique_id, session.client_uuid, session.client_name);
+      const auto client_desc = session.client_name.empty()
+        ? session.unique_id
+        : (session.client_name + " (" + session.unique_id + ")");
+      auto geometry = virtual_display::calculate(session.width, session.height, session.fps, requested_scale);
       if (!geometry) {
-        BOOST_LOG(warning) << "Virtual display geometry is outside safe limits: stream="
+        BOOST_LOG(warning) << "HiDPI virtual display geometry is outside safe limits: stream="
+                           << session.width << "x" << session.height << "@" << session.fps
+                           << ", client=" << client_desc
+                           << ", requested_scale=" << requested_scale
+                           << ". Falling back to native 1x display.";
+        geometry = virtual_display::calculate(session.width, session.height, session.fps, 1.0);
+        if (!geometry) {
+          BOOST_LOG(error) << "Native virtual display geometry is also outside safe limits: stream="
                            << session.width << "x" << session.height << "@" << session.fps;
-        return;
+          return;
+        }
       }
 
       BOOST_LOG(info) << "Virtual display geometry: stream=" << geometry->stream_width << "x" << geometry->stream_height
-                      << "@" << geometry->refresh_rate << ", requested_scale=" << video_config.virtual_display_scale
+                      << "@" << geometry->refresh_rate << ", client=" << client_desc
+                      << ", requested_scale=" << requested_scale
                       << ", effective_scale=" << geometry->effective_scale
                       << ", logical=" << geometry->logical_width << "x" << geometry->logical_height
                       << ", backing=" << geometry->backing_width << "x" << geometry->backing_height

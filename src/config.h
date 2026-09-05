@@ -9,6 +9,7 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -142,6 +143,7 @@ namespace config {
 
     std::string virtual_display;  ///< "enabled" or "disabled" — whether to create on-demand virtual displays (macOS only).
     double virtual_display_scale;  ///< Stream pixels per logical desktop point, from 1.0 to 2.0 (macOS only).
+    std::unordered_map<std::string, double> virtual_display_scale_overrides;  ///< Per-Moonlight-client scale overrides, keyed by normalized uniqueid (macOS only).
     bool show_cursor;  ///< Whether to show the cursor in the captured stream.
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
@@ -272,6 +274,17 @@ namespace config {
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern sunshine_t sunshine;
+
+  std::string normalize_virtual_display_client_id(std::string_view client_id);
+
+  /**
+   * @brief Resolve the virtual-display scale for one Moonlight client.
+   * @param unique_id Stable Moonlight client identifier from the launch request.
+   * @param client_uuid Optional paired device UUID.
+   * @param client_name Optional paired device name.
+   * @return The per-client override, or the global virtual_display_scale.
+   */
+  double virtual_display_scale_for_client(std::string_view unique_id, std::string_view client_uuid = {}, std::string_view client_name = {});
 
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);

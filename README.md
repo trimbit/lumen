@@ -186,11 +186,15 @@ audio_sink = system
 # Maximum streaming bitrate in kbps
 max_bitrate = 80000
 
-    # Virtual display — "enabled" creates displays on-demand (recommended)
-    virtual_display = enabled
+# Virtual display — "enabled" creates displays on-demand (recommended)
+virtual_display = enabled
 
-    # Stream pixels per macOS logical point; 1.25 gives a larger, crisp Retina UI
-    virtual_display_scale = 1.25
+# Stream pixels per macOS logical point; 1.25 gives a larger, crisp Retina UI
+virtual_display_scale = 1.25
+
+# Optional per-client overrides. Use the Moonlight uniqueid from the Sunshine log.
+# The global value above remains the default for clients not listed here.
+virtual_display_scale_clients = 0123456789ABCDEF=1.5,ABCDEF0123456789=1.0
 
 # UPnP port mapping for remote access
 upnp = enabled
@@ -405,8 +409,9 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 | `src/platform/macos/input.mm` | Dynamic virtual display targeting — mouse/keyboard input redirected to virtual display coordinates |
 | `src/platform/macos/sc_capture.h` / `.m` | Added frame caching and re-delivery for ScreenCaptureKit idle-frame handling |
 | `src/video.cpp` | Removed `max_ref_frames=1` for H.264 VT (fixes all-IDR bug); enabled `PARALLEL_ENCODING` flag |
-| `src/config.h` / `.cpp` | Added `virtual_display` config option (`enabled`/`disabled`) |
-| `src/display_device.cpp` / `.h` | Virtual display create/destroy hooks in session lifecycle |
+| `src/config.h` / `.cpp` | Added `virtual_display` and validated `virtual_display_scale` (`1.0`–`2.0`) |
+| `src/display_device.cpp` / `.h` | Virtual display create/destroy hooks and per-session stream/display geometry |
+| `src/platform/macos/virtual_display_geometry.h` / `.cpp` | Shared deterministic stream/logical/Retina geometry and stable display identity calculation |
 | `src/platform/common.h` | Declared `virtual_display_create/destroy/get_id` platform functions |
 | `cmake/compile_definitions/macos.cmake` | Added ScreenCaptureKit, IOKit linking; sc_audio, hid_gamepad, virtual_display build targets; vd_helper compilation with ARC |
 | `cmake/dependencies/common.cmake` | Fixed Opus include path (parent directory for `opus/opus_multistream.h`) |
@@ -418,15 +423,15 @@ Lumen uses Apple's private `CGVirtualDisplay` API (available on macOS 14+) to cr
 **Why a subprocess?** CGVirtualDisplay doesn't work when created directly in the Sunshine process. The TCC (Transparency, Consent, and Control) framework and WindowServer registration require a clean process context. Lumen spawns `vd_helper` as a subprocess that:
 
 1. Creates a `CGVirtualDisplayDescriptor` with the requested resolution
-2. Creates display modes — both native and retina variants (e.g., 3840x2160 native + 1920x1080@2x)
+2. Creates a geometry-derived mode list with the desired Retina backing mode first, so WindowServer selects the requested HiDPI mode during creation
 3. Creates a `CGVirtualDisplay` object and applies the modes
 4. Activates the display via `SLSConfigureDisplayEnabled` (SkyLight private function)
 5. Forces extend mode — macOS may auto-mirror new displays, hiding them from `CGGetActiveDisplayList`
-6. Switches to native 1x mode via `CGDisplaySetDisplayMode` to avoid retina 2x scaling at 4K
+6. Validates the actual logical/pixel mode. `CGDisplaySetDisplayMode` is retained only as a native 1x compatibility fallback; HiDPI never depends on post-create mode switching
 7. Writes the display ID to stdout (read by Sunshine) and `/tmp/sunshine_vd_id` (read by app launch scripts)
 8. Stays alive holding the display reference until SIGTERM
 
-**Physical dimensions matter.** CGVirtualDisplay rejects displays where the pixel density exceeds a threshold relative to the declared physical size. Lumen uses a fixed 27-inch equivalent (597x336mm) which supports up to 4K resolution without rejection.
+**Physical dimensions matter.** CGVirtualDisplay rejects displays where the pixel density exceeds a threshold relative to the declared physical size. Lumen uses a fixed 27-inch equivalent (597x336mm) as display metadata; it does not participate in UI scaling. If a requested Retina backing size exceeds safe limits or is rejected by WindowServer, the helper logs the exact geometry, cleans up, and retries the same client resolution as a native 1x display.
 
 ### ScreenCaptureKit Audio Capture
 

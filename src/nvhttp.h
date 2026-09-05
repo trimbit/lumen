@@ -185,6 +185,14 @@ namespace nvhttp {
   bool unpair_client(std::string_view uuid);
 
   /**
+   * @brief Set client UI scale.
+   * @param uuid The UUID of the client.
+   * @param scale The scale factor (0.0 for default, or 1.0 to 2.0).
+   * @return `true` if updated, `false` otherwise.
+   */
+  bool set_client_scale(std::string_view uuid, double scale);
+
+  /**
    * @brief Get all paired clients.
    * @return The list of all paired clients.
    * @examples

@@ -13,6 +13,7 @@
 
 // platform includes
 #include <ApplicationServices/ApplicationServices.h>
+#import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
@@ -46,6 +47,14 @@ namespace platf {
     CGDirectDisplayID display {};
     CGFloat displayScaling {};
     CGEventSourceRef source {};
+
+    // A client-relative mouse stream starts before the system cursor has
+    // necessarily entered the virtual display. Keep the last point in the
+    // virtual display's logical coordinate space so the first relative move
+    // is not repeatedly clamped to the display's upper-left corner.
+    CGPoint virtual_mouse_location {};
+    CGDirectDisplayID virtual_mouse_display {};
+    bool virtual_mouse_location_valid {};
 
     // keyboard related stuff
     CGEventRef kb_event {};
@@ -278,7 +287,7 @@ const KeyCodeMap kKeyCodesMap[] = {
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto key = keysym(modcode);
 
-    BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
+    BOOST_LOG(info) << "keyboard_update: got modcode=0x"sv << std::hex << modcode << ", translated=0x" << std::hex << key << ", release=" << release;
 
     if (key < 0) {
       return;
@@ -428,6 +437,26 @@ const KeyCodeMap kKeyCodesMap[] = {
     const auto snapshot_event = CGEventCreate(macos_input->source);
     const auto current = CGEventGetLocation(snapshot_event);
     CFRelease(snapshot_event);
+
+    const auto vd_id = virtual_display_get_id();
+    if (vd_id) {
+      const auto bounds = CGDisplayBounds((CGDirectDisplayID)vd_id);
+      if (macos_input->virtual_mouse_display != (CGDirectDisplayID)vd_id) {
+        macos_input->virtual_mouse_display = (CGDirectDisplayID)vd_id;
+        macos_input->virtual_mouse_location_valid = false;
+      }
+      if (!macos_input->virtual_mouse_location_valid) {
+        macos_input->virtual_mouse_location = CGRectContainsPoint(bounds, current) ? current : bounds.origin;
+        macos_input->virtual_mouse_location_valid = true;
+      }
+      return util::point_t {
+        macos_input->virtual_mouse_location.x,
+        macos_input->virtual_mouse_location.y
+      };
+    }
+
+    macos_input->virtual_mouse_display = 0;
+    macos_input->virtual_mouse_location_valid = false;
     return util::point_t {
       current.x,
       current.y
@@ -442,7 +471,11 @@ const KeyCodeMap kKeyCodesMap[] = {
     const util::point_t previous_location,
     const int click_count
   ) {
-    BOOST_LOG(debug) << "mouse_event: "sv << button << ", type: "sv << type << ", location:"sv << raw_location.x << ":"sv << raw_location.y << " click_count: "sv << click_count;
+    if (type != kCGEventMouseMoved) {
+      BOOST_LOG(info) << "mouse_button_event: btn="sv << button << ", type="sv << type << ", location:("sv << raw_location.x << ","sv << raw_location.y << "), clicks="sv << click_count;
+    } else {
+      BOOST_LOG(debug) << "mouse_event: "sv << button << ", type: "sv << type << ", location:"sv << raw_location.x << ":"sv << raw_location.y << " click_count: "sv << click_count;
+    }
 
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto event = macos_input->mouse_event;
@@ -459,6 +492,12 @@ const KeyCodeMap kKeyCodesMap[] = {
       std::clamp(raw_location.x, display_bounds.origin.x, display_bounds.origin.x + display_bounds.size.width - 1),
       std::clamp(raw_location.y, display_bounds.origin.y, display_bounds.origin.y + display_bounds.size.height - 1)
     };
+
+    if (vd_id) {
+      macos_input->virtual_mouse_display = display;
+      macos_input->virtual_mouse_location = location;
+      macos_input->virtual_mouse_location_valid = true;
+    }
 
     CGEventSetType(event, type);
     CGEventSetLocation(event, location);
@@ -817,6 +856,14 @@ const KeyCodeMap kKeyCodesMap[] = {
     input_t result {new macos_input_t()};
 
     const auto macos_input = static_cast<macos_input_t *>(result.get());
+
+    NSDictionary *ax_options = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+    const bool is_trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ax_options);
+    NSString *main_bid = [[NSBundle mainBundle] bundleIdentifier];
+    NSString *curr_bid = [[NSRunningApplication currentApplication] bundleIdentifier];
+    BOOST_LOG(info) << "macOS Accessibility permission trusted: "sv << (is_trusted ? "YES" : "NO")
+                    << " (mainBundle: "sv << (main_bid ? [main_bid UTF8String] : "null")
+                    << ", currentApp: "sv << (curr_bid ? [curr_bid UTF8String] : "null") << ")";
 
     // Default to main display
     macos_input->display = CGMainDisplayID();

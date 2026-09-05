@@ -5,7 +5,6 @@
 // standard includes
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +27,7 @@
 #include "logging.h"
 #include "nvhttp.h"
 #include "platform/common.h"
+#include "platform/macos/virtual_display_geometry.h"
 #include "rtsp.h"
 #include "utility.h"
 
@@ -509,6 +509,7 @@ namespace config {
 
     "enabled"s,  // virtual_display
     1.0,  // virtual_display_scale
+    {},  // virtual_display_scale_overrides
     true,  // show_cursor
 
     0,  // max_bitrate
@@ -902,20 +903,120 @@ namespace config {
       return;
     }
 
-    errno = 0;
-    char *end = nullptr;
-    const auto parsed = std::strtod(value.c_str(), &end);
-    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) {
-      ++end;
-    }
-
-    if (end == value.c_str() || (end && *end != '\0') || errno == ERANGE || !std::isfinite(parsed) || parsed < 1.0 || parsed > 2.0) {
+    const auto parsed = virtual_display::parse_scale(value);
+    if (!parsed) {
       BOOST_LOG(warning) << "Invalid virtual_display_scale [" << value
                          << "]; expected a finite value in [1.0, 2.0], using 1.0";
       input = 1.0;
       return;
     }
-    input = parsed;
+    input = *parsed;
+  }
+
+  std::string normalize_virtual_display_client_id(std::string_view value) {
+    auto begin = value.begin();
+    auto end = value.end();
+    while (begin != end && std::isspace(static_cast<unsigned char>(*begin))) {
+      ++begin;
+    }
+    while (end != begin && std::isspace(static_cast<unsigned char>(*(end - 1)))) {
+      --end;
+    }
+
+    std::string result;
+    result.reserve(static_cast<std::size_t>(end - begin));
+    for (auto it = begin; it != end; ++it) {
+      result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*it))));
+    }
+    return result;
+  }
+
+  void add_virtual_display_scale_override(std::string_view client_id, std::string_view scale_value,
+                                           std::unordered_map<std::string, double> &overrides,
+                                           std::string_view option_name) {
+    const auto normalized_id = normalize_virtual_display_client_id(client_id);
+    if (normalized_id.empty()) {
+      BOOST_LOG(warning) << "Invalid " << option_name << ": client uniqueid is empty; ignoring override";
+      return;
+    }
+
+    const auto parsed = virtual_display::parse_scale(scale_value);
+    if (!parsed) {
+      BOOST_LOG(warning) << "Invalid " << option_name << " scale [" << scale_value
+                         << "] for client [" << normalized_id
+                         << "]; expected a finite value in [1.0, 2.0], using 1.0";
+      overrides[normalized_id] = 1.0;
+      return;
+    }
+
+    overrides[normalized_id] = *parsed;
+  }
+
+  void virtual_display_scale_overrides_f(std::unordered_map<std::string, std::string> &vars,
+                                         std::unordered_map<std::string, double> &overrides) {
+    // This compact form is convenient in the Web UI:
+    //   virtual_display_scale_clients = client-a=1.25,client-b=1.5
+    std::string list;
+    string_f(vars, "virtual_display_scale_clients", list);
+    if (!list.empty()) {
+      auto begin = std::size_t {0};
+      while (begin <= list.size()) {
+        const auto separator = list.find(',', begin);
+        const auto token = list.substr(begin, separator == std::string::npos ? std::string::npos : separator - begin);
+        const auto assignment = token.find_first_of("=:");
+        if (assignment == std::string::npos) {
+          BOOST_LOG(warning) << "Invalid virtual_display_scale_clients entry [" << token
+                             << "]; expected uniqueid=scale";
+        } else {
+          add_virtual_display_scale_override(token.substr(0, assignment), token.substr(assignment + 1), overrides,
+                                             "virtual_display_scale_clients");
+        }
+        if (separator == std::string::npos) {
+          break;
+        }
+        begin = separator + 1;
+      }
+    }
+
+    // The keyed form is preferred for hand-editing because it supports one
+    // client per line and avoids escaping a long comma-separated value:
+    //   virtual_display_scale.<uniqueid> = 1.5
+    constexpr std::string_view prefix = "virtual_display_scale.";
+    for (auto it = vars.begin(); it != vars.end();) {
+      if (!it->first.starts_with(prefix)) {
+        ++it;
+        continue;
+      }
+
+      const auto client_id = it->first.substr(prefix.size());
+      add_virtual_display_scale_override(client_id, it->second, overrides, it->first);
+      it = vars.erase(it);
+    }
+  }
+
+  double virtual_display_scale_for_client(std::string_view unique_id, std::string_view client_uuid, std::string_view client_name) {
+    auto check = [](std::string_view id) -> std::optional<double> {
+      if (id.empty()) {
+        return std::nullopt;
+      }
+      const auto normalized_id = normalize_virtual_display_client_id(id);
+      const auto it = video.virtual_display_scale_overrides.find(normalized_id);
+      if (it != video.virtual_display_scale_overrides.end()) {
+        return it->second;
+      }
+      return std::nullopt;
+    };
+
+    if (auto s = check(client_uuid)) {
+      return *s;
+    }
+    if (auto s = check(unique_id)) {
+      return *s;
+    }
+    if (auto s = check(client_name)) {
+      return *s;
+    }
+    return video.virtual_display_scale;
   }
 
   void list_string_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, std::vector<std::string> &input) {
@@ -1153,6 +1254,9 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
     string_f(vars, "virtual_display", video.virtual_display);
     virtual_display_scale_f(vars, video.virtual_display_scale);
+    virtual_display_scale_overrides_f(vars, video.virtual_display_scale_overrides);
+    BOOST_LOG(info) << "Virtual display UI scale: " << video.virtual_display_scale
+                    << ", per-client overrides: " << video.virtual_display_scale_overrides.size();
     bool_f(vars, "show_cursor", video.show_cursor);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);

@@ -5,8 +5,12 @@
 #include "virtual_display_geometry.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <string>
 
 namespace virtual_display {
   namespace {
@@ -42,6 +46,21 @@ namespace virtual_display {
       return MIN_SCALE;
     }
     return scale;
+  }
+
+  std::optional<double> parse_scale(std::string_view value) {
+    const std::string owned_value {value};
+    errno = 0;
+    char *end = nullptr;
+    const auto parsed = std::strtod(owned_value.c_str(), &end);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) {
+      ++end;
+    }
+    if (end == owned_value.c_str() || (end && *end != '\0') || errno == ERANGE ||
+        !std::isfinite(parsed) || parsed < MIN_SCALE || parsed > MAX_SCALE) {
+      return std::nullopt;
+    }
+    return parsed;
   }
 
   std::optional<geometry_t> calculate(int stream_width, int stream_height, int refresh_rate, double scale) {
@@ -101,6 +120,12 @@ namespace virtual_display {
     }
 
     std::uint32_t hash = 2166136261u;
+    // Bump this when the CGVirtualDisplay mode-list construction changes.
+    // macOS caches the selected mode by vendor/product, so reusing the old
+    // identity could resurrect a stale LoDPI preference. Keep the identity
+    // deterministic for a given geometry and mode-list implementation.
+    constexpr std::uint32_t MODE_LIST_VERSION = 3;
+    hash_value(hash, MODE_LIST_VERSION);
     hash_value(hash, static_cast<std::uint32_t>(geometry.logical_width));
     hash_value(hash, static_cast<std::uint32_t>(geometry.logical_height));
     hash_value(hash, static_cast<std::uint32_t>(geometry.backing_width));

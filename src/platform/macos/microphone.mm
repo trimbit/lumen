@@ -139,7 +139,10 @@ namespace platf {
               return sc_mic;
             } else {
               BOOST_LOG(warning) << "ScreenCaptureKit audio capture failed, falling back to other methods"sv;
-              [sc_mic->sc_audio_capture release];
+              // sc_mic owns the allocated capture object and releases it in
+              // its destructor. Do not release it here as well: doing so
+              // leaves a dangling pointer and causes a double-release when
+              // the temporary unique_ptr is destroyed.
             }
           }
         }

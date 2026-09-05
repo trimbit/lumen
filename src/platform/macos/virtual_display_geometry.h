@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace virtual_display {
 
@@ -26,6 +27,12 @@ namespace virtual_display {
    * @brief Normalize an untrusted configuration value to the supported range.
    */
   double normalize_scale(double scale);
+
+  /**
+   * @brief Strictly parse a configured scale value.
+   * @return The value when finite and within [1.0, 2.0], otherwise nullopt.
+   */
+  std::optional<double> parse_scale(std::string_view value);
 
   /**
    * @brief Calculate the display geometry from one client request.

@@ -209,9 +209,21 @@ static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidt
           logicalWidth, logicalHeight, pixelWidth, pixelHeight, pixelsWide, pixelsHigh, refresh, hidpi ? "yes" : "no");
   CFRelease(mode);
 
-  const BOOL dimensionsMatch = logicalWidth == (size_t)expectedLogicalWidth && logicalHeight == (size_t)expectedLogicalHeight &&
-                               pixelWidth == (size_t)expectedPixelWidth && pixelHeight == (size_t)expectedPixelHeight &&
-                               pixelsWide == (size_t)expectedPixelWidth && pixelsHigh == (size_t)expectedPixelHeight;
+  // On macOS 26, CGDisplayPixelsWide/High report the logical drawable size
+  // for a HiDPI virtual display even though the current mode correctly
+  // reports the 2x backing size. The mode's pixel dimensions are therefore
+  // authoritative; keep CGDisplayPixels in the diagnostic log above.
+  const BOOL modeDimensionsMatch = logicalWidth == (size_t)expectedLogicalWidth &&
+                                   logicalHeight == (size_t)expectedLogicalHeight &&
+                                   pixelWidth == (size_t)expectedPixelWidth &&
+                                   pixelHeight == (size_t)expectedPixelHeight;
+  const BOOL displayPixelsMatch = pixelsWide == (size_t)expectedPixelWidth &&
+                                  pixelsHigh == (size_t)expectedPixelHeight;
+  if (!displayPixelsMatch && !(hidpi && pixelsWide == (size_t)expectedLogicalWidth &&
+                               pixelsHigh == (size_t)expectedLogicalHeight)) {
+    fprintf(stderr, "[vd_helper] CGDisplayPixels dimensions are neither logical nor backing size\n");
+  }
+  const BOOL dimensionsMatch = modeDimensionsMatch && (hidpi || displayPixelsMatch);
   const BOOL refreshMatches = refresh <= 0.0 || fabs(refresh - expectedFPS) < 0.5;
   if (!dimensionsMatch || !refreshMatches) {
     fprintf(stderr, "[vd_helper] Virtual display mode validation failed: requested logical=%dx%d pixel=%dx%d refresh=%d\n",
@@ -221,35 +233,81 @@ static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidt
   return hidpi ? (pixelWidth != logicalWidth) : (pixelWidth == logicalWidth);
 }
 
-static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeight, int backingWidth, int backingHeight, int fps, BOOL hidpi) {
+// Compatibility fallback for WindowServer versions that create a HiDPI
+// display in its LoDPI twin even when the preferred entry was supplied in
+// the settings array. This is intentionally never the primary path.
+static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
+                                   int expectedLogicalWidth, int expectedLogicalHeight,
+                                   int expectedPixelWidth, int expectedPixelHeight) {
+  NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+  CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)opts);
+  if (!allModes) return NO;
+
+  CGDisplayModeRef wanted = NULL;
+  for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
+    CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+    if (CGDisplayModeGetWidth(mode) == (size_t)expectedLogicalWidth &&
+        CGDisplayModeGetHeight(mode) == (size_t)expectedLogicalHeight &&
+        CGDisplayModeGetPixelWidth(mode) == (size_t)expectedPixelWidth &&
+        CGDisplayModeGetPixelHeight(mode) == (size_t)expectedPixelHeight) {
+      wanted = (CGDisplayModeRef)CFRetain(mode);
+      break;
+    }
+  }
+  if (!wanted) {
+    CFRelease(allModes);
+    return NO;
+  }
+
+  const CGError modeErr = CGDisplaySetDisplayMode(displayID, wanted, NULL);
+  fprintf(stderr, "[vd_helper] HiDPI compatibility mode switch: %d\n", modeErr);
+  CFRelease(wanted);
+  CFRelease(allModes);
+  usleep(500000);
+  return YES;
+}
+
+static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeight,
+                                              int backingWidth, int backingHeight,
+                                              int maxPixelsWidth, int maxPixelsHeight,
+                                              int fps, BOOL hidpi) {
   CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
   settings.hiDPI = hidpi ? 1 : 0;
   Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
   NSMutableArray *modes = [NSMutableArray array];
 
-  // The desired backing mode must be first: on macOS 26 this is the
+  // The desired backing mode is normally first: on macOS 26 this is the
   // preferred mode and programmatic mode changes are unreliable/no-op.
   [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)backingWidth
                                               height:(unsigned int)backingHeight
                                          refreshRate:(double)fps]];
   if (hidpi) {
+    // Keep the descriptor's maximum pixel mode in the list as well. On
+    // macOS 26 this extra headroom is what makes WindowServer synthesize the
+    // first (preferred) mode as a real 2x HiDPI mode instead of accepting it
+    // as a raw 1x mode.
+    if (maxPixelsWidth != backingWidth || maxPixelsHeight != backingHeight) {
+      [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)maxPixelsWidth
+                                                  height:(unsigned int)maxPixelsHeight
+                                             refreshRate:(double)fps]];
+    }
     // Keep a rich, geometry-derived list so WindowServer synthesizes the
     // HiDPI variants. This has no resolution whitelist; every entry derives
-    // from this session's requested backing geometry.
+    // from this session's maximum pixel geometry.
     const double ratios[] = {0.9, 0.8, 0.75, 2.0 / 3.0, 0.5};
     for (size_t i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
-      unsigned int width = roundToEven(backingWidth * ratios[i]);
-      unsigned int height = roundToEven(backingHeight * ratios[i]);
+      unsigned int width = roundToEven(maxPixelsWidth * ratios[i]);
+      unsigned int height = roundToEven(maxPixelsHeight * ratios[i]);
       if (width == (unsigned int)backingWidth && height == (unsigned int)backingHeight) continue;
       [modes addObject:[[modeClass alloc] initWithWidth:width height:height refreshRate:(double)fps]];
     }
-    // Ensure the exact logical-size entry exists even where rounding makes it
-    // differ from the generic 0.5 ratio entry.
-    if (logicalWidth * 2 != backingWidth || logicalHeight * 2 != backingHeight) {
-      [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)logicalWidth
-                                                  height:(unsigned int)logicalHeight
-                                             refreshRate:(double)fps]];
-    }
+    // Explicitly include the logical-size entry. Besides documenting the
+    // requested desktop geometry, this is needed for some fractional sizes
+    // (for example 854x480) where WindowServer will not synthesize the 2x
+    // pair from the generic ratio list alone.
+    [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)logicalWidth
+                                                height:(unsigned int)logicalHeight
+                                           refreshRate:(double)fps]];
   }
   settings.modes = modes;
   return settings;
@@ -318,9 +376,17 @@ int main(int argc, const char *argv[]) {
     signal(SIGINT, handle_signal);
     signal(SIGHUP, handle_signal);
 
-    const BOOL hidpi = backingWidth != streamWidth || backingHeight != streamHeight;
-    CGVirtualDisplayDescriptor *desc = makeDescriptor(backingWidth, backingHeight, productID);
-    CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+    const BOOL hidpi = (logicalWidth != streamWidth || logicalHeight != streamHeight) ||
+                       (backingWidth != logicalWidth || backingHeight != logicalHeight);
+    // On macOS 26 the highest advertised pixel mode is selected at creation.
+    // Use the session's requested Retina backing as the descriptor maximum;
+    // advertising a larger stream-sized mode would select the wrong logical
+    // desktop. Lower geometry-derived modes are still supplied below.
+    const int maxPixelsWidth = backingWidth;
+    const int maxPixelsHeight = backingHeight;
+    CGVirtualDisplayDescriptor *desc = makeDescriptor(maxPixelsWidth, maxPixelsHeight, productID);
+    CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight,
+                                                       maxPixelsWidth, maxPixelsHeight, fps, hidpi);
     CGVirtualDisplay *display = createDisplay(desc, settings);
 
     if (display && display.displayID != 0) {
@@ -355,6 +421,10 @@ int main(int argc, const char *argv[]) {
       usleep(500000);
 
       BOOL valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+      if (hidpi && !valid) {
+        tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight);
+        valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+      }
       if (!valid && !hidpi) {
         // Compatibility fallback for older WindowServer versions. Never use
         // this path for HiDPI: macOS 26 ignores/rejects virtual-display mode
@@ -405,7 +475,8 @@ int main(int argc, const char *argv[]) {
               streamWidth, streamHeight, logicalWidth, logicalHeight, backingWidth, backingHeight);
       fprintf(stderr, "[vd_helper] Falling back to native %dx%d 1x\n", streamWidth, streamHeight);
       desc = makeDescriptor(streamWidth, streamHeight, 0x5678);
-      settings = makeSettings(streamWidth, streamHeight, streamWidth, streamHeight, fps, NO);
+      settings = makeSettings(streamWidth, streamHeight, streamWidth, streamHeight,
+                              streamWidth, streamHeight, fps, NO);
       display = createDisplay(desc, settings);
       if (display && display.displayID != 0) {
         keepAlive = display;

@@ -132,6 +132,8 @@ namespace nvhttp {
     std::string name;
     std::string uuid;
     std::string cert;
+    std::string unique_id;
+    double scale = 0.0;
   };
 
   struct client_t {
@@ -190,6 +192,12 @@ namespace nvhttp {
       named_cert_node.put("name"s, named_cert.name);
       named_cert_node.put("cert"s, named_cert.cert);
       named_cert_node.put("uuid"s, named_cert.uuid);
+      if (!named_cert.unique_id.empty()) {
+        named_cert_node.put("unique_id"s, named_cert.unique_id);
+      }
+      if (named_cert.scale > 0.0) {
+        named_cert_node.put("scale"s, named_cert.scale);
+      }
       named_cert_nodes.push_back(std::make_pair(""s, named_cert_node));
     }
     root.add_child("root.named_devices"s, named_cert_nodes);
@@ -241,6 +249,7 @@ namespace nvhttp {
             named_cert.name = ""s;
             named_cert.cert = el.get_value<std::string>();
             named_cert.uuid = uuid_util::uuid_t::generate().string();
+            named_cert.unique_id = uniqID;
             client.named_devices.emplace_back(named_cert);
           }
         }
@@ -253,6 +262,12 @@ namespace nvhttp {
         named_cert.name = el.get_child("name").get_value<std::string>();
         named_cert.cert = el.get_child("cert").get_value<std::string>();
         named_cert.uuid = el.get_child("uuid").get_value<std::string>();
+        if (el.count("unique_id")) {
+          named_cert.unique_id = el.get_child("unique_id").get_value<std::string>();
+        }
+        if (el.count("scale")) {
+          named_cert.scale = el.get_child("scale").get_value<double>();
+        }
         client.named_devices.emplace_back(named_cert);
       }
     }
@@ -264,14 +279,28 @@ namespace nvhttp {
     }
 
     client_root = client;
+
+    // Populate client scale overrides into config
+    for (const auto &dev : client.named_devices) {
+      if (dev.scale >= 1.0 && dev.scale <= 2.0) {
+        const auto norm_uuid = config::normalize_virtual_display_client_id(dev.uuid);
+        const auto norm_name = config::normalize_virtual_display_client_id(dev.name);
+        const auto norm_uid = config::normalize_virtual_display_client_id(dev.unique_id);
+        if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides[norm_uuid] = dev.scale;
+        if (!norm_name.empty()) config::video.virtual_display_scale_overrides[norm_name] = dev.scale;
+        if (!norm_uid.empty()) config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
+        BOOST_LOG(info) << "Loaded client scale override: "sv << dev.name << " ("sv << dev.uuid << ") -> "sv << dev.scale;
+      }
+    }
   }
 
-  void add_authorized_client(const std::string &name, std::string &&cert) {
+  void add_authorized_client(const std::string &name, std::string &&cert, std::string unique_id = {}) {
     client_t &client = client_root;
     named_cert_t named_cert;
     named_cert.name = name;
     named_cert.cert = std::move(cert);
     named_cert.uuid = uuid_util::uuid_t::generate().string();
+    named_cert.unique_id = std::move(unique_id);
     client.named_devices.emplace_back(named_cert);
 
     if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
@@ -485,7 +514,7 @@ namespace nvhttp {
       add_cert->raise(crypto::x509(client.cert));
 
       // The client is now successfully paired and will be authorized to connect
-      add_authorized_client(client.name, std::move(client.cert));
+      add_authorized_client(client.name, std::move(client.cert), std::move(client.uniqueID));
     } else {
       tree.put("root.paired", 0);
     }
@@ -776,10 +805,47 @@ namespace nvhttp {
       nlohmann::json named_cert_node;
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
+      named_cert_node["scale"] = named_cert.scale;
       named_cert_nodes.push_back(named_cert_node);
     }
 
     return named_cert_nodes;
+  }
+
+  bool set_client_scale(const std::string_view uuid, double scale) {
+    if (scale != 0.0 && (scale < 1.0 || scale > 2.0)) {
+      BOOST_LOG(warning) << "Invalid client scale factor: "sv << scale;
+      return false;
+    }
+
+    client_t &client = client_root;
+    for (auto &named_cert : client.named_devices) {
+      if (named_cert.uuid == uuid) {
+        named_cert.scale = scale;
+
+        const auto norm_uuid = config::normalize_virtual_display_client_id(named_cert.uuid);
+        const auto norm_name = config::normalize_virtual_display_client_id(named_cert.name);
+        const auto norm_uid = config::normalize_virtual_display_client_id(named_cert.unique_id);
+
+        if (scale >= 1.0 && scale <= 2.0) {
+          if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides[norm_uuid] = scale;
+          if (!norm_name.empty()) config::video.virtual_display_scale_overrides[norm_name] = scale;
+          if (!norm_uid.empty()) config::video.virtual_display_scale_overrides[norm_uid] = scale;
+        } else {
+          if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides.erase(norm_uuid);
+          if (!norm_name.empty()) config::video.virtual_display_scale_overrides.erase(norm_name);
+          if (!norm_uid.empty()) config::video.virtual_display_scale_overrides.erase(norm_uid);
+        }
+
+        save_state();
+        BOOST_LOG(info) << "Updated client [" << named_cert.name << " (" << named_cert.uuid
+                        << ")] virtual display UI scale to " << scale;
+        return true;
+      }
+    }
+
+    BOOST_LOG(warning) << "Client with uuid [" << uuid << "] not found to set scale";
+    return false;
   }
 
   void applist(resp_https_t response, req_https_t request) {
@@ -858,6 +924,60 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
+
+    // Identify connecting client from TLS peer certificate or query uniqueid
+    try {
+      auto socket = request->get_socket();
+      if (socket) {
+        SSL *ssl = socket->native_handle();
+        if (ssl) {
+#if OPENSSL_VERSION_MAJOR >= 3
+          X509 *peer = SSL_get1_peer_certificate(ssl);
+#else
+          X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
+          if (peer) {
+            crypto::x509_t peer_x509 {peer};
+            for (auto &dev : client_root.named_devices) {
+              auto dev_x509 = crypto::x509(dev.cert);
+              if (dev_x509 && X509_cmp(peer_x509.get(), dev_x509.get()) == 0) {
+                launch_session->client_name = dev.name;
+                launch_session->client_uuid = dev.uuid;
+                if (dev.unique_id.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
+                  dev.unique_id = launch_session->unique_id;
+                  save_state();
+                }
+                if (dev.scale >= 1.0 && dev.scale <= 2.0) {
+                  const auto norm_uid = config::normalize_virtual_display_client_id(launch_session->unique_id);
+                  if (!norm_uid.empty()) {
+                    config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (...) {
+    }
+
+    // Fallback match by unique_id if peer cert wasn't matched
+    if (launch_session->client_name.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
+      for (auto &dev : client_root.named_devices) {
+        if (!dev.unique_id.empty() && dev.unique_id == launch_session->unique_id) {
+          launch_session->client_name = dev.name;
+          launch_session->client_uuid = dev.uuid;
+          if (dev.scale >= 1.0 && dev.scale <= 2.0) {
+            const auto norm_uid = config::normalize_virtual_display_client_id(launch_session->unique_id);
+            if (!norm_uid.empty()) {
+              config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
+            }
+          }
+          break;
+        }
+      }
+    }
 
     if (rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.

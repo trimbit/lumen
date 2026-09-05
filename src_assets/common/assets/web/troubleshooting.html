@@ -124,6 +124,16 @@
           <div><b>{{ $t('_common.success') }}</b> {{ $t('troubleshooting.unpair_single_success') }}</div>
           <button class="btn btn-success ms-auto" @click="clickedApplyBanner">{{ $t('_common.dismiss') }}</button>
         </div>
+        <div class="alert alert-success d-flex align-items-center" v-if="scaleSuccessMessage">
+          <check-circle :size="18" class="icon"></check-circle>
+          <div><b>{{ $t('_common.success') }}</b> {{ scaleSuccessMessage }}</div>
+          <button class="btn btn-success ms-auto" @click="scaleSuccessMessage = null">{{ $t('_common.dismiss') }}</button>
+        </div>
+        <div class="alert alert-danger d-flex align-items-center" v-if="scaleErrorMessage">
+          <alert-circle :size="18" class="icon"></alert-circle>
+          <div><b>{{ $t('_common.error') }}</b> {{ scaleErrorMessage }}</div>
+          <button class="btn btn-danger ms-auto" @click="scaleErrorMessage = null">{{ $t('_common.dismiss') }}</button>
+        </div>
         <div class="alert alert-success" v-if="unpairAllStatus === true">
           <check-circle :size="18" class="icon"></check-circle>
           {{ $t('troubleshooting.unpair_all_success') }}
@@ -134,11 +144,53 @@
         </div>
       </div>
       <ul class="list-group list-group-flush" v-if="clients && clients.length > 0">
-        <li v-for="client in clients" :key="client.uuid" class="list-group-item d-flex align-items-center">
-          <div class="flex-grow-1">{{ client.name !== "" ? client.name : $t('troubleshooting.unpair_single_unknown') }}</div>
-          <button class="btn btn-danger ms-auto" @click="unpairSingle(client.uuid)">
-            <trash-2 :size="18" class="icon"></trash-2>
-          </button>
+        <li v-for="client in clients" :key="client.uuid" class="list-group-item d-flex flex-wrap align-items-center justify-content-between gap-3 py-3">
+          <div class="d-flex flex-column" style="min-width: 180px;">
+            <span class="fw-bold">{{ client.name !== "" ? client.name : $t('troubleshooting.unpair_single_unknown') }}</span>
+            <small class="text-muted font-monospace" style="font-size: 0.75rem;">{{ client.uuid }}</small>
+          </div>
+          <div class="d-flex align-items-center gap-2 ms-auto">
+            <div class="input-group input-group-sm" style="width: auto;">
+              <span class="input-group-text">{{ $t('troubleshooting.client_scale_label') }}</span>
+              <select
+                class="form-select form-select-sm"
+                :value="getClientScaleSelectValue(client)"
+                @change="onClientScaleSelectChange(client, $event)"
+                style="min-width: 130px;"
+              >
+                <option value="0">{{ $t('troubleshooting.client_scale_default') }}</option>
+                <option value="1.0">100% (1.0x)</option>
+                <option value="1.25">125% (1.25x)</option>
+                <option value="1.5">150% (1.5x) ★</option>
+                <option value="1.75">175% (1.75x)</option>
+                <option value="2.0">200% (2.0x)</option>
+                <option value="custom">{{ $t('troubleshooting.client_scale_custom') }}</option>
+              </select>
+              <input
+                v-if="client.is_custom_scale || isCustomScale(client.scale)"
+                type="number"
+                class="form-control form-control-sm"
+                style="width: 75px;"
+                min="1"
+                max="2"
+                step="0.05"
+                v-model.number="client.scale"
+                @blur="saveClientScale(client)"
+                @keyup.enter="saveClientScale(client)"
+              />
+              <button
+                v-if="client.is_custom_scale || isCustomScale(client.scale)"
+                class="btn btn-outline-primary btn-sm"
+                @click="saveClientScale(client)"
+                :title="$t('_common.save')"
+              >
+                {{ $t('_common.save') }}
+              </button>
+            </div>
+            <button class="btn btn-danger btn-sm" @click="unpairSingle(client.uuid)" :title="$t('troubleshooting.unpair_title')">
+              <trash-2 :size="16" class="icon"></trash-2>
+            </button>
+          </div>
         </li>
       </ul>
       <ul v-else class="list-group list-group-flush">
@@ -230,6 +282,8 @@
       data() {
         return {
           clients: [],
+          scaleSuccessMessage: null,
+          scaleErrorMessage: null,
           closeAppPressed: false,
           closeAppStatus: null,
           ddResetPressed: false,
@@ -449,6 +503,74 @@
             this.refreshClients();
           });
         },
+        getClientScaleSelectValue(client) {
+          if (client.is_custom_scale) {
+            return 'custom';
+          }
+          const s = client.scale ? parseFloat(client.scale) : 0;
+          if (s === 0) return '0';
+          if (s === 1.0) return '1.0';
+          if (s === 1.25) return '1.25';
+          if (s === 1.5) return '1.5';
+          if (s === 1.75) return '1.75';
+          if (s === 2.0) return '2.0';
+          return 'custom';
+        },
+        isCustomScale(scale) {
+          if (!scale || scale === 0) return false;
+          const s = parseFloat(scale);
+          return ![1.0, 1.25, 1.5, 1.75, 2.0].includes(s);
+        },
+        onClientScaleSelectChange(client, event) {
+          const val = event.target.value;
+          if (val === 'custom') {
+            client.is_custom_scale = true;
+            if (!client.scale || client.scale === 0) {
+              client.scale = 1.5;
+            }
+          } else {
+            client.is_custom_scale = false;
+            client.scale = parseFloat(val);
+            this.saveClientScale(client);
+          }
+        },
+        saveClientScale(client) {
+          let scale = parseFloat(client.scale) || 0;
+          if (scale !== 0 && (scale < 1.0 || scale > 2.0)) {
+            scale = Math.min(2.0, Math.max(1.0, scale));
+            client.scale = scale;
+          }
+          fetch("./api/clients/scale", {
+            method: "POST",
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              uuid: client.uuid,
+              scale: scale
+            })
+          })
+          .then((r) => r.json())
+          .then((r) => {
+            if (r.status === true) {
+              this.scaleSuccessMessage = this.$t('troubleshooting.client_scale_success', {
+                name: client.name || client.uuid
+              });
+              setTimeout(() => {
+                this.scaleSuccessMessage = null;
+              }, 4000);
+              this.refreshClients();
+            } else {
+              this.scaleErrorMessage = r.message || this.$t('troubleshooting.client_scale_error');
+              setTimeout(() => {
+                this.scaleErrorMessage = null;
+              }, 5000);
+            }
+          })
+          .catch((err) => {
+            this.scaleErrorMessage = err.toString();
+          });
+        },
         refreshClients() {
           fetch("./api/clients/list")
             .then((response) => response.json())
@@ -457,7 +579,10 @@
               if (response.status === true && response.named_certs && response.named_certs.length) {
                 this.clients = response.named_certs.sort((a, b) => {
                   return (a.name.toLowerCase() > b.name.toLowerCase() || a.name === "" ? 1 : -1)
-                });
+                }).map((c) => ({
+                  ...c,
+                  is_custom_scale: this.isCustomScale(c.scale),
+                }));
               } else {
                 this.clients = [];
               }
