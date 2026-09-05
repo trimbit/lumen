@@ -8,6 +8,12 @@
 #include <fstream>
 #include <iostream>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 // local includes
 #include "confighttp.h"
 #include "display_device.h"
@@ -178,6 +184,36 @@ int main(int argc, char *argv[]) {
 
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
+
+#ifndef _WIN32
+  // Prevent running multiple server instances concurrently (e.g. background service vs manual launch)
+  auto lock_path = platf::appdata() / "sunshine.lock";
+  int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+  if (lock_fd >= 0) {
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+      char pid_buf[32] = {0};
+      ssize_t bytes_read = read(lock_fd, pid_buf, sizeof(pid_buf) - 1);
+      std::string pid_str = (bytes_read > 0) ? std::string(pid_buf) : "unknown";
+      while (!pid_str.empty() && (pid_str.back() == '\n' || pid_str.back() == '\r')) {
+        pid_str.pop_back();
+      }
+      BOOST_LOG(fatal) << "Another instance of "sv << PROJECT_NAME << " is already running (PID: "sv << pid_str << "). Exiting."sv;
+      std::cerr << "Another instance of " << PROJECT_NAME << " is already running (PID: " << pid_str << "). Exiting." << std::endl;
+      close(lock_fd);
+      return 1;
+    }
+    // Write current PID to lock file
+    ftruncate(lock_fd, 0);
+    lseek(lock_fd, 0, SEEK_SET);
+    std::string my_pid = std::to_string(getpid()) + "\n";
+    write(lock_fd, my_pid.c_str(), my_pid.size());
+  }
+  auto lock_guard = util::fail_guard([lock_fd]() {
+    if (lock_fd >= 0) {
+      close(lock_fd);
+    }
+  });
+#endif
 
   // Adding guard here first as it also performs recovery after crash,
   // otherwise people could theoretically end up without display output.

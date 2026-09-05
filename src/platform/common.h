@@ -624,6 +624,8 @@ namespace platf {
   // Allow OS-specific actions to be taken to prepare for streaming
   void streaming_will_start();
   void streaming_will_stop();
+  void wake_display();
+  bool is_screen_locked();
 
   void restart();
   void quit();

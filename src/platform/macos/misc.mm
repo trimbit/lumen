@@ -20,6 +20,7 @@
 #include <net/if_dl.h>
 #include <pwd.h>
 #include <sys/qos.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
@@ -245,12 +246,123 @@ namespace platf {
     // Unimplemented
   }
 
+  namespace {
+    IOPMAssertionID display_sleep_assertion = kIOPMNullAssertionID;
+    IOPMAssertionID system_sleep_assertion = kIOPMNullAssertionID;
+  }
+
+  void wake_display() {
+    // 1. Declare local user activity with fresh assertion ID
+    IOPMAssertionID fresh_id = kIOPMNullAssertionID;
+    IOReturn res = IOPMAssertionDeclareUserActivity(
+      CFSTR("Lumen Wake Up Display"),
+      kIOPMUserActiveLocal,
+      &fresh_id
+    );
+    if (res == kIOReturnSuccess) {
+      BOOST_LOG(info) << "Wake up display succeeded (assertion id: "sv << fresh_id << ")"sv;
+    } else {
+      BOOST_LOG(warning) << "Wake up display failed (error code: "sv << res << ")"sv;
+    }
+
+    // 2. Create UserIsActive assertion (officially documented to power on display if off)
+    IOPMAssertionID user_active_id = kIOPMNullAssertionID;
+    if (IOPMAssertionCreateWithName(
+          CFSTR("UserIsActive"),
+          kIOPMUserActiveLocal,
+          CFSTR("Lumen User Is Active"),
+          &user_active_id) == kIOReturnSuccess) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        IOPMAssertionRelease(user_active_id);
+      });
+    }
+
+    // 3. Spawn caffeinate -u -t 2 asynchronously to let Apple's privileged utility force display wake
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      system("/usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 &");
+    });
+
+    // 4. Synthesize a micro mouse move event to trigger window server user activity
+    CGPoint loc = CGPointZero;
+    if (CGEventRef locEvent = CGEventCreate(NULL)) {
+      loc = CGEventGetLocation(locEvent);
+      CFRelease(locEvent);
+    }
+    if (CGEventRef moveEvent = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, loc, kCGMouseButtonLeft)) {
+      CGEventPost(kCGHIDEventTap, moveEvent);
+      CFRelease(moveEvent);
+    }
+  }
+
+  extern "C" void macos_wake_display(void) {
+    platf::wake_display();
+  }
+
+  bool is_screen_locked() {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (session) {
+      CFTypeRef lockedValue = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+      bool isLocked = (lockedValue != NULL &&
+                       CFGetTypeID(lockedValue) == CFBooleanGetTypeID() &&
+                       CFBooleanGetValue((CFBooleanRef)lockedValue));
+      CFRelease(session);
+      return isLocked;
+    }
+    return false;
+  }
+
   void streaming_will_start() {
-    // Nothing to do
+    // 1. Explicitly wake up the display if it is sleeping (e.g., at lock screen or idle sleep)
+    wake_display();
+
+    // 2. Prevent display idle sleep while streaming is active
+    if (display_sleep_assertion == kIOPMNullAssertionID) {
+      CFStringRef reason = CFSTR("Lumen game streaming active");
+      IOReturn res = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleDisplaySleep,
+        kIOPMAssertionLevelOn,
+        reason,
+        &display_sleep_assertion
+      );
+      if (res == kIOReturnSuccess) {
+        BOOST_LOG(info) << "Acquired display sleep prevention assertion (id="sv << display_sleep_assertion << ")"sv;
+      } else {
+        BOOST_LOG(warning) << "Failed to acquire display sleep prevention assertion: "sv << res;
+      }
+    }
+
+    // 3. Prevent system idle sleep while streaming is active
+    if (system_sleep_assertion == kIOPMNullAssertionID) {
+      CFStringRef reason = CFSTR("Lumen game streaming active");
+      IOReturn res = IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionLevelOn,
+        reason,
+        &system_sleep_assertion
+      );
+      if (res == kIOReturnSuccess) {
+        BOOST_LOG(info) << "Acquired system idle sleep prevention assertion (id="sv << system_sleep_assertion << ")"sv;
+      } else {
+        BOOST_LOG(warning) << "Failed to acquire system idle sleep prevention assertion: "sv << res;
+      }
+    }
   }
 
   void streaming_will_stop() {
     virtual_display_destroy();
+
+    // Release power assertions when streaming ends
+    if (display_sleep_assertion != kIOPMNullAssertionID) {
+      IOPMAssertionRelease(display_sleep_assertion);
+      display_sleep_assertion = kIOPMNullAssertionID;
+      BOOST_LOG(info) << "Released display sleep prevention assertion"sv;
+    }
+
+    if (system_sleep_assertion != kIOPMNullAssertionID) {
+      IOPMAssertionRelease(system_sleep_assertion);
+      system_sleep_assertion = kIOPMNullAssertionID;
+      BOOST_LOG(info) << "Released system idle sleep prevention assertion"sv;
+    }
   }
 
   std::uint32_t virtual_display_create(int stream_width, int stream_height, int fps,

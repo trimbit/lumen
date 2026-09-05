@@ -55,3 +55,5 @@ typedef void (^AudioSampleCallbackBlock)(CMSampleBufferRef);
 - (void)updateShowsCursor:(BOOL)showsCursor;
 
 @end
+
+void macos_wake_display(void);

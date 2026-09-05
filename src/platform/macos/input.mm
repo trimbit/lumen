@@ -284,7 +284,19 @@ const KeyCodeMap kKeyCodesMap[] = {
     return temp_map->mac_keycode;
   }
 
+  static void wake_display_if_asleep() {
+    static auto last_wake_check = std::chrono::steady_clock::time_point {};
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_wake_check > 500ms) {
+      last_wake_check = now;
+      if (CGDisplayIsAsleep(CGMainDisplayID())) {
+        wake_display();
+      }
+    }
+  }
+
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+    wake_display_if_asleep();
     auto key = keysym(modcode);
 
     BOOST_LOG(info) << "keyboard_update: got modcode=0x"sv << std::hex << modcode << ", translated=0x" << std::hex << key << ", release=" << release;
@@ -536,6 +548,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     const int deltaX,
     const int deltaY
   ) {
+    wake_display_if_asleep();
     const auto current = get_mouse_loc(input);
 
     const auto location = util::point_t {current.x + deltaX, current.y + deltaY};
@@ -548,14 +561,16 @@ const KeyCodeMap kKeyCodesMap[] = {
     const float x,
     const float y
   ) {
+    wake_display_if_asleep();
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     // Use virtual display if one is active, otherwise use configured display
     auto vd_id = virtual_display_get_id();
-    const auto display = vd_id ? (CGDirectDisplayID)vd_id : macos_input->display;
+    bool is_locked = is_screen_locked();
+    const auto display = (vd_id && !is_locked) ? (CGDirectDisplayID)vd_id : macos_input->display;
 
     CGRect display_bounds = CGDisplayBounds(display);
     util::point_t location;
-    if (vd_id) {
+    if (vd_id && !is_locked) {
       // Sunshine's absolute coordinates are in the stream target space. A
       // HiDPI virtual display's WindowServer coordinates are logical points,
       // so map by normalized position exactly once.
@@ -577,6 +592,7 @@ const KeyCodeMap kKeyCodesMap[] = {
   }
 
   void button_mouse(input_t &input, const int button, const bool release) {
+    wake_display_if_asleep();
     CGMouseButton mac_button;
     CGEventType event;
 

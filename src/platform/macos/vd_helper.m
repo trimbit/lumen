@@ -71,11 +71,67 @@ static unsigned int roundToEven(double value) {
   return rounded < 2 ? 2 : rounded;
 }
 
-static void handle_signal(int sig) {
-  shouldExit = 1;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    CFRunLoopStop(CFRunLoopGetMain());
-  });
+static void setupShutdownHandlers(void) {
+  // Ignore standard signal termination so GCD sources can process them cleanly
+  signal(SIGTERM, SIG_IGN);
+  signal(SIGINT, SIG_IGN);
+  signal(SIGHUP, SIG_IGN);
+
+  dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+
+  void (^handleShutdown)(const char *) = ^(const char *reason) {
+    if (!shouldExit) {
+      fprintf(stderr, "[vd_helper] Shutting down (%s)\n", reason);
+      shouldExit = 1;
+      CFRunLoopRef mainLoop = CFRunLoopGetMain();
+      if (mainLoop) {
+        CFRunLoopStop(mainLoop);
+        CFRunLoopWakeUp(mainLoop);
+      }
+      // Safety fallback: force exit after 1.5s if main thread is blocked
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), queue, ^{
+        fprintf(stderr, "[vd_helper] Forced exit timeout reached\n");
+        exit(0);
+      });
+    }
+  };
+
+  dispatch_source_t sigterm_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
+  if (sigterm_src) {
+    dispatch_source_set_event_handler(sigterm_src, ^{
+      handleShutdown("SIGTERM");
+    });
+    dispatch_resume(sigterm_src);
+  }
+
+  dispatch_source_t sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, queue);
+  if (sigint_src) {
+    dispatch_source_set_event_handler(sigint_src, ^{
+      handleShutdown("SIGINT");
+    });
+    dispatch_resume(sigint_src);
+  }
+
+  dispatch_source_t sighup_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, queue);
+  if (sighup_src) {
+    dispatch_source_set_event_handler(sighup_src, ^{
+      handleShutdown("SIGHUP");
+    });
+    dispatch_resume(sighup_src);
+  }
+
+  // Monitor stdin EOF (when parent Sunshine closes pipe or exits)
+  dispatch_source_t stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, queue);
+  if (stdin_src) {
+    dispatch_source_set_event_handler(stdin_src, ^{
+      char dummy[16];
+      ssize_t n = read(STDIN_FILENO, dummy, sizeof(dummy));
+      if (n <= 0) {
+        handleShutdown("stdin EOF / parent closed pipe");
+      }
+    });
+    dispatch_resume(stdin_src);
+  }
 }
 
 static BOOL checkDisplayInList(uint32_t targetID, uint32_t *outCount) {
@@ -371,10 +427,8 @@ int main(int argc, const char *argv[]) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
-    // Set up signal handlers
-    signal(SIGTERM, handle_signal);
-    signal(SIGINT, handle_signal);
-    signal(SIGHUP, handle_signal);
+    // Set up shutdown handlers (GCD signal sources & stdin EOF monitoring)
+    setupShutdownHandlers();
 
     const BOOL hidpi = (logicalWidth != streamWidth || logicalHeight != streamHeight) ||
                        (backingWidth != logicalWidth || backingHeight != logicalHeight);
@@ -455,7 +509,7 @@ int main(int argc, const char *argv[]) {
         fflush(stdout);
 
         while (!shouldExit) {
-          CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+          CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
         }
         fprintf(stderr, "[vd_helper] Shutting down, releasing display %u\n", resultID);
         keepAlive = nil;
@@ -497,7 +551,7 @@ int main(int argc, const char *argv[]) {
         if (validateDisplay(resultID, streamWidth, streamHeight, streamWidth, streamHeight, fps, NO)) {
           fprintf(stdout, "%u\n", resultID);
           fflush(stdout);
-          while (!shouldExit) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+          while (!shouldExit) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
           keepAlive = nil;
           keepDesc = nil;
           return 0;

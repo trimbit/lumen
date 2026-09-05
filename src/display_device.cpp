@@ -805,6 +805,9 @@ namespace display_device {
                       << ", backing=" << geometry->backing_width << "x" << geometry->backing_height
                       << ", hidpi=" << (geometry->hidpi ? "yes" : "no");
 
+      // Ensure display and window server are awake before creating virtual display
+      platf::wake_display();
+
       auto vd_id = platf::virtual_display_create(
         geometry->stream_width, geometry->stream_height, geometry->refresh_rate,
         geometry->logical_width, geometry->logical_height,

@@ -75,6 +75,9 @@ API_AVAILABLE(macos(12.3))
         self.audioQueue = dispatch_queue_create("dev.lizardbyte.sunshine.audioQueue", qos);
         self.deliveryQueue = dispatch_queue_create("dev.lizardbyte.sunshine.deliveryQueue", qos);
 
+        // Ensure display is awake before querying ScreenCaptureKit shareable content
+        macos_wake_display();
+
         // Initialize ScreenCaptureKit
         dispatch_semaphore_t initSemaphore = dispatch_semaphore_create(0);
         __block BOOL initSuccess = NO;
@@ -122,9 +125,10 @@ API_AVAILABLE(macos(12.3))
     SCDisplay *display = [self findDisplayWithID:displayID];
     if (display) return display;
 
-    // Virtual displays may not appear immediately — retry with fresh content
+    // Virtual displays may not appear immediately or display may be asleep — wake and retry
     for (int attempt = 1; attempt <= 3; attempt++) {
-        NSLog(@"[SCCapture] Display %u not found in SCShareableContent, refreshing (attempt %d/3)", displayID, attempt);
+        NSLog(@"[SCCapture] Display %u not found in SCShareableContent, waking display and refreshing (attempt %d/3)", displayID, attempt);
+        macos_wake_display();
         [NSThread sleepForTimeInterval:1.0];
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -316,6 +320,7 @@ API_AVAILABLE(macos(12.3))
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     NSLog(@"[SCCapture] Stream stopped with error: %@", error.localizedDescription);
+    macos_wake_display();
     if (self.captureSignal) {
         dispatch_semaphore_signal(self.captureSignal);
     }

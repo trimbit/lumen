@@ -10,6 +10,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -23,6 +24,7 @@ extern char **environ;
 static pthread_mutex_t vd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pid_t vd_helper_pid = 0;
 static uint32_t vd_display_id = 0;
+static int vd_ctrl_pipe_write = -1;
 
 // Get the path to the vd_helper binary (same directory as sunshine)
 static NSString *helperPath(void) {
@@ -40,22 +42,85 @@ static NSString *helperPath(void) {
   return [dir stringByAppendingPathComponent:@"vd_helper"];
 }
 
+// Clean up any stale orphaned vd_helper processes owned by the current user
+static void cleanup_existing_vd_helpers(void) {
+  pid_t pids[1024];
+  int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof(pids));
+  if (bytes <= 0) return;
+  int count = bytes / (int)sizeof(pid_t);
+  pid_t my_pid = getpid();
+  uid_t my_uid = getuid();
+
+  for (int i = 0; i < count; i++) {
+    pid_t p = pids[i];
+    if (p <= 1 || p == my_pid) continue;
+
+    struct proc_bsdinfo bsdinfo;
+    if (proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &bsdinfo, sizeof(bsdinfo)) <= 0) continue;
+    if (bsdinfo.pbi_uid != my_uid) continue;
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(p, path, sizeof(path)) > 0) {
+      if (strstr(path, "vd_helper") != NULL) {
+        NSLog(@"[Sunshine] Found stale vd_helper (pid=%d), terminating with SIGKILL", p);
+        kill(p, SIGKILL);
+        int status;
+        waitpid(p, &status, 0);
+      }
+    }
+  }
+}
+
+// Terminate a helper process reliably with SIGTERM, stdin EOF, and SIGKILL fallback
+static void terminate_helper_process(pid_t pid, uint32_t display_id) {
+  if (pid <= 0) return;
+
+  NSLog(@"[Sunshine] Destroying virtual display %u (terminating vd_helper pid=%d)", display_id, pid);
+
+  // Close stdin control pipe to signal EOF to vd_helper
+  if (vd_ctrl_pipe_write != -1) {
+    close(vd_ctrl_pipe_write);
+    vd_ctrl_pipe_write = -1;
+  }
+
+  kill(pid, SIGTERM);
+
+  int status;
+  bool exited = false;
+  for (int i = 0; i < 15; i++) {
+    pid_t waited = waitpid(pid, &status, WNOHANG);
+    if (waited == pid || (waited == -1 && errno == ECHILD)) {
+      exited = true;
+      break;
+    }
+    usleep(100000); // 100ms
+  }
+
+  if (!exited) {
+    NSLog(@"[Sunshine] vd_helper (pid=%d) did not terminate within 1.5s, sending SIGKILL", pid);
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+  }
+
+  NSLog(@"[Sunshine] Destroyed virtual display %u (vd_helper pid=%d exited)", display_id, pid);
+  [[NSFileManager defaultManager] removeItemAtPath:@"/tmp/sunshine_vd_id" error:nil];
+}
+
 uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                 int logical_width, int logical_height,
                                 int backing_width, int backing_height,
                                 uint32_t product_id) {
   pthread_mutex_lock(&vd_mutex);
 
-  // Destroy existing display first
+  // Destroy existing display first if active
   if (vd_helper_pid > 0) {
-    NSLog(@"[Sunshine] Killing existing vd_helper (pid=%d, display=%u) before creating new one",
-          vd_helper_pid, vd_display_id);
-    kill(vd_helper_pid, SIGTERM);
-    int status;
-    waitpid(vd_helper_pid, &status, 0);
+    terminate_helper_process(vd_helper_pid, vd_display_id);
     vd_helper_pid = 0;
     vd_display_id = 0;
   }
+
+  // Clean up any stale orphaned vd_helper processes from previous runs/crashes
+  cleanup_existing_vd_helpers();
 
   NSString *helper = helperPath();
   if (!helper) {
@@ -74,10 +139,20 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
         helper, stream_width, stream_height, logical_width, logical_height,
         backing_width, backing_height, fps, product_id);
 
-  // Set up pipe for reading displayID from child's stdout
-  int pipefd[2];
-  if (pipe(pipefd) != 0) {
-    NSLog(@"[Sunshine] pipe() failed: %s", strerror(errno));
+  // Pipe for reading displayID from child's stdout
+  int outpipe[2];
+  if (pipe(outpipe) != 0) {
+    NSLog(@"[Sunshine] pipe() for stdout failed: %s", strerror(errno));
+    pthread_mutex_unlock(&vd_mutex);
+    return 0;
+  }
+
+  // Pipe for monitoring parent lifecycle via child's stdin
+  int inpipe[2];
+  if (pipe(inpipe) != 0) {
+    NSLog(@"[Sunshine] pipe() for stdin failed: %s", strerror(errno));
+    close(outpipe[0]);
+    close(outpipe[1]);
     pthread_mutex_unlock(&vd_mutex);
     return 0;
   }
@@ -107,27 +182,35 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     NULL
   };
 
-  // Set up posix_spawn file actions: child's stdout → pipe write end
+  // Set up posix_spawn file actions
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-  posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-  posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+  // Child's stdout -> outpipe write end
+  posix_spawn_file_actions_adddup2(&actions, outpipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_addclose(&actions, outpipe[0]);
+  posix_spawn_file_actions_addclose(&actions, outpipe[1]);
+  // Child's stdin -> inpipe read end
+  posix_spawn_file_actions_adddup2(&actions, inpipe[0], STDIN_FILENO);
+  posix_spawn_file_actions_addclose(&actions, inpipe[0]);
+  posix_spawn_file_actions_addclose(&actions, inpipe[1]);
 
   pid_t pid;
   int err = posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, environ);
   posix_spawn_file_actions_destroy(&actions);
 
-  // Close write end in parent
-  close(pipefd[1]);
+  // Close child's ends in parent
+  close(outpipe[1]);
+  close(inpipe[0]);
 
   if (err != 0) {
     NSLog(@"[Sunshine] posix_spawn failed: %s", strerror(err));
-    close(pipefd[0]);
+    close(outpipe[0]);
+    close(inpipe[1]);
     pthread_mutex_unlock(&vd_mutex);
     return 0;
   }
 
+  vd_ctrl_pipe_write = inpipe[1];
   NSLog(@"[Sunshine] vd_helper spawned (pid=%d)", pid);
 
   // Read displayID from child's stdout (with timeout)
@@ -138,18 +221,17 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   tv.tv_sec = 10;
   tv.tv_usec = 0;
   FD_ZERO(&readfds);
-  FD_SET(pipefd[0], &readfds);
+  FD_SET(outpipe[0], &readfds);
 
-  int sel = select(pipefd[0] + 1, &readfds, NULL, NULL, &tv);
+  int sel = select(outpipe[0] + 1, &readfds, NULL, NULL, &tv);
   if (sel > 0) {
-    n = read(pipefd[0], buf, sizeof(buf) - 1);
+    n = read(outpipe[0], buf, sizeof(buf) - 1);
   }
-  close(pipefd[0]);
+  close(outpipe[0]);
 
   if (n <= 0) {
     NSLog(@"[Sunshine] vd_helper produced no output, killing");
-    kill(pid, SIGTERM);
-    waitpid(pid, NULL, 0);
+    terminate_helper_process(pid, 0);
     pthread_mutex_unlock(&vd_mutex);
     return 0;
   }
@@ -157,8 +239,7 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   uint32_t displayID = (uint32_t)strtoul(buf, NULL, 10);
   if (displayID == 0) {
     NSLog(@"[Sunshine] vd_helper returned displayID=0, killing");
-    kill(pid, SIGTERM);
-    waitpid(pid, NULL, 0);
+    terminate_helper_process(pid, 0);
     pthread_mutex_unlock(&vd_mutex);
     return 0;
   }
@@ -191,20 +272,9 @@ void virtual_display_destroy(void) {
   pthread_mutex_lock(&vd_mutex);
 
   if (vd_helper_pid > 0) {
-    uint32_t old_id = vd_display_id;
-    pid_t old_pid = vd_helper_pid;
-    NSLog(@"[Sunshine] Destroying virtual display %u (killing vd_helper pid=%d)", old_id, old_pid);
-    kill(old_pid, SIGTERM);
-    // Non-blocking wait — child might take a moment
-    int status;
-    for (int i = 0; i < 10; i++) {
-      if (waitpid(old_pid, &status, WNOHANG) != 0) break;
-      usleep(100000); // 100ms
-    }
+    terminate_helper_process(vd_helper_pid, vd_display_id);
     vd_helper_pid = 0;
     vd_display_id = 0;
-    NSLog(@"[Sunshine] Destroyed virtual display %u", old_id);
-    [[NSFileManager defaultManager] removeItemAtPath:@"/tmp/sunshine_vd_id" error:nil];
   }
 
   pthread_mutex_unlock(&vd_mutex);

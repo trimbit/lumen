@@ -81,20 +81,32 @@ namespace platf {
         return true;
       }];
 
-      // Poll with timeout instead of waiting forever, so the capture thread
-      // can respond to session shutdown and not deadlock on teardown.
+      bool was_locked = platf::is_screen_locked();
+
       while (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC)) != 0) {
         std::shared_ptr<img_t> probe_img;
         if (!pull_free_image_cb(probe_img)) {
-          // Session is shutting down. Signal the semaphore so we exit the wait.
-          // Don't call stopCapture here — the callback will detect shutdown on its
-          // next invocation and do a clean teardown. Force-stopping AVFoundation
-          // corrupts capture state for this display, causing black frames on reconnect.
           dispatch_semaphore_signal(signal);
-          break;
+          return capture_e::ok;
+        }
+
+        bool currently_locked = platf::is_screen_locked();
+        if (currently_locked != was_locked) {
+          BOOST_LOG(info) << "Screen lock state changed (locked="sv << currently_locked
+                          << "), reinitializing capture to switch display..."sv;
+          dispatch_semaphore_signal(signal);
+          return capture_e::reinit;
         }
       }
-      return capture_e::ok;
+
+      std::shared_ptr<img_t> probe_img;
+      if (!pull_free_image_cb(probe_img)) {
+        return capture_e::ok;
+      }
+
+      BOOST_LOG(warning) << "AVCapture stream stopped unexpectedly while session is active; requesting reinitialization..."sv;
+      platf::wake_display();
+      return capture_e::reinit;
     }
 
     std::shared_ptr<img_t> alloc_img() override {
@@ -225,24 +237,41 @@ namespace platf {
       } audioCallback:nil];
 
       if (!signal) {
-        BOOST_LOG(error) << "SCCapture failed to start video capture"sv;
-        return capture_e::error;
+        BOOST_LOG(warning) << "SCCapture failed to start video capture; waking display and requesting reinitialization..."sv;
+        platf::wake_display();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        return capture_e::reinit;
       }
 
-      // Poll with timeout instead of waiting forever, so the capture thread
-      // can respond to session shutdown and not deadlock on teardown.
+      bool was_locked = platf::is_screen_locked();
+
       while (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC)) != 0) {
-        // Check if session is ending — pull_free_image_cb returns false when
-        // the session is shutting down (capture_ctx_queue->running() == false).
-        // This is needed because SCCapture may not deliver frames on an idle
-        // display, so the video callback never gets a chance to detect shutdown.
         std::shared_ptr<img_t> probe_img;
         if (!pull_free_image_cb(probe_img)) {
           [sc_capture stopCapture];
-          break;
+          return capture_e::ok;
+        }
+
+        bool currently_locked = platf::is_screen_locked();
+        if (currently_locked && !was_locked) {
+          BOOST_LOG(info) << "Screen lock detected; waking display to maintain streaming..."sv;
+          platf::wake_display();
+          was_locked = currently_locked;
+        } else if (!currently_locked && was_locked) {
+          BOOST_LOG(info) << "Screen unlocked; maintaining stream..."sv;
+          was_locked = currently_locked;
         }
       }
-      return capture_e::ok;
+
+      std::shared_ptr<img_t> probe_img;
+      if (!pull_free_image_cb(probe_img)) {
+        return capture_e::ok;
+      }
+
+      BOOST_LOG(warning) << "SCCapture stream stopped unexpectedly while session is active; waking display and requesting reinitialization..."sv;
+      platf::wake_display();
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      return capture_e::reinit;
     }
 
     std::shared_ptr<img_t> alloc_img() override {
@@ -354,9 +383,12 @@ namespace platf {
       return nullptr;
     }
 
+    // Ensure display is awake (not in display sleep) before initializing capture
+    platf::wake_display();
+
     CGDirectDisplayID selected_display_id;
 
-    // Check if a virtual display is active — use it preferentially
+    // Check if a virtual display is active — use it preferentially.
     auto vd_id = platf::virtual_display_get_id();
     if (vd_id != 0) {
       BOOST_LOG(info) << "Using virtual display (id: "sv << vd_id << ") for capture"sv;
