@@ -203,6 +203,7 @@ namespace config {
 
     bool keyboard;
     bool mouse;
+    bool mouse_confine_to_stream_display;
     bool controller;
 
     bool always_send_scancodes;

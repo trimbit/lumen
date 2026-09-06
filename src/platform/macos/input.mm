@@ -499,11 +499,29 @@ const KeyCodeMap kKeyCodesMap[] = {
     // get display bounds for current display
     const CGRect display_bounds = CGDisplayBounds(display);
 
-    // limit mouse to current display bounds
-    const auto location = CGPoint {
-      std::clamp(raw_location.x, display_bounds.origin.x, display_bounds.origin.x + display_bounds.size.width - 1),
-      std::clamp(raw_location.y, display_bounds.origin.y, display_bounds.origin.y + display_bounds.size.height - 1)
-    };
+    // limit mouse to current display bounds if configured
+    CGPoint location;
+    if (config::input.mouse_confine_to_stream_display) {
+      location = CGPoint {
+        std::clamp(raw_location.x, display_bounds.origin.x, display_bounds.origin.x + display_bounds.size.width - 1),
+        std::clamp(raw_location.y, display_bounds.origin.y, display_bounds.origin.y + display_bounds.size.height - 1)
+      };
+    } else {
+      location = CGPoint {
+        raw_location.x,
+        raw_location.y
+      };
+
+      if (raw_location.x < display_bounds.origin.x ||
+          raw_location.x >= display_bounds.origin.x + display_bounds.size.width ||
+          raw_location.y < display_bounds.origin.y ||
+          raw_location.y >= display_bounds.origin.y + display_bounds.size.height) {
+        BOOST_LOG(info) << "mouse_cross_display: raw=("sv << raw_location.x << ","sv << raw_location.y
+                        << ") outside stream display bounds ["sv << display_bounds.origin.x << ","sv
+                        << display_bounds.origin.y << " "sv << display_bounds.size.width << "x"sv
+                        << display_bounds.size.height << "]"sv;
+      }
+    }
 
     if (vd_id) {
       macos_input->virtual_mouse_display = display;
@@ -587,6 +605,10 @@ const KeyCodeMap kKeyCodesMap[] = {
       location.x += display_bounds.origin.x;
       location.y += display_bounds.origin.y;
     }
+
+    // Absolute mouse coordinates must always be confined to the streaming display bounds
+    location.x = std::clamp(location.x, (double)display_bounds.origin.x, (double)(display_bounds.origin.x + display_bounds.size.width - 1));
+    location.y = std::clamp(location.y, (double)display_bounds.origin.y, (double)(display_bounds.origin.y + display_bounds.size.height - 1));
 
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, get_mouse_loc(input), 0);
   }
@@ -880,6 +902,8 @@ const KeyCodeMap kKeyCodesMap[] = {
     BOOST_LOG(info) << "macOS Accessibility permission trusted: "sv << (is_trusted ? "YES" : "NO")
                     << " (mainBundle: "sv << (main_bid ? [main_bid UTF8String] : "null")
                     << ", currentApp: "sv << (curr_bid ? [curr_bid UTF8String] : "null") << ")";
+    BOOST_LOG(info) << "macOS mouse confinement to stream display: "sv
+                    << (config::input.mouse_confine_to_stream_display ? "enabled" : "disabled");
 
     // Default to main display
     macos_input->display = CGMainDisplayID();

@@ -384,8 +384,15 @@ namespace platf {
 
   void restart() {
     uid_t uid = getuid();
+    const char *home = getenv("HOME");
     char plist_path[4096];
-    snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/homebrew.mxcl.lumen.plist", getenv("HOME"));
+    std::string service_name = "homebrew.mxcl.lumen";
+    snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/com.lumen.stream.plist", home ? home : "");
+    if (home && access(plist_path, F_OK) == 0) {
+      service_name = "com.lumen.stream";
+    } else if (home) {
+      snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/homebrew.mxcl.lumen.plist", home);
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -404,12 +411,8 @@ namespace platf {
 
     // Stop and restart via launchctl
     char cmd[8192];
-    snprintf(cmd, sizeof(cmd), "launchctl bootout gui/%d/homebrew.mxcl.lumen 2>/dev/null", uid);
-    system(cmd);
-
-    usleep(100000);
-
-    snprintf(cmd, sizeof(cmd), "launchctl bootstrap gui/%d %s", uid, plist_path);
+    snprintf(cmd, sizeof(cmd), "launchctl kickstart -k gui/%d/%s 2>/dev/null || (launchctl bootout gui/%d/%s 2>/dev/null && usleep 100000 && launchctl bootstrap gui/%d %s)",
+             uid, service_name.c_str(), uid, service_name.c_str(), uid, plist_path);
     system(cmd);
 
     exit(0);
@@ -418,7 +421,14 @@ namespace platf {
   void quit() {
     // Do launchctl cleanup synchronously before shutting down
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "launchctl bootout \"gui/%d/homebrew.mxcl.lumen\" 2>/dev/null", getuid());
+    const char *home = getenv("HOME");
+    char plist_path[4096];
+    std::string service_name = "homebrew.mxcl.lumen";
+    snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/com.lumen.stream.plist", home ? home : "");
+    if (home && access(plist_path, F_OK) == 0) {
+      service_name = "com.lumen.stream";
+    }
+    snprintf(cmd, sizeof(cmd), "launchctl bootout \"gui/%d/%s\" 2>/dev/null", getuid(), service_name.c_str());
     system(cmd);
 
     lifetime::exit_sunshine(0, true);

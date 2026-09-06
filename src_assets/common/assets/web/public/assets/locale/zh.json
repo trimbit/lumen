@@ -279,6 +279,8 @@
     "motion_as_ds4": "如果客户端报告游戏手柄存在陀螺仪，则模拟一个 DS4 游戏手柄",
     "motion_as_ds4_desc": "如果禁用，游戏手势传感器将不会在选择游戏键盘类型时被考虑。",
     "mouse": "启用鼠标输入",
+    "mouse_confine_to_stream_display": "将鼠标限制在串流显示器",
+    "mouse_confine_to_stream_display_desc": "开启后，远程相对鼠标只能在当前串流显示器内移动。关闭后，鼠标可跨越到其他 macOS 显示器。",
     "mouse_desc": "允许访客使用鼠标控制主机系统",
     "native_pen_touch": "原生笔/触摸支持",
     "native_pen_touch_desc": "启用后，Sunshine 将透传来自 Moonlight 客户端的原生笔/触控事件。对于不支持原生笔/触控的旧版应用程序来说，禁用此功能非常有用。",

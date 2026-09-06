@@ -566,6 +566,7 @@ namespace config {
 
     true,  // keyboard enabled
     true,  // mouse enabled
+    true,  // mouse_confine_to_stream_display
     true,  // controller enabled
     true,  // always send scancodes
     true,  // high resolution scrolling
@@ -1365,6 +1366,7 @@ namespace config {
     bool_f(vars, "ds5_inputtino_randomize_mac", input.ds5_inputtino_randomize_mac);
 
     bool_f(vars, "mouse", input.mouse);
+    bool_f(vars, "mouse_confine_to_stream_display", input.mouse_confine_to_stream_display);
     bool_f(vars, "keyboard", input.keyboard);
     bool_f(vars, "controller", input.controller);
 

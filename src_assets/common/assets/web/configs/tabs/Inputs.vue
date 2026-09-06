@@ -164,6 +164,15 @@ const config = ref(props.config)
               default="true"
     ></Checkbox>
 
+    <!-- Confine mouse to streaming display -->
+    <Checkbox v-if="config.mouse === 'enabled'"
+              class="mb-3"
+              id="mouse_confine_to_stream_display"
+              locale-prefix="config"
+              v-model="config.mouse_confine_to_stream_display"
+              default="true"
+    ></Checkbox>
+
     <!-- High resolution scrolling support -->
     <Checkbox v-if="config.mouse === 'enabled'"
               class="mb-3"

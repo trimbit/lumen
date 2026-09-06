@@ -279,6 +279,8 @@
     "motion_as_ds4": "如果用戶端的遊戲手把報告有運動感應器，則會模擬 DS4 遊戲手把",
     "motion_as_ds4_desc": "如果禁用，則在選擇遊戲手把類型時不會考慮運動感應器的存在。",
     "mouse": "啟用滑鼠輸入",
+    "mouse_confine_to_stream_display": "將滑鼠限制在串流顯示器",
+    "mouse_confine_to_stream_display_desc": "開啟後，遠端相對滑鼠只能在目前串流顯示器內移動。關閉後，滑鼠可跨越到其他 macOS 顯示器。",
     "mouse_desc": "允許訪客使用滑鼠控制主機系統",
     "native_pen_touch": "原生筆/觸控支援",
     "native_pen_touch_desc": "啟用後，Sunshine 將從 Moonlight 用戶端傳遞本機筆觸事件。對於沒有原生筆/觸控支援的舊版應用程式來說，停用此功能可能很有用。",
