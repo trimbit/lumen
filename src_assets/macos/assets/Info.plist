@@ -4,8 +4,18 @@
 <dict>
   <key>CFBundleIdentifier</key>
   <string>dev.lizardbyte.lumen</string>
+  <key>CFBundleExecutable</key>
+  <string>sunshine</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
   <key>CFBundleName</key>
   <string>Lumen</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Lumen needs screen recording access for game streaming.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>This app requires access to your microphone to stream audio.</string>
 </dict>

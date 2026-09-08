@@ -1502,14 +1502,16 @@ namespace confighttp {
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
+    const auto bind_address = net::get_bind_address(address_family);
+    server.config.address = bind_address;
     server.config.port = port_https;
 
     auto accept_and_run = [&](auto *server) {
       try {
         platf::set_thread_name("confighttp::tcp");
-        server->start([](unsigned short port) {
-          BOOST_LOG(info) << "Configuration UI available at [https://localhost:"sv << port << "]";
+        server->start([bind_address](unsigned short port) {
+          const auto url_host = bind_address.find(':') == std::string::npos ? bind_address : '[' + bind_address + ']';
+          BOOST_LOG(info) << "Configuration UI listening at [https://"sv << url_host << ':' << port << ']';
         });
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling server->stop() from a different thread
