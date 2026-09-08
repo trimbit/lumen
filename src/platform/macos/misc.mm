@@ -11,6 +11,9 @@
 // standard includes
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <thread>
 
 // platform includes
 #include <arpa/inet.h>
@@ -18,6 +21,7 @@
 #include <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
+#include <crt_externs.h>
 #include <pwd.h>
 #include <sys/qos.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -390,32 +394,50 @@ namespace platf {
     snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/com.lumen.stream.plist", home ? home : "");
     if (home && access(plist_path, F_OK) == 0) {
       service_name = "com.lumen.stream";
-    } else if (home) {
-      snprintf(plist_path, sizeof(plist_path), "%s/Library/LaunchAgents/homebrew.mxcl.lumen.plist", home);
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-      BOOST_LOG(fatal) << "fork() failed"sv;
+    // 由 launchd 完整执行重启，避免提前退出与 KeepAlive 自动拉起发生竞态。
+    // 多线程进程不能在 fork 后运行 system/exit，否则可能卡在继承的锁上。
+    std::string target = "gui/" + std::to_string(uid) + "/" + service_name;
+    char executable[] = "/bin/launchctl";
+    char command[] = "kickstart";
+    char option[] = "-k";
+    char *args[] = {executable, command, option, target.data(), nullptr};
+
+    posix_spawnattr_t attributes;
+    int spawn_error = posix_spawnattr_init(&attributes);
+    if (spawn_error != 0) {
+      BOOST_LOG(error) << "初始化服务重启失败：" << strerror(spawn_error);
+      return;
+    }
+    auto cleanup = util::fail_guard([&attributes]() {
+      posix_spawnattr_destroy(&attributes);
+    });
+
+    // 不向重启进程传递监听端口和虚拟显示器管道等文件描述符。
+    spawn_error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    pid_t pid;
+    if (spawn_error == 0) {
+      spawn_error = posix_spawn(&pid, executable, nullptr, &attributes, args, *_NSGetEnviron());
+    }
+    if (spawn_error != 0) {
+      BOOST_LOG(error) << "启动服务重启失败：" << strerror(spawn_error);
       return;
     }
 
-    if (pid > 0) {
-      // Parent - graceful shutdown
-      lifetime::exit_sunshine(0, true);
-      return;
-    }
-
-    // Child - wait for parent to fully exit
-    sleep(2);
-
-    // Stop and restart via launchctl
-    char cmd[8192];
-    snprintf(cmd, sizeof(cmd), "launchctl kickstart -k gui/%d/%s 2>/dev/null || (launchctl bootout gui/%d/%s 2>/dev/null && usleep 100000 && launchctl bootstrap gui/%d %s)",
-             uid, service_name.c_str(), uid, service_name.c_str(), uid, plist_path);
-    system(cmd);
-
-    exit(0);
+    // 成功时本进程会被 launchd 替换；失败时保留服务并回收子进程。
+    std::thread([pid, target]() {
+      int status;
+      pid_t result;
+      do {
+        result = waitpid(pid, &status, 0);
+      } while (result < 0 && errno == EINTR);
+      if (result < 0) {
+        BOOST_LOG(error) << "等待服务重启命令失败：" << strerror(errno);
+      } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        BOOST_LOG(error) << "服务重启失败：" << target << "，退出状态：" << status;
+      }
+    }).detach();
   }
 
   void quit() {

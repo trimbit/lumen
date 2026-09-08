@@ -72,6 +72,7 @@ static unsigned int roundToEven(double value) {
 }
 
 static void setupShutdownHandlers(void) {
+  // ARC 下事件源必须保持强引用，确保函数返回后仍能处理信号和父进程退出。
   // Ignore standard signal termination so GCD sources can process them cleanly
   signal(SIGTERM, SIG_IGN);
   signal(SIGINT, SIG_IGN);
@@ -91,12 +92,13 @@ static void setupShutdownHandlers(void) {
       // Safety fallback: force exit after 1.5s if main thread is blocked
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), queue, ^{
         fprintf(stderr, "[vd_helper] Forced exit timeout reached\n");
-        exit(0);
+        _exit(0);
       });
     }
   };
 
-  dispatch_source_t sigterm_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
+  static dispatch_source_t sigterm_src;
+  sigterm_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
   if (sigterm_src) {
     dispatch_source_set_event_handler(sigterm_src, ^{
       handleShutdown("SIGTERM");
@@ -104,7 +106,8 @@ static void setupShutdownHandlers(void) {
     dispatch_resume(sigterm_src);
   }
 
-  dispatch_source_t sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, queue);
+  static dispatch_source_t sigint_src;
+  sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, queue);
   if (sigint_src) {
     dispatch_source_set_event_handler(sigint_src, ^{
       handleShutdown("SIGINT");
@@ -112,7 +115,8 @@ static void setupShutdownHandlers(void) {
     dispatch_resume(sigint_src);
   }
 
-  dispatch_source_t sighup_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, queue);
+  static dispatch_source_t sighup_src;
+  sighup_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, queue);
   if (sighup_src) {
     dispatch_source_set_event_handler(sighup_src, ^{
       handleShutdown("SIGHUP");
@@ -121,7 +125,8 @@ static void setupShutdownHandlers(void) {
   }
 
   // Monitor stdin EOF (when parent Sunshine closes pipe or exits)
-  dispatch_source_t stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, queue);
+  static dispatch_source_t stdin_src;
+  stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, queue);
   if (stdin_src) {
     dispatch_source_set_event_handler(stdin_src, ^{
       char dummy[16];

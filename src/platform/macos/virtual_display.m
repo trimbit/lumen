@@ -194,8 +194,18 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   posix_spawn_file_actions_addclose(&actions, inpipe[0]);
   posix_spawn_file_actions_addclose(&actions, inpipe[1]);
 
+  // 仅继承显式映射的管道和标准错误，避免辅助进程占住服务端口与实例锁。
+  posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+  posix_spawnattr_t attributes;
+  int err = posix_spawnattr_init(&attributes);
   pid_t pid;
-  int err = posix_spawn(&pid, argv[0], &actions, NULL, (char *const *)argv, environ);
+  if (err == 0) {
+    err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (err == 0) {
+      err = posix_spawn(&pid, argv[0], &actions, &attributes, (char *const *)argv, environ);
+    }
+    posix_spawnattr_destroy(&attributes);
+  }
   posix_spawn_file_actions_destroy(&actions);
 
   // Close child's ends in parent

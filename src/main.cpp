@@ -188,7 +188,8 @@ int main(int argc, char *argv[]) {
 #ifndef _WIN32
   // Prevent running multiple server instances concurrently (e.g. background service vs manual launch)
   auto lock_path = platf::appdata() / "sunshine.lock";
-  int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+  // 单实例锁只属于服务进程，不能被外部应用或辅助进程继承。
+  int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock_fd >= 0) {
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
       char pid_buf[32] = {0};
