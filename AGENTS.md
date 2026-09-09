@@ -82,3 +82,95 @@
   ```bash
   HOME=$(mktemp -d /tmp/lumen-test-home.XXXXXX) ./build/tests/test_sunshine
   ```
+
+## 实机联调、前台测试与服务管理
+
+在开发阶段实测 Lumen 服务或使用 Moonlight 客户端联调时，请注意宿主机常驻后台服务与开发实例的冲突。
+
+### 1. 后台常驻服务冲突排查
+- 宿主机系统通常存在 LaunchAgent 后台常驻服务 `com.lumen.stream`（对应 plist 位于 `~/Library/LaunchAgents/com.lumen.stream.plist`）。
+- 该后台服务常驻占用 HTTPS Web 端口（`47990`）、RTSP 端口（`48010`）以及文件锁 `~/.config/sunshine/sunshine.lock`。
+- **若两个实例同时运行，会导致端口占用失败或状态冲突**。
+
+### 2. 本地开发版零侵入实测（无需覆盖安装）
+若仅想验证当前代码改动（不影响生产部署）：
+```bash
+# 1. 临时停用后台常驻服务以释放端口与文件锁
+launchctl unload ~/Library/LaunchAgents/com.lumen.stream.plist
+
+# 2. 前台启动当前 worktree 构建的二进制
+./build/lumen
+
+# 小技巧：如果想做无痕配对测试，加上 -1 参数（以首次启动模式运行，退出后不持久化配对状态）
+./build/lumen -1
+
+# 3. 实测结束（Ctrl+C 退出）后，恢复后台服务
+launchctl load ~/Library/LaunchAgents/com.lumen.stream.plist
+```
+
+### 3. 生产部署与热重启服务
+当改动完成需要作为日常生产版本运行时：
+```bash
+# 1. 执行安全部署
+./install.sh --deploy
+
+# 2. 通知后台常驻服务热重启并加载最新应用
+launchctl kickstart -k gui/$(id -u)/com.lumen.stream
+```
+
+## 部署与备份还原机制
+
+### 自动时间戳备份与一键秒级还原
+每次执行 `./install.sh --deploy` 时，脚本在替换生产前会自动在 `~/.local/share/lumen/` 下生成备份：
+- `~/.local/share/lumen/Lumen.app.backup-YYYYMMDDHHMMSS`
+- `~/.local/share/lumen/assets.backup-YYYYMMDDHHMMSS`
+
+如果部署后发现异常需要立刻回滚还原：
+```bash
+cd ~/.local/share/lumen
+# 1. 查看最新备份时间戳
+ls -ld *.backup-*
+# 2. 删掉当前异常版本，换回上一个备份（替换为实际的时间戳）
+rm -rf Lumen.app assets
+mv Lumen.app.backup-20260909XXXXXX Lumen.app
+mv assets.backup-20260909XXXXXX assets
+# 3. 热重启服务生效
+launchctl kickstart -k gui/$(id -u)/com.lumen.stream
+```
+**客户端配对信息与 TLS 证书保存在 `~/.config/sunshine/sunshine_state.json`，还原过程中不受任何影响，Moonlight 客户端依然可以直接秒连。**
+
+## 资源路径（Assets）规范与历史遗毒解析
+
+### 1. 历史遗毒解析
+- **毒路径一：`/usr/local/assets`**：
+  上游 Sunshine 原生 `cmake/compile_definitions/unix.cmake` 中，若 `SUNSHINE_ASSETS_DIR` 为相对路径，CMake 会自动将其拼上 `${CMAKE_INSTALL_PREFIX}`（即 `/usr/local`）。macOS 下该目录根本不存在，导致旧版编译出的开发版二进制运行时 Web UI 直接 404，默认图片与 `apps.json` 模板全部丢失。
+- **毒路径二：硬编码宿主 `$HOME/.local/share/lumen/assets`**：
+  旧版安装脚本在编译期将当前用户的特定主目录烤死到二进制中，导致不同 worktree 或其他用户无法实现构建自包含。
+
+### 2. 当前资源路径规范
+- **开发构建（`./scripts/build.sh`）**：
+  必须传入绝对路径 `-DSUNSHINE_ASSETS_DIR="$BUILD_DIR/assets"` 及 `-DSUNSHINE_ASSETS_DIR_DEF="$BUILD_DIR/assets"`，且显式设置 `-DSUNSHINE_BUILD_HOMEBREW=OFF`。生成的 `build/lumen` 二进制完全自包含，直接读取当前 worktree 下的 `build/assets`。
+- **生产部署（`./install.sh --deploy`）**：
+  部署脚本显式通过环境变量 `LUMEN_RUNTIME_ASSETS_DIR="$INSTALL_DIR/assets"` 驱动编译，并将资源一同同步至应用支持目录中。
+
+## 权限与代码签名规范
+
+1. **持久签名身份保证 TCC 权限不丢**：
+   - macOS 屏幕录制（Screen Recording）与辅助功能（Accessibility）权限是强绑定应用的签名特征（CDHash / Designated Requirement）的。
+   - 生产部署严格打包为标准 `Lumen.app`（Bundle ID: `dev.lizardbyte.lumen`），并使用持久化证书 `Lumen Local Development` 签名。
+   - 只要使用此持久证书签名，更新可执行文件后系统 TCC 权限依旧有效，无需用户重新授权。
+   - **日常开发构建（`./scripts/build.sh`）禁止去重签或破坏生产 `Lumen.app` 的签名。**
+2. **AMFI 与虚拟手柄**：
+   - 虚拟手柄的 HID 权限（`hid_entitlements.plist`）在系统启用 AMFI 时会导致进程被 macOS 内核 SIGKILL 杀死。
+   - `install.sh` 会自动检测 `nvram boot-args` 是否包含 `amfi_get_out_of_my_way=1`，仅在关闭 AMFI 时附加该权限。
+3. **严禁在自动化脚本中弹出 GUI 或阻塞交互**：
+   - 严禁调用 `open "x-apple.systempreferences:..."` 或使用 `read` 等待终端输入。
+
+## Agent 操作红线（破坏性操作清单）
+
+所有参与 Lumen 项目的 Agent 必须严格遵守以下红线：
+1. 🔴 **严禁删除或重置 `~/.config/sunshine/sunshine_state.json`**：该文件存放已配对设备秘钥及 HTTPS 证书，删除后所有 Moonlight 客户端均无法连接；
+2. 🔴 **严禁在无 `--deploy` 意图下运行 `./install.sh`**；开发验证必须使用 `./scripts/build.sh`；
+3. 🔴 **严禁不带沙箱直接执行 `./build/tests/test_sunshine`**；必须使用 `./scripts/test.sh`；
+4. 🔴 **严禁执行 `git submodule update` / `git submodule init`**；依赖已被转换为普通的 vendored 代码；
+5. 🔴 **严禁在编译中丢弃 `-DBUILD_DOCS=OFF`**；否则会产生未跟踪的 Doxygen 垃圾文件（如 `docs/doxyconfig-*`）。
