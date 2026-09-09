@@ -50,10 +50,10 @@ Upstream Sunshine has significant issues on macOS:
 ```bash
 git clone https://github.com/trollzem/Lumen.git
 cd Lumen
-./install.sh
+./install.sh --deploy
 ```
 
-The install script handles everything:
+The install script is an explicit deployment command. It handles everything:
 1. Checks macOS version and architecture
 2. Installs Homebrew (if not present)
 3. Installs all build dependencies with correct versions:
@@ -72,8 +72,12 @@ The install script handles everything:
 5. Configures cmake with all necessary flags (see [macOS Build Fixes](#macos-build-fixes) for why this is needed)
 6. Builds from source with all CPU cores
 7. Installs the binary, virtual display helper, and assets to `~/.local/share/lumen/`
-8. Sets up default configuration in `~/.config/sunshine/`
+8. Creates default configuration only when no existing configuration is present
 9. Creates a `lumen` launch command in `~/.local/bin/`
+
+Upgrades preserve `sunshine.conf`, `apps.json`, Web UI credentials, and paired
+clients. Use `./install.sh --deploy --reset-config` only when you intentionally want new
+default configuration; timestamped backups are created first.
 
 After installation, grant these macOS permissions when prompted:
 - **Screen Recording** (System Settings > Privacy & Security > Screen Recording)
@@ -250,19 +254,19 @@ macOS restricts the creation of virtual HID devices to prevent malicious softwar
 
 5. **Restart** your Mac normally
 
-6. **Sign the Lumen binaries** with the HID entitlement:
-   ```bash
-   codesign --sign - --entitlements ~/.local/share/lumen/hid_entitlements.plist --force ~/.local/share/lumen/sunshine
-   codesign --sign - --force ~/.local/share/lumen/vd_helper
-   ```
+6. **Deploy Lumen normally.** `install.sh --deploy` signs the staged `Lumen.app` with the
+   existing persistent `Lumen Local Development` identity and verifies the
+   complete bundle before replacing the installed version.
 
 That's it. The gamepad will now appear in any application as a generic USB controller. You can verify it's working by connecting from Moonlight with a controller and checking System Information > USB.
 
 ### Important Notes
 
 - **AMFI disable persists across reboots** — you only need to do this once
-- **Re-sign after every rebuild** — if you rebuild from source, run the `codesign` commands again
-- **The `lumen` launcher auto-signs on every launch** — the manual step above is only needed if you bypass the launcher
+- A normal build does not modify or sign the installed application.
+- A deployed executable is signed once by `install.sh` with the same persistent
+  identity. You do not need to recreate the identity or grant permissions again.
+- The `lumen` launcher verifies the installed signature but never modifies it.
 - **To re-enable AMFI later:** boot into Recovery Mode and run `nvram -d boot-args`
 - **Without AMFI disabled, Lumen still works fully** — you just won't have gamepad support. Keyboard, mouse, virtual displays, audio, and all other features work normally.
 - **Security note:** Disabling AMFI reduces one layer of macOS security. Only do this if you understand the implications and need gamepad support.
@@ -271,7 +275,19 @@ That's it. The gamepad will now appear in any application as a generic USB contr
 
 ## Building From Source
 
-If you want to build manually instead of using `install.sh`:
+For development and agent verification, use the build-only entry point:
+
+```bash
+./scripts/build.sh
+```
+
+It writes only to the current worktree's `build/` directory and never changes
+the installed application, user configuration, credentials, launchd services,
+or code-signing state. It also compiles `build/tests/test_sunshine`; execute it
+from its build directory with `(cd build/tests && ./test_sunshine)`. Set
+`LUMEN_BUILD_TESTS=OFF` only when a binary-only build is intentional.
+
+To configure the same build manually:
 
 ### Prerequisites
 
@@ -294,11 +310,13 @@ SDK_PATH=$(xcrun --show-sdk-path)
 mkdir -p build && cd build
 
 cmake -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_DOCS=OFF \
   -DBUILD_WERROR=ON \
   -DHOMEBREW_ALLOW_FETCHCONTENT=ON \
   -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3) \
-  -DSUNSHINE_ASSETS_DIR=sunshine/assets \
-  -DSUNSHINE_BUILD_HOMEBREW=ON \
+  -DSUNSHINE_ASSETS_DIR="$PWD/assets" \
+  -DSUNSHINE_ASSETS_DIR_DEF="$PWD/assets" \
+  -DSUNSHINE_BUILD_HOMEBREW=OFF \
   -DSUNSHINE_ENABLE_TRAY=ON \
   -DBOOST_USE_STATIC=OFF \
   -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
@@ -313,7 +331,7 @@ make sunshine web-ui vd_helper -j$(sysctl -n hw.ncpu)
 
 ```bash
 cd build
-./sunshine
+./lumen
 ```
 
 ---

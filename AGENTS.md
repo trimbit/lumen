@@ -23,23 +23,38 @@
   - 系统依赖：Xcode Command Line Tools（获取 SDK 路径及 C++ 头文件）
 
 ### 构建方式
-1. **一键构建与安装脚本**：
+1. **Agent 和日常开发使用的纯构建脚本**：
    ```bash
-   ./install.sh
+   ./scripts/build.sh
    ```
 
-2. **手动 CMake 构建**：
+   此脚本只写当前 worktree 的 `build/`。测试编译时禁止运行
+   `./install.sh`，禁止修改 `~/.config/sunshine`、
+   `~/.local/share/lumen`、LaunchAgent、代码签名或正在运行的 Lumen。
+
+2. **显式部署到当前用户环境**（仅在用户明确要求部署时）：
+   ```bash
+   ./install.sh --deploy
+   ```
+
+   升级默认保留配置、Web UI 凭据及配对状态。只有用户明确要求重置时
+   才可使用 `./install.sh --deploy --reset-config`；该选项也不得删除
+   `sunshine_state.json`。
+
+3. **手动 CMake 构建**：
    ```bash
    SDK_PATH=$(xcrun --show-sdk-path)
    OPENSSL_PREFIX=$(brew --prefix openssl@3)
 
    mkdir -p build && cd build
    cmake -DCMAKE_BUILD_TYPE=Release \
+     -DBUILD_DOCS=OFF \
      -DBUILD_WERROR=ON \
      -DHOMEBREW_ALLOW_FETCHCONTENT=ON \
      -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
-     -DSUNSHINE_ASSETS_DIR=sunshine/assets \
-     -DSUNSHINE_BUILD_HOMEBREW=ON \
+     -DSUNSHINE_ASSETS_DIR="$PWD/assets" \
+     -DSUNSHINE_ASSETS_DIR_DEF="$PWD/assets" \
+     -DSUNSHINE_BUILD_HOMEBREW=OFF \
      -DSUNSHINE_ENABLE_TRAY=ON \
      -DBOOST_USE_STATIC=OFF \
      -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
@@ -50,7 +65,11 @@
    make sunshine web-ui vd_helper -j$(sysctl -n hw.ncpu)
    ```
 
+每个 worktree 必须使用自己的构建目录。若 `CMakeCache.txt` 中的
+`CMAKE_HOME_DIRECTORY` 指向其他 checkout，不得继续复用该目录。
+
 ### 测试说明
 - 测试套件基于 GoogleTest（内置于 `third-party/googletest`），由 CMake 选项 `BUILD_TESTS` 控制（默认开启）。
 - 测试源码位于 `tests/`，构建后生成测试可执行文件 `test_sunshine`。
-- 在构建目录中可运行 `ctest` 或直接执行 `./tests/test_sunshine`。
+- 当前 CMake 没有向 CTest 注册测试；`ctest` 显示 “No tests were found” 不代表测试通过。
+- 使用 `(cd build/tests && ./test_sunshine)` 执行测试，确保测试产生的临时文件留在构建目录中。

@@ -1,28 +1,53 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# ─── Lumen Installer ───────────────────────────────────────────────────────────
-# One-click build and install for macOS Apple Silicon.
-# Installs all dependencies, builds from source, and sets up configuration.
-# ────────────────────────────────────────────────────────────────────────────────
+# Explicit build-and-deploy entry point for macOS Apple Silicon.
+# For compilation or tests, use scripts/build.sh; it never touches user state.
 
 LUMEN_DIR="$(cd "$(dirname "$0")" && pwd)"
-INSTALL_DIR="$HOME/.local/share/lumen"
-BIN_DIR="$HOME/.local/bin"
-CONFIG_DIR="$HOME/.config/sunshine"
-BUILD_DIR="$LUMEN_DIR/build"
-SIGNING_IDENTITY="Lumen Local Development"
+INSTALL_DIR="${LUMEN_INSTALL_DIR:-$HOME/.local/share/lumen}"
+BIN_DIR="${LUMEN_BIN_DIR:-$HOME/.local/bin}"
+CONFIG_DIR="${LUMEN_CONFIG_DIR:-$HOME/.config/sunshine}"
+BUILD_DIR="${LUMEN_BUILD_DIR:-$LUMEN_DIR/build}"
+SIGNING_IDENTITY="${LUMEN_SIGNING_IDENTITY:-Lumen Local Development}"
+RESET_CONFIG=false
+DEPLOY=false
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
 info()  { echo -e "${BLUE}[INFO]${NC} $1"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: ./install.sh --deploy [--reset-config]
+
+Build and explicitly deploy Lumen. Existing configuration, credentials, and
+paired-client state are preserved by default. --reset-config replaces only
+sunshine.conf and apps.json after creating timestamped backups; it never
+deletes sunshine_state.json.
+
+For compilation and tests, use ./scripts/build.sh instead.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --deploy) DEPLOY=true ;;
+        --reset-config) RESET_CONFIG=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; error "Unknown option: $1" ;;
+    esac
+    shift
+done
+
+[ "$DEPLOY" = true ] || error "Deployment requires the explicit --deploy flag. Use ./scripts/build.sh for compilation."
 
 echo ""
 echo "  ╦   ╦ ╦╔╦╗╔═╗╔╗╔"
@@ -31,178 +56,60 @@ echo "  ╩═╝╚═╝╩ ╩╚═╝╝╚╝"
 echo "  Native macOS Game Streaming"
 echo ""
 
-# ─── Pre-flight checks ─────────────────────────────────────────────────────────
-
 info "Running pre-flight checks..."
+MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
+[ "$MACOS_MAJOR" -ge 14 ] || error "Lumen requires macOS 14 or later."
+[ "$(uname -m)" = "arm64" ] || error "Lumen requires Apple Silicon."
+command -v brew >/dev/null || error "Homebrew is required. Install it before deploying Lumen."
+command -v cmake >/dev/null || error "cmake is required."
+command -v node >/dev/null || error "node is required."
 
-# Check macOS version (need 14+ for CGVirtualDisplay)
-MACOS_MAJOR=$(sw_vers -productVersion | cut -d. -f1)
-if [ "$MACOS_MAJOR" -lt 14 ]; then
-    error "Lumen requires macOS 14 (Sonoma) or later. You have macOS $(sw_vers -productVersion)."
-fi
-ok "macOS $(sw_vers -productVersion)"
-
-# Check Apple Silicon
-ARCH=$(uname -m)
-if [ "$ARCH" != "arm64" ]; then
-    error "Lumen only supports Apple Silicon (arm64). Detected: $ARCH"
-fi
-ok "Apple Silicon ($ARCH)"
-
-# Check for Xcode Command Line Tools
-if ! xcode-select -p &>/dev/null; then
-    info "Installing Xcode Command Line Tools..."
-    xcode-select --install
-    echo "Please complete the Xcode CLT installation, then run this script again."
-    exit 1
-fi
-ok "Xcode Command Line Tools"
-
-# Check for Homebrew
-if ! command -v brew &> /dev/null; then
-    info "Installing Homebrew..."
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    # Add Homebrew to PATH for this session
-    eval "$(/opt/homebrew/bin/brew shellenv)"
-fi
-ok "Homebrew $(brew --version | head -1 | awk '{print $2}')"
-
-# ─── Install dependencies ──────────────────────────────────────────────────────
-
-info "Installing build dependencies via Homebrew..."
-info "(This may take a few minutes on first run)"
-
-DEPS=(
-    cmake           # Build system generator
-    boost           # C++ utility libraries (Asio, Log, Process, Locale, etc.)
-    pkg-config      # Library path resolution for build system
-    openssl@3       # TLS/SSL for HTTPS web UI and RTSP streaming
-    opus            # Audio codec for low-latency streaming
-    llvm            # Clang/LLVM toolchain (required by Sunshine build)
-    doxygen         # Documentation generation (build requirement)
-    graphviz        # Documentation graphs (build requirement)
-    node            # Web UI build toolchain (Vue 3 + Vite)
-    icu4c@78        # Unicode support (Boost.Locale dependency)
-    miniupnpc       # UPnP port mapping for automatic NAT traversal
-)
-
+DEPS=(cmake boost pkg-config openssl@3 opus llvm doxygen graphviz node icu4c@78 miniupnpc)
 for dep in "${DEPS[@]}"; do
     if brew list "$dep" &>/dev/null; then
-        ok "$dep (already installed)"
-    else
-        info "Installing $dep..."
-        brew install "$dep" 2>&1 | tail -1
         ok "$dep"
-    fi
-done
-
-# ─── Detect SDK path ───────────────────────────────────────────────────────────
-
-info "Detecting macOS SDK..."
-
-SDK_PATH=$(xcrun --show-sdk-path 2>/dev/null)
-if [ -z "$SDK_PATH" ] || [ ! -d "$SDK_PATH" ]; then
-    # Try Command Line Tools SDK directly
-    SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-    if [ ! -d "$SDK_PATH" ]; then
-        error "Could not find macOS SDK. Install Xcode Command Line Tools: xcode-select --install"
-    fi
-fi
-
-# Verify C++ headers exist in the SDK (this is the key build fix for macOS 15+)
-CXX_HEADERS="$SDK_PATH/usr/include/c++/v1"
-if [ ! -f "$CXX_HEADERS/__config" ]; then
-    # Try a versioned SDK
-    LATEST_SDK=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk 2>/dev/null | sort -V | tail -1)
-    if [ -n "$LATEST_SDK" ] && [ -f "$LATEST_SDK/usr/include/c++/v1/__config" ]; then
-        SDK_PATH="$LATEST_SDK"
-        CXX_HEADERS="$SDK_PATH/usr/include/c++/v1"
     else
-        error "C++ headers not found. Install or update Xcode Command Line Tools: xcode-select --install"
-    fi
-fi
-
-ok "SDK: $SDK_PATH"
-ok "C++ headers: $CXX_HEADERS"
-
-# ─── Build ──────────────────────────────────────────────────────────────────────
-
-info "Building Lumen from source..."
-
-mkdir -p "$BUILD_DIR"
-cd "$BUILD_DIR"
-
-OPENSSL_PREFIX=$(brew --prefix openssl@3)
-NUM_CORES=$(sysctl -n hw.ncpu)
-
-info "Running cmake configuration..."
-cmake -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_WERROR=ON \
-  -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
-  -DSUNSHINE_ASSETS_DIR="$INSTALL_DIR/assets" \
-  -DSUNSHINE_BUILD_HOMEBREW=ON \
-  -DSUNSHINE_ENABLE_TRAY=ON \
-  -DBOOST_USE_STATIC=OFF \
-  -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
-  -DCMAKE_CXX_FLAGS="-nostdinc++ -cxx-isystem $CXX_HEADERS -std=gnu++2b -I$OPENSSL_PREFIX/include" \
-  -DCMAKE_C_FLAGS="-I$OPENSSL_PREFIX/include" \
-  ..
-
-info "Compiling with $NUM_CORES cores (this may take several minutes)..."
-make sunshine web-ui vd_helper -j"$NUM_CORES"
-
-ok "Build complete"
-
-# Build get_display_origin helper (used by app launch scripts to find virtual display position)
-info "Building display helper tools..."
-clang -framework CoreGraphics -o "$BUILD_DIR/get_display_origin" \
-  "$LUMEN_DIR/src/platform/macos/get_display_origin.m" 2>/dev/null && \
-  ok "get_display_origin" || warn "get_display_origin build failed (non-critical)"
-
-# ─── Install ────────────────────────────────────────────────────────────────────
-
-info "Installing to $INSTALL_DIR..."
-
-mkdir -p "$INSTALL_DIR"
-mkdir -p "$BIN_DIR"
-mkdir -p "$CONFIG_DIR/scripts"
-
-# Copy binary (follow symlinks)
-cp -fL "$BUILD_DIR/sunshine" "$INSTALL_DIR/sunshine" 2>/dev/null || \
-  cp -f "$BUILD_DIR/sunshine-"* "$INSTALL_DIR/sunshine" 2>/dev/null
-
-# Copy helper binaries
-for helper in vd_helper get_display_origin; do
-    if [ -f "$BUILD_DIR/$helper" ]; then
-        cp -f "$BUILD_DIR/$helper" "$INSTALL_DIR/$helper"
-        ok "Installed $helper"
+        info "Installing missing dependency: $dep"
+        brew install "$dep"
     fi
 done
 
-# Copy assets
-ASSETS_SRC=""
-if [ -d "$BUILD_DIR/sunshine/assets" ]; then
-    ASSETS_SRC="$BUILD_DIR/sunshine/assets"
-elif [ -d "$BUILD_DIR/assets" ]; then
-    ASSETS_SRC="$BUILD_DIR/assets"
-fi
+info "Building deployable artifacts..."
+LUMEN_BUILD_DIR="$BUILD_DIR" \
+LUMEN_RUNTIME_ASSETS_DIR="$INSTALL_DIR/assets" \
+LUMEN_BUILD_TESTS=OFF \
+  "$LUMEN_DIR/scripts/build.sh"
 
-if [ -n "$ASSETS_SRC" ]; then
-    rm -rf "$INSTALL_DIR/assets"
-    cp -Rf "$ASSETS_SRC" "$INSTALL_DIR/assets"
-    ok "Installed assets"
-fi
+[ -x "$BUILD_DIR/lumen" ] || error "Expected build output is missing: $BUILD_DIR/lumen"
+[ -x "$BUILD_DIR/vd_helper" ] || error "Expected helper is missing: $BUILD_DIR/vd_helper"
+[ -d "$BUILD_DIR/assets/web" ] || error "Expected Web UI assets are missing: $BUILD_DIR/assets/web"
 
-# Ensure web public files (CSS, images, locales) are present.
-# Vite's copyPublicDir can fail when outDir is outside the project root.
+mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$CONFIG_DIR/scripts"
+
+# Stage everything before replacing the current installation. The app bundle is
+# the only supported runtime; loose fallback binaries are intentionally avoided.
+DEPLOY_ROOT="$(mktemp -d "$INSTALL_DIR/.deploy.XXXXXX")"
+trap 'rm -rf "$DEPLOY_ROOT"' EXIT
+STAGED_APP="$DEPLOY_ROOT/Lumen.app"
+STAGED_ASSETS="$DEPLOY_ROOT/assets"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_ASSETS"
+cp -f "$LUMEN_DIR/src_assets/macos/assets/Info.plist" "$STAGED_APP/Contents/Info.plist"
+cp -f "$BUILD_DIR/lumen" "$STAGED_APP/Contents/MacOS/sunshine"
+cp -f "$BUILD_DIR/vd_helper" "$STAGED_APP/Contents/MacOS/vd_helper"
+if [ -f "$BUILD_DIR/get_display_origin" ]; then
+    cp -f "$BUILD_DIR/get_display_origin" "$STAGED_APP/Contents/MacOS/get_display_origin"
+fi
+cp -Rf "$BUILD_DIR/assets/." "$STAGED_ASSETS/"
+
+# Vite can omit public files in some Homebrew configurations.
 WEB_PUBLIC="$LUMEN_DIR/src_assets/common/assets/web/public"
-if [ -d "$WEB_PUBLIC" ] && [ -d "$INSTALL_DIR/assets/web" ]; then
-    cp -Rf "$WEB_PUBLIC"/* "$INSTALL_DIR/assets/web/"
-    ok "Installed web assets (CSS, images, locales)"
+if [ -d "$WEB_PUBLIC" ]; then
+    mkdir -p "$STAGED_ASSETS/web"
+    cp -Rf "$WEB_PUBLIC/." "$STAGED_ASSETS/web/"
 fi
 
-# Create HID entitlements plist (for gamepad support)
-cat > "$INSTALL_DIR/hid_entitlements.plist" << 'PLIST'
+STAGED_ENTITLEMENTS="$DEPLOY_ROOT/hid_entitlements.plist"
+cat > "$STAGED_ENTITLEMENTS" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -213,60 +120,71 @@ cat > "$INSTALL_DIR/hid_entitlements.plist" << 'PLIST'
 </plist>
 PLIST
 
-# Copy example launch scripts
-if [ -d "$LUMEN_DIR/scripts" ]; then
-    cp -f "$LUMEN_DIR/scripts/"*.sh "$CONFIG_DIR/scripts/" 2>/dev/null
-    chmod +x "$CONFIG_DIR/scripts/"*.sh 2>/dev/null
-    ok "Installed example launch scripts"
+AMFI_OFF=false
+if nvram boot-args 2>/dev/null | grep -q "amfi_get_out_of_my_way=1"; then
+    AMFI_OFF=true
 fi
 
-# Keep the application identity stable across rebuilds. macOS TCC permissions
-# are tied to the signed code requirement, so ad-hoc signing here would make
-# Screen Recording/Accessibility permissions disappear after every rebuild.
-if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Lumen Local Development"'; then
-    if [ -d "$INSTALL_DIR/Lumen.app" ]; then
+# A rebuilt executable needs a new signature over its new bytes, but the
+# persistent identity itself is reused; permissions do not need reconfiguration.
+AVAILABLE_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if [[ "$AVAILABLE_IDENTITIES" == *"\"$SIGNING_IDENTITY\""* ]]; then
+    if [ "$AMFI_OFF" = true ]; then
         codesign --force --deep --sign "$SIGNING_IDENTITY" --timestamp=none \
-            "$INSTALL_DIR/Lumen.app" 2>/dev/null || warn "Stable signing of Lumen.app failed"
+            --entitlements "$STAGED_ENTITLEMENTS" "$STAGED_APP"
     else
-        codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
-            "$INSTALL_DIR/sunshine" 2>/dev/null || warn "Stable signing of sunshine failed"
-        if [ -f "$INSTALL_DIR/vd_helper" ]; then
-            codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
-                "$INSTALL_DIR/vd_helper" 2>/dev/null || warn "Stable signing of vd_helper failed"
-        fi
+        codesign --force --deep --sign "$SIGNING_IDENTITY" --timestamp=none "$STAGED_APP"
     fi
+    ok "Signed staged app with persistent identity: $SIGNING_IDENTITY"
+else
+    warn "Persistent identity '$SIGNING_IDENTITY' not found; using an ad-hoc signature"
+    codesign --force --deep --sign - "$STAGED_APP"
 fi
+codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
 
-# Clean slate: always write fresh config and apps.json.
-# Old configs from previous Sunshine installs can have invalid options
-# (e.g. min_bitrate, wrong output_name) that cause confusing warnings.
-cat > "$CONFIG_DIR/sunshine.conf" << 'CONF'
+DEPLOY_TIMESTAMP="$(date +%Y%m%d%H%M%S)"
+if [ -d "$INSTALL_DIR/Lumen.app" ]; then
+    mv "$INSTALL_DIR/Lumen.app" "$INSTALL_DIR/Lumen.app.backup-$DEPLOY_TIMESTAMP"
+fi
+if [ -d "$INSTALL_DIR/assets" ]; then
+    mv "$INSTALL_DIR/assets" "$INSTALL_DIR/assets.backup-$DEPLOY_TIMESTAMP"
+fi
+for legacy_binary in sunshine vd_helper get_display_origin; do
+    if [ -e "$INSTALL_DIR/$legacy_binary" ]; then
+        mv "$INSTALL_DIR/$legacy_binary" "$INSTALL_DIR/$legacy_binary.backup-$DEPLOY_TIMESTAMP"
+    fi
+done
+mv "$STAGED_APP" "$INSTALL_DIR/Lumen.app"
+mv "$STAGED_ASSETS" "$INSTALL_DIR/assets"
+cp -f "$STAGED_ENTITLEMENTS" "$INSTALL_DIR/hid_entitlements.plist"
+ok "Installed and verified Lumen.app"
+
+# Example launch scripts are code supplied by this release, not user state.
+for script in "$LUMEN_DIR/scripts/"*.sh; do
+    [ "$(basename "$script")" = "build.sh" ] && continue
+    cp -f "$script" "$CONFIG_DIR/scripts/"
+done
+chmod +x "$CONFIG_DIR/scripts/"*.sh 2>/dev/null || true
+
+write_default_config() {
+    local destination="$1"
+    local temporary
+    temporary="$(mktemp "$CONFIG_DIR/.sunshine.conf.XXXXXX")"
+    cat > "$temporary" <<'CONF'
 # Lumen Configuration
-# See https://github.com/trollzem/Lumen for documentation
-
-# Audio: "system" uses ScreenCaptureKit for native system audio capture
-# No extra software needed — captures all desktop audio directly.
 audio_sink = system
-
-# Maximum streaming bitrate (kbps)
-# 80000 (80 Mbps) is good for 4K. Use 40000 for 1080p.
 max_bitrate = 80000
-
-# Virtual display: "enabled" creates a display matching client resolution on connect.
-# The display is destroyed when the last client disconnects.
-# Set to "disabled" to use a physical display or BetterDisplay instead.
 virtual_display = enabled
-
-# UPnP: automatic port mapping for remote access through NAT
 upnp = enabled
-
-# Encoder: videotoolbox uses Apple Silicon hardware acceleration.
-# Falls back to software (libx264) if VT is unavailable.
-# encoder = videotoolbox
 CONF
-ok "Config written to $CONFIG_DIR/sunshine.conf"
+    mv "$temporary" "$destination"
+}
 
-cat > "$CONFIG_DIR/apps.json" << 'APPS'
+write_default_apps() {
+    local destination="$1"
+    local temporary
+    temporary="$(mktemp "$CONFIG_DIR/.apps.json.XXXXXX")"
+    cat > "$temporary" <<'APPS'
 {
   "env": {
     "PATH": "$(PATH):$(HOME)/.local/bin"
@@ -278,187 +196,77 @@ cat > "$CONFIG_DIR/apps.json" << 'APPS'
   ]
 }
 APPS
-ok "Created apps.json"
+    mv "$temporary" "$destination"
+}
 
-# Always set up Web UI credentials during install.
-# Remove any old state file from previous Sunshine installs — paired devices
-# won't carry over anyway since Lumen generates its own TLS certificates.
-STATE_FILE="$CONFIG_DIR/sunshine_state.json"
-rm -f "$STATE_FILE"
-
-echo ""
-info "Setting up Web UI credentials..."
-echo "  Choose a username and password for the Lumen web interface."
-echo "  (You'll use these to log in at https://localhost:47990)"
-echo ""
-printf "  Username: "
-read -r LUMEN_USER
-printf "  Password: "
-read -rs LUMEN_PASS
-echo ""
-if [ -n "$LUMEN_USER" ] && [ -n "$LUMEN_PASS" ]; then
-    "$INSTALL_DIR/sunshine" --creds "$LUMEN_USER" "$LUMEN_PASS" 2>&1 | grep -v "^$"
-    # Verify credentials were actually written
-    if [ -f "$STATE_FILE" ] && grep -q "\"username\"" "$STATE_FILE" 2>/dev/null; then
-        ok "Web UI credentials saved"
+if [ "$RESET_CONFIG" = true ]; then
+    CONFIG_TIMESTAMP="$(date +%Y%m%d%H%M%S)"
+    [ ! -f "$CONFIG_DIR/sunshine.conf" ] || cp -p "$CONFIG_DIR/sunshine.conf" "$CONFIG_DIR/sunshine.conf.backup-$CONFIG_TIMESTAMP"
+    [ ! -f "$CONFIG_DIR/apps.json" ] || cp -p "$CONFIG_DIR/apps.json" "$CONFIG_DIR/apps.json.backup-$CONFIG_TIMESTAMP"
+    write_default_config "$CONFIG_DIR/sunshine.conf"
+    write_default_apps "$CONFIG_DIR/apps.json"
+    ok "Reset configuration after creating timestamped backups"
+else
+    if [ ! -f "$CONFIG_DIR/sunshine.conf" ]; then
+        write_default_config "$CONFIG_DIR/sunshine.conf"
+        ok "Created default sunshine.conf"
     else
-        warn "Failed to save credentials. Set them manually: lumen --creds username password"
+        ok "Preserved existing sunshine.conf"
     fi
-else
-    warn "Skipped — you can set credentials later at https://localhost:47990"
+    if [ ! -f "$CONFIG_DIR/apps.json" ]; then
+        write_default_apps "$CONFIG_DIR/apps.json"
+        ok "Created default apps.json"
+    else
+        ok "Preserved existing apps.json"
+    fi
 fi
 
-# Create launcher script that auto-signs for gamepad support on every launch
-cat > "$BIN_DIR/lumen" << 'LAUNCHER'
+# Credentials and paired clients are persistent state. Upgrades never delete or
+# replace sunshine_state.json.
+STATE_FILE="$CONFIG_DIR/sunshine_state.json"
+if [ ! -f "$STATE_FILE" ]; then
+    echo ""
+    info "Setting up Web UI credentials..."
+    printf "  Username: "
+    read -r LUMEN_USER
+    printf "  Password: "
+    read -rs LUMEN_PASS
+    echo ""
+    if [ -n "$LUMEN_USER" ] && [ -n "$LUMEN_PASS" ]; then
+        "$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine" --creds "$LUMEN_USER" "$LUMEN_PASS"
+    else
+        warn "Skipped credentials; configure them before using the Web UI"
+    fi
+else
+    ok "Preserved Web UI credentials and paired-client state"
+fi
+
+# The launcher is read-only: deployment signs once, startup only verifies and runs.
+cat > "$BIN_DIR/lumen" <<'LAUNCHER'
 #!/bin/bash
-INSTALL_DIR="$HOME/.local/share/lumen"
-ENTITLEMENTS="$INSTALL_DIR/hid_entitlements.plist"
-APP="$INSTALL_DIR/Lumen.app"
-if [ -d "$APP" ] && [ -x "$APP/Contents/MacOS/sunshine" ]; then
-    BINARY="$APP/Contents/MacOS/sunshine"
-else
-    BINARY="$INSTALL_DIR/sunshine"
-fi
-SIGNING_IDENTITY="Lumen Local Development"
+set -e
+APP="$HOME/.local/share/lumen/Lumen.app"
+BINARY="$APP/Contents/MacOS/sunshine"
 
-YELLOW='\033[1;33m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-# Pass through --creds and other CLI flags directly to sunshine
-if [ "${1:-}" = "--creds" ]; then
-    "$BINARY" "$@"
-    exit $?
+if [ ! -x "$BINARY" ]; then
+    echo "Lumen executable not found: $BINARY" >&2
+    exit 1
 fi
 
-# Sign the binary for gamepad support (only if AMFI is disabled).
-# With AMFI enabled, restricted entitlements cause macOS to kill the process.
-# Check AMFI status by looking at boot-args.
-AMFI_OFF=false
-if nvram boot-args 2>/dev/null | grep -q "amfi_get_out_of_my_way=1"; then
-    AMFI_OFF=true
+if ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
+    echo "Lumen signature verification failed; run ./install.sh --deploy from a trusted checkout." >&2
+    exit 1
 fi
-
-if [ -f "$BINARY" ]; then
-    if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Lumen Local Development"'; then
-        # Sign the complete bundle with one persistent identity. This keeps
-        # the TCC code requirement stable when the executable is replaced.
-        if [ -d "$APP" ]; then
-            if [ "$AMFI_OFF" = true ] && [ -f "$ENTITLEMENTS" ]; then
-                codesign --sign "$SIGNING_IDENTITY" --entitlements "$ENTITLEMENTS" \
-                    --force --deep --timestamp=none "$APP" 2>/dev/null
-            else
-                codesign --sign "$SIGNING_IDENTITY" --force --deep \
-                    --timestamp=none "$APP" 2>/dev/null
-            fi
-        else
-            codesign --sign "$SIGNING_IDENTITY" --force --timestamp=none "$BINARY" 2>/dev/null
-            VD_HELPER="$INSTALL_DIR/vd_helper"
-            if [ -f "$VD_HELPER" ]; then
-                codesign --sign "$SIGNING_IDENTITY" --force --timestamp=none "$VD_HELPER" 2>/dev/null
-            fi
-        fi
-    elif [ "$AMFI_OFF" = true ] && [ -f "$ENTITLEMENTS" ]; then
-        codesign --sign - --entitlements "$ENTITLEMENTS" --force "$BINARY" 2>/dev/null
-        VD_HELPER="$INSTALL_DIR/vd_helper"
-        if [ -f "$VD_HELPER" ]; then
-            codesign --sign - --force "$VD_HELPER" 2>/dev/null
-        fi
-    fi
-fi
-
-# First-run permission guide.
-# Use a flag file since TCC.db queries are unreliable on newer macOS versions.
-PERM_FLAG="$INSTALL_DIR/.permissions_configured"
-
-if [ ! -f "$PERM_FLAG" ]; then
-    echo ""
-    echo -e "${YELLOW}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${YELLOW}║  macOS permissions required (first run only)                ║${NC}"
-    echo -e "${YELLOW}╠══════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "${YELLOW}║                                                              ║${NC}"
-    echo -e "${YELLOW}║  Lumen needs Screen Recording and Accessibility permissions. ║${NC}"
-    echo -e "${YELLOW}║  macOS will prompt you, or grant them manually:              ║${NC}"
-    echo -e "${YELLOW}║                                                              ║${NC}"
-    echo -e "${YELLOW}║  1. Screen Recording (required for video + audio)            ║${NC}"
-    echo -e "${YELLOW}║  2. Accessibility (required for keyboard/mouse input)        ║${NC}"
-    echo -e "${YELLOW}║                                                              ║${NC}"
-    echo -e "${YELLOW}║  Opening System Settings now...                              ║${NC}"
-    echo -e "${YELLOW}╚══════════════════════════════════════════════════════════════╝${NC}"
-    echo ""
-    # Open directly to Screen Recording privacy pane
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" 2>/dev/null
-    echo -e "  Grant ${GREEN}Screen Recording${NC} to '${GREEN}Terminal${NC}' (the app running Lumen)."
-    echo -e "  Press Enter when done..."
-    read -r
-    # Open Accessibility pane
-    open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null
-    echo -e "  Grant ${GREEN}Accessibility${NC} to '${GREEN}Terminal${NC}'."
-    echo -e "  Press Enter to start Lumen..."
-    read -r
-    # Mark permissions as configured so we don't show this again
-    touch "$PERM_FLAG"
-fi
-
-echo -e "${GREEN}Starting Lumen...${NC}"
-echo "  Web UI: https://localhost:47990"
-echo ""
 
 exec "$BINARY" "$@"
 LAUNCHER
 chmod +x "$BIN_DIR/lumen"
-
-ok "Installed launcher to $BIN_DIR/lumen"
-
-# ─── Post-install ───────────────────────────────────────────────────────────────
-
-# Check if AMFI is disabled (for gamepad support info)
-AMFI_STATUS="unknown"
-BOOT_ARGS=$(nvram boot-args 2>/dev/null || echo "")
-if echo "$BOOT_ARGS" | grep -q "amfi_get_out_of_my_way=1"; then
-    AMFI_STATUS="disabled"
-else
-    AMFI_STATUS="enabled"
-fi
+ok "Installed read-only launcher to $BIN_DIR/lumen"
 
 echo ""
-echo "  ────────────────────────────────────────────────────"
-echo -e "  ${GREEN}Lumen installed successfully!${NC}"
-echo "  ────────────────────────────────────────────────────"
-echo ""
-echo "  Start Lumen:"
-echo -e "    ${GREEN}lumen${NC}"
-echo ""
-echo "  Or if ~/.local/bin isn't in your PATH:"
-echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
-echo "    lumen"
-echo ""
-echo "  Web UI: https://localhost:47990"
-echo ""
-echo -e "  ${GREEN}macOS permissions:${NC} The launcher will walk you through granting"
-echo "    Screen Recording and Accessibility on first run."
-echo ""
-
-if [ "$AMFI_STATUS" = "disabled" ]; then
-    echo -e "  ${GREEN}Gamepad support: READY${NC}"
-    echo "    AMFI is disabled. The launcher auto-signs with HID entitlements."
-    echo "    Gamepad will work automatically when you connect from Moonlight."
-else
-    echo -e "  ${YELLOW}Gamepad support: NOT CONFIGURED${NC}"
-    echo "    To enable gamepad/controller support, you need to disable AMFI (one-time):"
-    echo ""
-    echo "    1. Shut down your Mac completely"
-    echo "    2. Hold the power button until 'Loading startup options' appears"
-    echo "    3. Select Options > Continue"
-    echo "    4. Open Terminal from the Utilities menu"
-    echo "    5. Run: nvram boot-args=\"amfi_get_out_of_my_way=1\""
-    echo "    6. Restart normally"
-    echo ""
-    echo "    After this one-time setup, gamepad support works automatically."
-    echo "    See README for full details."
-fi
-
-echo ""
+echo -e "${GREEN}Lumen installed successfully.${NC}"
+echo "  App:     $INSTALL_DIR/Lumen.app"
 echo "  Config:  $CONFIG_DIR/sunshine.conf"
-echo "  Logs:    lumen 2>&1 | tee ~/lumen.log"
+echo "  Web UI:  https://localhost:47990"
 echo ""
+echo "Existing configuration and state were preserved unless --reset-config was supplied."
