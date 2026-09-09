@@ -284,8 +284,9 @@ For development and agent verification, use the build-only entry point:
 It writes only to the current worktree's `build/` directory and never changes
 the installed application, user configuration, credentials, launchd services,
 or code-signing state. It also compiles `build/tests/test_sunshine`; execute it
-from its build directory with `(cd build/tests && ./test_sunshine)`. Set
-`LUMEN_BUILD_TESTS=OFF` only when a binary-only build is intentional.
+safely with `./scripts/test.sh` (which isolates `HOME` to prevent mock test files
+from polluting `~/.config/sunshine`). Set `LUMEN_BUILD_TESTS=OFF` only when a
+binary-only build is intentional.
 
 To configure the same build manually:
 
@@ -327,11 +328,20 @@ cmake -DCMAKE_BUILD_TYPE=Release \
 make sunshine web-ui vd_helper -j$(sysctl -n hw.ncpu)
 ```
 
-### Run
+### Run (Development & Live Testing)
+
+If a background Lumen LaunchAgent (`com.lumen.stream`) is already running on macOS, unload it first to prevent port `47990`/`48010` and `sunshine.lock` conflicts:
 
 ```bash
+# 1. Unload background service temporarily
+launchctl unload ~/Library/LaunchAgents/com.lumen.stream.plist
+
+# 2. Run local development binary
 cd build
 ./lumen
+
+# 3. When finished, restore background service
+launchctl load ~/Library/LaunchAgents/com.lumen.stream.plist
 ```
 
 ---
