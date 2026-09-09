@@ -72,4 +72,13 @@
 - 测试套件基于 GoogleTest（内置于 `third-party/googletest`），由 CMake 选项 `BUILD_TESTS` 控制（默认开启）。
 - 测试源码位于 `tests/`，构建后生成测试可执行文件 `test_sunshine`。
 - 当前 CMake 没有向 CTest 注册测试；`ctest` 显示 “No tests were found” 不代表测试通过。
-- 使用 `(cd build/tests && ./test_sunshine)` 执行测试，确保测试产生的临时文件留在构建目录中。
+- **运行测试推荐使用安全脚本**：
+  ```bash
+  ./scripts/test.sh
+  # 或者传入 gtest 过滤参数：
+  ./scripts/test.sh --gtest_filter="*BindAddress*"
+  ```
+- **运行测试必须隔离环境**：严禁直接在宿主默认环境下执行 `test_sunshine`！测试代码会读取并写入 `$HOME/.config/sunshine/`，导致 mock 数据污染宿主机真实配置与客户端凭据。若手动执行，必须显式隔离 `HOME`：
+  ```bash
+  HOME=$(mktemp -d /tmp/lumen-test-home.XXXXXX) ./build/tests/test_sunshine
+  ```

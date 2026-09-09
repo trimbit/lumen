@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Default value for arguments
-num_processors=$(sysctl -n hw.ncpu)
-publisher_name="LizardByte"
-publisher_website="https://app.lizardbyte.dev"
-publisher_issue_url="https://app.lizardbyte.dev/support"
-step="all"
+# Legacy Sunshine script. Redirect to Lumen's isolated scripts/build.sh which
+# configures correct SDK C++ flags and disables in-tree docs generation.
+echo "Notice: scripts/macos_build.sh is legacy. Redirecting to ./scripts/build.sh ..."
+exec "$(cd "$(dirname "$0")" && pwd)/build.sh" "$@"
 build_docs="ON"
 build_type="Release"
 build_system="Unix Makefiles"
