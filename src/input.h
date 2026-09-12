@@ -28,6 +28,7 @@ namespace input {
 #ifdef SUNSHINE_TESTS
   namespace testing {
     bool is_valid_input_packet(std::span<const std::uint8_t> packet);
+    bool should_forward_repeated_key_down(std::uint8_t flags);
   }  // namespace testing
 #endif
 
