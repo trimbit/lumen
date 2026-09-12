@@ -22,6 +22,21 @@ namespace fs = std::filesystem;
 namespace platf {
   using namespace std::literals;
 
+  namespace {
+    void fill_bgra_opaque_black(void *base, size_t bytes_per_row, int width, int height) {
+      if (!base || width <= 0 || height <= 0) {
+        return;
+      }
+      // Fill 32BGRA with opaque black (B=0, G=0, R=0, A=0xFF -> 0xFF000000 little-endian)
+      // to prevent transparent/white-screen artifacts on Direct3D 11 / client decoders.
+      constexpr uint32_t OPAQUE_BLACK_BGRA = 0xFF000000U;
+      for (int row = 0; row < height; ++row) {
+        auto *row_pixels = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(base) + row * bytes_per_row);
+        std::fill_n(row_pixels, width, OPAQUE_BLACK_BGRA);
+      }
+    }
+  }
+
   /**
    * @brief Process a CMSampleBuffer frame into an img_t for the encoder pipeline.
    * Shared between AVFoundation and ScreenCaptureKit capture backends.
@@ -166,8 +181,7 @@ namespace platf {
           memset(uvBase, 0x80, uvBytes);
         }
       } else {
-        void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
-        memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+        fill_bgra_opaque_black(CVPixelBufferGetBaseAddress(pixelBuffer), CVPixelBufferGetBytesPerRow(pixelBuffer), w, h);
       }
       CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
 
@@ -332,8 +346,7 @@ namespace platf {
           memset(uvBase, 0x80, uvBytes);
         }
       } else {
-        void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
-        memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * h);
+        fill_bgra_opaque_black(CVPixelBufferGetBaseAddress(pixelBuffer), CVPixelBufferGetBytesPerRow(pixelBuffer), w, h);
       }
       CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
 
