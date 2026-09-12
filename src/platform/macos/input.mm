@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <mutex>
+#include <vector>
 
 // platform includes
 #include <ApplicationServices/ApplicationServices.h>
@@ -25,6 +27,7 @@
 #include "src/utility.h"
 #include "src/platform/macos/gamepad.h"
 #include "src/platform/macos/hid_gamepad.h"
+#include "src/platform/macos/unicode_input.h"
 
 // Maximum number of gamepads supported
 #define MAX_GAMEPADS 4
@@ -61,6 +64,7 @@ namespace platf {
     // keyboard related stuff
     CGEventRef kb_event {};
     CGEventFlags kb_flags {};
+    std::mutex keyboard_mutex;
 
     // mouse related stuff
     CGEventRef mouse_event {};  // mouse event source
@@ -301,6 +305,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     auto macos_input = ((macos_input_t *) input.get());
+    std::lock_guard lock {macos_input->keyboard_mutex};
     auto event = macos_input->kb_event;
 
     if (key == kVK_Shift || key == kVK_RightShift ||
@@ -340,7 +345,62 @@ const KeyCodeMap kKeyCodesMap[] = {
   }
 
   void unicode(input_t &input, char *utf8, int size) {
-    BOOST_LOG(info) << "unicode: Unicode input not yet implemented for MacOS."sv;
+    if (!utf8 || size <= 0) {
+      return;
+    }
+
+    auto text = CFStringCreateWithBytes(
+      kCFAllocatorDefault,
+      reinterpret_cast<const UInt8 *>(utf8),
+      static_cast<CFIndex>(size),
+      kCFStringEncodingUTF8,
+      false
+    );
+    if (!text) {
+      BOOST_LOG(warning) << "unicode: Ignoring invalid UTF-8 text input."sv;
+      return;
+    }
+
+    auto length = CFStringGetLength(text);
+    std::vector<UniChar> characters(static_cast<std::size_t>(length));
+    if (length > 0) {
+      CFStringGetCharacters(text, CFRangeMake(0, length), characters.data());
+    }
+    CFRelease(text);
+
+    if (characters.empty()) {
+      return;
+    }
+
+    auto macos_input = static_cast<macos_input_t *>(input.get());
+    auto key_down = CGEventCreateKeyboardEvent(macos_input->source, 0, true);
+    auto key_up = CGEventCreateKeyboardEvent(macos_input->source, 0, false);
+    if (!key_down || !key_up) {
+      if (key_down) {
+        CFRelease(key_down);
+      }
+      if (key_up) {
+        CFRelease(key_up);
+      }
+      BOOST_LOG(error) << "unicode: Failed to create macOS keyboard events."sv;
+      return;
+    }
+
+    {
+      std::lock_guard lock {macos_input->keyboard_mutex};
+      CGEventSetFlags(key_down, macos_input->kb_flags);
+      CGEventSetFlags(key_up, macos_input->kb_flags);
+      for (const auto &[offset, chunk_length] : macos::unicode_chunks<UniChar>(characters)) {
+        const auto *chunk = characters.data() + offset;
+        CGEventKeyboardSetUnicodeString(key_down, chunk_length, chunk);
+        CGEventKeyboardSetUnicodeString(key_up, chunk_length, chunk);
+        CGEventPost(kCGHIDEventTap, key_down);
+        CGEventPost(kCGHIDEventTap, key_up);
+      }
+    }
+
+    CFRelease(key_down);
+    CFRelease(key_up);
   }
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
