@@ -49,6 +49,44 @@ TEST_P(EncoderTest, ValidateEncoder) {
   // todo:: test something besides fixture setup
 }
 
+#ifdef __APPLE__
+TEST(VideoToolboxTest, H264MaxRefFramesRespectsClientConfig) {
+  auto it = std::find_if(
+    video::videotoolbox.h264.common_options.begin(),
+    video::videotoolbox.h264.common_options.end(),
+    [](const auto &opt) { return opt.name == "max_ref_frames"; }
+  );
+  ASSERT_NE(it, video::videotoolbox.h264.common_options.end());
+
+  auto fn_ptr = std::get_if<std::function<const std::string(const video::config_t &)>>(&it->value);
+  ASSERT_NE(fn_ptr, nullptr);
+
+  video::config_t config {};
+
+  // Client requests strictly 1 reference frame
+  config.numRefFrames = 1;
+  EXPECT_EQ((*fn_ptr)(config), "1");
+
+  // Client allows 2 reference frames
+  config.numRefFrames = 2;
+  EXPECT_EQ((*fn_ptr)(config), "2");
+
+  // Client autoselect (0) -> default to 2 as Apple Silicon workaround
+  config.numRefFrames = 0;
+  EXPECT_EQ((*fn_ptr)(config), "2");
+}
+
+TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {
+  auto it_hevc = std::find_if(
+    video::videotoolbox.hevc.common_options.begin(),
+    video::videotoolbox.hevc.common_options.end(),
+    [](const auto &opt) { return opt.name == "max_ref_frames"; }
+  );
+  ASSERT_NE(it_hevc, video::videotoolbox.hevc.common_options.end());
+  EXPECT_EQ(std::get<int>(it_hevc->value), 1);
+}
+#endif
+
 struct FramerateX100Test: testing::TestWithParam<std::tuple<std::int32_t, AVRational>> {};
 
 TEST_P(FramerateX100Test, Run) {
