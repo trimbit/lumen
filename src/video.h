@@ -301,6 +301,7 @@ namespace video {
     std::vector<replace_t> *replacements = nullptr;
     void *channel_data = nullptr;
     bool after_ref_frame_invalidation = false;
+    bool supports_ref_frames_invalidation = false;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -361,6 +362,17 @@ namespace video {
   };
 
   using packet_t = std::unique_ptr<packet_raw_t>;
+
+  inline uint32_t get_network_frame_index(
+    bool supports_ref_frames_invalidation,
+    int64_t packet_frame_index,
+    uint32_t &sequential_frame_index
+  ) {
+    if (supports_ref_frames_invalidation) {
+      return static_cast<uint32_t>(packet_frame_index);
+    }
+    return sequential_frame_index++;
+  }
 
   struct hdr_info_raw_t {
     explicit hdr_info_raw_t(bool enabled):

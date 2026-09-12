@@ -182,6 +182,27 @@ TEST(IdrDebounceTest, DeferredCoalescingSimulation) {
   EXPECT_FALSE(deferred_idr_request);
 }
 
+TEST(StreamTest, NetworkFrameIndexRfiPreserved) {
+  uint32_t sequential_index = 1;
+  // Non-contiguous encoder packet frame indices due to reference frame invalidation
+  EXPECT_EQ(video::get_network_frame_index(true, 100, sequential_index), 100);
+  EXPECT_EQ(video::get_network_frame_index(true, 101, sequential_index), 101);
+  EXPECT_EQ(video::get_network_frame_index(true, 103, sequential_index), 103);
+  EXPECT_EQ(video::get_network_frame_index(true, 104, sequential_index), 104);
+  // Sequential index must remain unmodified
+  EXPECT_EQ(sequential_index, 1);
+}
+
+TEST(StreamTest, NetworkFrameIndexVideoToolboxSequential) {
+  uint32_t sequential_index = 1;
+  // Non-contiguous encoder packet PTS due to VideoToolbox timing
+  EXPECT_EQ(video::get_network_frame_index(false, 100, sequential_index), 1);
+  EXPECT_EQ(video::get_network_frame_index(false, 101, sequential_index), 2);
+  EXPECT_EQ(video::get_network_frame_index(false, 103, sequential_index), 3);
+  EXPECT_EQ(video::get_network_frame_index(false, 104, sequential_index), 4);
+  EXPECT_EQ(sequential_index, 5);
+}
+
 TEST(VideoTest, DeterministicPtsEviction) {
   std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   auto now = std::chrono::steady_clock::now();

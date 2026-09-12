@@ -292,7 +292,7 @@ namespace video {
     int offsetH;
   };
 
-
+  using flag_e = encoder_flag_e;
 
   class avcodec_encode_session_t: public encode_session_t {
   public:
@@ -1504,10 +1504,9 @@ namespace video {
 
       if (av_packet->flags & AV_PKT_FLAG_KEY) {
         BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
-      }
-
-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
-        BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
+        if (session.idr_pending) {
+          session.on_idr_completed();
+        }
       }
 
       if (session.inject) {
@@ -1535,13 +1534,6 @@ namespace video {
         );
       }
 
-      if (av_packet->flags & AV_PKT_FLAG_KEY) {
-        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
-        if (session.idr_pending) {
-          session.on_idr_completed();
-        }
-      }
-
       if (av_packet) {
         auto ts_it = session.pts_to_timestamp.find(av_packet->pts);
         if (ts_it != session.pts_to_timestamp.end()) {
@@ -1552,7 +1544,7 @@ namespace video {
         }
       }
 
-      while (session.pts_to_timestamp.size() > 30) {
+      while (session.pts_to_timestamp.size() > 120) {
         session.pts_to_timestamp.erase(session.pts_to_timestamp.begin());
       }
 
@@ -1577,6 +1569,7 @@ namespace video {
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
+    packet->supports_ref_frames_invalidation = true;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
     packets->raise(std::move(packet));
@@ -1847,6 +1840,21 @@ namespace video {
       BOOST_LOG(info) << "Streaming bitrate is " << bitrate;
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
+
+#ifdef __APPLE__
+      if (encoder.name == "videotoolbox") {
+        // VideoToolbox rate control on Apple Silicon:
+        // Do not set rc_max_rate so FFmpeg's videotoolboxenc does not apply
+        // kVTCompressionPropertyKey_DataRateLimits ([bitrate/8 bytes, 1.0s]).
+        // At low bitrates (e.g. 3.65-6.8Mbps), rigid 1-second DataRateLimits
+        // starve keyframe generation, causing Apple Silicon's hardware encoder
+        // to silently reject/drop kVTEncodeFrameOptionKey_ForceKeyFrame requests.
+        // kVTCompressionPropertyKey_AverageBitRate handles bitrate control,
+        // allowing bursts for IDR keyframes.
+        ctx->rc_max_rate = 0;
+        ctx->rc_min_rate = 0;
+      }
+#endif
 
       if (encoder.flags & CBR_WITH_VBR) {
         // Ensure rc_max_bitrate != bit_rate to force VBR mode
@@ -2134,10 +2142,6 @@ namespace video {
         }
       }
 
-      if (requested_idr_frame) {
-        session->request_idr_frame();
-      }
-
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
       // On macOS with ScreenCaptureKit, wait up to 1000ms for the first real frame before
@@ -2171,6 +2175,10 @@ namespace video {
         } else if (waiting_for_first_real_frame) {
           dummy_frame_sent = true;
         }
+      }
+
+      if (requested_idr_frame) {
+        session->request_idr_frame();
       }
 
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
