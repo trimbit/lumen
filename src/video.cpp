@@ -2081,6 +2081,8 @@ namespace video {
 
     auto last_idr_time = std::optional<std::chrono::steady_clock::time_point> {};
     bool deferred_idr_request = false;
+    bool waiting_for_first_real_frame = true;
+    bool dummy_frame_sent = false;
 
     while (true) {
       // Break out of the encoding loop if any of the following are true:
@@ -2138,16 +2140,36 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
+      // On macOS with ScreenCaptureKit, wait up to 1000ms for the first real frame before
+      // prematurely encoding the dummy buffer. This avoids blank/white-screen cold start on virtual displays.
+#ifdef __APPLE__
+      auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
+                            std::chrono::milliseconds(1000) : max_frametime;
+#else
+      auto wait_timeout = max_frametime;
+#endif
+
       // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek() || frame_nr == 0) {
-        if (auto img = images->pop(max_frametime)) {
+      if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
+        if (auto img = images->pop(wait_timeout)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
           }
+          if (waiting_for_first_real_frame) {
+            waiting_for_first_real_frame = false;
+            // If dummy frames were already sent before the first real frame arrived,
+            // immediately request an IDR frame to ensure the client receives a fresh full keyframe.
+            if (dummy_frame_sent) {
+              requested_idr_frame = true;
+              last_idr_time = now;
+            }
+          }
         } else if (!images->running()) {
           break;
+        } else if (waiting_for_first_real_frame) {
+          dummy_frame_sent = true;
         }
       }
 
