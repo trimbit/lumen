@@ -228,6 +228,10 @@ namespace platf {
     SCCapture *sc_capture {};
     CGDirectDisplayID display_id {};
 
+    bool has_cold_start_delay() const override {
+      return true;
+    }
+
     ~sc_display_t() override {
       [sc_capture stopCapture];
       [sc_capture release];

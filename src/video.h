@@ -242,16 +242,62 @@ namespace video {
     virtual void request_normal_frame() = 0;
 
     virtual bool is_idr_pending() const {
-      return false;
+      return idr_pending;
     }
 
     virtual bool check_idr_timeout(std::chrono::steady_clock::time_point now) {
+      if (idr_pending && idr_requested_at && (now - *idr_requested_at) >= IDR_PENDING_TIMEOUT) {
+        idr_pending = false;
+        idr_requested_at.reset();
+        return true;
+      }
       return false;
     }
 
-    virtual void on_idr_completed() {}
+    virtual void on_idr_completed() {
+      idr_pending = false;
+      idr_requested_at.reset();
+    }
 
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    bool idr_pending {false};
+    std::optional<std::chrono::steady_clock::time_point> idr_requested_at;
+  };
+
+  /**
+   * @brief Manages IDR request pacing, debouncing, coalescing, and auto-retry on timeout.
+   */
+  struct idr_state_t {
+    std::optional<std::chrono::steady_clock::time_point> last_idr_time;
+    bool deferred_idr_request {false};
+
+    void on_client_request() {
+      deferred_idr_request = true;
+    }
+
+    void force_request(std::chrono::steady_clock::time_point now) {
+      deferred_idr_request = false;
+      last_idr_time = now;
+    }
+
+    bool step(std::chrono::steady_clock::time_point now, encode_session_t *session) {
+      if (session && session->is_idr_pending()) {
+        if (session->check_idr_timeout(now)) {
+          deferred_idr_request = true;  // Automatically re-queue IDR retry on pipeline timeout
+        }
+      }
+
+      if (deferred_idr_request) {
+        bool pending = session ? session->is_idr_pending() : false;
+        if (should_process_idr_request(now, last_idr_time, pending)) {
+          last_idr_time = now;
+          deferred_idr_request = false;
+          return true;
+        }
+      }
+      return false;
+    }
   };
 
   // encoders

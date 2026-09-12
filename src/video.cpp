@@ -359,22 +359,11 @@ namespace video {
       }
     }
 
-    void on_idr_completed() override {
-      idr_pending = false;
-      idr_requested_at.reset();
-    }
-
-    bool is_idr_pending() const override {
-      return idr_pending;
-    }
-
     bool check_idr_timeout(std::chrono::steady_clock::time_point now) override {
-      if (idr_pending && idr_requested_at && (now - *idr_requested_at) >= IDR_PENDING_TIMEOUT) {
+      if (encode_session_t::check_idr_timeout(now)) {
         BOOST_LOG(warning) << "IDR request timed out after "sv
-                           << std::chrono::duration_cast<std::chrono::milliseconds>(now - *idr_requested_at).count()
+                           << IDR_PENDING_TIMEOUT.count()
                            << "ms without keyframe from encoder"sv;
-        idr_pending = false;
-        idr_requested_at.reset();
         return true;
       }
       return false;
@@ -395,8 +384,6 @@ namespace video {
 
     // inject sps/vps data into idr pictures
     int inject;
-    bool idr_pending {false};
-    std::optional<std::chrono::steady_clock::time_point> idr_requested_at;
 
     std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   };
@@ -1095,10 +1082,17 @@ namespace video {
         {"realtime"s, &config::video.vt.vt_realtime},
         {"prio_speed"s, 1},
         {"max_ref_frames"s, [](const config_t &config) -> const std::string {
+#if defined(__arm64__) || defined(__aarch64__)
           if (config.numRefFrames == 1) {
             return "1"s;
           }
           return "2"s;
+#else
+          if (config.numRefFrames > 0) {
+            return std::to_string(config.numRefFrames);
+          }
+          return "1"s;
+#endif
         }},
       },
       {},  // SDR-specific options
@@ -1841,7 +1835,7 @@ namespace video {
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
       if (encoder.name == "videotoolbox") {
         // VideoToolbox rate control on Apple Silicon:
         // Do not set rc_max_rate so FFmpeg's videotoolboxenc does not apply
@@ -1852,7 +1846,6 @@ namespace video {
         // kVTCompressionPropertyKey_AverageBitRate handles bitrate control,
         // allowing bursts for IDR keyframes.
         ctx->rc_max_rate = 0;
-        ctx->rc_min_rate = 0;
       }
 #endif
 
@@ -2087,9 +2080,8 @@ namespace video {
       }
     }
 
-    auto last_idr_time = std::optional<std::chrono::steady_clock::time_point> {};
-    bool deferred_idr_request = false;
-    bool waiting_for_first_real_frame = true;
+    idr_state_t idr_state;
+    bool waiting_for_first_real_frame = disp->has_cold_start_delay();
     bool dummy_frame_sent = false;
 
     while (true) {
@@ -2114,44 +2106,26 @@ namespace video {
 
       auto now = std::chrono::steady_clock::now();
 
-      // Check if any in-flight IDR request has timed out
-      if (session->is_idr_pending()) {
-        session->check_idr_timeout(now);
-      }
-
       // Collect incoming IDR requests from the client/network
       if (idr_events->peek()) {
         while (idr_events->peek()) {
           idr_events->pop();
         }
-        deferred_idr_request = true;
+        idr_state.on_client_request();
       }
 
-      // Process pending IDR request (coalesced) if debounce interval and pending conditions permit
-      if (deferred_idr_request) {
-        if (should_process_idr_request(now, last_idr_time, session->is_idr_pending())) {
-          requested_idr_frame = true;
-          last_idr_time = now;
-          deferred_idr_request = false;
-        } else {
-          auto elapsed = last_idr_time ?
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_idr_time).count() : 0;
-          BOOST_LOG(debug) << "Debounced rapid IDR request ("sv
-                           << elapsed
-                           << "ms since last IDR, pending="sv << session->is_idr_pending() << ')';
-        }
+      // Check timeout and process pending IDR requests (with auto-retry on timeout)
+      if (idr_state.step(now, session.get())) {
+        requested_idr_frame = true;
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // On macOS with ScreenCaptureKit, wait up to 1000ms for the first real frame before
-      // prematurely encoding the dummy buffer. This avoids blank/white-screen cold start on virtual displays.
-#ifdef __APPLE__
+      // On capture backends with cold-start initialization delay (e.g. ScreenCaptureKit),
+      // wait up to 1000ms for the first real frame before prematurely encoding the dummy buffer.
+      // This avoids blank/white-screen cold start on virtual displays.
       auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
                             std::chrono::milliseconds(1000) : max_frametime;
-#else
-      auto wait_timeout = max_frametime;
-#endif
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
@@ -2164,10 +2138,11 @@ namespace video {
           if (waiting_for_first_real_frame) {
             waiting_for_first_real_frame = false;
             // If dummy frames were already sent before the first real frame arrived,
-            // immediately request an IDR frame to ensure the client receives a fresh full keyframe.
+            // immediately force an IDR frame so the client receives a fresh full keyframe
+            // without waiting for the 150ms debounce window.
             if (dummy_frame_sent) {
               requested_idr_frame = true;
-              last_idr_time = now;
+              idr_state.force_request(now);
             }
           }
         } else if (!images->running()) {
