@@ -50,6 +50,10 @@ TEST_P(EncoderTest, ValidateEncoder) {
 }
 
 #ifdef __APPLE__
+TEST(VideoToolboxTest, FlagsIncludeParallelEncoding) {
+  EXPECT_TRUE(video::videotoolbox.flags & video::PARALLEL_ENCODING);
+}
+
 TEST(VideoToolboxTest, H264MaxRefFramesRespectsClientConfig) {
   auto it = std::find_if(
     video::videotoolbox.h264.common_options.begin(),
@@ -86,6 +90,32 @@ TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {
   EXPECT_EQ(std::get<int>(it_hevc->value), 1);
 }
 #endif
+
+TEST(VideoTest, DeterministicPtsEviction) {
+  std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
+  auto now = std::chrono::steady_clock::now();
+
+  // Insert in non-sequential order
+  pts_to_timestamp[50] = now + std::chrono::milliseconds(50);
+  pts_to_timestamp[20] = now + std::chrono::milliseconds(20);
+  pts_to_timestamp[10] = now + std::chrono::milliseconds(10);
+  pts_to_timestamp[40] = now + std::chrono::milliseconds(40);
+  pts_to_timestamp[30] = now + std::chrono::milliseconds(30);
+
+  // Evict down to size 3
+  while (pts_to_timestamp.size() > 3) {
+    pts_to_timestamp.erase(pts_to_timestamp.begin());
+  }
+
+  // Smallest PTS (10 and 20) must have been evicted deterministically
+  EXPECT_EQ(pts_to_timestamp.size(), 3);
+  EXPECT_EQ(pts_to_timestamp.begin()->first, 30);
+  EXPECT_TRUE(pts_to_timestamp.find(10) == pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(20) == pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(30) != pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(40) != pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(50) != pts_to_timestamp.end());
+}
 
 struct FramerateX100Test: testing::TestWithParam<std::tuple<std::int32_t, AVRational>> {};
 

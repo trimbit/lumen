@@ -198,6 +198,22 @@ namespace video {
     uint32_t flags;
   };
 
+  enum encoder_flag_e : uint32_t {
+    DEFAULT = 0,  ///< Default flags
+    PARALLEL_ENCODING = 1 << 1,  ///< Capture and encoding can run concurrently on separate threads
+    H264_ONLY = 1 << 2,  ///< When HEVC is too heavy
+    LIMITED_GOP_SIZE = 1 << 3,  ///< Some encoders don't like it when you have an infinite GOP_SIZE. e.g. VAAPI
+    SINGLE_SLICE_ONLY = 1 << 4,  ///< Never use multiple slices. Older intel iGPU's ruin it for everyone else
+    CBR_WITH_VBR = 1 << 5,  ///< Use a VBR rate control mode to simulate CBR
+    RELAXED_COMPLIANCE = 1 << 6,  ///< Use FF_COMPLIANCE_UNOFFICIAL compliance mode
+    NO_RC_BUF_LIMIT = 1 << 7,  ///< Don't set rc_buffer_size
+    REF_FRAMES_INVALIDATION = 1 << 8,  ///< Support reference frames invalidation
+    ALWAYS_REPROBE = 1 << 9,  ///< This is an encoder of last resort and we want to aggressively probe for a better one
+    YUV444_SUPPORT = 1 << 10,  ///< Encoder may support 4:4:4 chroma sampling depending on hardware
+    ASYNC_TEARDOWN = 1 << 11,  ///< Encoder supports async teardown on a different thread
+    FIXED_GOP_SIZE = 1 << 12,  ///< Use fixed small GOP size (encoder doesn't support on-demand IDR frames)
+  };
+
   struct encode_session_t {
     virtual ~encode_session_t() = default;
 
