@@ -91,6 +91,97 @@ TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {
 }
 #endif
 
+TEST(IdrDebounceTest, AllowsInitialRequestWithNullopt) {
+  auto now = std::chrono::steady_clock::now();
+  EXPECT_TRUE(video::should_process_idr_request(now, std::nullopt, false));
+}
+
+TEST(IdrDebounceTest, RejectsRapidRepeatedRequests) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Request 50ms later (< 150ms)
+  auto next_request = now + std::chrono::milliseconds(50);
+  EXPECT_FALSE(video::should_process_idr_request(next_request, last_idr, false));
+}
+
+TEST(IdrDebounceTest, AllowsRequestAfterDebounceInterval) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Request 151ms later (>= 150ms)
+  auto next_request = now + std::chrono::milliseconds(151);
+  EXPECT_TRUE(video::should_process_idr_request(next_request, last_idr, false));
+}
+
+TEST(IdrDebounceTest, RejectsWhenIdrPendingEvenAfterInterval) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Even if 500ms has elapsed, if an IDR is already pending in the encoder pipeline, reject
+  auto next_request = now + std::chrono::milliseconds(500);
+  EXPECT_FALSE(video::should_process_idr_request(next_request, last_idr, true));
+}
+
+TEST(IdrDebounceTest, TimeoutRecoveryStateLogic) {
+  auto now = std::chrono::steady_clock::now();
+  bool idr_pending = true;
+  std::optional<std::chrono::steady_clock::time_point> idr_requested_at = now;
+
+  auto check_timeout = [&](std::chrono::steady_clock::time_point check_time) -> bool {
+    if (idr_pending && idr_requested_at && (check_time - *idr_requested_at) >= video::IDR_PENDING_TIMEOUT) {
+      idr_pending = false;
+      idr_requested_at.reset();
+      return true;
+    }
+    return false;
+  };
+
+  // At 499ms: not timed out
+  EXPECT_FALSE(check_timeout(now + std::chrono::milliseconds(499)));
+  EXPECT_TRUE(idr_pending);
+
+  // At 500ms: times out, resets pending state
+  EXPECT_TRUE(check_timeout(now + std::chrono::milliseconds(500)));
+  EXPECT_FALSE(idr_pending);
+  EXPECT_FALSE(idr_requested_at.has_value());
+}
+
+TEST(IdrDebounceTest, DeferredCoalescingSimulation) {
+  auto t0 = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = std::nullopt;
+  bool idr_pending = false;
+  bool deferred_idr_request = false;
+
+  // 1. Initial request comes in -> immediately accepted
+  deferred_idr_request = true;
+  EXPECT_TRUE(video::should_process_idr_request(t0, last_idr, idr_pending));
+  last_idr = t0;
+  idr_pending = true;
+  deferred_idr_request = false;
+
+  // 2. Three rapid client requests arrive while IDR is pending
+  deferred_idr_request = true;
+  deferred_idr_request = true;
+  deferred_idr_request = true;
+
+  // At t0 + 50ms, pending is still true -> should not process
+  auto t1 = t0 + std::chrono::milliseconds(50);
+  EXPECT_FALSE(video::should_process_idr_request(t1, last_idr, idr_pending));
+  EXPECT_TRUE(deferred_idr_request);
+
+  // 3. At t0 + 60ms, encoder completes IDR
+  idr_pending = false;
+
+  // Debounce (150ms) not yet reached at t0 + 60ms
+  EXPECT_FALSE(video::should_process_idr_request(t0 + std::chrono::milliseconds(60), last_idr, idr_pending));
+  EXPECT_TRUE(deferred_idr_request);
+
+  // 4. At t0 + 150ms, debounce interval is reached and pending is false -> deferred request executes
+  auto t2 = t0 + std::chrono::milliseconds(150);
+  EXPECT_TRUE(video::should_process_idr_request(t2, last_idr, idr_pending));
+  last_idr = t2;
+  deferred_idr_request = false;
+  EXPECT_FALSE(deferred_idr_request);
+}
+
 TEST(VideoTest, DeterministicPtsEviction) {
   std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   auto now = std::chrono::steady_clock::now();

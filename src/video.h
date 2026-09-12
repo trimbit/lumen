@@ -214,6 +214,24 @@ namespace video {
     FIXED_GOP_SIZE = 1 << 12,  ///< Use fixed small GOP size (encoder doesn't support on-demand IDR frames)
   };
 
+  constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
+  constexpr auto IDR_PENDING_TIMEOUT = std::chrono::milliseconds(500);
+
+  inline bool should_process_idr_request(
+    std::chrono::steady_clock::time_point now,
+    std::optional<std::chrono::steady_clock::time_point> last_idr_time,
+    bool is_idr_pending,
+    std::chrono::milliseconds min_interval = IDR_MIN_INTERVAL
+  ) {
+    if (is_idr_pending) {
+      return false;
+    }
+    if (!last_idr_time) {
+      return true;
+    }
+    return (now - *last_idr_time) >= min_interval;
+  }
+
   struct encode_session_t {
     virtual ~encode_session_t() = default;
 
@@ -222,6 +240,16 @@ namespace video {
     virtual void request_idr_frame() = 0;
 
     virtual void request_normal_frame() = 0;
+
+    virtual bool is_idr_pending() const {
+      return false;
+    }
+
+    virtual bool check_idr_timeout(std::chrono::steady_clock::time_point now) {
+      return false;
+    }
+
+    virtual void on_idr_completed() {}
 
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
   };

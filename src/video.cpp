@@ -327,6 +327,9 @@ namespace video {
       vps = std::move(other.vps);
 
       inject = other.inject;
+      idr_pending = other.idr_pending;
+      idr_requested_at = other.idr_requested_at;
+      pts_to_timestamp = std::move(other.pts_to_timestamp);
 
       return *this;
     }
@@ -339,6 +342,8 @@ namespace video {
     }
 
     void request_idr_frame() override {
+      idr_pending = true;
+      idr_requested_at = std::chrono::steady_clock::now();
       if (device && device->frame) {
         auto &frame = device->frame;
         frame->pict_type = AV_PICTURE_TYPE_I;
@@ -352,6 +357,27 @@ namespace video {
         frame->pict_type = AV_PICTURE_TYPE_NONE;
         frame->flags &= ~AV_FRAME_FLAG_KEY;
       }
+    }
+
+    void on_idr_completed() override {
+      idr_pending = false;
+      idr_requested_at.reset();
+    }
+
+    bool is_idr_pending() const override {
+      return idr_pending;
+    }
+
+    bool check_idr_timeout(std::chrono::steady_clock::time_point now) override {
+      if (idr_pending && idr_requested_at && (now - *idr_requested_at) >= IDR_PENDING_TIMEOUT) {
+        BOOST_LOG(warning) << "IDR request timed out after "sv
+                           << std::chrono::duration_cast<std::chrono::milliseconds>(now - *idr_requested_at).count()
+                           << "ms without keyframe from encoder"sv;
+        idr_pending = false;
+        idr_requested_at.reset();
+        return true;
+      }
+      return false;
     }
 
     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
@@ -369,6 +395,8 @@ namespace video {
 
     // inject sps/vps data into idr pictures
     int inject;
+    bool idr_pending {false};
+    std::optional<std::chrono::steady_clock::time_point> idr_requested_at;
 
     std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   };
@@ -1507,6 +1535,13 @@ namespace video {
         );
       }
 
+      if (av_packet->flags & AV_PKT_FLAG_KEY) {
+        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
+        if (session.idr_pending) {
+          session.on_idr_completed();
+        }
+      }
+
       if (av_packet) {
         auto ts_it = session.pts_to_timestamp.find(av_packet->pts);
         if (ts_it != session.pts_to_timestamp.end()) {
@@ -2044,6 +2079,9 @@ namespace video {
       }
     }
 
+    auto last_idr_time = std::optional<std::chrono::steady_clock::time_point> {};
+    bool deferred_idr_request = false;
+
     while (true) {
       // Break out of the encoding loop if any of the following are true:
       // a) The stream is ending
@@ -2064,9 +2102,34 @@ namespace video {
         }
       }
 
+      auto now = std::chrono::steady_clock::now();
+
+      // Check if any in-flight IDR request has timed out
+      if (session->is_idr_pending()) {
+        session->check_idr_timeout(now);
+      }
+
+      // Collect incoming IDR requests from the client/network
       if (idr_events->peek()) {
-        requested_idr_frame = true;
-        idr_events->pop();
+        while (idr_events->peek()) {
+          idr_events->pop();
+        }
+        deferred_idr_request = true;
+      }
+
+      // Process pending IDR request (coalesced) if debounce interval and pending conditions permit
+      if (deferred_idr_request) {
+        if (should_process_idr_request(now, last_idr_time, session->is_idr_pending())) {
+          requested_idr_frame = true;
+          last_idr_time = now;
+          deferred_idr_request = false;
+        } else {
+          auto elapsed = last_idr_time ?
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_idr_time).count() : 0;
+          BOOST_LOG(debug) << "Debounced rapid IDR request ("sv
+                           << elapsed
+                           << "ms since last IDR, pending="sv << session->is_idr_pending() << ')';
+        }
       }
 
       if (requested_idr_frame) {
