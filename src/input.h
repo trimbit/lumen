@@ -6,6 +6,7 @@
 
 // standard includes
 #include <functional>
+#include <span>
 
 // local includes
 #include "platform/common.h"
@@ -23,6 +24,12 @@ namespace input {
   bool probe_gamepads();
 
   std::shared_ptr<input_t> alloc(safe::mail_t mail);
+
+#ifdef SUNSHINE_TESTS
+  namespace testing {
+    bool is_valid_input_packet(std::span<const std::uint8_t> packet);
+  }  // namespace testing
+#endif
 
   struct touch_port_t: public platf::touch_port_t {
     int env_width, env_height;

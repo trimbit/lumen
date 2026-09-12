@@ -27,6 +27,7 @@
 #include "src/utility.h"
 #include "src/platform/macos/gamepad.h"
 #include "src/platform/macos/hid_gamepad.h"
+#include "src/platform/macos/unicode_input.h"
 
 // Maximum number of gamepads supported
 #define MAX_GAMEPADS 4
@@ -387,12 +388,15 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     {
       std::lock_guard lock {macos_input->keyboard_mutex};
-      CGEventKeyboardSetUnicodeString(key_down, characters.size(), characters.data());
-      CGEventKeyboardSetUnicodeString(key_up, characters.size(), characters.data());
       CGEventSetFlags(key_down, macos_input->kb_flags);
       CGEventSetFlags(key_up, macos_input->kb_flags);
-      CGEventPost(kCGHIDEventTap, key_down);
-      CGEventPost(kCGHIDEventTap, key_up);
+      for (const auto &[offset, chunk_length] : macos::unicode_chunks<UniChar>(characters)) {
+        const auto *chunk = characters.data() + offset;
+        CGEventKeyboardSetUnicodeString(key_down, chunk_length, chunk);
+        CGEventKeyboardSetUnicodeString(key_up, chunk_length, chunk);
+        CGEventPost(kCGHIDEventTap, key_down);
+        CGEventPost(kCGHIDEventTap, key_up);
+      }
     }
 
     CFRelease(key_down);
