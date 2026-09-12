@@ -54,7 +54,7 @@ TEST(VideoToolboxTest, FlagsIncludeParallelEncoding) {
   EXPECT_TRUE(video::videotoolbox.flags & video::PARALLEL_ENCODING);
 }
 
-TEST(VideoToolboxTest, H264MaxRefFramesRespectsClientConfig) {
+TEST(VideoToolboxTest, H264UsesTwoRefFramesPerPR5415) {
   auto it = std::find_if(
     video::videotoolbox.h264.common_options.begin(),
     video::videotoolbox.h264.common_options.end(),
@@ -62,34 +62,74 @@ TEST(VideoToolboxTest, H264MaxRefFramesRespectsClientConfig) {
   );
   ASSERT_NE(it, video::videotoolbox.h264.common_options.end());
 
-  auto fn_ptr = std::get_if<std::function<const std::string(const video::config_t &)>>(&it->value);
-  ASSERT_NE(fn_ptr, nullptr);
+  auto int_ptr = std::get_if<int>(&it->value);
+  ASSERT_NE(int_ptr, nullptr);
+  EXPECT_EQ(*int_ptr, 2);
+}
 
-  video::config_t config {};
+TEST(VideoToolboxTest, H264LowBitratePFrameGeneration) {
+  const AVCodec *codec = avcodec_find_encoder_by_name("h264_videotoolbox");
+  ASSERT_NE(codec, nullptr);
 
-  // Client requests strictly 1 reference frame
-  config.numRefFrames = 1;
-  EXPECT_EQ((*fn_ptr)(config), "1");
+  AVCodecContext *ctx = avcodec_alloc_context3(codec);
+  ctx->width = 2560;
+  ctx->height = 1440;
+  ctx->time_base = {1, 120};
+  ctx->framerate = {120, 1};
+  ctx->pix_fmt = AV_PIX_FMT_NV12;
+  ctx->bit_rate = 3200000;
+  ctx->rc_max_rate = 0;
+  ctx->rc_min_rate = 0;
+  ctx->gop_size = std::numeric_limits<int>::max();
 
-  // Client allows 2 reference frames
-  config.numRefFrames = 2;
-  EXPECT_EQ((*fn_ptr)(config), "2");
+  AVDictionary *opts = nullptr;
+  av_dict_set(&opts, "realtime", "1", 0);
+  av_dict_set(&opts, "max_ref_frames", "2", 0);
 
-  // Client autoselect (0) -> default to 2 on Apple Silicon, 1 on Intel
-  config.numRefFrames = 0;
-#if defined(__arm64__) || defined(__aarch64__)
-  EXPECT_EQ((*fn_ptr)(config), "2");
-#else
-  EXPECT_EQ((*fn_ptr)(config), "1");
-#endif
+  int ret = avcodec_open2(ctx, codec, &opts);
+  av_dict_free(&opts);
+  ASSERT_GE(ret, 0);
 
-  // Client requests 3 reference frames -> Apple Silicon uses 2, Intel passes through 3
-  config.numRefFrames = 3;
-#if defined(__arm64__) || defined(__aarch64__)
-  EXPECT_EQ((*fn_ptr)(config), "2");
-#else
-  EXPECT_EQ((*fn_ptr)(config), "3");
-#endif
+  AVFrame *frame = av_frame_alloc();
+  frame->width = ctx->width;
+  frame->height = ctx->height;
+  frame->format = ctx->pix_fmt;
+  av_frame_get_buffer(frame, 32);
+
+  int keyframes = 0;
+  int pframes = 0;
+  AVPacket *pkt = av_packet_alloc();
+
+  for (int i = 0; i < 20; ++i) {
+    frame->pts = i;
+    frame->pict_type = (i == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    if (frame->data[0]) {
+      std::memset(frame->data[0], (uint8_t)(i * 7), ctx->width * 10);
+    }
+
+    ret = avcodec_send_frame(ctx, frame);
+    while (ret >= 0) {
+      ret = avcodec_receive_packet(ctx, pkt);
+      if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+        break;
+      }
+      if (ret >= 0) {
+        if (pkt->flags & AV_PKT_FLAG_KEY) {
+          keyframes++;
+        } else {
+          pframes++;
+        }
+        av_packet_unref(pkt);
+      }
+    }
+  }
+
+  av_packet_free(&pkt);
+  av_frame_free(&frame);
+  avcodec_free_context(&ctx);
+
+  EXPECT_EQ(keyframes, 1);
+  EXPECT_GT(pframes, 0);
 }
 
 TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {

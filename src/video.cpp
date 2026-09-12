@@ -1071,29 +1071,14 @@ namespace video {
       // Common options
       // ReferenceBufferCount=1 produces all-IDR output on Apple Silicon,
       // while automatic selection can stall H.264 after the initial IDR on M1.
-      // If client requests numRefFrames == 1, honor the client constraint.
-      // For numRefFrames >= 2 or autoselect (numRefFrames == 0), default to 2
-      // on Apple Silicon to avoid all-IDR output (ref=1) and M1 stalls (autoselect).
-      // HEVC and AV1 retain one buffer.
+      // Two buffers avoid both failure modes. HEVC and AV1 retain one.
       // See LizardByte/Sunshine#5013 and LizardByte/Sunshine#5415.
       {
         {"allow_sw"s, &config::video.vt.vt_allow_sw},
         {"require_sw"s, &config::video.vt.vt_require_sw},
         {"realtime"s, &config::video.vt.vt_realtime},
         {"prio_speed"s, 1},
-        {"max_ref_frames"s, [](const config_t &config) -> const std::string {
-#if defined(__arm64__) || defined(__aarch64__)
-          if (config.numRefFrames == 1) {
-            return "1"s;
-          }
-          return "2"s;
-#else
-          if (config.numRefFrames > 0) {
-            return std::to_string(config.numRefFrames);
-          }
-          return "1"s;
-#endif
-        }},
+        {"max_ref_frames"s, 2},
       },
       {},  // SDR-specific options
       {},  // HDR-specific options
@@ -1846,9 +1831,9 @@ namespace video {
         // kVTCompressionPropertyKey_AverageBitRate handles bitrate control,
         // allowing bursts for IDR keyframes.
         ctx->rc_max_rate = 0;
-      }
+        ctx->rc_min_rate = 0;
+      } else
 #endif
-
       if (encoder.flags & CBR_WITH_VBR) {
         // Ensure rc_max_bitrate != bit_rate to force VBR mode
         ctx->bit_rate--;
