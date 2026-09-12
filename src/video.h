@@ -198,6 +198,40 @@ namespace video {
     uint32_t flags;
   };
 
+  enum encoder_flag_e : uint32_t {
+    DEFAULT = 0,  ///< Default flags
+    PARALLEL_ENCODING = 1 << 1,  ///< Capture and encoding can run concurrently on separate threads
+    H264_ONLY = 1 << 2,  ///< When HEVC is too heavy
+    LIMITED_GOP_SIZE = 1 << 3,  ///< Some encoders don't like it when you have an infinite GOP_SIZE. e.g. VAAPI
+    SINGLE_SLICE_ONLY = 1 << 4,  ///< Never use multiple slices. Older intel iGPU's ruin it for everyone else
+    CBR_WITH_VBR = 1 << 5,  ///< Use a VBR rate control mode to simulate CBR
+    RELAXED_COMPLIANCE = 1 << 6,  ///< Use FF_COMPLIANCE_UNOFFICIAL compliance mode
+    NO_RC_BUF_LIMIT = 1 << 7,  ///< Don't set rc_buffer_size
+    REF_FRAMES_INVALIDATION = 1 << 8,  ///< Support reference frames invalidation
+    ALWAYS_REPROBE = 1 << 9,  ///< This is an encoder of last resort and we want to aggressively probe for a better one
+    YUV444_SUPPORT = 1 << 10,  ///< Encoder may support 4:4:4 chroma sampling depending on hardware
+    ASYNC_TEARDOWN = 1 << 11,  ///< Encoder supports async teardown on a different thread
+    FIXED_GOP_SIZE = 1 << 12,  ///< Use fixed small GOP size (encoder doesn't support on-demand IDR frames)
+  };
+
+  constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
+  constexpr auto IDR_PENDING_TIMEOUT = std::chrono::milliseconds(500);
+
+  inline bool should_process_idr_request(
+    std::chrono::steady_clock::time_point now,
+    std::optional<std::chrono::steady_clock::time_point> last_idr_time,
+    bool is_idr_pending,
+    std::chrono::milliseconds min_interval = IDR_MIN_INTERVAL
+  ) {
+    if (is_idr_pending) {
+      return false;
+    }
+    if (!last_idr_time) {
+      return true;
+    }
+    return (now - *last_idr_time) >= min_interval;
+  }
+
   struct encode_session_t {
     virtual ~encode_session_t() = default;
 
@@ -207,7 +241,63 @@ namespace video {
 
     virtual void request_normal_frame() = 0;
 
+    virtual bool is_idr_pending() const {
+      return idr_pending;
+    }
+
+    virtual bool check_idr_timeout(std::chrono::steady_clock::time_point now) {
+      if (idr_pending && idr_requested_at && (now - *idr_requested_at) >= IDR_PENDING_TIMEOUT) {
+        idr_pending = false;
+        idr_requested_at.reset();
+        return true;
+      }
+      return false;
+    }
+
+    virtual void on_idr_completed() {
+      idr_pending = false;
+      idr_requested_at.reset();
+    }
+
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    bool idr_pending {false};
+    std::optional<std::chrono::steady_clock::time_point> idr_requested_at;
+  };
+
+  /**
+   * @brief Manages IDR request pacing, debouncing, coalescing, and auto-retry on timeout.
+   */
+  struct idr_state_t {
+    std::optional<std::chrono::steady_clock::time_point> last_idr_time;
+    bool deferred_idr_request {false};
+
+    void on_client_request() {
+      deferred_idr_request = true;
+    }
+
+    void force_request(std::chrono::steady_clock::time_point now) {
+      deferred_idr_request = false;
+      last_idr_time = now;
+    }
+
+    bool step(std::chrono::steady_clock::time_point now, encode_session_t *session) {
+      if (session && session->is_idr_pending()) {
+        if (session->check_idr_timeout(now)) {
+          deferred_idr_request = true;  // Automatically re-queue IDR retry on pipeline timeout
+        }
+      }
+
+      if (deferred_idr_request) {
+        bool pending = session ? session->is_idr_pending() : false;
+        if (should_process_idr_request(now, last_idr_time, pending)) {
+          last_idr_time = now;
+          deferred_idr_request = false;
+          return true;
+        }
+      }
+      return false;
+    }
   };
 
   // encoders
@@ -257,6 +347,7 @@ namespace video {
     std::vector<replace_t> *replacements = nullptr;
     void *channel_data = nullptr;
     bool after_ref_frame_invalidation = false;
+    bool supports_ref_frames_invalidation = false;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -317,6 +408,17 @@ namespace video {
   };
 
   using packet_t = std::unique_ptr<packet_raw_t>;
+
+  inline uint32_t get_network_frame_index(
+    bool supports_ref_frames_invalidation,
+    int64_t packet_frame_index,
+    uint32_t &sequential_frame_index
+  ) {
+    if (supports_ref_frames_invalidation) {
+      return static_cast<uint32_t>(packet_frame_index);
+    }
+    return sequential_frame_index++;
+  }
 
   struct hdr_info_raw_t {
     explicit hdr_info_raw_t(bool enabled):

@@ -292,21 +292,7 @@ namespace video {
     int offsetH;
   };
 
-  enum flag_e : uint32_t {
-    DEFAULT = 0,  ///< Default flags
-    PARALLEL_ENCODING = 1 << 1,  ///< Capture and encoding can run concurrently on separate threads
-    H264_ONLY = 1 << 2,  ///< When HEVC is too heavy
-    LIMITED_GOP_SIZE = 1 << 3,  ///< Some encoders don't like it when you have an infinite GOP_SIZE. e.g. VAAPI
-    SINGLE_SLICE_ONLY = 1 << 4,  ///< Never use multiple slices. Older intel iGPU's ruin it for everyone else
-    CBR_WITH_VBR = 1 << 5,  ///< Use a VBR rate control mode to simulate CBR
-    RELAXED_COMPLIANCE = 1 << 6,  ///< Use FF_COMPLIANCE_UNOFFICIAL compliance mode
-    NO_RC_BUF_LIMIT = 1 << 7,  ///< Don't set rc_buffer_size
-    REF_FRAMES_INVALIDATION = 1 << 8,  ///< Support reference frames invalidation
-    ALWAYS_REPROBE = 1 << 9,  ///< This is an encoder of last resort and we want to aggressively probe for a better one
-    YUV444_SUPPORT = 1 << 10,  ///< Encoder may support 4:4:4 chroma sampling depending on hardware
-    ASYNC_TEARDOWN = 1 << 11,  ///< Encoder supports async teardown on a different thread
-    FIXED_GOP_SIZE = 1 << 12,  ///< Use fixed small GOP size (encoder doesn't support on-demand IDR frames)
-  };
+  using flag_e = encoder_flag_e;
 
   class avcodec_encode_session_t: public encode_session_t {
   public:
@@ -341,6 +327,9 @@ namespace video {
       vps = std::move(other.vps);
 
       inject = other.inject;
+      idr_pending = other.idr_pending;
+      idr_requested_at = other.idr_requested_at;
+      pts_to_timestamp = std::move(other.pts_to_timestamp);
 
       return *this;
     }
@@ -353,6 +342,8 @@ namespace video {
     }
 
     void request_idr_frame() override {
+      idr_pending = true;
+      idr_requested_at = std::chrono::steady_clock::now();
       if (device && device->frame) {
         auto &frame = device->frame;
         frame->pict_type = AV_PICTURE_TYPE_I;
@@ -366,6 +357,16 @@ namespace video {
         frame->pict_type = AV_PICTURE_TYPE_NONE;
         frame->flags &= ~AV_FRAME_FLAG_KEY;
       }
+    }
+
+    bool check_idr_timeout(std::chrono::steady_clock::time_point now) override {
+      if (encode_session_t::check_idr_timeout(now)) {
+        BOOST_LOG(warning) << "IDR request timed out after "sv
+                           << IDR_PENDING_TIMEOUT.count()
+                           << "ms without keyframe from encoder"sv;
+        return true;
+      }
+      return false;
     }
 
     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
@@ -384,7 +385,7 @@ namespace video {
     // inject sps/vps data into idr pictures
     int inject;
 
-    std::unordered_map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
+    std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
   };
 
   class nvenc_encode_session_t: public encode_session_t {
@@ -1068,15 +1069,16 @@ namespace video {
     },
     {
       // Common options
-      // Note: max_ref_frames is intentionally omitted for H.264 because
-      // VideoToolbox on Apple Silicon produces all-IDR output when
-      // ReferenceBufferCount=1 is set for H.264, causing massive frame drops.
-      // HEVC is unaffected and retains max_ref_frames=1.
+      // ReferenceBufferCount=1 produces all-IDR output on Apple Silicon,
+      // while automatic selection can stall H.264 after the initial IDR on M1.
+      // Two buffers avoid both failure modes. HEVC and AV1 retain one.
+      // See LizardByte/Sunshine#5013 and LizardByte/Sunshine#5415.
       {
         {"allow_sw"s, &config::video.vt.vt_allow_sw},
         {"require_sw"s, &config::video.vt.vt_require_sw},
         {"realtime"s, &config::video.vt.vt_realtime},
         {"prio_speed"s, 1},
+        {"max_ref_frames"s, 2},
       },
       {},  // SDR-specific options
       {},  // HDR-specific options
@@ -1481,10 +1483,9 @@ namespace video {
 
       if (av_packet->flags & AV_PKT_FLAG_KEY) {
         BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
-      }
-
-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
-        BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
+        if (session.idr_pending) {
+          session.on_idr_completed();
+        }
       }
 
       if (session.inject) {
@@ -1522,7 +1523,7 @@ namespace video {
         }
       }
 
-      while (session.pts_to_timestamp.size() > 30) {
+      while (session.pts_to_timestamp.size() > 120) {
         session.pts_to_timestamp.erase(session.pts_to_timestamp.begin());
       }
 
@@ -1547,6 +1548,7 @@ namespace video {
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
+    packet->supports_ref_frames_invalidation = true;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
     packets->raise(std::move(packet));
@@ -1818,6 +1820,20 @@ namespace video {
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
 
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+      if (encoder.name == "videotoolbox") {
+        // VideoToolbox rate control on Apple Silicon:
+        // Do not set rc_max_rate so FFmpeg's videotoolboxenc does not apply
+        // kVTCompressionPropertyKey_DataRateLimits ([bitrate/8 bytes, 1.0s]).
+        // At low bitrates (e.g. 3.65-6.8Mbps), rigid 1-second DataRateLimits
+        // starve keyframe generation, causing Apple Silicon's hardware encoder
+        // to silently reject/drop kVTEncodeFrameOptionKey_ForceKeyFrame requests.
+        // kVTCompressionPropertyKey_AverageBitRate handles bitrate control,
+        // allowing bursts for IDR keyframes.
+        ctx->rc_max_rate = 0;
+        ctx->rc_min_rate = 0;
+      } else
+#endif
       if (encoder.flags & CBR_WITH_VBR) {
         // Ensure rc_max_bitrate != bit_rate to force VBR mode
         ctx->bit_rate--;
@@ -2049,6 +2065,10 @@ namespace video {
       }
     }
 
+    idr_state_t idr_state;
+    bool waiting_for_first_real_frame = disp->has_cold_start_delay();
+    bool dummy_frame_sent = false;
+
     while (true) {
       // Break out of the encoding loop if any of the following are true:
       // a) The stream is ending
@@ -2069,28 +2089,56 @@ namespace video {
         }
       }
 
+      auto now = std::chrono::steady_clock::now();
+
+      // Collect incoming IDR requests from the client/network
       if (idr_events->peek()) {
-        requested_idr_frame = true;
-        idr_events->pop();
+        while (idr_events->peek()) {
+          idr_events->pop();
+        }
+        idr_state.on_client_request();
       }
 
-      if (requested_idr_frame) {
-        session->request_idr_frame();
+      // Check timeout and process pending IDR requests (with auto-retry on timeout)
+      if (idr_state.step(now, session.get())) {
+        requested_idr_frame = true;
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
+      // On capture backends with cold-start initialization delay (e.g. ScreenCaptureKit),
+      // wait up to 1000ms for the first real frame before prematurely encoding the dummy buffer.
+      // This avoids blank/white-screen cold start on virtual displays.
+      auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
+                            std::chrono::milliseconds(1000) : max_frametime;
+
       // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek() || frame_nr == 0) {
-        if (auto img = images->pop(max_frametime)) {
+      if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
+        if (auto img = images->pop(wait_timeout)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
           }
+          if (waiting_for_first_real_frame) {
+            waiting_for_first_real_frame = false;
+            // If dummy frames were already sent before the first real frame arrived,
+            // immediately force an IDR frame so the client receives a fresh full keyframe
+            // without waiting for the 150ms debounce window.
+            if (dummy_frame_sent) {
+              requested_idr_frame = true;
+              idr_state.force_request(now);
+            }
+          }
         } else if (!images->running()) {
           break;
+        } else if (waiting_for_first_real_frame) {
+          dummy_frame_sent = true;
         }
+      }
+
+      if (requested_idr_frame) {
+        session->request_idr_frame();
       }
 
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {

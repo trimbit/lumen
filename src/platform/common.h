@@ -531,6 +531,14 @@ namespace platf {
       return true;
     }
 
+    /**
+     * @brief Whether the capture backend has a cold-start initialization delay (e.g. ScreenCaptureKit)
+     * where waiting for the first real frame is preferred over immediately encoding dummy frames.
+     */
+    virtual bool has_cold_start_delay() const {
+      return false;
+    }
+
     virtual ~display_t() = default;
 
     // Offsets for when streaming a specific monitor. By default, they are 0.

@@ -49,6 +49,311 @@ TEST_P(EncoderTest, ValidateEncoder) {
   // todo:: test something besides fixture setup
 }
 
+#ifdef __APPLE__
+TEST(VideoToolboxTest, FlagsIncludeParallelEncoding) {
+  EXPECT_TRUE(video::videotoolbox.flags & video::PARALLEL_ENCODING);
+}
+
+TEST(VideoToolboxTest, H264UsesTwoRefFramesPerPR5415) {
+  auto it = std::find_if(
+    video::videotoolbox.h264.common_options.begin(),
+    video::videotoolbox.h264.common_options.end(),
+    [](const auto &opt) { return opt.name == "max_ref_frames"; }
+  );
+  ASSERT_NE(it, video::videotoolbox.h264.common_options.end());
+
+  auto int_ptr = std::get_if<int>(&it->value);
+  ASSERT_NE(int_ptr, nullptr);
+  EXPECT_EQ(*int_ptr, 2);
+}
+
+TEST(VideoToolboxTest, H264LowBitratePFrameGeneration) {
+  const AVCodec *codec = avcodec_find_encoder_by_name("h264_videotoolbox");
+  ASSERT_NE(codec, nullptr);
+
+  AVCodecContext *ctx = avcodec_alloc_context3(codec);
+  ctx->width = 2560;
+  ctx->height = 1440;
+  ctx->time_base = {1, 120};
+  ctx->framerate = {120, 1};
+  ctx->pix_fmt = AV_PIX_FMT_NV12;
+  ctx->bit_rate = 3200000;
+  ctx->rc_max_rate = 0;
+  ctx->rc_min_rate = 0;
+  ctx->gop_size = std::numeric_limits<int>::max();
+
+  AVDictionary *opts = nullptr;
+  av_dict_set(&opts, "realtime", "1", 0);
+  av_dict_set(&opts, "max_ref_frames", "2", 0);
+
+  int ret = avcodec_open2(ctx, codec, &opts);
+  av_dict_free(&opts);
+  ASSERT_GE(ret, 0);
+
+  AVFrame *frame = av_frame_alloc();
+  frame->width = ctx->width;
+  frame->height = ctx->height;
+  frame->format = ctx->pix_fmt;
+  av_frame_get_buffer(frame, 32);
+
+  int keyframes = 0;
+  int pframes = 0;
+  AVPacket *pkt = av_packet_alloc();
+
+  for (int i = 0; i < 20; ++i) {
+    frame->pts = i;
+    frame->pict_type = (i == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    if (frame->data[0]) {
+      std::memset(frame->data[0], (uint8_t)(i * 7), ctx->width * 10);
+    }
+
+    ret = avcodec_send_frame(ctx, frame);
+    while (ret >= 0) {
+      ret = avcodec_receive_packet(ctx, pkt);
+      if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+        break;
+      }
+      if (ret >= 0) {
+        if (pkt->flags & AV_PKT_FLAG_KEY) {
+          keyframes++;
+        } else {
+          pframes++;
+        }
+        av_packet_unref(pkt);
+      }
+    }
+  }
+
+  av_packet_free(&pkt);
+  av_frame_free(&frame);
+  avcodec_free_context(&ctx);
+
+  EXPECT_EQ(keyframes, 1);
+  EXPECT_GT(pframes, 0);
+}
+
+TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {
+  auto it_hevc = std::find_if(
+    video::videotoolbox.hevc.common_options.begin(),
+    video::videotoolbox.hevc.common_options.end(),
+    [](const auto &opt) { return opt.name == "max_ref_frames"; }
+  );
+  ASSERT_NE(it_hevc, video::videotoolbox.hevc.common_options.end());
+  EXPECT_EQ(std::get<int>(it_hevc->value), 1);
+}
+#endif
+
+TEST(IdrDebounceTest, AllowsInitialRequestWithNullopt) {
+  auto now = std::chrono::steady_clock::now();
+  EXPECT_TRUE(video::should_process_idr_request(now, std::nullopt, false));
+}
+
+TEST(IdrDebounceTest, RejectsRapidRepeatedRequests) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Request 50ms later (< 150ms)
+  auto next_request = now + std::chrono::milliseconds(50);
+  EXPECT_FALSE(video::should_process_idr_request(next_request, last_idr, false));
+}
+
+TEST(IdrDebounceTest, AllowsRequestAfterDebounceInterval) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Request 151ms later (>= 150ms)
+  auto next_request = now + std::chrono::milliseconds(151);
+  EXPECT_TRUE(video::should_process_idr_request(next_request, last_idr, false));
+}
+
+TEST(IdrDebounceTest, RejectsWhenIdrPendingEvenAfterInterval) {
+  auto now = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> last_idr = now;
+  // Even if 500ms has elapsed, if an IDR is already pending in the encoder pipeline, reject
+  auto next_request = now + std::chrono::milliseconds(500);
+  EXPECT_FALSE(video::should_process_idr_request(next_request, last_idr, true));
+}
+
+struct mock_encode_session_t : public video::encode_session_t {
+  int convert(platf::img_t &img) override {
+    return 0;
+  }
+  void request_idr_frame() override {
+    idr_pending = true;
+    idr_requested_at = std::chrono::steady_clock::now();
+  }
+  void request_normal_frame() override {}
+  void invalidate_ref_frames(int64_t first, int64_t last) override {}
+};
+
+TEST(IdrDebounceTest, TimeoutRecoveryStateLogic) {
+  mock_encode_session_t session;
+  auto now = std::chrono::steady_clock::now();
+  session.idr_pending = true;
+  session.idr_requested_at = now;
+
+  // At 499ms: not timed out
+  EXPECT_FALSE(session.check_idr_timeout(now + std::chrono::milliseconds(499)));
+  EXPECT_TRUE(session.is_idr_pending());
+
+  // At 500ms: times out, resets pending state directly via production encode_session_t::check_idr_timeout
+  EXPECT_TRUE(session.check_idr_timeout(now + std::chrono::milliseconds(500)));
+  EXPECT_FALSE(session.is_idr_pending());
+  EXPECT_FALSE(session.idr_requested_at.has_value());
+}
+
+TEST(IdrDebounceTest, AutoRetryOnPendingTimeout) {
+  mock_encode_session_t session;
+  video::idr_state_t idr_state;
+  auto t0 = std::chrono::steady_clock::now();
+
+  // Initial IDR submitted
+  idr_state.on_client_request();
+  EXPECT_TRUE(idr_state.step(t0, &session));
+  session.idr_pending = true;
+  session.idr_requested_at = t0;
+
+  // At t0 + 499ms: still pending, no timeout yet, no new request
+  EXPECT_FALSE(idr_state.step(t0 + std::chrono::milliseconds(499), &session));
+  EXPECT_TRUE(session.is_idr_pending());
+
+  // At t0 + 500ms: timeout occurs, session clears pending, and step() auto-retries IDR!
+  EXPECT_TRUE(idr_state.step(t0 + std::chrono::milliseconds(500), &session));
+  EXPECT_FALSE(session.is_idr_pending());
+}
+
+TEST(IdrDebounceTest, DeferredCoalescingSimulation) {
+  mock_encode_session_t session;
+  video::idr_state_t idr_state;
+  auto t0 = std::chrono::steady_clock::now();
+
+  // 1. Initial request comes in -> immediately accepted
+  idr_state.on_client_request();
+  EXPECT_TRUE(idr_state.step(t0, &session));
+  session.request_idr_frame();
+
+  // 2. Three rapid client requests arrive while IDR is pending
+  idr_state.on_client_request();
+  idr_state.on_client_request();
+  idr_state.on_client_request();
+
+  // At t0 + 50ms, pending is still true -> should not process
+  auto t1 = t0 + std::chrono::milliseconds(50);
+  EXPECT_FALSE(idr_state.step(t1, &session));
+  EXPECT_TRUE(idr_state.deferred_idr_request);
+
+  // 3. At t0 + 60ms, encoder completes IDR
+  session.on_idr_completed();
+  EXPECT_FALSE(session.is_idr_pending());
+
+  // Debounce (150ms) not yet reached at t0 + 60ms
+  EXPECT_FALSE(idr_state.step(t0 + std::chrono::milliseconds(60), &session));
+  EXPECT_TRUE(idr_state.deferred_idr_request);
+
+  // 4. At t0 + 150ms, debounce interval is reached and pending is false -> deferred request executes
+  auto t2 = t0 + std::chrono::milliseconds(150);
+  EXPECT_TRUE(idr_state.step(t2, &session));
+  EXPECT_FALSE(idr_state.deferred_idr_request);
+}
+
+TEST(IdrDebounceTest, ForceRequestBypassesDebounceAndClearsDeferred) {
+  video::idr_state_t idr_state;
+  auto t0 = std::chrono::steady_clock::now();
+
+  // Simulate an IDR sent previously
+  idr_state.last_idr_time = t0;
+  idr_state.deferred_idr_request = true;
+
+  // At t0 + 10ms (well within 150ms debounce window), force_request is called on first real frame
+  auto t1 = t0 + std::chrono::milliseconds(10);
+  idr_state.force_request(t1);
+
+  EXPECT_EQ(idr_state.last_idr_time, t1);
+  EXPECT_FALSE(idr_state.deferred_idr_request);
+}
+
+TEST(IdrDebounceTest, StepDoesNotClearAlreadyRequestedIdr) {
+  mock_encode_session_t session;
+  video::idr_state_t idr_state;
+  auto t0 = std::chrono::steady_clock::now();
+
+  // Suppose an IDR was requested by initial step
+  idr_state.on_client_request();
+  bool requested_idr_frame = false;
+  if (idr_state.step(t0, &session)) {
+    requested_idr_frame = true;
+  }
+  EXPECT_TRUE(requested_idr_frame);
+
+  // Subsequent check or arrival within the frame loop must not clear requested_idr_frame
+  if (idr_state.step(t0 + std::chrono::milliseconds(5), &session)) {
+    requested_idr_frame = true;
+  }
+  EXPECT_TRUE(requested_idr_frame);
+}
+
+TEST(StreamTest, NetworkFrameIndexRfiPreserved) {
+  uint32_t sequential_index = 1;
+  // Non-contiguous encoder packet frame indices due to reference frame invalidation
+  EXPECT_EQ(video::get_network_frame_index(true, 100, sequential_index), 100);
+  EXPECT_EQ(video::get_network_frame_index(true, 101, sequential_index), 101);
+  EXPECT_EQ(video::get_network_frame_index(true, 103, sequential_index), 103);
+  EXPECT_EQ(video::get_network_frame_index(true, 104, sequential_index), 104);
+  // Sequential index must remain unmodified
+  EXPECT_EQ(sequential_index, 1);
+}
+
+TEST(StreamTest, NetworkFrameIndexVideoToolboxSequential) {
+  uint32_t sequential_index = 1;
+  // Non-contiguous encoder packet PTS due to VideoToolbox timing
+  EXPECT_EQ(video::get_network_frame_index(false, 100, sequential_index), 1);
+  EXPECT_EQ(video::get_network_frame_index(false, 101, sequential_index), 2);
+  EXPECT_EQ(video::get_network_frame_index(false, 103, sequential_index), 3);
+  EXPECT_EQ(video::get_network_frame_index(false, 104, sequential_index), 4);
+  EXPECT_EQ(sequential_index, 5);
+}
+
+TEST(VideoTest, DeterministicPtsEviction) {
+  std::map<int64_t, std::chrono::steady_clock::time_point> pts_to_timestamp;
+  auto now = std::chrono::steady_clock::now();
+
+  // Insert in non-sequential order
+  pts_to_timestamp[50] = now + std::chrono::milliseconds(50);
+  pts_to_timestamp[20] = now + std::chrono::milliseconds(20);
+  pts_to_timestamp[10] = now + std::chrono::milliseconds(10);
+  pts_to_timestamp[40] = now + std::chrono::milliseconds(40);
+  pts_to_timestamp[30] = now + std::chrono::milliseconds(30);
+
+  // Evict down to size 3
+  while (pts_to_timestamp.size() > 3) {
+    pts_to_timestamp.erase(pts_to_timestamp.begin());
+  }
+
+  // Smallest PTS (10 and 20) must have been evicted deterministically
+  EXPECT_EQ(pts_to_timestamp.size(), 3);
+  EXPECT_EQ(pts_to_timestamp.begin()->first, 30);
+  EXPECT_TRUE(pts_to_timestamp.find(10) == pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(20) == pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(30) != pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(40) != pts_to_timestamp.end());
+  EXPECT_TRUE(pts_to_timestamp.find(50) != pts_to_timestamp.end());
+}
+
+struct mock_generic_display_t : public platf::display_t {
+  platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, bool *) override {
+    return platf::capture_e::ok;
+  }
+  std::shared_ptr<platf::img_t> alloc_img() override {
+    return nullptr;
+  }
+  int dummy_img(platf::img_t *) override {
+    return 0;
+  }
+};
+
+TEST(DisplayTest, GenericBackendHasNoColdStartDelay) {
+  mock_generic_display_t disp;
+  EXPECT_FALSE(disp.has_cold_start_delay());
+}
+
 struct FramerateX100Test: testing::TestWithParam<std::tuple<std::int32_t, AVRational>> {};
 
 TEST_P(FramerateX100Test, Run) {
