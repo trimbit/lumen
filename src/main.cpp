@@ -15,6 +15,7 @@
 #endif
 
 // local includes
+#include "clipboard.h"
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
@@ -373,6 +374,13 @@ int main(int argc, char *argv[]) {
   reed_solomon_init();
   auto input_deinit_guard = input::init();
 
+  auto clipboard_deinit_guard = util::fail_guard([]() {
+    clipboard::stop();
+  });
+  if (config::input.clipboard_sync) {
+    clipboard::start();
+  }
+
   if (input::probe_gamepads()) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;
   }
@@ -434,6 +442,9 @@ int main(int argc, char *argv[]) {
   }
 
   mainThreadLoop(shutdown_event);
+
+  clipboard::stop();
+  clipboard_deinit_guard.disable();
 
   httpThread.join();
   configThread.join();

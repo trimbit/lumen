@@ -190,6 +190,15 @@ const config = ref(props.config)
               v-model="config.native_pen_touch"
               default="true"
     ></Checkbox>
+
+    <!-- Foundation Sunshine compatible bidirectional clipboard sync -->
+    <hr>
+    <Checkbox class="mb-3"
+              id="clipboard_sync"
+              locale-prefix="config"
+              v-model="config.clipboard_sync"
+              default="true"
+    ></Checkbox>
   </div>
 </template>
 

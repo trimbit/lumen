@@ -8,7 +8,9 @@
 // standard includes
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 // lib includes
@@ -20,6 +22,7 @@
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
+#include "clipboard.h"
 #include "config.h"
 #include "display_device.h"
 #include "file_handler.h"
@@ -1178,6 +1181,94 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+  void upload_clipboard_blob(resp_https_t response, req_https_t request) {
+    const auto content_length_it = request->header.find("Content-Length");
+    const auto mime_it = request->header.find("X-Clipboard-Mime");
+    const auto validation = clipboard::validate_blob_upload_headers(
+      config::input.clipboard_sync,
+      content_length_it == request->header.end() ? std::nullopt : std::optional<std::string_view>(content_length_it->second),
+      mime_it == request->header.end() ? std::nullopt : std::optional<std::string_view>(mime_it->second));
+    if (validation != clipboard::blob_upload_error_e::none) {
+      auto status = SimpleWeb::StatusCode::client_error_bad_request;
+      std::string_view error = "bad_content_length";
+      switch (validation) {
+        case clipboard::blob_upload_error_e::disabled:
+          status = SimpleWeb::StatusCode::client_error_forbidden;
+          error = "clipboard_sync_disabled";
+          break;
+        case clipboard::blob_upload_error_e::payload_too_large:
+          status = SimpleWeb::StatusCode::client_error_payload_too_large;
+          error = "payload_too_large";
+          break;
+        case clipboard::blob_upload_error_e::missing_mime:
+          error = "missing_mime";
+          break;
+        case clipboard::blob_upload_error_e::bad_mime:
+          error = "bad_mime";
+          break;
+        case clipboard::blob_upload_error_e::bad_content_length:
+        case clipboard::blob_upload_error_e::none:
+          break;
+      }
+      response->write(status, nlohmann::json({{"error", error}}).dump());
+      return;
+    }
+
+    // Content-Length has been validated before making a second in-memory copy.
+    std::stringstream stream;
+    stream << request->content.rdbuf();
+    auto body = stream.str();
+    if (body.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_bad_request,
+        R"({"error":"empty_body"})");
+      return;
+    }
+    if (body.size() > clipboard::max_blob_bytes) {
+      response->write(SimpleWeb::StatusCode::client_error_payload_too_large,
+        R"({"error":"payload_too_large"})");
+      return;
+    }
+
+    clipboard::payload_t bytes(body.begin(), body.end());
+    auto result = clipboard::put_blob(std::move(bytes), mime_it->second);
+    if (!result.ok) {
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error,
+        R"({"error":"blob_store_failed"})");
+      return;
+    }
+
+    nlohmann::json reply {
+      {"id", result.id},
+      {"size", body.size()},
+      {"expires_in", clipboard::blob_ttl_seconds},
+    };
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    response->write(SimpleWeb::StatusCode::success_ok, reply.dump(), headers);
+  }
+
+  void get_clipboard_blob(resp_https_t response, req_https_t request) {
+    if (!config::input.clipboard_sync) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden,
+        R"({"error":"clipboard_sync_disabled"})");
+      return;
+    }
+    const auto id = request->path_match.size() >= 2 ? request->path_match[1].str() : std::string {};
+    auto result = clipboard::get_blob(id);
+    if (!result.found) {
+      response->write(SimpleWeb::StatusCode::client_error_not_found,
+        R"({"error":"not_found"})");
+      return;
+    }
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", result.mime);
+    headers.emplace("X-Content-Type-Options", "nosniff");
+    headers.emplace("Cache-Control", "no-store");
+    const std::string body(result.bytes.begin(), result.bytes.end());
+    response->write(SimpleWeb::StatusCode::success_ok, body, headers);
+  }
+
   void setup(const std::string &pkey, const std::string &cert) {
     conf_intern.pkey = pkey;
     conf_intern.servercert = cert;
@@ -1285,8 +1376,13 @@ namespace nvhttp {
       resume(host_audio, resp, req);
     };
     https_server.resource["^/cancel$"]["GET"] = cancel;
+    https_server.resource["^/api/v1/clipboard/blob$"]["POST"] = upload_clipboard_blob;
+    https_server.resource["^/api/v1/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = get_clipboard_blob;
 
     https_server.config.reuse_address = true;
+    // Simple-Web-Server rejects oversized fixed and chunked bodies while
+    // receiving them, before endpoint handlers are invoked.
+    https_server.config.max_request_streambuf_size = clipboard::max_blob_bytes;
     https_server.config.address = net::get_bind_address(address_family);
     https_server.config.port = port_https;
 

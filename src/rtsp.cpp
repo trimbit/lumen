@@ -22,6 +22,7 @@ extern "C" {
 #include <boost/bind.hpp>
 
 // local includes
+#include "clipboard.h"
 #include "config.h"
 #include "globals.h"
 #include "input.h"
@@ -762,7 +763,11 @@ namespace rtsp_stream {
     std::stringstream ss;
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
+    auto platform_capabilities = static_cast<std::uint32_t>(platf::get_capabilities());
+    if (config::input.clipboard_sync && clipboard::available()) {
+      platform_capabilities |= platf::platform_caps::clipboard_text | platf::platform_caps::clipboard_image;
+    }
+    ss << "a=x-ss-general.featureFlags:" << platform_capabilities << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

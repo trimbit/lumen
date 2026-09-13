@@ -20,6 +20,7 @@ extern "C" {
 }
 
 // local includes
+#include "clipboard.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -49,6 +50,7 @@ extern "C" {
 #define IDX_SET_MOTION_EVENT 13
 #define IDX_SET_RGB_LED 14
 #define IDX_SET_ADAPTIVE_TRIGGERS 15
+#define IDX_CLIPBOARD 20
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -67,6 +69,11 @@ static const short packetTypes[] = {
   0x5501,  // Set motion event (Sunshine protocol extension)
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
+  0x5504,  // Reserved: Microphone data (Foundation Sunshine extension)
+  0x5505,  // Reserved: Microphone config (Foundation Sunshine extension)
+  0x5506,  // Reserved: Dynamic parameter change (Foundation Sunshine extension)
+  0x5507,  // Reserved: Resolution change (Foundation Sunshine extension)
+  0x5508,  // Clipboard sync (Foundation Sunshine extension)
 };
 
 namespace asio = boost::asio;
@@ -920,6 +927,31 @@ namespace stream {
     return 0;
   }
 
+  int send_clipboard(session_t *session, const clipboard::payload_t &payload) {
+    if (!session->control.peer || payload.size() > clipboard::max_control_payload_bytes) {
+      return -1;
+    }
+
+    std::vector<std::uint8_t> plaintext(sizeof(control_header_v2) + payload.size());
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = packetTypes[IDX_CLIPBOARD];
+    header->payloadLength = static_cast<std::uint16_t>(payload.size());
+    std::copy(payload.begin(), payload.end(), plaintext.begin() + sizeof(control_header_v2));
+
+    constexpr auto max_plaintext = sizeof(control_header_v2) + clipboard::max_control_payload_bytes;
+    std::array<std::uint8_t,
+      sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(max_plaintext) + crypto::cipher::tag_size>
+      encrypted_payload;
+    auto encoded = encode_control(
+      session,
+      std::string_view(reinterpret_cast<const char *>(plaintext.data()), plaintext.size()),
+      encrypted_payload);
+    if (encoded.empty() || session->broadcast_ref->control_server.send(encoded, session->control.peer)) {
+      return -1;
+    }
+    return 0;
+  }
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -992,6 +1024,15 @@ namespace stream {
       }
 
       input::passthrough(session->input, std::move(plaintext));
+    });
+
+    server->map(packetTypes[IDX_CLIPBOARD], [](session_t *session, const std::string_view &payload) {
+      if (!config::input.clipboard_sync || !clipboard::available() ||
+          payload.size() > clipboard::max_control_payload_bytes) {
+        return;
+      }
+      clipboard::payload_t bytes(payload.begin(), payload.end());
+      clipboard::bridge_t::instance().on_inbound(session->launch_session_id, std::move(bytes));
     });
 
     server->map(packetTypes[IDX_ENCRYPTED], [server](session_t *session, const std::string_view &payload) {
@@ -1092,6 +1133,7 @@ namespace stream {
           }
 
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
+            clipboard::bridge_t::instance().session_stopped(session->launch_session_id);
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
@@ -1130,6 +1172,20 @@ namespace stream {
 
           ++pos;
         })
+
+        std::deque<clipboard::outbound_msg_t> clipboard_messages;
+        clipboard::bridge_t::instance().drain_outbound(clipboard_messages);
+        for (auto &message : clipboard_messages) {
+          for (auto *session : *server->_sessions) {
+            if (!session->control.peer ||
+                (message.target != clipboard::broadcast_session && message.target != session->launch_session_id)) {
+              continue;
+            }
+            if (send_clipboard(session, message.bytes)) {
+              BOOST_LOG(warning) << "Failed to send clipboard payload to session "sv << session->launch_session_id;
+            }
+          }
+        }
       }
 
       // Don't break until any pending sessions either expire or connect
@@ -1983,6 +2039,7 @@ namespace stream {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
         session.broadcast_ref->control_server._sessions->push_back(&session);
       }
+      clipboard::bridge_t::instance().session_started(session.launch_session_id);
 
       auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);

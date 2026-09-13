@@ -210,6 +210,7 @@ namespace config {
 
     bool high_resolution_scrolling;
     bool native_pen_touch;
+    bool clipboard_sync;
   };
 
   namespace flag {

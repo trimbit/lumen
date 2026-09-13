@@ -53,6 +53,7 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/virtual_display.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/virtual_display.m"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/display.mm"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/clipboard.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/input.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/unicode_input.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/microphone.mm"
@@ -68,6 +69,10 @@ set(PLATFORM_TARGET_FILES
 # virtual_display.m uses ARC (required for CGVirtualDisplay private API lifecycle management)
 set_source_files_properties(
         "${CMAKE_SOURCE_DIR}/src/platform/macos/virtual_display.m"
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
+set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/clipboard.mm"
         PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 if(SUNSHINE_ENABLE_TRAY)

@@ -284,6 +284,8 @@
     "mouse_desc": "允許訪客使用滑鼠控制主機系統",
     "native_pen_touch": "原生筆/觸控支援",
     "native_pen_touch_desc": "啟用後，Sunshine 將從 Moonlight 用戶端傳遞本機筆觸事件。對於沒有原生筆/觸控支援的舊版應用程式來說，停用此功能可能很有用。",
+    "clipboard_sync": "雙向剪貼簿同步",
+    "clipboard_sync_desc": "與 Moonlight V+、VoidLink 等相容基地版 Sunshine 協議的用戶端同步文字和 PNG 圖片。",
     "notify_pre_releases": "發佈前通知",
     "notify_pre_releases_desc": "是否接收 Sunshine 的新預發佈版本通知",
     "nvenc_h264_cavlc": "在 H.264 中選擇 CAVLC 而非 CABAC",
