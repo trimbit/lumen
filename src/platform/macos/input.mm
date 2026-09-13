@@ -16,6 +16,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include <mach/mach.h>
 
 // local includes
@@ -62,7 +63,7 @@ namespace platf {
     bool virtual_mouse_location_valid {};
 
     // keyboard related stuff
-    CGEventRef kb_event {};
+    CGEventSourceRef keyboard_source {};
     CGEventFlags kb_flags {};
     std::mutex keyboard_mutex;
 
@@ -294,7 +295,61 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+  struct modifier_flags_t {
+    CGEventFlags generic {};
+    CGEventFlags device {};
+    CGEventFlags all_devices {};
+  };
+
+  bool modifier_flags_for_key(int key, modifier_flags_t &flags) {
+    switch (key) {
+      case kVK_Shift:
+        flags = {kCGEventFlagMaskShift, NX_DEVICELSHIFTKEYMASK, NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK};
+        return true;
+      case kVK_RightShift:
+        flags = {kCGEventFlagMaskShift, NX_DEVICERSHIFTKEYMASK, NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK};
+        return true;
+      case kVK_Command:
+        flags = {kCGEventFlagMaskCommand, NX_DEVICELCMDKEYMASK, NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK};
+        return true;
+      case kVK_RightCommand:
+        flags = {kCGEventFlagMaskCommand, NX_DEVICERCMDKEYMASK, NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK};
+        return true;
+      case kVK_Option:
+        flags = {kCGEventFlagMaskAlternate, NX_DEVICELALTKEYMASK, NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK};
+        return true;
+      case kVK_RightOption:
+        flags = {kCGEventFlagMaskAlternate, NX_DEVICERALTKEYMASK, NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK};
+        return true;
+      case kVK_Control:
+        flags = {kCGEventFlagMaskControl, NX_DEVICELCTLKEYMASK, NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK};
+        return true;
+      case kVK_RightControl:
+        flags = {kCGEventFlagMaskControl, NX_DEVICERCTLKEYMASK, NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK};
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  CGEventFlags event_flags_for_modifiers(uint8_t modifiers) {
+    CGEventFlags flags = 0;
+    if (modifiers & MODIFIER_SHIFT) {
+      flags |= kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK;
+    }
+    if (modifiers & MODIFIER_CTRL) {
+      flags |= kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK;
+    }
+    if (modifiers & MODIFIER_ALT) {
+      flags |= kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK;
+    }
+    if (modifiers & MODIFIER_META) {
+      flags |= kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK;
+    }
+    return flags;
+  }
+
+  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, uint8_t modifiers) {
     wake_display_if_asleep();
     auto key = keysym(modcode);
 
@@ -306,42 +361,46 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     auto macos_input = ((macos_input_t *) input.get());
     std::lock_guard lock {macos_input->keyboard_mutex};
-    auto event = macos_input->kb_event;
+    CGEventRef event = nullptr;
+    modifier_flags_t modifier_flags;
 
-    if (key == kVK_Shift || key == kVK_RightShift ||
-        key == kVK_Command || key == kVK_RightCommand ||
-        key == kVK_Option || key == kVK_RightOption ||
-        key == kVK_Control || key == kVK_RightControl) {
-      CGEventFlags mask;
-
-      switch (key) {
-        case kVK_Shift:
-        case kVK_RightShift:
-          mask = kCGEventFlagMaskShift;
-          break;
-        case kVK_Command:
-        case kVK_RightCommand:
-          mask = kCGEventFlagMaskCommand;
-          break;
-        case kVK_Option:
-        case kVK_RightOption:
-          mask = kCGEventFlagMaskAlternate;
-          break;
-        case kVK_Control:
-        case kVK_RightControl:
-          mask = kCGEventFlagMaskControl;
-          break;
+    if (modifier_flags_for_key(key, modifier_flags)) {
+      event = CGEventCreateKeyboardEvent(macos_input->keyboard_source, key, !release);
+      if (!event) {
+        BOOST_LOG(error) << "keyboard_update: Failed to create macOS modifier event."sv;
+        return;
       }
 
-      macos_input->kb_flags = release ? macos_input->kb_flags & ~mask : macos_input->kb_flags | mask;
-      CGEventSetType(event, kCGEventFlagsChanged);
-      CGEventSetFlags(event, macos_input->kb_flags);
-    } else {
       CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, key);
+      if (release) {
+        macos_input->kb_flags &= ~modifier_flags.device;
+        if ((macos_input->kb_flags & modifier_flags.all_devices) == 0) {
+          macos_input->kb_flags &= ~modifier_flags.generic;
+        }
+      } else {
+        macos_input->kb_flags |= modifier_flags.generic | modifier_flags.device;
+      }
+
+      CGEventSetType(event, kCGEventFlagsChanged);
+    } else {
+      event = CGEventCreateKeyboardEvent(macos_input->keyboard_source, key, !release);
+      if (!event) {
+        BOOST_LOG(error) << "keyboard_update: Failed to create macOS keyboard event."sv;
+        return;
+      }
+
       CGEventSetType(event, release ? kCGEventKeyUp : kCGEventKeyDown);
     }
 
-    CGEventPost(kCGHIDEventTap, event);
+    // iOS software-keyboard text can arrive as a burst of overlapping physical-key
+    // events. Use the modifier snapshot carried by each character packet so one
+    // character's Shift state cannot leak into the following characters.
+    const auto event_flags = (flags & SS_KBE_FLAG_NON_NORMALIZED) && !modifier_flags_for_key(key, modifier_flags) ?
+                               event_flags_for_modifiers(modifiers) :
+                               macos_input->kb_flags;
+    CGEventSetFlags(event, event_flags);
+    CGEventPost(kCGSessionEventTap, event);
+    CFRelease(event);
   }
 
   void unicode(input_t &input, char *utf8, int size) {
@@ -373,8 +432,8 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     auto macos_input = static_cast<macos_input_t *>(input.get());
-    auto key_down = CGEventCreateKeyboardEvent(macos_input->source, 0, true);
-    auto key_up = CGEventCreateKeyboardEvent(macos_input->source, 0, false);
+    auto key_down = CGEventCreateKeyboardEvent(macos_input->keyboard_source, 0, true);
+    auto key_up = CGEventCreateKeyboardEvent(macos_input->keyboard_source, 0, false);
     if (!key_down || !key_up) {
       if (key_down) {
         CFRelease(key_down);
@@ -394,8 +453,8 @@ const KeyCodeMap kKeyCodesMap[] = {
         const auto *chunk = characters.data() + offset;
         CGEventKeyboardSetUnicodeString(key_down, chunk_length, chunk);
         CGEventKeyboardSetUnicodeString(key_up, chunk_length, chunk);
-        CGEventPost(kCGHIDEventTap, key_down);
-        CGEventPost(kCGHIDEventTap, key_up);
+        CGEventPost(kCGSessionEventTap, key_down);
+        CGEventPost(kCGSessionEventTap, key_up);
       }
     }
 
@@ -866,9 +925,9 @@ const KeyCodeMap kKeyCodesMap[] = {
     CFRelease(mode);
 
     macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    macos_input->keyboard_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     macos_input->scroll_lines_per_detent = get_scroll_lines_per_detent(macos_input->scrollwheel_scaling);
 
-    macos_input->kb_event = CGEventCreate(macos_input->source);
     macos_input->kb_flags = 0;
 
     macos_input->mouse_event = CGEventCreate(macos_input->source);
@@ -919,7 +978,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     CFRelease(input->source);
-    CFRelease(input->kb_event);
+    CFRelease(input->keyboard_source);
     CFRelease(input->mouse_event);
 
     delete input;

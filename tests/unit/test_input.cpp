@@ -112,3 +112,13 @@ TEST(InputPacketValidationTest, PreservesUnknownPacketHandlingWithinDeclaredBoun
   const auto packet = make_input_packet(unknown_magic, sizeof(std::uint32_t), sizeof(NV_INPUT_HEADER));
   EXPECT_TRUE(input::testing::is_valid_input_packet(packet));
 }
+
+TEST(KeyboardPacketTest, ForwardsRepeatedNonNormalizedKeyDown) {
+  EXPECT_TRUE(input::testing::should_forward_repeated_key_down(SS_KBE_FLAG_NON_NORMALIZED));
+  EXPECT_TRUE(input::testing::should_forward_repeated_key_down(SS_KBE_FLAG_NON_NORMALIZED | 0x80));
+}
+
+TEST(KeyboardPacketTest, SuppressesRepeatedNormalizedKeyDown) {
+  EXPECT_FALSE(input::testing::should_forward_repeated_key_down(0));
+  EXPECT_FALSE(input::testing::should_forward_repeated_key_down(0x80));
+}
