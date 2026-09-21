@@ -66,6 +66,48 @@ static CGVirtualDisplayDescriptor *keepDesc = nil;
 
 static volatile sig_atomic_t shouldExit = 0;
 
+// Stable display identity for ColorSync / WindowServer persistence.
+//
+// macOS keys virtual-display persistent identity by
+// (vendorID, productID, serialNum). It remembers per-identity mode choices
+// and writes one ICC profile into /Library/ColorSync/Profiles/Displays plus
+// one Device.mntr.* entry into /Library/Caches/ColorSync/com.apple.colorsync.devices.
+// A serialNum that changes on every creation (e.g. arc4random()) makes every
+// connection look like a brand-new physical monitor, so profiles and cache
+// entries accumulate unboundedly and ColorSync queries (ColorSyncXPCProfileCacheQuery,
+// ColorSyncDeviceRegistryCopyInfo) become pathologically slow, freezing
+// Activity Monitor / System Settings / BetterDisplay.
+//
+// Therefore serialNum MUST be a fixed constant. productID is intentionally
+// deterministic per geometry (see virtual_display_geometry.cpp): native 1x
+// keeps legacy 0x5678, HiDPI gets a stable hash so the same client
+// resolution reuses the same device while different geometries get isolated
+// mode preferences. Same (vendor, product, serial) => same macOS device.
+static const unsigned int kLumenVirtualDisplayVendorID = 0xF0F0;
+static const unsigned int kLumenVirtualDisplaySerialNum = 0x4C554E01u;  // "LUN\x01", stable across launches/reboots
+
+static void logDisplayIdentity(const char *stage, CGVirtualDisplayDescriptor *desc,
+                               int maxWidth, int maxHeight) {
+  fprintf(stderr,
+          "[vd_helper] Identity %s: name=\"%s\" vendor=0x%04X (%u) product=0x%08X (%u) serial=0x%08X (%u) "
+          "maxPixels=%dx%d sizeMM=%.0fx%.0f\n",
+          stage, [desc.name UTF8String], desc.vendorID, desc.vendorID,
+          desc.productID, desc.productID, desc.serialNum, desc.serialNum,
+          maxWidth, maxHeight, desc.sizeInMillimeters.width, desc.sizeInMillimeters.height);
+}
+
+static void logLiveDisplayIdentity(uint32_t displayID) {
+  // CGDisplayVendorNumber/ModelNumber/SerialNumber reflect what WindowServer
+  // and ColorSync actually use as the persistent device key. They must be
+  // identical across connections for the same logical display.
+  uint32_t liveVendor = CGDisplayVendorNumber(displayID);
+  uint32_t liveProduct = CGDisplayModelNumber(displayID);
+  uint32_t liveSerial = CGDisplaySerialNumber(displayID);
+  fprintf(stderr,
+          "[vd_helper] Identity live: displayID=%u vendor=0x%04X (%u) product=0x%08X (%u) serial=0x%08X (%u)\n",
+          displayID, liveVendor, liveVendor, liveProduct, liveProduct, liveSerial, liveSerial);
+}
+
 static unsigned int roundToEven(double value) {
   unsigned int rounded = (unsigned int)floor(value / 2.0 + 0.5) * 2;
   return rounded < 2 ? 2 : rounded;
@@ -377,9 +419,12 @@ static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeigh
 static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, uint32_t productID) {
   CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
   desc.name = @"Sunshine Virtual Display";
-  desc.vendorID = 0xF0F0;
+  desc.vendorID = kLumenVirtualDisplayVendorID;
   desc.productID = productID;
-  desc.serialNum = arc4random();
+  // FIX: stable serial. Previously arc4random() minted a brand-new macOS
+  // display identity on every connection, leaking one ICC profile +
+  // one ColorSync Device.mntr.* entry per connect. See header comment above.
+  desc.serialNum = kLumenVirtualDisplaySerialNum;
   desc.maxPixelsWide = (unsigned int)maxWidth;
   desc.maxPixelsHigh = (unsigned int)maxHeight;
   // Fixed 27" monitor physical size is metadata only. It prevents the
@@ -446,6 +491,12 @@ int main(int argc, const char *argv[]) {
     CGVirtualDisplayDescriptor *desc = makeDescriptor(maxPixelsWidth, maxPixelsHeight, productID);
     CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight,
                                                        maxPixelsWidth, maxPixelsHeight, fps, hidpi);
+    logDisplayIdentity("descriptor", desc, maxPixelsWidth, maxPixelsHeight);
+    fprintf(stderr,
+            "[vd_helper] Geometry: stream=%dx%d@%d logical=%dx%d backing=%dx%d hidpi=%s modes=%lu\n",
+            streamWidth, streamHeight, fps, logicalWidth, logicalHeight,
+            backingWidth, backingHeight, hidpi ? "yes" : "no",
+            (unsigned long)[settings.modes count]);
     CGVirtualDisplay *display = createDisplay(desc, settings);
 
     if (display && display.displayID != 0) {
@@ -456,6 +507,7 @@ int main(int argc, const char *argv[]) {
       fprintf(stderr, "[vd_helper] Requested: stream=%dx%d@%d scale geometry logical=%dx%d backing=%dx%d hidpi=%s\n",
               streamWidth, streamHeight, fps, logicalWidth, logicalHeight, backingWidth, backingHeight, hidpi ? "yes" : "no");
       fprintf(stderr, "[vd_helper] Display %u created, activating...\n", resultID);
+      logLiveDisplayIdentity(resultID);
 
       CGDisplayConfigRef cgConfig = NULL;
       CGError err = SLSBeginDisplayConfiguration(&cgConfig);
@@ -534,6 +586,7 @@ int main(int argc, const char *argv[]) {
               streamWidth, streamHeight, logicalWidth, logicalHeight, backingWidth, backingHeight);
       fprintf(stderr, "[vd_helper] Falling back to native %dx%d 1x\n", streamWidth, streamHeight);
       desc = makeDescriptor(streamWidth, streamHeight, 0x5678);
+      logDisplayIdentity("fallback-descriptor", desc, streamWidth, streamHeight);
       settings = makeSettings(streamWidth, streamHeight, streamWidth, streamHeight,
                               streamWidth, streamHeight, fps, NO);
       display = createDisplay(desc, settings);
@@ -541,6 +594,7 @@ int main(int argc, const char *argv[]) {
         keepAlive = display;
         keepDesc = desc;
         uint32_t resultID = display.displayID;
+        logLiveDisplayIdentity(resultID);
         CGDisplayConfigRef cgConfig = NULL;
         if (SLSBeginDisplayConfiguration(&cgConfig) == kCGErrorSuccess && cgConfig) {
           SLSConfigureDisplayEnabled(cgConfig, resultID, true);

@@ -803,7 +803,9 @@ namespace display_device {
                       << ", effective_scale=" << geometry->effective_scale
                       << ", logical=" << geometry->logical_width << "x" << geometry->logical_height
                       << ", backing=" << geometry->backing_width << "x" << geometry->backing_height
-                      << ", hidpi=" << (geometry->hidpi ? "yes" : "no");
+                      << ", hidpi=" << (geometry->hidpi ? "yes" : "no")
+                      << ", identity vendor=0xF0F0 product=0x" << std::hex << virtual_display::product_id(*geometry) << std::dec
+                      << " (" << virtual_display::product_id(*geometry) << ") serial=0x4C554E01";
 
       // Ensure display and window server are awake before creating virtual display
       platf::wake_display();
@@ -815,7 +817,8 @@ namespace display_device {
         virtual_display::product_id(*geometry)
       );
       if (vd_id != 0) {
-        BOOST_LOG(info) << "Created virtual display " << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz)";
+        BOOST_LOG(info) << "Created virtual display " << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz)"
+                        << " identity vendor=0xF0F0 product=" << virtual_display::product_id(*geometry) << " serial=0x4C554E01";
         // Give the window server time to register the display before capture
         std::this_thread::sleep_for(5s);
       } else {
