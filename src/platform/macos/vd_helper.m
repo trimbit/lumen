@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <math.h>
 #include <unistd.h>
+#include "virtual_display_identity.h"
 
 // Private CGVirtualDisplay API interface declarations (macOS 14+)
 @interface CGVirtualDisplayMode : NSObject
@@ -67,25 +68,33 @@ static CGVirtualDisplayDescriptor *keepDesc = nil;
 static volatile sig_atomic_t shouldExit = 0;
 
 // Stable display identity for ColorSync / WindowServer persistence.
+// Full contract lives in virtual_display_identity.h — read it before touching
+// any line that sets vendorID / productID / serialNum.
 //
-// macOS keys virtual-display persistent identity by
-// (vendorID, productID, serialNum). It remembers per-identity mode choices
-// and writes one ICC profile into /Library/ColorSync/Profiles/Displays plus
-// one Device.mntr.* entry into /Library/Caches/ColorSync/com.apple.colorsync.devices.
-// A serialNum that changes on every creation (e.g. arc4random()) makes every
-// connection look like a brand-new physical monitor, so profiles and cache
-// entries accumulate unboundedly and ColorSync queries (ColorSyncXPCProfileCacheQuery,
-// ColorSyncDeviceRegistryCopyInfo) become pathologically slow, freezing
-// Activity Monitor / System Settings / BetterDisplay.
+// Short version: macOS keys the persistent virtual-display identity by
+// (vendorID, productID, serialNum) and writes one ICC profile plus one
+// Device.mntr.* ColorSync entry per identity. A serialNum that varies per
+// creation (arc4random(), PID, timestamps, connection counters, session IDs)
+// makes EVERY connection look like a brand-new physical monitor, so profiles
+// and cache entries grow without bound and ColorSync queries
+// (ColorSyncXPCProfileCacheQuery, ColorSyncDeviceRegistryCopyInfo,
+// ColorSyncXPCDeviceRegistryCopyAnyUserInfo) stall Activity Monitor,
+// System Settings > Displays, and BetterDisplay until the cache is deleted.
 //
-// Therefore serialNum MUST be a fixed constant. productID is intentionally
-// deterministic per geometry (see virtual_display_geometry.cpp): native 1x
-// keeps legacy 0x5678, HiDPI gets a stable hash so the same client
-// resolution reuses the same device while different geometries get isolated
-// mode preferences. Same (vendor, product, serial) => same macOS device.
-static const unsigned int kLumenVirtualDisplayVendorID = 0xF0F0;
-static const unsigned int kLumenVirtualDisplaySerialNum = 0x4C554E01u;  // "LUN\x01", stable across launches/reboots
-
+// Therefore serialNum MUST stay a fixed constant per logical slot
+// (lumen_vd_serial_for_slot(LUMEN_VD_PRIMARY_SLOT) == 0x4C554E01 today).
+// productID stays deterministic per geometry (see virtual_display_geometry.cpp):
+// native 1x keeps legacy 0x5678, HiDPI gets a stable geometry hash, so the
+// same client resolution reuses the same device while different geometries
+// get isolated mode preferences. Same (vendor, product, serial) => same
+// macOS device. CGDirectDisplayID is a volatile runtime handle and is NOT
+// identity — never persist it, never compare it across connections.
+//
+// Lumen manages a single virtual display today, so the primary slot is the
+// only one used. If concurrent virtual displays are ever added, give each
+// stable logical slot its own stable serial via lumen_vd_serial_for_slot()
+// (slot 1 -> 0x4C554E02, slot 2 -> 0x4C554E03, ...). Do NOT invent per-launch
+// randomness to "avoid collisions".
 static void logDisplayIdentity(const char *stage, CGVirtualDisplayDescriptor *desc,
                                int maxWidth, int maxHeight) {
   fprintf(stderr,
@@ -419,12 +428,11 @@ static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeigh
 static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, uint32_t productID) {
   CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
   desc.name = @"Sunshine Virtual Display";
-  desc.vendorID = kLumenVirtualDisplayVendorID;
+  desc.vendorID = LUMEN_VD_VENDOR_ID;
   desc.productID = productID;
-  // FIX: stable serial. Previously arc4random() minted a brand-new macOS
-  // display identity on every connection, leaking one ICC profile +
-  // one ColorSync Device.mntr.* entry per connect. See header comment above.
-  desc.serialNum = kLumenVirtualDisplaySerialNum;
+  // Stable serial — see the identity contract above. Do NOT replace with
+  // arc4random()/PID/time. Lumen owns a single display: primary slot only.
+  desc.serialNum = lumen_vd_serial_for_slot(LUMEN_VD_PRIMARY_SLOT);
   desc.maxPixelsWide = (unsigned int)maxWidth;
   desc.maxPixelsHigh = (unsigned int)maxHeight;
   // Fixed 27" monitor physical size is metadata only. It prevents the

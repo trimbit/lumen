@@ -136,4 +136,12 @@ namespace virtual_display {
     return (hash & 0x7fffffffu) | 0x10000000u;
   }
 
+  identity_t identity_for_geometry(const geometry_t &geometry, std::uint32_t slot) {
+    return identity_t {
+      LUMEN_VD_VENDOR_ID,
+      product_id(geometry),
+      lumen_vd_serial_for_slot(slot),
+    };
+  }
+
 }  // namespace virtual_display

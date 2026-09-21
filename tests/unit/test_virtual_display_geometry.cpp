@@ -144,3 +144,83 @@ TEST(VirtualDisplayGeometry, SetClientScaleValidation) {
   EXPECT_FALSE(nvhttp::set_client_scale("nonexistent-uuid", 1.5));
   EXPECT_FALSE(nvhttp::set_client_scale("nonexistent-uuid", 0.0));
 }
+
+TEST(VirtualDisplayIdentity, SameGeometryYieldsSameIdentity) {
+  // Regression test for the ColorSync Device.mntr.* leak: serialNum was once
+  // arc4random(), so every connection minted a new macOS display identity.
+  // The full (vendor, product, serial) triple must be a pure function of
+  // (geometry, slot) — call it twice, get the same device.
+  const auto first = virtual_display::calculate(1920, 1080, 60, 1.0);
+  const auto second = virtual_display::calculate(1920, 1080, 60, 1.0);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+
+  const auto id_first = virtual_display::identity_for_geometry(*first);
+  const auto id_second = virtual_display::identity_for_geometry(*second);
+  EXPECT_EQ(id_first.vendor_id, id_second.vendor_id);
+  EXPECT_EQ(id_first.product_id, id_second.product_id);
+  EXPECT_EQ(id_first.serial_num, id_second.serial_num);
+
+  // Pinned values: changing these orphans the ColorSync record created
+  // after the stable-identity fix, so any change is a deliberate migration.
+  EXPECT_EQ(id_first.vendor_id, 0xF0F0u);
+  EXPECT_EQ(id_first.product_id, 0x5678u);
+  EXPECT_EQ(id_first.serial_num, 0x4C554E01u);
+}
+
+TEST(VirtualDisplayIdentity, SerialIsStableNotRandomOrPid) {
+  const auto geometry = virtual_display::calculate(1920, 1080, 60, 1.0);
+  ASSERT_TRUE(geometry.has_value());
+
+  // 100 consecutive resolutions must not drift: no randomness, no PID,
+  // no clock, no connection counter may feed the serial.
+  const auto expected = virtual_display::identity_for_geometry(*geometry).serial_num;
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_EQ(virtual_display::identity_for_geometry(*geometry).serial_num, expected) << "iteration " << i;
+  }
+  EXPECT_EQ(lumen_vd_serial_for_slot(LUMEN_VD_PRIMARY_SLOT), expected);
+  EXPECT_NE(expected, 0u);
+}
+
+TEST(VirtualDisplayIdentity, DifferentGeometriesKeepStableDistinctProducts) {
+  // HiDPI geometries intentionally get distinct deterministic product IDs
+  // (mode-preference isolation), but each must be stable in itself and all
+  // must share the same stable serial for the primary slot.
+  const auto native = virtual_display::calculate(1920, 1080, 60, 1.0);
+  const auto hidpi_a = virtual_display::calculate(3840, 2160, 60, 1.5);
+  const auto hidpi_a_again = virtual_display::calculate(3840, 2160, 60, 1.5);
+  const auto hidpi_b = virtual_display::calculate(2560, 1440, 60, 1.25);
+  ASSERT_TRUE(native.has_value());
+  ASSERT_TRUE(hidpi_a.has_value());
+  ASSERT_TRUE(hidpi_a_again.has_value());
+  ASSERT_TRUE(hidpi_b.has_value());
+
+  const auto id_native = virtual_display::identity_for_geometry(*native);
+  const auto id_a = virtual_display::identity_for_geometry(*hidpi_a);
+  const auto id_a_again = virtual_display::identity_for_geometry(*hidpi_a_again);
+  const auto id_b = virtual_display::identity_for_geometry(*hidpi_b);
+
+  EXPECT_EQ(id_a.product_id, id_a_again.product_id);
+  EXPECT_NE(id_a.product_id, id_b.product_id);
+  EXPECT_EQ(id_native.product_id, 0x5678u);
+
+  EXPECT_EQ(id_native.serial_num, id_a.serial_num);
+  EXPECT_EQ(id_a.serial_num, id_b.serial_num);
+  EXPECT_EQ(id_a.vendor_id, id_b.vendor_id);
+}
+
+TEST(VirtualDisplayIdentity, SlotsMapToDistinctStableSerials) {
+  // Future concurrent displays must use distinct stable slots; the mapping
+  // itself must be deterministic so slot N always reuses its own record.
+  const auto geometry = virtual_display::calculate(1920, 1080, 60, 1.0);
+  ASSERT_TRUE(geometry.has_value());
+
+  const auto slot0 = virtual_display::identity_for_geometry(*geometry, 0);
+  const auto slot1 = virtual_display::identity_for_geometry(*geometry, 1);
+  const auto slot1_again = virtual_display::identity_for_geometry(*geometry, 1);
+  EXPECT_NE(slot0.serial_num, slot1.serial_num);
+  EXPECT_EQ(slot1.serial_num, slot1_again.serial_num);
+  // Same slot => same vendor/product too: only the serial varies by slot.
+  EXPECT_EQ(slot0.vendor_id, slot1.vendor_id);
+  EXPECT_EQ(slot0.product_id, slot1.product_id);
+}

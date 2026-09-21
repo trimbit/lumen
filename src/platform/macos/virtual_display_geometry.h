@@ -8,6 +8,8 @@
 #include <optional>
 #include <string_view>
 
+#include "virtual_display_identity.h"
+
 namespace virtual_display {
 
   struct geometry_t {
@@ -51,5 +53,21 @@ namespace virtual_display {
    * HiDPI geometries receive deterministic identities derived from geometry.
    */
   std::uint32_t product_id(const geometry_t &geometry);
+
+  /**
+   * @brief Full persistent display identity for one logical display slot.
+   *
+   * Pure function of (geometry, slot): same inputs always yield the same
+   * (vendor, product, serial). See virtual_display_identity.h for the
+   * stability contract. Lumen uses slot LUMEN_VD_PRIMARY_SLOT today.
+   */
+  struct identity_t {
+    std::uint32_t vendor_id;
+    std::uint32_t product_id;
+    std::uint32_t serial_num;
+  };
+
+  identity_t identity_for_geometry(const geometry_t &geometry,
+                                   std::uint32_t slot = LUMEN_VD_PRIMARY_SLOT);
 
 }  // namespace virtual_display
