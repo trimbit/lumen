@@ -5,7 +5,9 @@
 #include "../tests_common.h"
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
+#include <utility>
 #include <src/config.h>
 #include <src/nvhttp.h>
 #include <src/platform/macos/virtual_display_geometry.h>
@@ -94,13 +96,78 @@ TEST(VirtualDisplayGeometry, InvalidScaleTextIsRejected) {
   EXPECT_DOUBLE_EQ(*virtual_display::parse_scale("1.25"), 1.25);
 }
 
-TEST(VirtualDisplayGeometry, ProductIdentityChangesWithHiDpiGeometry) {
-  const auto qhd = virtual_display::calculate(2560, 1440, 60, 1.25);
-  const auto uhd = virtual_display::calculate(3840, 2160, 60, 1.25);
-  ASSERT_TRUE(qhd.has_value());
-  ASSERT_TRUE(uhd.has_value());
-  EXPECT_NE(virtual_display::product_id(*qhd), virtual_display::product_id(*uhd));
-  EXPECT_EQ(virtual_display::product_id(*virtual_display::calculate(2560, 1440, 60, 1.0)), 0x5678u);
+TEST(VirtualDisplayIdentity, RefreshRateNeverChangesIdentity) {
+  // Refresh is a mode attribute, not device identity. 60/90/120/144Hz on the
+  // same pixels must reuse one ColorSync device, native and HiDPI alike.
+  // Regression: refresh_rate used to feed the HiDPI product hash.
+  for (const int fps : {60, 90, 120, 144, 240}) {
+    const auto native_a = virtual_display::calculate(1920, 1080, 60, 1.0);
+    const auto native_b = virtual_display::calculate(1920, 1080, fps, 1.0);
+    ASSERT_TRUE(native_a.has_value());
+    ASSERT_TRUE(native_b.has_value());
+    EXPECT_EQ(virtual_display::identity_for_geometry(*native_a).product_id,
+              virtual_display::identity_for_geometry(*native_b).product_id)
+      << "native fps=" << fps;
+
+    const auto hidpi_a = virtual_display::calculate(3840, 2160, 60, 1.5);
+    const auto hidpi_b = virtual_display::calculate(3840, 2160, fps, 1.5);
+    ASSERT_TRUE(hidpi_a.has_value());
+    ASSERT_TRUE(hidpi_b.has_value());
+    const auto id_a = virtual_display::identity_for_geometry(*hidpi_a);
+    const auto id_b = virtual_display::identity_for_geometry(*hidpi_b);
+    EXPECT_EQ(id_a.product_id, id_b.product_id) << "hidpi fps=" << fps;
+    EXPECT_EQ(id_a.serial_num, id_b.serial_num) << "hidpi fps=" << fps;
+    EXPECT_EQ(id_a.vendor_id, id_b.vendor_id) << "hidpi fps=" << fps;
+  }
+}
+
+TEST(VirtualDisplayIdentity, NativeResolutionsShareOneIdentity) {
+  // All native geometries share product 0x5678 by design: resolution varies
+  // by mode (proven reliable via the 1x mode-switch path on Tahoe), never
+  // by device. Verified live for 720p/1080p/1440p/4K with zero ICC growth.
+  std::uint32_t product = 0;
+  bool first = true;
+  for (const auto dims : std::initializer_list<std::pair<int, int>> {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}}) {
+    const auto geometry = virtual_display::calculate(dims.first, dims.second, 60, 1.0);
+    ASSERT_TRUE(geometry.has_value());
+    const auto identity = virtual_display::identity_for_geometry(*geometry);
+    EXPECT_EQ(identity.product_id, 0x5678u) << dims.first << "x" << dims.second;
+    if (first) {
+      product = identity.product_id;
+      first = false;
+    } else {
+      EXPECT_EQ(identity.product_id, product);
+    }
+  }
+}
+
+TEST(VirtualDisplayIdentity, HiDpiGeometrySurvivesABAReturn) {
+  // A -> B -> A must yield exactly two identities; returning to A reuses
+  // A's record instead of minting a fourth. Guards the bounded-growth claim.
+  const auto geom_a = virtual_display::calculate(3840, 2160, 60, 1.5);
+  const auto geom_b = virtual_display::calculate(1920, 1080, 60, 1.5);
+  ASSERT_TRUE(geom_a.has_value());
+  ASSERT_TRUE(geom_b.has_value());
+  const auto id_a1 = virtual_display::identity_for_geometry(*geom_a);
+  const auto id_b = virtual_display::identity_for_geometry(*geom_b);
+  const auto id_a2 = virtual_display::identity_for_geometry(*geom_a);
+  EXPECT_NE(id_a1.product_id, id_b.product_id);
+  EXPECT_EQ(id_a1.product_id, id_a2.product_id);
+  EXPECT_EQ(id_a1.serial_num, id_a2.serial_num);
+}
+
+TEST(VirtualDisplayIdentity, HiDpiIdentityRepeatsStably) {
+  // Same HiDPI geometry 100x: identical triple every time. No drift from any
+  // volatile source is possible since identity_for_geometry is pure.
+  const auto geometry = virtual_display::calculate(3840, 2160, 120, 1.5);
+  ASSERT_TRUE(geometry.has_value());
+  const auto expected = virtual_display::identity_for_geometry(*geometry);
+  for (int i = 0; i < 100; ++i) {
+    const auto actual = virtual_display::identity_for_geometry(*geometry);
+    EXPECT_EQ(actual.vendor_id, expected.vendor_id) << "iteration " << i;
+    EXPECT_EQ(actual.product_id, expected.product_id) << "iteration " << i;
+    EXPECT_EQ(actual.serial_num, expected.serial_num) << "iteration " << i;
+  }
 }
 
 TEST(VirtualDisplayGeometry, HiDpiSafeLimitCanFallBackToNative) {

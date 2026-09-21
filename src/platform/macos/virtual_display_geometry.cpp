@@ -116,21 +116,48 @@ namespace virtual_display {
 
   std::uint32_t product_id(const geometry_t &geometry) {
     if (!geometry.hidpi) {
+      // Single identity for ALL native geometries. Same-identity recreation
+      // restores the remembered mode on macOS 26, but the native 1x
+      // CGDisplaySetDisplayMode fallback in vd_helper is reliable, so every
+      // native resolution (720p/1080p/1440p/4K) and refresh rate reuses this
+      // one device. Verified on Tahoe 26.6.2.
       return 0x5678;
     }
 
+    // One BOUNDED identity per distinct HiDPI (logical, backing) geometry.
+    // Same-identity recreation with a different geometry restores the
+    // REMEMBERED mode instead of the new preferred mode on macOS 26
+    // (verified on Tahoe 26.6.2: recreating identity 0x5678 for 2560x1440
+    // after 1920x1080 came up at 1920x1080), and post-hoc HiDPI mode
+    // switching is the fragile path vd_helper deliberately avoids as
+    // primary. A fresh deterministic identity per geometry has nothing
+    // remembered, so WindowServer honors the requested preferred mode on
+    // first creation and reuses the same record on every reconnect.
+    //
+    // PRODUCT-ID DESIGN CONTRACT (changing inputs ORPHANS existing
+    // ColorSync records — one new Device.mntr.* + ICC per geometry):
+    // - ALLOWED inputs: MODE_LIST_VERSION, logical_width, logical_height,
+    //   backing_width, backing_height.
+    // - FORBIDDEN inputs: refresh_rate (a mode attribute, not device
+    //   identity — 60/90/120Hz must share one device), scale floats,
+    //   timestamps, PIDs, random values, session counters, HDR/depth flags.
+    //   Refresh is honored through the mode list (verified 60/90/120Hz on
+    //   the same identity), never through the identity.
+    // - BOUND: at most one persistent identity per canonical HiDPI
+    //   (logical, backing) pair. Native geometries always share 0x5678, so
+    //   long-term growth is O(distinct HiDPI geometries ever used), and each
+    //   is reused forever — never O(connections).
     std::uint32_t hash = 2166136261u;
     // Bump this when the CGVirtualDisplay mode-list construction changes.
     // macOS caches the selected mode by vendor/product, so reusing the old
     // identity could resurrect a stale LoDPI preference. Keep the identity
     // deterministic for a given geometry and mode-list implementation.
-    constexpr std::uint32_t MODE_LIST_VERSION = 3;
+    constexpr std::uint32_t MODE_LIST_VERSION = 4;
     hash_value(hash, MODE_LIST_VERSION);
     hash_value(hash, static_cast<std::uint32_t>(geometry.logical_width));
     hash_value(hash, static_cast<std::uint32_t>(geometry.logical_height));
     hash_value(hash, static_cast<std::uint32_t>(geometry.backing_width));
     hash_value(hash, static_cast<std::uint32_t>(geometry.backing_height));
-    hash_value(hash, static_cast<std::uint32_t>(geometry.refresh_rate));
 
     // Keep the value non-zero and visibly separate from the legacy identity.
     return (hash & 0x7fffffffu) | 0x10000000u;

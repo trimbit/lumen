@@ -48,9 +48,12 @@ namespace virtual_display {
   /**
    * @brief Return a stable product ID for this geometry.
    *
-   * macOS keys virtual-display mode preferences by vendor/product, not by
-   * serial number. The legacy native geometry keeps Lumen's old identity;
-   * HiDPI geometries receive deterministic identities derived from geometry.
+   * Native geometries always share 0x5678 (single identity; resolution and
+   * refresh vary by mode, not by device). HiDPI geometries get one
+   * deterministic identity per (logical, backing) pair. Refresh rate NEVER
+   * participates: it is a mode attribute honored through the mode list.
+   * See the PRODUCT-ID DESIGN CONTRACT in virtual_display_geometry.cpp
+   * before changing the hash inputs — any change orphans ColorSync records.
    */
   std::uint32_t product_id(const geometry_t &geometry);
 
