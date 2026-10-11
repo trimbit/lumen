@@ -1881,15 +1881,17 @@ namespace stream {
       ref->message_queue_queue->raise(type, session_id, nullptr);
     });
 
-    auto start_time = std::chrono::steady_clock::now();
-    auto current_time = start_time;
+    auto deadline = std::chrono::steady_clock::now() + timeout;
 
-    while (current_time - start_time < config::stream.ping_timeout) {
-      auto delta_time = current_time - start_time;
-
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
-      if (!msg_opt) {
+    while (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+      auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
         break;
+      }
+
+      auto msg_opt = messages->pop(std::min(remaining, std::chrono::steady_clock::duration(100ms)));
+      if (!msg_opt) {
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -1901,7 +1903,6 @@ namespace stream {
         BOOST_LOG(debug) << "Received ping [v1] from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
       } else {
         BOOST_LOG(debug) << "Received non-ping from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
-        current_time = std::chrono::steady_clock::now();
         continue;
       }
 
@@ -1910,7 +1911,9 @@ namespace stream {
       return 0;
     }
 
-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    if (session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+      BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    }
     return -1;
   }
 
@@ -2034,11 +2037,6 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
       clipboard::bridge_t::instance().session_started(session.launch_session_id);
 
       auto addr = boost::asio::ip::make_address(addr_string);
@@ -2048,12 +2046,17 @@ namespace stream {
       session.audio.peer.address(addr);
       session.audio.peer.port(0);
 
-      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
-
+      session.state.store(state_e::STARTING, std::memory_order_relaxed);
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
 
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+      // Publish only after initialization, under the control thread's session lock.
+      {
+        auto lg = session.broadcast_ref->control_server._sessions.lock();
+        session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+        session.broadcast_ref->control_server._sessions->push_back(&session);
+        session.state.store(state_e::RUNNING, std::memory_order_release);
+      }
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
