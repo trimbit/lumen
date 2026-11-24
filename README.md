@@ -234,8 +234,8 @@ upnp = enabled
 # Mark audio/video packets with DSCP QoS tags (disable if Wi-Fi routers drop tagged packets)
 dscp_tagging = enabled
 
-# macOS ScreenCaptureKit dynamic range: sdr (default) | hdr_local | hdr_canonical
-capture_dynamic_range_macos = sdr
+# macOS HDR/EDR virtual display & ScreenCaptureKit dynamic range: auto (default) | sdr | hdr_local | hdr_canonical
+capture_dynamic_range_macos = auto
 # Optional HDR10 mastering overrides in cd/m² (-1 derives peak from host EDR headroom)
 # hdr_max_luminance_macos = -1
 # hdr_min_luminance_macos = -1
@@ -567,9 +567,9 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
   - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), runtime `GET /bitrate`, capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
   - Provides Web UI Advanced options (`auto_fec`, `auto_bitrate`) for host-driven fallback using standard `IDX_LOSS_STATS` (`0x0201`) and post-warmup `IDX_REQUEST_IDR_FRAME`/`IDX_INVALIDATE_REF_FRAMES` recovery signals for VoidLink and standard clients.
 
-### macOS HDR10 Capture & Network Controls
+### macOS Full HDR/EDR Stack & Network Controls
 
-- **ScreenCaptureKit HDR10 (`src/platform/macos/hdr_capture.h`, `sc_capture.m`, `display.mm`):** Set `capture_dynamic_range_macos` (`sdr`, `hdr_local`, or `hdr_canonical`, default `sdr`) to capture 10-bit EDR content when the host display supports HDR, with automatic SDR fallback when unavailable. Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides.
+- **Virtual Display HDR/EDR + ScreenCaptureKit + Native VideoToolbox HDR (`vd_helper.m`, `hdr_capture.h`, `hdr_negotiation.h`, `hdr_dynamic_metadata.*`, `hdr_luminance_analyzer.mm`, `sc_capture.m`, `display.mm`, `vt_encoder.mm`):** Set `capture_dynamic_range_macos` (`auto`, `sdr`, `hdr_local`, or `hdr_canonical`, default `auto`). When a client requests HDR on Apple Silicon macOS 15+, `vd_helper` creates an on-demand HDR/EDR virtual display (Display P3 primaries, PQ transfer function, reference 10x / 1000-nit headroom for both Native 1x and HiDPI 2x, keeping ColorSync identity invariant) with automatic SDR fallback. Supports **HDR10 (ST 2084 PQ)**, **HLG (ARIB STD-B67)**, **HDR10+ (ST 2094-40 per-frame prefix SEI)**, **Dolby Vision Profile 8.1 & 8.4 (UNSPEC62 RPU)** via Foundation-Sunshine / MoonlightEnhanced RTSP negotiation (`X-SS-Dynamic-HDR`), real-time zero-copy Metal luminance analysis, 10-bit Full/Video range, and hardware **HEVC 4:4:4 10-bit / 8-bit** (dynamically probed). Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides.
 - **Network & Resolution Controls (`src/config.*`, `src/stream.cpp`, `src/nvhttp.cpp`, `src/rtsp.cpp`):** Use `dscp_tagging` (default `enabled`) to toggle DSCP QoS packet marking on audio/video sockets, and `max_stream_resolution` (`<width>x<height>`) to cap client-requested stream dimensions with even aspect-ratio scaling.
 
 ### Idle Bandwidth & Power Optimizations

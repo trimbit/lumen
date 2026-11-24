@@ -23,6 +23,24 @@ struct AVPacket;
 
 namespace video {
 
+  /**
+   * @brief Negotiated dynamic HDR format reported in X-SS-Dynamic-HDR.
+   * @details Values are wire-stable and match Foundation-Sunshine / MoonlightEnhanced.
+   */
+  enum class dynamic_hdr_format_e : std::uint8_t {
+    none = 0,  ///< Plain HDR10, plain HLG, or SDR
+    hdr10_plus = 1,  ///< SMPTE ST 2094-40 (PQ)
+    hdr_vivid_pq = 2,  ///< CUVA HDR Vivid (PQ)
+    hdr_vivid_hlg = 3,  ///< CUVA HDR Vivid (HLG)
+    dolby_vision_8_1 = 4,  ///< Dolby Vision Profile 8.1 (PQ base)
+    dolby_vision_8_4 = 5,  ///< Dolby Vision Profile 8.4 (HLG base)
+  };
+
+  inline constexpr bool dynamic_hdr_is_dolby_vision(dynamic_hdr_format_e format) noexcept {
+    return format == dynamic_hdr_format_e::dolby_vision_8_1 ||
+           format == dynamic_hdr_format_e::dolby_vision_8_4;
+  }
+
   /* Encoding configuration requested by remote client */
   struct config_t {
     int width;  // Video width in pixels
@@ -33,20 +51,33 @@ namespace video {
     int slicesPerFrame;  // Number of slices per frame
     int numRefFrames;  // Max number of reference frames
 
-    /* Requested color range and SDR encoding colorspace, HDR encoding colorspace is always BT.2020+ST2084
+    /* Requested color range and SDR encoding colorspace, HDR encoding colorspace is BT.2020+ST2084 (dynamicRange=1) or BT.2020+HLG (dynamicRange=2)
        Color range (encoderCscMode & 0x1) : 0 - limited, 1 - full
        SDR encoding colorspace (encoderCscMode >> 1) : 0 - BT.601, 1 - BT.709, 2 - BT.2020 */
     int encoderCscMode;
 
     int videoFormat;  // 0 - H.264, 1 - HEVC, 2 - AV1
 
-    /* Encoding color depth (bit depth): 0 - 8-bit, 1 - 10-bit
-       HDR encoding activates when color depth is higher than 8-bit and the display which is being captured is operating in HDR mode */
+    /* Encoding dynamic range / transfer mode: 0 - 8-bit SDR, 1 - 10-bit PQ HDR, 2 - 10-bit HLG HDR
+       HDR encoding activates when dynamicRange > 0 and the display being captured is operating in HDR mode */
     int dynamicRange;
 
     int chromaSamplingType;  // 0 - 4:2:0, 1 - 4:4:4
 
     int enableIntraRefresh;  // 0 - disabled, 1 - enabled
+
+    // Dynamic HDR negotiation state (Foundation-Sunshine / MoonlightEnhanced compatible)
+    std::uint32_t dynamicHdrCaps {0};  // x-ss-video[0].dynamicHdrCaps bitmask
+    bool dynamicHdrCapsReported {false};  // True when client sent a valid dynamicHdrCaps value
+    std::uint8_t dolbyVisionDirectSurface {0};  // x-ss-video[0].dolbyVisionDirectSurface (0/1)
+    std::uint8_t dynamicHdrPreference {0};  // x-ss-video[0].dynamicHdrPreference (0=auto, 1=DV, 2=HDR10+, 3=HDR10)
+    dynamic_hdr_format_e dynamicHdrFormat {dynamic_hdr_format_e::none};  // Host-selected format
+
+    // Optional client display peak luminance triad (0 = unset).
+    // Used ONLY for HDR10+ targeted_system_display_maximum_luminance, never for host ST.2086 MDCV / DV L6.
+    std::uint16_t clientMaxBrightness {0};
+    std::uint16_t clientMinBrightness {0};
+    std::uint16_t clientMaxAverageBrightness {0};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

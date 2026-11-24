@@ -16,8 +16,12 @@
 
   #include "../../../tests_common.h"
   #include "src/config.h"
+  #include "src/hdr_negotiation.h"
+  #include "src/platform/macos/av_img_t.h"
   #include "src/platform/macos/hdr_capture.h"
   #include "src/utility.h"
+  #include "src/video.h"
+  #include "src/video_colorspace.h"
 
 using namespace std::literals;  ///< Lets the tests spell expected names as `"sdr"sv`.
 
@@ -85,11 +89,13 @@ private:
  * @brief Each accepted spelling names its dynamic range, and nothing else does.
  */
 TEST(MacosHdrCapture, MapsConfiguredNamesToADynamicRange) {
+  EXPECT_EQ(capture_dynamic_range_e::automatic, platf::macos_hdr::dynamic_range_from_view("auto"));
   EXPECT_EQ(capture_dynamic_range_e::sdr, platf::macos_hdr::dynamic_range_from_view("sdr"));
   EXPECT_EQ(capture_dynamic_range_e::hdr_local, platf::macos_hdr::dynamic_range_from_view("hdr_local"));
   EXPECT_EQ(capture_dynamic_range_e::hdr_canonical, platf::macos_hdr::dynamic_range_from_view("hdr_canonical"));
 
   // sunshine.conf is edited by hand, so case and stray whitespace must not silently drop a host to SDR.
+  EXPECT_EQ(capture_dynamic_range_e::automatic, platf::macos_hdr::dynamic_range_from_view("  AUTO \t"));
   EXPECT_EQ(capture_dynamic_range_e::hdr_canonical, platf::macos_hdr::dynamic_range_from_view("  HDR_Canonical \t"));
   EXPECT_EQ(capture_dynamic_range_e::hdr_local, platf::macos_hdr::dynamic_range_from_view("HDR_LOCAL"));
 }
@@ -110,13 +116,19 @@ TEST(MacosHdrCapture, FallsBackToSdrForAnythingElse) {
  * @brief Naming a dynamic range reproduces a configuration value that names it again.
  */
 TEST(MacosHdrCapture, NamesRangesTheWayTheConfigSpellsThem) {
+  EXPECT_EQ("auto"sv, platf::macos_hdr::to_string(capture_dynamic_range_e::automatic));
   EXPECT_EQ("sdr"sv, platf::macos_hdr::to_string(capture_dynamic_range_e::sdr));
   EXPECT_EQ("hdr_local"sv, platf::macos_hdr::to_string(capture_dynamic_range_e::hdr_local));
   EXPECT_EQ("hdr_canonical"sv, platf::macos_hdr::to_string(capture_dynamic_range_e::hdr_canonical));
 
-  for (const auto range : {capture_dynamic_range_e::sdr, capture_dynamic_range_e::hdr_local, capture_dynamic_range_e::hdr_canonical}) {
+  for (const auto range : {capture_dynamic_range_e::automatic, capture_dynamic_range_e::sdr, capture_dynamic_range_e::hdr_local, capture_dynamic_range_e::hdr_canonical}) {
     EXPECT_EQ(range, platf::macos_hdr::dynamic_range_from_view(platf::macos_hdr::to_string(range)));
   }
+
+  EXPECT_EQ(0, platf::macos_hdr::sck_dynamic_range_value(capture_dynamic_range_e::sdr));
+  EXPECT_EQ(1, platf::macos_hdr::sck_dynamic_range_value(capture_dynamic_range_e::hdr_local));
+  EXPECT_EQ(2, platf::macos_hdr::sck_dynamic_range_value(capture_dynamic_range_e::hdr_canonical));
+  EXPECT_EQ(2, platf::macos_hdr::sck_dynamic_range_value(capture_dynamic_range_e::automatic));
 }
 
 /**
@@ -151,6 +163,7 @@ TEST(MacosHdrCapture, RequiresEveryGateBeforeEnablingHdr) {
   constexpr double capable = 5.0;
   constexpr double incapable = 1.0;
 
+  EXPECT_TRUE(platf::macos_hdr::hdr_capture_enabled({.range = capture_dynamic_range_e::automatic, .maximum_potential_edr = capable, .platform_supports_hdr = true, .session_requests_10bit = true}));
   EXPECT_TRUE(platf::macos_hdr::hdr_capture_enabled({.range = canonical, .maximum_potential_edr = capable, .platform_supports_hdr = true, .session_requests_10bit = true}));
   EXPECT_TRUE(platf::macos_hdr::hdr_capture_enabled({.range = local, .maximum_potential_edr = capable, .platform_supports_hdr = true, .session_requests_10bit = true}));
 
@@ -403,10 +416,11 @@ INSTANTIATE_TEST_SUITE_P(
   MacosHdrCaptureValues,
   MacosHdrCaptureConfigTest,
   testing::Values(
+    MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = auto\n"sv, "auto"sv},
     MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = sdr\n"sv, "sdr"sv},
     MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = hdr_local\n"sv, "hdr_local"sv},
     MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = hdr_canonical\n"sv, "hdr_canonical"sv},
-    MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = hdr\n"sv, "sdr"sv}
+    MacosHdrCaptureConfigParam {"capture_dynamic_range_macos = hdr\n"sv, "auto"sv}
   )
 );
 
@@ -466,6 +480,154 @@ TEST(MacosHdrMetadataConfig, ReadsTheConfiguredLuminances) {
   // A peak beyond anything a display reaches is refused, and the previous value stays in effect.
   apply_hdr_config_for_test("hdr_max_luminance_macos = 20000\n"sv);
   EXPECT_DOUBLE_EQ(-1.0, config::video.vt.hdr_max_luminance_macos);
+}
+
+TEST(MacosVirtualDisplayHdr, OnlyEnablesHdrWhenAllGatesPass) {
+  for (const auto range : {capture_dynamic_range_e::automatic, capture_dynamic_range_e::hdr_canonical, capture_dynamic_range_e::hdr_local}) {
+    EXPECT_TRUE(platf::macos_hdr::virtual_display_should_enable_hdr({.range = range, .platform_supports_hdr = true, .session_requests_hdr = true}));
+    EXPECT_FALSE(platf::macos_hdr::virtual_display_should_enable_hdr({.range = range, .platform_supports_hdr = true, .session_requests_hdr = false}));
+    EXPECT_FALSE(platf::macos_hdr::virtual_display_should_enable_hdr({.range = range, .platform_supports_hdr = false, .session_requests_hdr = true}));
+  }
+  EXPECT_FALSE(platf::macos_hdr::virtual_display_should_enable_hdr({.range = capture_dynamic_range_e::sdr, .platform_supports_hdr = true, .session_requests_hdr = true}));
+}
+
+TEST(MacosHdrColorspace, MapsPqHlgFullRangeAndDolbyVisionGuard) {
+  video::config_t cfg {};
+  cfg.encoderCscMode = 3;  // Rec.709 + Full Range
+  cfg.dynamicRange = 1;  // PQ
+
+  const auto pq_full = video::colorspace_from_client_config(cfg, true);
+  EXPECT_EQ(video::colorspace_e::bt2020, pq_full.colorspace);
+  EXPECT_TRUE(video::colorspace_is_hdr(pq_full));
+  EXPECT_EQ(10u, pq_full.bit_depth);
+  EXPECT_TRUE(pq_full.full_range);
+  EXPECT_EQ(AVCOL_TRC_SMPTE2084, video::avcodec_colorspace_from_sunshine_colorspace(pq_full).transfer_function);
+
+  // Guardrail #1: Dolby Vision Profile 8 RPU declares bl_video_full_range_flag = 0 -> must force Video Range.
+  cfg.dynamicHdrFormat = video::dynamic_hdr_format_e::dolby_vision_8_1;
+  const auto dv81 = video::colorspace_from_client_config(cfg, true);
+  EXPECT_EQ(video::colorspace_e::bt2020, dv81.colorspace);
+  EXPECT_FALSE(dv81.full_range);
+
+  // HLG (dynamicRange == 2) without DV preserves Full Range and maps to ARIB STD-B67.
+  cfg.dynamicRange = 2;
+  cfg.dynamicHdrFormat = video::dynamic_hdr_format_e::none;
+  const auto hlg_full = video::colorspace_from_client_config(cfg, true);
+  EXPECT_EQ(video::colorspace_e::bt2020hlg, hlg_full.colorspace);
+  EXPECT_TRUE(video::colorspace_is_hdr(hlg_full));
+  EXPECT_EQ(10u, hlg_full.bit_depth);
+  EXPECT_TRUE(hlg_full.full_range);
+  EXPECT_EQ(AVCOL_TRC_ARIB_STD_B67, video::avcodec_colorspace_from_sunshine_colorspace(hlg_full).transfer_function);
+
+  // DV 8.4 on HLG also forces Limited Range.
+  cfg.dynamicHdrFormat = video::dynamic_hdr_format_e::dolby_vision_8_4;
+  const auto dv84 = video::colorspace_from_client_config(cfg, true);
+  EXPECT_EQ(video::colorspace_e::bt2020hlg, dv84.colorspace);
+  EXPECT_FALSE(dv84.full_range);
+
+  // 10-bit SDR when display is not HDR.
+  cfg.dynamicRange = 1;
+  cfg.dynamicHdrFormat = video::dynamic_hdr_format_e::none;
+  const auto sdr10 = video::colorspace_from_client_config(cfg, false);
+  EXPECT_FALSE(video::colorspace_is_hdr(sdr10));
+  EXPECT_EQ(10u, sdr10.bit_depth);
+  EXPECT_TRUE(sdr10.full_range);
+}
+
+TEST(MacosHdrColorspace, MapsAllEightCoreVideoBiPlanarPixelFormats) {
+  EXPECT_EQ(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, platf::cv_pixel_format_for_stream(false, false, false));
+  EXPECT_EQ(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, platf::cv_pixel_format_for_stream(false, false, true));
+  EXPECT_EQ(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, platf::cv_pixel_format_for_stream(false, true, false));
+  EXPECT_EQ(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, platf::cv_pixel_format_for_stream(false, true, true));
+  EXPECT_EQ(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange, platf::cv_pixel_format_for_stream(true, false, false));
+  EXPECT_EQ(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, platf::cv_pixel_format_for_stream(true, false, true));
+  EXPECT_EQ(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, platf::cv_pixel_format_for_stream(true, true, false));
+  EXPECT_EQ(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, platf::cv_pixel_format_for_stream(true, true, true));
+}
+
+TEST(DynamicHdrNegotiation, MatchesFoundationAndMoonlightEnhancedRules) {
+  // Legacy client (no caps reported): never DV, allows HDR10+ on PQ HEVC, plain on HLG.
+  const auto legacy_req = hdr::parse_dynamic_hdr_request(std::nullopt, std::nullopt, std::nullopt);
+  EXPECT_FALSE(legacy_req.caps_reported);
+  const auto legacy_pq = hdr::select_dynamic_hdr(legacy_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, legacy_pq.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, legacy_pq.fallback_reason);
+  const auto legacy_hlg = hdr::select_dynamic_hdr(legacy_req, {.video_format = 1, .dynamic_range_mode = 2, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, legacy_hlg.format);
+
+  // Unknown upper bits masked off while preserving caps_reported = true.
+  const auto masked_req = hdr::parse_dynamic_hdr_request("255"sv, "1"sv, "0"sv);
+  EXPECT_TRUE(masked_req.caps_reported);
+  EXPECT_EQ(0x1Fu, masked_req.caps_mask);
+
+  // DV 8.1 selected on PQ + HEVC + 4:2:0 + directSurface (even when 8.4 is also advertised).
+  const auto dv81 = hdr::select_dynamic_hdr(masked_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::dolby_vision_8_1, dv81.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, dv81.fallback_reason);
+
+  // Both 8.1 and 8.4 reported on HLG -> colorspace_unsupported.
+  const auto both_on_hlg = hdr::select_dynamic_hdr(masked_req, {.video_format = 1, .dynamic_range_mode = 2, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, both_on_hlg.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::colorspace_unsupported, both_on_hlg.fallback_reason);
+
+  // DV 8.4 selected when ONLY 8.4 is reported on HLG + HEVC + 4:2:0 + directSurface.
+  const auto req_84_only = hdr::parse_dynamic_hdr_request("17"sv, "1"sv, "0"sv);  // 0x10 (DV84) | 0x01 (HDR10+)
+  const auto dv84 = hdr::select_dynamic_hdr(req_84_only, {.video_format = 1, .dynamic_range_mode = 2, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::dolby_vision_8_4, dv84.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, dv84.fallback_reason);
+
+  // YUV 4:4:4 guard: DV refused with colorspace_unsupported, falls through to HDR10+ on PQ.
+  const auto yuv444_pq = hdr::select_dynamic_hdr(masked_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 1});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, yuv444_pq.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::colorspace_unsupported, yuv444_pq.fallback_reason);
+
+  // Direct surface missing -> direct_surface_missing + fall through to HDR10+.
+  const auto no_surface_req = hdr::parse_dynamic_hdr_request("9"sv, "0"sv, "1"sv);  // DV81 | HDR10+
+  const auto no_surface = hdr::select_dynamic_hdr(no_surface_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, no_surface.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::direct_surface_missing, no_surface.fallback_reason);
+
+  // Non-HEVC codec -> codec_unsupported.
+  const auto av1_pq = hdr::select_dynamic_hdr(masked_req, {.video_format = 2, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, av1_pq.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::codec_unsupported, av1_pq.fallback_reason);
+
+  // Preference HDR10+ (2) & HDR10-only (3) with DV-capable client -> preference fallback.
+  const auto pref_plus_req = hdr::parse_dynamic_hdr_request("9"sv, "1"sv, "2"sv);
+  const auto pref_plus = hdr::select_dynamic_hdr(pref_plus_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, pref_plus.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::preference, pref_plus.fallback_reason);
+
+  const auto pref_hdr10_req = hdr::parse_dynamic_hdr_request("9"sv, "1"sv, "3"sv);
+  const auto pref_hdr10 = hdr::select_dynamic_hdr(pref_hdr10_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, pref_hdr10.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::preference, pref_hdr10.fallback_reason);
+
+  // SDR or host HDR disabled always returns {none, none}.
+  const auto sdr_sel = hdr::select_dynamic_hdr(masked_req, {.video_format = 1, .dynamic_range_mode = 0, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, sdr_sel.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, sdr_sel.fallback_reason);
+
+  const auto host_off = hdr::select_dynamic_hdr(masked_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0, .host_hdr_enabled = false});
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, host_off.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, host_off.fallback_reason);
+}
+
+TEST(DynamicHdrNegotiation, ParsesClientBrightnessTriadAtomically) {
+  const auto ok = hdr::parse_client_brightness_triad("1000"sv, "0.005"sv, "400"sv);
+  EXPECT_TRUE(ok.reported);
+  EXPECT_EQ(1000u, ok.max_nits);
+  EXPECT_EQ(0u, ok.min_nits);
+  EXPECT_EQ(400u, ok.max_average_nits);
+
+  // Missing any field rejects all three.
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("1000"sv, std::nullopt, "400"sv).reported);
+  // Out of range or inconsistent ordering rejects all three.
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("0"sv, "0"sv, "0"sv).reported);
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("20000"sv, "0"sv, "400"sv).reported);
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("400"sv, "0"sv, "600"sv).reported);
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("1000"sv, "50"sv, "20"sv).reported);
+  EXPECT_FALSE(hdr::parse_client_brightness_triad("abc"sv, "0"sv, "400"sv).reported);
 }
 
 #endif

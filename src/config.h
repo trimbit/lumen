@@ -80,12 +80,12 @@ namespace config {
       int vt_coder;
 
       /**
-       * @brief The dynamic range to ask ScreenCaptureKit for on macOS: `sdr`, `hdr_local` or `hdr_canonical`.
+       * @brief The dynamic range to ask ScreenCaptureKit for on macOS: `auto`, `sdr`, `hdr_local` or `hdr_canonical`.
        *
-       * macOS has no HDR display-mode API, so this switch plus the captured screen's EDR headroom is what
-       * makes a stream HDR.
+       * `auto` (default) creates an HDR virtual display and captures canonical Rec.2100 HDR whenever
+       * a client negotiates HDR on Apple Silicon macOS 15+, while keeping SDR sessions untouched.
        */
-      std::string capture_dynamic_range_macos {"sdr"};
+      std::string capture_dynamic_range_macos {"auto"};
 
       /**
        * @brief The HDR10 mastering peak luminance to declare for a macOS screen, in cd/m2.

@@ -38,6 +38,9 @@ namespace rtsp_stream {
     bool enable_hdr;
     bool enable_sops;
     bool enable_mic {};
+    std::uint16_t client_max_brightness {0};
+    std::uint16_t client_min_brightness {0};
+    std::uint16_t client_max_average_brightness {0};
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;

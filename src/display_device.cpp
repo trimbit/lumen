@@ -19,6 +19,7 @@
 // local includes
 #include "audio.h"
 #include "platform/common.h"
+#include "platform/macos/hdr_capture.h"
 #include "platform/macos/virtual_display_geometry.h"
 #include "rtsp.h"
 
@@ -798,6 +799,12 @@ namespace display_device {
       }
 
       const auto vd_identity = virtual_display::identity_for_geometry(*geometry, LUMEN_VD_PRIMARY_SLOT);
+      const auto requested_range = platf::macos_hdr::dynamic_range_from_view(video_config.vt.capture_dynamic_range_macos);
+      const bool enable_hdr = platf::macos_hdr::virtual_display_should_enable_hdr({
+        .range = requested_range,
+        .platform_supports_hdr = platf::macos_platform_supports_hdr_capture(),
+        .session_requests_hdr = session.enable_hdr,
+      });
       BOOST_LOG(info) << "Virtual display geometry: stream=" << geometry->stream_width << "x" << geometry->stream_height
                       << "@" << geometry->refresh_rate << ", client=" << client_desc
                       << ", requested_scale=" << requested_scale
@@ -805,6 +812,7 @@ namespace display_device {
                       << ", logical=" << geometry->logical_width << "x" << geometry->logical_height
                       << ", backing=" << geometry->backing_width << "x" << geometry->backing_height
                       << ", hidpi=" << (geometry->hidpi ? "yes" : "no")
+                      << ", hdr=" << (enable_hdr ? "yes" : "no")
                       << ", identity vendor=0x" << std::hex << vd_identity.vendor_id << std::dec
                       << " (" << vd_identity.vendor_id << ") product=0x" << std::hex << vd_identity.product_id << std::dec
                       << " (" << vd_identity.product_id << ") serial=0x" << std::hex << vd_identity.serial_num << std::dec
@@ -817,10 +825,12 @@ namespace display_device {
         geometry->stream_width, geometry->stream_height, geometry->refresh_rate,
         geometry->logical_width, geometry->logical_height,
         geometry->backing_width, geometry->backing_height,
-        vd_identity.product_id
+        vd_identity.product_id,
+        enable_hdr
       );
       if (vd_id != 0) {
-        BOOST_LOG(info) << "Created virtual display " << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz)"
+        BOOST_LOG(info) << "Created virtual display " << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz, hdr="
+                        << (enable_hdr ? "yes" : "no") << ", edr_headroom=" << platf::virtual_display_get_edr_headroom() << "x)"
                         << " identity vendor=" << vd_identity.vendor_id << " product=" << vd_identity.product_id
                         << " serial=" << vd_identity.serial_num << " (CGDirectDisplayID " << vd_id << " is volatile, not identity)";
         // Give the window server time to register the display before capture

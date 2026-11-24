@@ -24,6 +24,7 @@
 #include <crt_externs.h>
 #include <pwd.h>
 #include <sys/qos.h>
+#include <sys/sysctl.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
 // lib includes
@@ -372,10 +373,11 @@ namespace platf {
   std::uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                        int logical_width, int logical_height,
                                        int backing_width, int backing_height,
-                                       std::uint32_t product_id) {
+                                       std::uint32_t product_id,
+                                       bool enable_hdr) {
     return ::virtual_display_create(stream_width, stream_height, fps,
                                     logical_width, logical_height,
-                                    backing_width, backing_height, product_id);
+                                    backing_width, backing_height, product_id, enable_hdr);
   }
 
   void virtual_display_destroy() {
@@ -384,6 +386,25 @@ namespace platf {
 
   std::uint32_t virtual_display_get_id() {
     return ::virtual_display_get_id();
+  }
+
+  double virtual_display_get_edr_headroom() {
+    return ::virtual_display_get_edr_headroom();
+  }
+
+  bool macos_platform_supports_hdr_capture() {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+    if (@available(macOS 15.0, *)) {
+      int arm64 {};
+      size_t size = sizeof(arm64);
+      if (sysctlbyname("hw.optional.arm64", &arm64, &size, nullptr, 0) != 0) {
+        BOOST_LOG(warning) << "Could not read hw.optional.arm64; assuming this machine cannot capture HDR"sv;
+        return false;
+      }
+      return arm64 != 0;
+    }
+#endif
+    return false;
   }
 
   void restart() {

@@ -40,6 +40,7 @@ const config = ref(props.config)
     <div class="mb-3">
       <label for="capture_dynamic_range_macos" class="form-label">{{ $t('config.capture_dynamic_range_macos') }}</label>
       <select id="capture_dynamic_range_macos" class="form-select" v-model="config.capture_dynamic_range_macos">
+        <option value="auto">{{ $t('config.capture_dynamic_range_macos_auto') }}</option>
         <option value="sdr">{{ $t('config.capture_dynamic_range_macos_sdr') }}</option>
         <option value="hdr_local">{{ $t('config.capture_dynamic_range_macos_hdr_local') }}</option>
         <option value="hdr_canonical">{{ $t('config.capture_dynamic_range_macos_hdr_canonical') }}</option>

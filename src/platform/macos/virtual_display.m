@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <libproc.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -24,6 +25,7 @@ extern char **environ;
 static pthread_mutex_t vd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pid_t vd_helper_pid = 0;
 static uint32_t vd_display_id = 0;
+static double vd_edr_headroom = 1.0;
 static int vd_ctrl_pipe_write = -1;
 
 // Get the path to the vd_helper binary (same directory as sunshine)
@@ -109,7 +111,7 @@ static void terminate_helper_process(pid_t pid, uint32_t display_id) {
 uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                 int logical_width, int logical_height,
                                 int backing_width, int backing_height,
-                                uint32_t product_id) {
+                                uint32_t product_id, bool enable_hdr) {
   pthread_mutex_lock(&vd_mutex);
 
   // Destroy existing display first if active
@@ -117,6 +119,7 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     terminate_helper_process(vd_helper_pid, vd_display_id);
     vd_helper_pid = 0;
     vd_display_id = 0;
+    vd_edr_headroom = 1.0;
   }
 
   // Clean up any stale orphaned vd_helper processes from previous runs/crashes
@@ -135,9 +138,9 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     return 0;
   }
 
-  NSLog(@"[Sunshine] Spawning vd_helper: %@ stream=%dx%d logical=%dx%d backing=%dx%d fps=%d product=%u",
+  NSLog(@"[Sunshine] Spawning vd_helper: %@ stream=%dx%d logical=%dx%d backing=%dx%d fps=%d product=%u hdr=%s",
         helper, stream_width, stream_height, logical_width, logical_height,
-        backing_width, backing_height, fps, product_id);
+        backing_width, backing_height, fps, product_id, enable_hdr ? "yes" : "no");
 
   // Pipe for reading displayID from child's stdout
   int outpipe[2];
@@ -168,6 +171,7 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   snprintf(backingWidthStr, sizeof(backingWidthStr), "%d", backing_width);
   snprintf(backingHeightStr, sizeof(backingHeightStr), "%d", backing_height);
   snprintf(productIDStr, sizeof(productIDStr), "%u", product_id);
+  const char *hdrStr = enable_hdr ? "1" : "0";
 
   const char *argv[] = {
     [helper fileSystemRepresentation],
@@ -179,6 +183,7 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     backingWidthStr,
     backingHeightStr,
     productIDStr,
+    hdrStr,
     NULL
   };
 
@@ -246,7 +251,8 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     return 0;
   }
 
-  uint32_t displayID = (uint32_t)strtoul(buf, NULL, 10);
+  char *endptr = NULL;
+  uint32_t displayID = (uint32_t)strtoul(buf, &endptr, 10);
   if (displayID == 0) {
     NSLog(@"[Sunshine] vd_helper returned displayID=0, killing");
     terminate_helper_process(pid, 0);
@@ -254,10 +260,20 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
     return 0;
   }
 
+  double measuredEDR = 1.0;
+  if (endptr && *endptr != '\0') {
+    char *edrEnd = NULL;
+    double parsedEDR = strtod(endptr, &edrEnd);
+    if (edrEnd != endptr && isfinite(parsedEDR) && parsedEDR > 1.0) {
+      measuredEDR = parsedEDR;
+    }
+  }
+
   vd_helper_pid = pid;
   vd_display_id = displayID;
+  vd_edr_headroom = measuredEDR;
 
-  NSLog(@"[Sunshine] Virtual display %u created via vd_helper (pid=%d)", displayID, pid);
+  NSLog(@"[Sunshine] Virtual display %u created via vd_helper (pid=%d, edr_headroom=%.2fx)", displayID, pid, measuredEDR);
 
   // Write display ID to file so launch scripts can find the virtual display
   [@(displayID).stringValue writeToFile:@"/tmp/sunshine_vd_id" atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -285,6 +301,7 @@ void virtual_display_destroy(void) {
     terminate_helper_process(vd_helper_pid, vd_display_id);
     vd_helper_pid = 0;
     vd_display_id = 0;
+    vd_edr_headroom = 1.0;
   }
 
   pthread_mutex_unlock(&vd_mutex);
@@ -293,6 +310,13 @@ void virtual_display_destroy(void) {
 uint32_t virtual_display_get_id(void) {
   pthread_mutex_lock(&vd_mutex);
   uint32_t result = vd_display_id;
+  pthread_mutex_unlock(&vd_mutex);
+  return result;
+}
+
+double virtual_display_get_edr_headroom(void) {
+  pthread_mutex_lock(&vd_mutex);
+  double result = vd_edr_headroom;
   pthread_mutex_unlock(&vd_mutex);
   return result;
 }

@@ -14,7 +14,8 @@ namespace video {
     rec601,  ///< Rec. 601
     rec709,  ///< Rec. 709
     bt2020sdr,  ///< Rec. 2020 SDR
-    bt2020,  ///< Rec. 2020 HDR
+    bt2020,  ///< Rec. 2020 HDR (ST 2084 PQ)
+    bt2020hlg,  ///< Rec. 2020 HDR (ARIB STD-B67 HLG)
   };
 
   struct sunshine_colorspace_t {

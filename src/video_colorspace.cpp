@@ -16,7 +16,8 @@ extern "C" {
 namespace video {
 
   bool colorspace_is_hdr(const sunshine_colorspace_t &colorspace) {
-    return colorspace.colorspace == colorspace_e::bt2020;
+    return colorspace.colorspace == colorspace_e::bt2020 ||
+           colorspace.colorspace == colorspace_e::bt2020hlg;
   }
 
   sunshine_colorspace_t colorspace_from_client_config(const config_t &config, bool hdr_display) {
@@ -25,8 +26,13 @@ namespace video {
     /* See video::config_t declaration for details */
 
     if (config.dynamicRange > 0 && hdr_display) {
-      // Rec. 2020 with ST 2084 perceptual quantizer
-      colorspace.colorspace = colorspace_e::bt2020;
+      if (config.dynamicRange == 2) {
+        // Rec. 2020 with ARIB STD-B67 HLG
+        colorspace.colorspace = colorspace_e::bt2020hlg;
+      } else {
+        // Rec. 2020 with ST 2084 perceptual quantizer
+        colorspace.colorspace = colorspace_e::bt2020;
+      }
     } else {
       switch (config.encoderCscMode >> 1) {
         case 0:
@@ -51,7 +57,7 @@ namespace video {
       }
     }
 
-    colorspace.full_range = (config.encoderCscMode & 0x1);
+    colorspace.full_range = (config.encoderCscMode & 0x1) != 0;
 
     switch (config.dynamicRange) {
       case 0:
@@ -59,6 +65,7 @@ namespace video {
         break;
 
       case 1:
+      case 2:
         colorspace.bit_depth = 10;
         break;
 
@@ -71,6 +78,13 @@ namespace video {
     if (colorspace.colorspace == colorspace_e::bt2020sdr && colorspace.bit_depth != 10) {
       BOOST_LOG(error) << "BT.2020 SDR colorspace expects 10-bit color depth, falling back to Rec. 709";
       colorspace.colorspace = colorspace_e::rec709;
+    }
+
+    // Dolby Vision Profile 8.1/8.4 RPU templates declare bl_video_full_range_flag = 0
+    // with Limited Range YCC-to-RGB offsets. Keep capture, encoder, and VUI strictly
+    // in Limited (Video) Range whenever Dolby Vision is active.
+    if (colorspace_is_hdr(colorspace) && dynamic_hdr_is_dolby_vision(config.dynamicHdrFormat)) {
+      colorspace.full_range = false;
     }
 
     return colorspace;
@@ -113,6 +127,15 @@ namespace video {
         avcodec_colorspace.matrix = AVCOL_SPC_BT2020_NCL;
         avcodec_colorspace.software_format = SWS_CS_BT2020;
         break;
+
+      case colorspace_e::bt2020hlg:
+        // Rec. 2020 with ARIB STD-B67 HLG
+        avcodec_colorspace.primaries = AVCOL_PRI_BT2020;
+        assert(sunshine_colorspace.bit_depth == 10);
+        avcodec_colorspace.transfer_function = AVCOL_TRC_ARIB_STD_B67;
+        avcodec_colorspace.matrix = AVCOL_SPC_BT2020_NCL;
+        avcodec_colorspace.software_format = SWS_CS_BT2020;
+        break;
     }
 
     avcodec_colorspace.range = sunshine_colorspace.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
@@ -135,6 +158,7 @@ namespace video {
           Kb = 0.0722;
           break;
         case colorspace_e::bt2020:
+        case colorspace_e::bt2020hlg:
         case colorspace_e::bt2020sdr:
           Kr = 0.2627;
           Kb = 0.0593;
@@ -235,6 +259,7 @@ namespace video {
         result = &colors[4];
         break;
       case colorspace_e::bt2020:
+      case colorspace_e::bt2020hlg:
       case colorspace_e::bt2020sdr:
         result = &colors[8];
         break;

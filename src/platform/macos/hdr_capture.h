@@ -29,15 +29,26 @@ namespace platf::macos_hdr {
     sdr,
 
     /**
+     * @brief Automatic HDR: create an HDR virtual display and capture `.hdrCanonicalDisplay`
+     *        whenever the client negotiates HDR on Apple Silicon macOS 15+, otherwise stay SDR.
+     */
+    automatic,
+
+    /**
      * @brief `.hdrLocalDisplay`: a picture tuned to the host panel.
      */
     hdr_local,
 
     /**
-     * @brief `.hdrCanonicalDisplay`: the Rec.2100 PQ reference, which is what a remote client wants.
+     * @brief `.hdrCanonicalDisplay`: the Rec.2100 reference, which is what a remote client wants.
      */
     hdr_canonical,
   };
+
+  /**
+   * @brief The configuration spelling of `capture_dynamic_range_e::automatic`.
+   */
+  inline constexpr std::string_view kAutoName = "auto";
 
   /**
    * @brief The configuration spelling of `capture_dynamic_range_e::sdr`.
@@ -153,6 +164,9 @@ namespace platf::macos_hdr {
    *         missing or mistyped value keeps the behaviour this platform has always had.
    */
   inline capture_dynamic_range_e dynamic_range_from_view(std::string_view value) {
+    if (matches_name(value, kAutoName)) {
+      return capture_dynamic_range_e::automatic;
+    }
     if (matches_name(value, kHdrCanonicalName)) {
       return capture_dynamic_range_e::hdr_canonical;
     }
@@ -170,6 +184,8 @@ namespace platf::macos_hdr {
    */
   inline std::string_view to_string(capture_dynamic_range_e range) {
     switch (range) {
+      case capture_dynamic_range_e::automatic:
+        return kAutoName;
       case capture_dynamic_range_e::hdr_canonical:
         return kHdrCanonicalName;
       case capture_dynamic_range_e::hdr_local:
@@ -178,6 +194,42 @@ namespace platf::macos_hdr {
         break;
     }
     return kSdrName;
+  }
+
+  /**
+   * @brief Map a configured range to the raw `SCCaptureDynamicRange` integer (0=SDR, 1=local, 2=canonical).
+   */
+  inline int sck_dynamic_range_value(capture_dynamic_range_e range) {
+    switch (range) {
+      case capture_dynamic_range_e::automatic:
+      case capture_dynamic_range_e::hdr_canonical:
+        return 2;
+      case capture_dynamic_range_e::hdr_local:
+        return 1;
+      case capture_dynamic_range_e::sdr:
+        break;
+    }
+    return 0;
+  }
+
+  /**
+   * @brief Inputs needed to decide whether `vd_helper` should create an HDR/EDR virtual display.
+   */
+  struct virtual_display_hdr_request_t {
+    capture_dynamic_range_e range;  ///< Configured `capture_dynamic_range_macos`.
+    bool platform_supports_hdr;  ///< Apple Silicon macOS 15+ runtime check.
+    bool session_requests_hdr;  ///< Client `/launch` or `/resume` `hdrMode != 0`.
+  };
+
+  /**
+   * @brief Decide whether `vd_helper` should configure the virtual display for HDR/EDR (`transferFunction=1`).
+   * @details Enabling `transferFunction=1` removes SDR color modes from the virtual display, so it must
+   *          only activate when HDR capture is allowed, the platform supports it, and the client requested HDR.
+   */
+  inline bool virtual_display_should_enable_hdr(const virtual_display_hdr_request_t &request) {
+    return request.range != capture_dynamic_range_e::sdr &&
+           request.platform_supports_hdr &&
+           request.session_requests_hdr;
   }
 
   /**

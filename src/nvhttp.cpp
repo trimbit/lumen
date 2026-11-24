@@ -31,6 +31,7 @@
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
+#include "hdr_negotiation.h"
 #include "httpcommon.h"
 #include "logging.h"
 #include "network.h"
@@ -455,6 +456,28 @@ namespace nvhttp {
     launch_session->continuous_audio = util::from_view(get_arg(args, "continuousAudio", "0"));
     launch_session->gcmap = (int) util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
+    {
+      const auto find_arg = [&args](const std::string &key) -> std::optional<std::string_view> {
+        const auto it = args.find(key);
+        if (it == args.end()) {
+          return std::nullopt;
+        }
+        return it->second;
+      };
+      const auto brightness = hdr::parse_client_brightness_triad(
+        find_arg("maxBrightness"s),
+        find_arg("minBrightness"s),
+        find_arg("maxAverageBrightness"s)
+      );
+      if (brightness.reported) {
+        launch_session->client_max_brightness = brightness.max_nits;
+        launch_session->client_min_brightness = brightness.min_nits;
+        launch_session->client_max_average_brightness = brightness.max_average_nits;
+        BOOST_LOG(info) << "Client reported HDR display luminance: max="sv << brightness.max_nits
+                        << " nits, min="sv << brightness.min_nits
+                        << " nits, maxAvg="sv << brightness.max_average_nits << " nits"sv;
+      }
+    }
 
     // Encrypted RTSP is enabled with client reported corever >= 1
     auto corever = util::from_view(get_arg(args, "corever", "0"));

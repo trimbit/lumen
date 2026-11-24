@@ -1141,8 +1141,8 @@ namespace video {
       platf::mem_type_e::videotoolbox,
       platf::pix_fmt_e::nv12,
       platf::pix_fmt_e::p010,
-      platf::pix_fmt_e::unknown,
-      platf::pix_fmt_e::unknown
+      platf::pix_fmt_e::ayuv,
+      platf::pix_fmt_e::yuv444p16
     ),
     {
       {},  // Common options (configured natively in vt_encoder.mm)
@@ -1171,7 +1171,7 @@ namespace video {
       {},  // Fallback options
       "h264_vt"s,
     },
-    PARALLEL_ENCODING
+    PARALLEL_ENCODING | YUV444_SUPPORT
   };
 #endif
 
@@ -2320,6 +2320,7 @@ namespace video {
       BOOST_LOG(info) << "Creating encoder " << logging::bracket(encoder_name);
 
       auto color_coding = colorspace.colorspace == colorspace_e::bt2020    ? "HDR (Rec. 2020 + SMPTE 2084 PQ)" :
+                          colorspace.colorspace == colorspace_e::bt2020hlg ? "HDR (Rec. 2020 + HLG)" :
                           colorspace.colorspace == colorspace_e::rec601    ? "SDR (Rec. 601)" :
                           colorspace.colorspace == colorspace_e::rec709    ? "SDR (Rec. 709)" :
                           colorspace.colorspace == colorspace_e::bt2020sdr ? "SDR (Rec. 2020)" :

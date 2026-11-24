@@ -4,8 +4,8 @@
  *
  * Spawned by Sunshine to create virtual displays in a clean process context.
  * Usage: vd_helper <stream_width> <stream_height> <fps> <logical_width>
- *                    <logical_height> <backing_width> <backing_height> <product_id>
- * Outputs: displayID on stdout (or "0" on failure)
+ *                    <logical_height> <backing_width> <backing_height> <product_id> [hdr:0|1]
+ * Outputs: "<displayID> <potentialEDR>" on stdout (or "0" on failure)
  * Stays alive holding the display until SIGTERM is received.
  *
  * CGVirtualDisplay creates the display object, then we:
@@ -19,16 +19,22 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include <signal.h>
 #include <math.h>
+#include <string.h>
 #include <unistd.h>
 #include "virtual_display_identity.h"
 
 // Private CGVirtualDisplay API interface declarations (macOS 14+)
 @interface CGVirtualDisplayMode : NSObject
 - (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+- (instancetype)initWithWidth:(unsigned int)width
+                       height:(unsigned int)height
+                  refreshRate:(double)refreshRate
+             transferFunction:(unsigned int)transferFunction;
 @end
 
 @interface CGVirtualDisplaySettings : NSObject
 @property (nonatomic) unsigned int hiDPI;
+@property (nonatomic) BOOL isReference;
 @property (retain, nonatomic) NSArray *modes;
 @end
 
@@ -379,29 +385,38 @@ static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
   return YES;
 }
 
+static id makeDisplayMode(Class modeClass, unsigned int width, unsigned int height, double fps, BOOL hdr) {
+  if (hdr && [modeClass instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:transferFunction:)]) {
+    // SkyLight virtualDisplayApplyWithDictionary maps transferFunction=1 to Depth=12, Colorimetry=16, EOTF=2 (ST 2084 PQ).
+    // Note: this replaces SDR color modes on the virtual display, so it MUST ONLY be used when hdr == YES.
+    return [[modeClass alloc] initWithWidth:width height:height refreshRate:fps transferFunction:1];
+  }
+  return [[modeClass alloc] initWithWidth:width height:height refreshRate:fps];
+}
+
 static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeight,
                                               int backingWidth, int backingHeight,
                                               int maxPixelsWidth, int maxPixelsHeight,
-                                              int fps, BOOL hidpi) {
+                                              int fps, BOOL hidpi, BOOL hdr) {
   CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
   settings.hiDPI = hidpi ? 1 : 0;
+  if (hdr && [settings respondsToSelector:@selector(setIsReference:)]) {
+    // Reference mode unlocks full 10x (1000-nit) reference EDR headroom instead of 5x (500-nit).
+    settings.isReference = YES;
+  }
   Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
   NSMutableArray *modes = [NSMutableArray array];
 
   // The desired backing mode is normally first: on macOS 26 this is the
   // preferred mode and programmatic mode changes are unreliable/no-op.
-  [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)backingWidth
-                                              height:(unsigned int)backingHeight
-                                         refreshRate:(double)fps]];
+  [modes addObject:makeDisplayMode(modeClass, (unsigned int)backingWidth, (unsigned int)backingHeight, (double)fps, hdr)];
   if (hidpi) {
     // Keep the descriptor's maximum pixel mode in the list as well. On
     // macOS 26 this extra headroom is what makes WindowServer synthesize the
     // first (preferred) mode as a real 2x HiDPI mode instead of accepting it
     // as a raw 1x mode.
     if (maxPixelsWidth != backingWidth || maxPixelsHeight != backingHeight) {
-      [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)maxPixelsWidth
-                                                  height:(unsigned int)maxPixelsHeight
-                                             refreshRate:(double)fps]];
+      [modes addObject:makeDisplayMode(modeClass, (unsigned int)maxPixelsWidth, (unsigned int)maxPixelsHeight, (double)fps, hdr)];
     }
     // Keep a rich, geometry-derived list so WindowServer synthesizes the
     // HiDPI variants. This has no resolution whitelist; every entry derives
@@ -411,27 +426,26 @@ static CGVirtualDisplaySettings *makeSettings(int logicalWidth, int logicalHeigh
       unsigned int width = roundToEven(maxPixelsWidth * ratios[i]);
       unsigned int height = roundToEven(maxPixelsHeight * ratios[i]);
       if (width == (unsigned int)backingWidth && height == (unsigned int)backingHeight) continue;
-      [modes addObject:[[modeClass alloc] initWithWidth:width height:height refreshRate:(double)fps]];
+      [modes addObject:makeDisplayMode(modeClass, width, height, (double)fps, hdr)];
     }
     // Explicitly include the logical-size entry. Besides documenting the
     // requested desktop geometry, this is needed for some fractional sizes
     // (for example 854x480) where WindowServer will not synthesize the 2x
     // pair from the generic ratio list alone.
-    [modes addObject:[[modeClass alloc] initWithWidth:(unsigned int)logicalWidth
-                                                height:(unsigned int)logicalHeight
-                                           refreshRate:(double)fps]];
+    [modes addObject:makeDisplayMode(modeClass, (unsigned int)logicalWidth, (unsigned int)logicalHeight, (double)fps, hdr)];
   }
   settings.modes = modes;
   return settings;
 }
 
-static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, uint32_t productID) {
+static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, uint32_t productID, BOOL hdr) {
   CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
   desc.name = @"Sunshine Virtual Display";
   desc.vendorID = LUMEN_VD_VENDOR_ID;
   desc.productID = productID;
   // Stable serial — see the identity contract above. Do NOT replace with
-  // arc4random()/PID/time. Lumen owns a single display: primary slot only.
+  // arc4random()/PID/time or incorporate HDR/depth flags. Lumen owns a single
+  // display: primary slot only.
   desc.serialNum = lumen_vd_serial_for_slot(LUMEN_VD_PRIMARY_SLOT);
   desc.maxPixelsWide = (unsigned int)maxWidth;
   desc.maxPixelsHigh = (unsigned int)maxHeight;
@@ -439,9 +453,17 @@ static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, u
   // density validation from rejecting normal 4K/8K virtual framebuffers.
   desc.sizeInMillimeters = CGSizeMake(597, 336);
   desc.whitePoint = CGPointMake(0.3127, 0.3290);
-  desc.redPrimary = CGPointMake(0.64, 0.33);
-  desc.greenPrimary = CGPointMake(0.30, 0.60);
-  desc.bluePrimary = CGPointMake(0.15, 0.06);
+  if (hdr) {
+    // Display P3 primaries for wide-gamut HDR/EDR virtual display.
+    desc.redPrimary = CGPointMake(0.680, 0.320);
+    desc.greenPrimary = CGPointMake(0.265, 0.690);
+    desc.bluePrimary = CGPointMake(0.150, 0.060);
+  } else {
+    // Standard sRGB primaries (untouched SDR path).
+    desc.redPrimary = CGPointMake(0.64, 0.33);
+    desc.greenPrimary = CGPointMake(0.30, 0.60);
+    desc.bluePrimary = CGPointMake(0.15, 0.06);
+  }
   [desc setDispatchQueue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0)];
   desc.terminationHandler = ^(id s, id d) {
     fprintf(stderr, "[vd_helper] Virtual display terminated by system\n");
@@ -449,9 +471,142 @@ static CGVirtualDisplayDescriptor *makeDescriptor(int maxWidth, int maxHeight, u
   return desc;
 }
 
+static double measurePotentialEDR(CGDirectDisplayID displayID, BOOL expectHDR) {
+  double potEDR = 1.0;
+  double curEDR = 1.0;
+  double refEDR = 0.0;
+  BOOL foundScreen = NO;
+
+  // Pump the main runloop briefly so AppKit processes display reconfiguration notifications
+  // and populates NSScreen.screens with accurate EDR headroom values.
+  for (int attempt = 0; attempt < 15; ++attempt) {
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+    for (NSScreen *screen in [NSScreen screens]) {
+      NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+      if (num && num.unsignedIntValue == displayID) {
+        foundScreen = YES;
+        if (@available(macOS 10.15, *)) {
+          potEDR = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+          curEDR = screen.maximumExtendedDynamicRangeColorComponentValue;
+          if (@available(macOS 11.0, *)) {
+            refEDR = screen.maximumReferenceExtendedDynamicRangeColorComponentValue;
+          }
+        }
+        break;
+      }
+    }
+    if (foundScreen && (!expectHDR || potEDR > 1.0)) {
+      break;
+    }
+  }
+
+  if (!isfinite(potEDR) || potEDR < 1.0) {
+    potEDR = 1.0;
+  }
+  fprintf(stderr,
+          "[vd_helper] Display %u NSScreen=%s expectHDR=%s potEDR=%.2f curEDR=%.2f refEDR=%.2f\n",
+          displayID, foundScreen ? "found" : "missing", expectHDR ? "yes" : "no", potEDR, curEDR, refEDR);
+  return potEDR;
+}
+
+static BOOL tryCreateActivateAndValidate(const char *stage,
+                                         int streamWidth, int streamHeight, int fps,
+                                         int logicalWidth, int logicalHeight,
+                                         int backingWidth, int backingHeight,
+                                         uint32_t productID, BOOL hidpi, BOOL hdr,
+                                         uint32_t *outDisplayID, double *outPotentialEDR) {
+  const int maxPixelsWidth = backingWidth;
+  const int maxPixelsHeight = backingHeight;
+  CGVirtualDisplayDescriptor *desc = makeDescriptor(maxPixelsWidth, maxPixelsHeight, productID, hdr);
+  CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight,
+                                                    maxPixelsWidth, maxPixelsHeight, fps, hidpi, hdr);
+  logDisplayIdentity(stage, desc, maxPixelsWidth, maxPixelsHeight);
+  fprintf(stderr,
+          "[vd_helper] Geometry (%s): stream=%dx%d@%d logical=%dx%d backing=%dx%d hidpi=%s hdr=%s modes=%lu\n",
+          stage, streamWidth, streamHeight, fps, logicalWidth, logicalHeight,
+          backingWidth, backingHeight, hidpi ? "yes" : "no", hdr ? "yes" : "no",
+          (unsigned long)[settings.modes count]);
+
+  CGVirtualDisplay *display = createDisplay(desc, settings);
+  if (!display || display.displayID == 0) {
+    return NO;
+  }
+
+  keepAlive = display;
+  keepDesc = desc;
+  uint32_t resultID = display.displayID;
+  fprintf(stderr, "[vd_helper] Display %u created (%s), activating...\n", resultID, stage);
+  logLiveDisplayIdentity(resultID);
+
+  CGDisplayConfigRef cgConfig = NULL;
+  CGError err = SLSBeginDisplayConfiguration(&cgConfig);
+  fprintf(stderr, "[vd_helper] SLSBeginDisplayConfiguration: %d\n", err);
+  if (err == kCGErrorSuccess && cgConfig) {
+    err = SLSConfigureDisplayEnabled(cgConfig, resultID, true);
+    fprintf(stderr, "[vd_helper] SLSConfigureDisplayEnabled(%u, true): %d\n", resultID, err);
+    CGDirectDisplayID mainDisplay = CGMainDisplayID();
+    CGRect mainBounds = CGDisplayBounds(mainDisplay);
+    SLSConfigureDisplayOrigin(cgConfig, resultID,
+                              (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
+                              (int32_t)llround(mainBounds.origin.y));
+    CGError completeErr = SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
+    fprintf(stderr, "[vd_helper] SLSCompleteDisplayConfiguration: %d\n", completeErr);
+  }
+
+  usleep(500000);
+  if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) {
+    fprintf(stderr, "[vd_helper] Mirror detected, forcing extend mode\n");
+    forceExtendMode(resultID);
+  }
+  usleep(500000);
+
+  BOOL valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+  if (hidpi && !valid) {
+    tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight);
+    valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+  }
+  if (!valid && !hidpi) {
+    // Compatibility fallback for older WindowServer versions. Never use
+    // this path for HiDPI: macOS 26 ignores/rejects virtual-display mode
+    // switching, so HiDPI must be selected during creation.
+    NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(resultID, (CFDictionaryRef)opts);
+    if (allModes) {
+      for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+        if (CGDisplayModeGetWidth(mode) == (size_t)logicalWidth && CGDisplayModeGetHeight(mode) == (size_t)logicalHeight &&
+            CGDisplayModeGetPixelWidth(mode) == (size_t)backingWidth && CGDisplayModeGetPixelHeight(mode) == (size_t)backingHeight) {
+          CGError modeErr = CGDisplaySetDisplayMode(resultID, mode, NULL);
+          fprintf(stderr, "[vd_helper] Native 1x compatibility mode switch: %d\n", modeErr);
+          break;
+        }
+      }
+      CFRelease(allModes);
+    }
+    usleep(500000);
+    valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+  }
+
+  if (valid) {
+    uint32_t count = 0;
+    BOOL found = checkDisplayInList(resultID, &count);
+    fprintf(stderr, "[vd_helper] Display %u - %s in active list (%u total)\n", resultID, found ? "FOUND" : "NOT found", count);
+    double potEDR = measurePotentialEDR(resultID, hdr);
+    if (outDisplayID) *outDisplayID = resultID;
+    if (outPotentialEDR) *outPotentialEDR = potEDR;
+    return YES;
+  }
+
+  fprintf(stderr, "[vd_helper] Requested display mode validation failed (%s)\n", stage);
+  deactivateDisplay(resultID);
+  keepAlive = nil;
+  keepDesc = nil;
+  return NO;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc != 9) {
+    if (argc != 9 && argc != 10) {
       fprintf(stdout, "0\n");
       fflush(stdout);
       return 1;
@@ -465,6 +620,17 @@ int main(int argc, const char *argv[]) {
     int backingWidth = atoi(argv[6]);
     int backingHeight = atoi(argv[7]);
     uint32_t productID = (uint32_t)strtoul(argv[8], NULL, 10);
+    BOOL enableHDR = NO;
+    if (argc == 10) {
+      if (strcmp(argv[9], "1") == 0) {
+        enableHDR = YES;
+      } else if (strcmp(argv[9], "0") != 0) {
+        fprintf(stderr, "[vd_helper] Invalid hdr argument: %s (expected 0 or 1)\n", argv[9]);
+        fprintf(stdout, "0\n");
+        fflush(stdout);
+        return 1;
+      }
+    }
 
     if (streamWidth <= 0 || streamHeight <= 0 || logicalWidth <= 0 || logicalHeight <= 0 ||
         backingWidth <= 0 || backingHeight <= 0 || fps <= 0 || productID == 0) {
@@ -481,6 +647,12 @@ int main(int argc, const char *argv[]) {
       return 1;
     }
 
+    Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+    if (enableHDR && ![modeClass instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:transferFunction:)]) {
+      fprintf(stderr, "[vd_helper] CGVirtualDisplayMode transferFunction selector unavailable; falling back to SDR\n");
+      enableHDR = NO;
+    }
+
     // Initialize NSApplication
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
@@ -490,143 +662,52 @@ int main(int argc, const char *argv[]) {
 
     const BOOL hidpi = (logicalWidth != streamWidth || logicalHeight != streamHeight) ||
                        (backingWidth != logicalWidth || backingHeight != logicalHeight);
-    // On macOS 26 the highest advertised pixel mode is selected at creation.
-    // Use the session's requested Retina backing as the descriptor maximum;
-    // advertising a larger stream-sized mode would select the wrong logical
-    // desktop. Lower geometry-derived modes are still supplied below.
-    const int maxPixelsWidth = backingWidth;
-    const int maxPixelsHeight = backingHeight;
-    CGVirtualDisplayDescriptor *desc = makeDescriptor(maxPixelsWidth, maxPixelsHeight, productID);
-    CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight,
-                                                       maxPixelsWidth, maxPixelsHeight, fps, hidpi);
-    logDisplayIdentity("descriptor", desc, maxPixelsWidth, maxPixelsHeight);
-    fprintf(stderr,
-            "[vd_helper] Geometry: stream=%dx%d@%d logical=%dx%d backing=%dx%d hidpi=%s modes=%lu\n",
-            streamWidth, streamHeight, fps, logicalWidth, logicalHeight,
-            backingWidth, backingHeight, hidpi ? "yes" : "no",
-            (unsigned long)[settings.modes count]);
-    CGVirtualDisplay *display = createDisplay(desc, settings);
 
-    if (display && display.displayID != 0) {
-      keepAlive = display;
-      keepDesc = desc;
-      uint32_t resultID = display.displayID;
+    uint32_t resultID = 0;
+    double potEDR = 1.0;
 
-      fprintf(stderr, "[vd_helper] Requested: stream=%dx%d@%d scale geometry logical=%dx%d backing=%dx%d hidpi=%s\n",
-              streamWidth, streamHeight, fps, logicalWidth, logicalHeight, backingWidth, backingHeight, hidpi ? "yes" : "no");
-      fprintf(stderr, "[vd_helper] Display %u created, activating...\n", resultID);
-      logLiveDisplayIdentity(resultID);
+    // Attempt 1: requested (hidpi, enableHDR)
+    BOOL ok = tryCreateActivateAndValidate("descriptor",
+                                           streamWidth, streamHeight, fps,
+                                           logicalWidth, logicalHeight,
+                                           backingWidth, backingHeight,
+                                           productID, hidpi, enableHDR,
+                                           &resultID, &potEDR);
 
-      CGDisplayConfigRef cgConfig = NULL;
-      CGError err = SLSBeginDisplayConfiguration(&cgConfig);
-      fprintf(stderr, "[vd_helper] SLSBeginDisplayConfiguration: %d\n", err);
-      if (err == kCGErrorSuccess && cgConfig) {
-        err = SLSConfigureDisplayEnabled(cgConfig, resultID, true);
-        fprintf(stderr, "[vd_helper] SLSConfigureDisplayEnabled(%u, true): %d\n", resultID, err);
-        CGDirectDisplayID mainDisplay = CGMainDisplayID();
-        CGRect mainBounds = CGDisplayBounds(mainDisplay);
-        SLSConfigureDisplayOrigin(cgConfig, resultID,
-                                  (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
-                                  (int32_t)llround(mainBounds.origin.y));
-        CGError completeErr = SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
-        fprintf(stderr, "[vd_helper] SLSCompleteDisplayConfiguration: %d\n", completeErr);
-      }
-
-      usleep(500000);
-      if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) {
-        fprintf(stderr, "[vd_helper] Mirror detected, forcing extend mode\n");
-        forceExtendMode(resultID);
-      }
-      usleep(500000);
-
-      BOOL valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
-      if (hidpi && !valid) {
-        tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight);
-        valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
-      }
-      if (!valid && !hidpi) {
-        // Compatibility fallback for older WindowServer versions. Never use
-        // this path for HiDPI: macOS 26 ignores/rejects virtual-display mode
-        // switching, so HiDPI must be selected during creation.
-        NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
-        CFArrayRef allModes = CGDisplayCopyAllDisplayModes(resultID, (CFDictionaryRef)opts);
-        if (allModes) {
-          for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
-            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
-            if (CGDisplayModeGetWidth(mode) == (size_t)streamWidth && CGDisplayModeGetHeight(mode) == (size_t)streamHeight &&
-                CGDisplayModeGetPixelWidth(mode) == (size_t)streamWidth && CGDisplayModeGetPixelHeight(mode) == (size_t)streamHeight) {
-              CGError modeErr = CGDisplaySetDisplayMode(resultID, mode, NULL);
-              fprintf(stderr, "[vd_helper] Native 1x compatibility mode switch: %d\n", modeErr);
-              break;
-            }
-          }
-          CFRelease(allModes);
-        }
-        usleep(500000);
-        valid = validateDisplay(resultID, streamWidth, streamHeight, streamWidth, streamHeight, fps, NO);
-      }
-
-      if (valid) {
-        uint32_t count = 0;
-        BOOL found = checkDisplayInList(resultID, &count);
-        fprintf(stderr, "[vd_helper] Display %u - %s in active list (%u total)\n", resultID, found ? "FOUND" : "NOT found", count);
-        fprintf(stdout, "%u\n", resultID);
-        fflush(stdout);
-
-        while (!shouldExit) {
-          CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
-        }
-        fprintf(stderr, "[vd_helper] Shutting down, releasing display %u\n", resultID);
-        keepAlive = nil;
-        keepDesc = nil;
-        return 0;
-      }
-
-      fprintf(stderr, "[vd_helper] Requested display mode validation failed\n");
-      deactivateDisplay(resultID);
-      keepAlive = nil;
-      keepDesc = nil;
-      display = nil;
+    // Attempt 2: if HiDPI + HDR failed, try native 1x HDR on legacy productID 0x5678
+    if (!ok && hidpi && enableHDR) {
+      fprintf(stderr, "[vd_helper] HiDPI HDR creation failed; falling back to native %dx%d 1x HDR\n",
+              streamWidth, streamHeight);
+      ok = tryCreateActivateAndValidate("fallback-1x-hdr",
+                                        streamWidth, streamHeight, fps,
+                                        streamWidth, streamHeight,
+                                        streamWidth, streamHeight,
+                                        0x5678, NO, YES,
+                                        &resultID, &potEDR);
     }
 
-    if (hidpi) {
-      fprintf(stderr, "[vd_helper] HiDPI virtual display creation failed: stream=%dx%d logical=%dx%d backing=%dx%d\n",
-              streamWidth, streamHeight, logicalWidth, logicalHeight, backingWidth, backingHeight);
-      fprintf(stderr, "[vd_helper] Falling back to native %dx%d 1x\n", streamWidth, streamHeight);
-      desc = makeDescriptor(streamWidth, streamHeight, 0x5678);
-      logDisplayIdentity("fallback-descriptor", desc, streamWidth, streamHeight);
-      settings = makeSettings(streamWidth, streamHeight, streamWidth, streamHeight,
-                              streamWidth, streamHeight, fps, NO);
-      display = createDisplay(desc, settings);
-      if (display && display.displayID != 0) {
-        keepAlive = display;
-        keepDesc = desc;
-        uint32_t resultID = display.displayID;
-        logLiveDisplayIdentity(resultID);
-        CGDisplayConfigRef cgConfig = NULL;
-        if (SLSBeginDisplayConfiguration(&cgConfig) == kCGErrorSuccess && cgConfig) {
-          SLSConfigureDisplayEnabled(cgConfig, resultID, true);
-          CGDirectDisplayID mainDisplay = CGMainDisplayID();
-          CGRect mainBounds = CGDisplayBounds(mainDisplay);
-          SLSConfigureDisplayOrigin(cgConfig, resultID,
-                                    (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
-                                    (int32_t)llround(mainBounds.origin.y));
-          SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
-        }
-        usleep(1000000);
-        if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) forceExtendMode(resultID);
-        if (validateDisplay(resultID, streamWidth, streamHeight, streamWidth, streamHeight, fps, NO)) {
-          fprintf(stdout, "%u\n", resultID);
-          fflush(stdout);
-          while (!shouldExit) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
-          keepAlive = nil;
-          keepDesc = nil;
-          return 0;
-        }
-        deactivateDisplay(resultID);
-        keepAlive = nil;
-        keepDesc = nil;
+    // Attempt 3: if HiDPI or HDR failed, fall back to guaranteed native 1x SDR on 0x5678
+    if (!ok && (hidpi || enableHDR)) {
+      fprintf(stderr, "[vd_helper] Falling back to native %dx%d 1x SDR\n", streamWidth, streamHeight);
+      ok = tryCreateActivateAndValidate("fallback-1x-sdr",
+                                        streamWidth, streamHeight, fps,
+                                        streamWidth, streamHeight,
+                                        streamWidth, streamHeight,
+                                        0x5678, NO, NO,
+                                        &resultID, &potEDR);
+    }
+
+    if (ok && resultID != 0) {
+      fprintf(stdout, "%u %.4f\n", resultID, potEDR);
+      fflush(stdout);
+
+      while (!shouldExit) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
       }
+      fprintf(stderr, "[vd_helper] Shutting down, releasing display %u\n", resultID);
+      keepAlive = nil;
+      keepDesc = nil;
+      return 0;
     }
 
     fprintf(stderr, "[vd_helper] Failed to create a validated virtual display\n");

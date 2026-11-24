@@ -37,6 +37,7 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${CORE_MEDIA_LIBRARY}
         ${CORE_VIDEO_LIBRARY}
         ${FOUNDATION_LIBRARY}
+        ${METAL_LIBRARY}
         ${VIDEO_TOOLBOX_LIBRARY}
         ${SCREEN_CAPTURE_KIT_LIBRARY}
         ${IOKIT_LIBRARY})
@@ -65,6 +66,10 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/capture_guard.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/capture_guard.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/hdr_capture.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/hdr_dynamic_metadata.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/hdr_dynamic_metadata.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/hdr_luminance_analyzer.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/hdr_luminance_analyzer.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/display.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/clipboard.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/input.mm"

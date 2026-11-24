@@ -26,9 +26,13 @@ extern "C" {
 #include "clipboard.h"
 #include "config.h"
 #include "globals.h"
+#include "hdr_negotiation.h"
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#ifdef __APPLE__
+  #include "platform/macos/hdr_capture.h"
+#endif
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
@@ -1058,6 +1062,9 @@ namespace rtsp_stream {
       config.monitor.dynamicRange = (int) util::from_view(args.at("x-nv-video[0].dynamicRangeMode"sv));
       config.monitor.chromaSamplingType = (int) util::from_view(args.at("x-ss-video[0].chromaSamplingType"sv));
       config.monitor.enableIntraRefresh = (int) util::from_view(args.at("x-ss-video[0].intraRefresh"sv));
+      config.monitor.clientMaxBrightness = session.client_max_brightness;
+      config.monitor.clientMinBrightness = session.client_min_brightness;
+      config.monitor.clientMaxAverageBrightness = session.client_max_average_brightness;
 
       configuredBitrateKbps = util::from_view(args.at("x-ml-video.configuredBitrateKbps"sv));
     } catch (std::out_of_range &) {
@@ -1153,6 +1160,49 @@ namespace rtsp_stream {
       return;
     }
 
+    const auto find_sdp_arg = [&args](std::string_view key) -> std::optional<std::string_view> {
+      const auto it = args.find(key);
+      if (it == args.end()) {
+        return std::nullopt;
+      }
+      return it->second;
+    };
+    const auto dynamic_hdr_req = hdr::parse_dynamic_hdr_request(
+      find_sdp_arg("x-ss-video[0].dynamicHdrCaps"sv),
+      find_sdp_arg("x-ss-video[0].dolbyVisionDirectSurface"sv),
+      find_sdp_arg("x-ss-video[0].dynamicHdrPreference"sv)
+    );
+    config.monitor.dynamicHdrCaps = dynamic_hdr_req.caps_mask;
+    config.monitor.dynamicHdrCapsReported = dynamic_hdr_req.caps_reported;
+    config.monitor.dolbyVisionDirectSurface = dynamic_hdr_req.dolby_vision_direct_surface ? 1 : 0;
+    config.monitor.dynamicHdrPreference = static_cast<std::uint8_t>(dynamic_hdr_req.preference);
+
+    bool host_hdr_enabled = true;
+#ifdef __APPLE__
+    host_hdr_enabled =
+      platf::macos_hdr::dynamic_range_from_view(config::video.vt.capture_dynamic_range_macos) !=
+        platf::macos_hdr::capture_dynamic_range_e::sdr &&
+      platf::macos_platform_supports_hdr_capture();
+#endif
+    const auto dynamic_hdr_sel = hdr::select_dynamic_hdr(
+      dynamic_hdr_req,
+      hdr::dynamic_hdr_host_gates_t {
+        .video_format = config.monitor.videoFormat,
+        .dynamic_range_mode = config.monitor.dynamicRange,
+        .chroma_sampling_type = config.monitor.chromaSamplingType,
+        .host_hdr_enabled = host_hdr_enabled,
+      }
+    );
+    config.monitor.dynamicHdrFormat = dynamic_hdr_sel.format;
+
+    if (config.monitor.dynamicRange > 0) {
+      const auto fallback_str = hdr::to_string(dynamic_hdr_sel.fallback_reason);
+      BOOST_LOG(info) << "Dynamic HDR negotiation: dynamicRange="sv << config.monitor.dynamicRange
+                      << ", format="sv << hdr::to_string(dynamic_hdr_sel.format)
+                      << " ("sv << hdr::to_wire(dynamic_hdr_sel.format) << ")"sv
+                      << (fallback_str.empty() ? ""sv : ", fallback="sv) << fallback_str;
+    }
+
     auto stream_session = stream::session::alloc(config, session);
     server->insert(stream_session);
 
@@ -1163,6 +1213,19 @@ namespace rtsp_stream {
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }
+
+    std::string dynamic_hdr_value = std::to_string(hdr::to_wire(dynamic_hdr_sel.format));
+    std::string dynamic_hdr_fallback {hdr::to_string(dynamic_hdr_sel.fallback_reason)};
+    OPTION_ITEM dynamic_hdr_option {};
+    OPTION_ITEM dynamic_hdr_fallback_option {};
+    dynamic_hdr_option.option = const_cast<char *>("X-SS-Dynamic-HDR");
+    dynamic_hdr_option.content = dynamic_hdr_value.data();
+    if (!dynamic_hdr_fallback.empty()) {
+      dynamic_hdr_fallback_option.option = const_cast<char *>("X-SS-Dynamic-HDR-Fallback");
+      dynamic_hdr_fallback_option.content = dynamic_hdr_fallback.data();
+      dynamic_hdr_option.next = &dynamic_hdr_fallback_option;
+    }
+    option.next = &dynamic_hdr_option;
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }

@@ -917,7 +917,7 @@ namespace platf {
   platform_caps::caps_t get_capabilities();
 
   /**
-   * @brief Create a virtual display with the specified resolution and refresh rate.
+   * @brief Create a virtual display with the specified resolution, refresh rate, and optional HDR mode.
    * @param stream_width Client stream width in pixels.
    * @param stream_height Client stream height in pixels.
    * @param fps Refresh rate in Hz.
@@ -926,12 +926,14 @@ namespace platf {
    * @param backing_width Retina backing width in pixels.
    * @param backing_height Retina backing height in pixels.
    * @param product_id Stable vendor/product identity for mode preference isolation.
+   * @param enable_hdr When true, create the virtual display in HDR/EDR mode.
    * @return The display ID of the created display, or 0 on failure.
    */
   std::uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                         int logical_width, int logical_height,
                                         int backing_width, int backing_height,
-                                        std::uint32_t product_id);
+                                        std::uint32_t product_id,
+                                        bool enable_hdr = false);
 
   /**
    * @brief Destroy the currently active virtual display.
@@ -943,6 +945,19 @@ namespace platf {
    * @return The display ID, or 0 if no virtual display is active.
    */
   std::uint32_t virtual_display_get_id();
+
+#ifdef __APPLE__
+  /**
+   * @brief Get the potential EDR headroom measured by vd_helper for the active virtual display.
+   * @return Measured EDR headroom (> 1.0 when HDR-capable), or 1.0 when SDR/inactive.
+   */
+  double virtual_display_get_edr_headroom();
+
+  /**
+   * @brief Report whether this macOS host supports ScreenCaptureKit HDR capture (Apple Silicon, macOS 15+).
+   */
+  bool macos_platform_supports_hdr_capture();
+#endif
 
 #define SERVICE_NAME "Sunshine"
 #define SERVICE_TYPE "_nvstream._tcp"

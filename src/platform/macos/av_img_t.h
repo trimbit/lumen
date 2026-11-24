@@ -61,11 +61,31 @@ namespace platf {
   }
 
   /**
+   * @brief Map (chroma 4:4:4, 10-bit depth, full range) onto the matching CoreVideo BiPlanar format.
+   */
+  inline OSType cv_pixel_format_for_stream(bool is_yuv444, bool is_10bit, bool full_range) {
+    if (is_yuv444) {
+      if (is_10bit) {
+        return full_range ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange :
+                            kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+      }
+      return full_range ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange :
+                          kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+    }
+    if (is_10bit) {
+      return full_range ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange :
+                          kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    }
+    return full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+                        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  }
+
+  /**
    * @brief Decide whether a captured frame will be consumed through img_t::data.
    *
-   * Native VideoToolbox encodes NV12 and P010 via vt_encode_device_t, which hands the
-   * CVPixelBufferRef straight to VTCompressionSession and never reads img_t::data. Software
-   * fallback requests yuv420p (32BGRA capture) through display_t::make_avcodec_encode_device(),
+   * Native VideoToolbox encodes NV12, P010, and 8/10-bit YUV 4:4:4 BiPlanar via vt_encode_device_t,
+   * which hands the CVPixelBufferRef straight to VTCompressionSession and never reads img_t::data.
+   * Software fallback requests yuv420p (32BGRA capture) through display_t::make_avcodec_encode_device(),
    * which makes the generic FFmpeg software device scale from img_t::data. Only the second case
    * needs the CPU base address, and taking it is what touches the IOSurface on every captured frame.
    *
@@ -82,6 +102,8 @@ namespace platf {
       case kCVPixelFormatType_422YpCbCr8BiPlanarFullRange:
       case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
       case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
         return false;
       default:
         // Anything else may reach the software scaler, which needs a CPU pointer

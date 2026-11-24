@@ -488,7 +488,7 @@ namespace config {
       0,
       1,
       -1,
-      "sdr"s,
+      "auto"s,
       -1.0,
       -1.0,
       -1.0,
@@ -1324,10 +1324,10 @@ namespace config {
     int_f(vars, "vt_software", video.vt.vt_require_sw, vt::force_software_from_view);
     int_f(vars, "vt_realtime", video.vt.vt_realtime, vt::rt_from_view);
 
-    // The macOS capture switch stays a string because it selects a ScreenCaptureKit capability rather
-    // than an encoder setting. `sdr` is both the default and the fallback for an unrecognised value, so
-    // a host that never asks for HDR captures exactly what it captured before.
-    string_restricted_f(vars, "capture_dynamic_range_macos", video.vt.capture_dynamic_range_macos, {"sdr"sv, "hdr_local"sv, "hdr_canonical"sv});
+    // The macOS capture switch selects how ScreenCaptureKit and virtual displays handle HDR.
+    // `auto` (default) follows client HDR negotiation with canonical Rec.2100 HDR on Apple Silicon
+    // macOS 15+, while `sdr` forces strict SDR opt-out.
+    string_restricted_f(vars, "capture_dynamic_range_macos", video.vt.capture_dynamic_range_macos, {"auto"sv, "sdr"sv, "hdr_local"sv, "hdr_canonical"sv});
 
     // The HDR10 luminances are configuration options so a tuned value survives a reboot, which an
     // environment override does not. -1 means "derive it", see `macos_hdr::mastering_defaults()`; the

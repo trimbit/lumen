@@ -455,6 +455,27 @@ API_AVAILABLE(macos(12.3))
             }
         }
 
+        // ScreenCaptureKit HLG quirk (macOS 26 Apple Silicon): SCK applies the HLG OETF accurately
+        // but leaves ColorPrimaries and TransferFunction unset while tagging YCbCrMatrix as ITU_R_709_2
+        // (matching the actual 709 YCbCr coefficients it wrote). Tag CP=ITU_R_2020 and TF=ITU_R_2100_HLG
+        // while deliberately preserving YCbCrMatrix=ITU_R_709_2 so VideoToolbox's pixel transfer converts
+        // 709->2020 cleanly and the Metal luminance analyzer reads the buffer's actual YCbCr matrix.
+        if (self.hdrColorSpaceName.length > 0 &&
+            [self.hdrColorSpaceName isEqualToString:(NSString *) kCGColorSpaceITUR_2100_HLG]) {
+            if (!CVBufferHasAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey)) {
+                CVBufferSetAttachment(pixelBuffer,
+                                      kCVImageBufferColorPrimariesKey,
+                                      kCVImageBufferColorPrimaries_ITU_R_2020,
+                                      kCVAttachmentMode_ShouldPropagate);
+            }
+            if (!CVBufferHasAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey)) {
+                CVBufferSetAttachment(pixelBuffer,
+                                      kCVImageBufferTransferFunctionKey,
+                                      kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+                                      kCVAttachmentMode_ShouldPropagate);
+            }
+        }
+
         // Take our own reference to the callback under the lock, then deliver outside of it:
         // stopCapture can be called from another thread at any point and releases the callback.
         VideoFrameCallbackBlock callback = nil;

@@ -5,7 +5,7 @@
 // system includes
 #include <cmath>
 #include <cstring>
-#include <sys/sysctl.h>
+#include <thread>
 
 // local includes
 #include "src/config.h"
@@ -41,6 +41,40 @@ namespace platf {
         auto *row_pixels = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(base) + row * bytes_per_row);
         std::fill_n(row_pixels, width, OPAQUE_BLACK_BGRA);
       }
+    }
+
+    void fill_planar_black(CVPixelBufferRef pixelBuffer, OSType pixelFormat) {
+      const size_t planeCount = CVPixelBufferGetPlaneCount(pixelBuffer);
+      const bool is_10bit = pixel_pitch_for_format(pixelFormat) == 2;
+      void *yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+      const size_t yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+      if (yBase && yBytes > 0) {
+        std::memset(yBase, 0, yBytes);
+      }
+      if (planeCount > 1) {
+        void *uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+        const size_t uvRowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+        const size_t uvHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+        if (uvBase && uvRowBytes > 0 && uvHeight > 0) {
+          if (is_10bit) {
+            constexpr uint16_t NEUTRAL_CHROMA_10BIT = 0x8000U;
+            const size_t elementsPerRow = uvRowBytes / sizeof(uint16_t);
+            for (size_t row = 0; row < uvHeight; ++row) {
+              auto *row_samples = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(uvBase) + row * uvRowBytes);
+              std::fill_n(row_samples, elementsPerRow, NEUTRAL_CHROMA_10BIT);
+            }
+          } else {
+            std::memset(uvBase, 0x80, uvRowBytes * uvHeight);
+          }
+        }
+      }
+    }
+
+    bool is_supported_vt_pix_fmt(pix_fmt_e pix_fmt) {
+      return pix_fmt == pix_fmt_e::nv12 ||
+             pix_fmt == pix_fmt_e::p010 ||
+             pix_fmt == pix_fmt_e::ayuv ||
+             pix_fmt == pix_fmt_e::yuv444p16;
     }
   }
 
@@ -163,7 +197,7 @@ namespace platf {
     }
 
     std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
-      if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
+      if (is_supported_vt_pix_fmt(pix_fmt)) {
         auto device = std::make_unique<vt_encode_device_t>();
         device->init(static_cast<void *>(av_capture), pix_fmt, setResolution, setPixelFormat);
         return device;
@@ -201,15 +235,7 @@ namespace platf {
 
       CVPixelBufferLockBaseAddress(pixelBuffer, 0);
       if (CVPixelBufferIsPlanar(pixelBuffer)) {
-        size_t planeCount = CVPixelBufferGetPlaneCount(pixelBuffer);
-        void *yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-        size_t yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
-        memset(yBase, 0, yBytes);
-        if (planeCount > 1) {
-          void *uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-          size_t uvBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
-          memset(uvBase, 0x80, uvBytes);
-        }
+        fill_planar_black(pixelBuffer, pixelFormat);
       } else {
         fill_bgra_opaque_black(CVPixelBufferGetBaseAddress(pixelBuffer), CVPixelBufferGetBytesPerRow(pixelBuffer), w, h);
       }
@@ -266,69 +292,54 @@ namespace platf {
   /**
    * @brief Look up how much EDR headroom the screen being captured can reach.
    *
-   * macOS reports HDR capability per screen rather than per display mode, and there is no public API
-   * that puts a display into HDR mode, so this is the only query available for deciding whether a
-   * captured picture carries HDR. A screen that cannot do HDR at all reports 1.0.
+   * Queries AppKit `NSScreen.screens` (with a brief retry for newly activated virtual displays)
+   * without calling `dispatch_sync(main_queue)` so headless/no-tray runs never deadlock. When the
+   * target is Lumen's active virtual display and AppKit has not refreshed yet (or no tray runloop
+   * is running), falls back to the EDR headroom measured directly by `vd_helper`.
    *
    * @param display_id The CoreGraphics display being captured.
-   * @return The AppKit screen's maximum potential EDR headroom, or 1.0 when the display has no screen.
+   * @return The screen's maximum potential EDR headroom, or 1.0 when SDR-only.
    */
   static double display_potential_edr(CGDirectDisplayID display_id) {
-    for (NSScreen *screen in [NSScreen screens]) {
-      const NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-      if (screen_number.unsignedIntValue == display_id) {
-        if (@available(macOS 10.15, *)) {
-          return screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    const bool is_virtual_display = (display_id != 0 && display_id == platf::virtual_display_get_id());
+    const double vd_edr = is_virtual_display ? platf::virtual_display_get_edr_headroom() : 1.0;
+    const int max_attempts = is_virtual_display ? 5 : 1;
+
+    double found_edr = 1.0;
+    bool found_screen = false;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+      for (NSScreen *screen in [NSScreen screens]) {
+        const NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
+        if (screen_number.unsignedIntValue == display_id) {
+          found_screen = true;
+          if (@available(macOS 10.15, *)) {
+            found_edr = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+          }
+          break;
         }
-        return 1.0;
+      }
+      if (found_screen && (!is_virtual_display || found_edr > 1.0 || vd_edr <= 1.0)) {
+        break;
+      }
+      if (attempt + 1 < max_attempts) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
     }
 
-    BOOST_LOG(warning) << "Display "sv << display_id << " has no AppKit screen; assuming it cannot display HDR"sv;
-    return 1.0;
-  }
-
-  /**
-   * @brief Report whether the running system version exposes ScreenCaptureKit's HDR capture.
-   *
-   * Split out from `platform_supports_hdr_capture()` so that the `@available` block does not have to
-   * wrap the CPU query.
-   *
-   * @return True on macOS 15 and newer when built against the macOS 15+ SDK.
-   */
-  static bool platform_supports_hdr_os() {
-#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-    if (@available(macOS 15.0, *)) {
-      return true;
-    }
-#endif
-    return false;
-  }
-
-  /**
-   * @brief Report whether this machine can deliver an HDR ScreenCaptureKit capture.
-   *
-   * `SCStreamConfiguration.captureDynamicRange` appeared in macOS 15, and ScreenCaptureKit only offers
-   * an HDR picture on Apple Silicon. A capture asked for HDR on an Intel Mac or an older system
-   * silently stays SDR unless the platform is checked too.
-   *
-   * @return True when ScreenCaptureKit can be asked for an HDR picture.
-   */
-  static bool platform_supports_hdr_capture() {
-    if (!platform_supports_hdr_os()) {
-      return false;
+    if (is_virtual_display && vd_edr > found_edr) {
+      BOOST_LOG(info) << "Using vd_helper-measured EDR headroom ("sv << vd_edr
+                      << "x) for virtual display "sv << display_id
+                      << " (AppKit NSScreen "sv << (found_screen ? "reported "sv : "not yet populated; "sv)
+                      << found_edr << "x)"sv;
+      return vd_edr;
     }
 
-    // Apple reports this sysctl as set on Apple Silicon even when the process runs under Rosetta,
-    // which is the case a plain __arm64__ test would get wrong.
-    int arm64 {};
-    size_t size = sizeof(arm64);
-    if (sysctlbyname("hw.optional.arm64", &arm64, &size, nullptr, 0) != 0) {
-      BOOST_LOG(warning) << "Could not read hw.optional.arm64; assuming this machine cannot capture HDR"sv;
-      return false;
+    if (!found_screen) {
+      BOOST_LOG(warning) << "Display "sv << display_id << " has no AppKit screen; assuming it cannot display HDR"sv;
+      return 1.0;
     }
 
-    return arm64 != 0;
+    return found_edr;
   }
 
   struct sc_display_t: public display_t {
@@ -391,6 +402,7 @@ namespace platf {
       metadata.minDisplayLuminance = (std::uint16_t) std::llround(defaults.min_luminance_nits * 10000.0);
       metadata.maxContentLightLevel = defaults.max_cll_nits;
       metadata.maxFrameAverageLightLevel = defaults.max_fall_nits;
+      metadata.maxFullFrameLuminance = metadata.maxDisplayLuminance;
 
       BOOST_LOG(info) << "Synthesised HDR10 metadata for a macOS screen: peak "sv << defaults.max_luminance_nits << " nits, black "sv << defaults.min_luminance_nits << " nits, maxCLL "sv << defaults.max_cll_nits << " nits, maxFALL "sv << defaults.max_fall_nits << " nits"sv;
       return true;
@@ -513,7 +525,7 @@ namespace platf {
     }
 
     std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
-      if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
+      if (is_supported_vt_pix_fmt(pix_fmt)) {
         auto device = std::make_unique<vt_encode_device_t>();
         device->init(static_cast<void *>(sc_capture), pix_fmt, setResolution, setPixelFormat);
         return device;
@@ -552,15 +564,7 @@ namespace platf {
       // Fill with black (or neutral chroma for YUV)
       CVPixelBufferLockBaseAddress(pixelBuffer, 0);
       if (CVPixelBufferIsPlanar(pixelBuffer)) {
-        size_t planeCount = CVPixelBufferGetPlaneCount(pixelBuffer);
-        void *yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-        size_t yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
-        memset(yBase, 0, yBytes);
-        if (planeCount > 1) {
-          void *uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-          size_t uvBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
-          memset(uvBase, 0x80, uvBytes);
-        }
+        fill_planar_black(pixelBuffer, pixelFormat);
       } else {
         fill_bgra_opaque_black(CVPixelBufferGetBaseAddress(pixelBuffer), CVPixelBufferGetBytesPerRow(pixelBuffer), w, h);
       }
@@ -667,7 +671,7 @@ namespace platf {
           // `is_hdr()` is what the encoder's colorspace decision reads.
           const auto requested_range = macos_hdr::dynamic_range_from_view(config::video.vt.capture_dynamic_range_macos);
           disp->maximum_potential_edr = display_potential_edr(selected_display_id);
-          const bool platform_supports_hdr = platform_supports_hdr_capture();
+          const bool platform_supports_hdr = platf::macos_platform_supports_hdr_capture();
           disp->hdr_capture = macos_hdr::hdr_capture_enabled(macos_hdr::hdr_capture_request_t {
             .range = requested_range,
             .maximum_potential_edr = disp->maximum_potential_edr,
@@ -679,11 +683,16 @@ namespace platf {
             // Raw SCCaptureDynamicRange values: 1 is the picture tuned to the host panel, 2 is the
             // canonical Rec.2100 one a remote client wants. The color space is not optional next to
             // the dynamic range, see sc_capture.h.
-            disp->sc_capture.captureDynamicRange = requested_range == macos_hdr::capture_dynamic_range_e::hdr_canonical ? 2 : 1;
-            disp->sc_capture.hdrColorSpaceName = (NSString *) kCGColorSpaceITUR_2100_PQ;
+            disp->sc_capture.captureDynamicRange = macos_hdr::sck_dynamic_range_value(requested_range);
+            const bool is_hlg = (config.dynamicRange == 2);
+            disp->sc_capture.hdrColorSpaceName = is_hlg ?
+                                                   (NSString *) kCGColorSpaceITUR_2100_HLG :
+                                                   (NSString *) kCGColorSpaceITUR_2100_PQ;
 
-            BOOST_LOG(info) << "Capturing "sv << macos_hdr::to_string(requested_range) << " HDR from display "sv << selected_display_id << ", screen headroom "sv << disp->maximum_potential_edr << "x"sv;
-          } else if (requested_range != macos_hdr::capture_dynamic_range_e::sdr) {
+            BOOST_LOG(info) << "Capturing "sv << macos_hdr::to_string(requested_range)
+                            << (is_hlg ? " HLG"sv : " PQ"sv) << " HDR from display "sv << selected_display_id
+                            << ", screen headroom "sv << disp->maximum_potential_edr << "x"sv;
+          } else if (requested_range != macos_hdr::capture_dynamic_range_e::sdr && config.dynamicRange > 0) {
             BOOST_LOG(warning) << "capture_dynamic_range_macos = "sv << macos_hdr::to_string(requested_range) << " but capturing SDR: screen headroom "sv << disp->maximum_potential_edr << "x, this machine can capture HDR: "sv << (platform_supports_hdr ? "yes"sv : "no"sv) << ", the client negotiated 10 bit: "sv << (config.dynamicRange > 0 ? "yes"sv : "no"sv);
           }
 
@@ -693,11 +702,11 @@ namespace platf {
           [disp->sc_capture setFrameWidth:config.width frameHeight:config.height];
           if (hwdevice_type == platf::mem_type_e::videotoolbox) {
             const auto initial_cs = video::colorspace_from_client_config(config, disp->is_hdr());
-            disp->sc_capture.pixelFormat = (initial_cs.bit_depth == 10) ?
-                                             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
-                                             (initial_cs.full_range ?
-                                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
-                                                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            disp->sc_capture.pixelFormat = cv_pixel_format_for_stream(
+              config.chromaSamplingType == 1,
+              initial_cs.bit_depth == 10,
+              initial_cs.full_range
+            );
           }
           disp->width = config.width;
           disp->height = config.height;
@@ -732,11 +741,11 @@ namespace platf {
     [disp->av_capture setFrameWidth:config.width frameHeight:config.height];
     if (hwdevice_type == platf::mem_type_e::videotoolbox) {
       const auto initial_cs = video::colorspace_from_client_config(config, disp->is_hdr());
-      disp->av_capture.pixelFormat = (initial_cs.bit_depth == 10) ?
-                                       kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
-                                       (initial_cs.full_range ?
-                                          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
-                                          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+      disp->av_capture.pixelFormat = cv_pixel_format_for_stream(
+        config.chromaSamplingType == 1,
+        initial_cs.bit_depth == 10,
+        initial_cs.full_range
+      );
     }
     disp->width = config.width;
     disp->height = config.height;
