@@ -33,6 +33,14 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Virtual gamepad** — Creates a system-wide virtual HID gamepad that appears as a real controller to any application. Works with SDL-based games, Dolphin Emulator, Steam, Ryujinx, and more. Requires one-time security configuration (see [Gamepad Setup](#gamepad-setup-optional)).
 
+- **Client microphone streaming** — Receives client microphone audio and routes/mixes it into a virtual macOS microphone device (e.g., BlackHole 2ch or configured `virtual_sink`) via CoreAudio AUHAL (`stream_mic = enabled`).
+
+- **Bidirectional clipboard sync** — Foundation Sunshine (`0x5508`) text and PNG clipboard synchronization with the macOS pasteboard (`clipboard_sync = enabled`).
+
+- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream VideoToolbox bitrate updates, sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), staged idle FPS ramp-down, and FEC-aligned audio silence gating.
+
+- **Optional HDR10 capture** — 10-bit ScreenCaptureKit EDR/HDR10 capture with automatic SDR fallback.
+
 - **Low latency** — Measured 1ms encode-to-network latency on local network with H.264 VideoToolbox on M4 Mac Mini.
 
 ---
@@ -189,8 +197,21 @@ Config files live in `~/.config/sunshine/`:
 # Audio source — "system" uses ScreenCaptureKit (recommended)
 audio_sink = system
 
+# Stream client microphone into a virtual macOS mic device (e.g., BlackHole 2ch)
+stream_mic = enabled
+
 # Maximum streaming bitrate in kbps
 max_bitrate = 80000
+
+# Host-driven adaptive bitrate / auto video FEC fallback (for standard Moonlight clients)
+auto_bitrate = disabled
+auto_fec = disabled
+
+# Deep-idle minimum framerate (0 = staged ramp-down: half FPS after 2s -> 1 FPS after 10s)
+minimum_fps_target = 0
+
+# Bidirectional Foundation clipboard sync (text & PNG)
+clipboard_sync = enabled
 
 # Virtual display — "enabled" creates displays on-demand (recommended)
 virtual_display = enabled
@@ -477,6 +498,8 @@ Lumen uses Apple's private `CGVirtualDisplay` API (available on macOS 14+) to cr
 
 **Physical dimensions matter.** CGVirtualDisplay rejects displays where the pixel density exceeds a threshold relative to the declared physical size. Lumen uses a fixed 27-inch equivalent (597x336mm) as display metadata; it does not participate in UI scaling. If a requested Retina backing size exceeds safe limits or is rejected by WindowServer, the helper logs the exact geometry, cleans up, and retries the same client resolution as a native 1x display.
 
+**Bounded stable display identity.** To prevent macOS ColorSync from accumulating duplicate ICC display profiles across sessions, native 1x geometries reuse a single shared product ID (`0x5678`) across resolutions and refresh rates, while HiDPI modes derive a deterministic product ID from the `(logical, backing)` geometry pair only (excluding refresh rate).
+
 ### ScreenCaptureKit Audio Capture
 
 macOS has no public API for directly capturing system audio output. Previously, this required routing audio through a virtual loopback device like BlackHole. Lumen uses ScreenCaptureKit's audio capture capability instead:
@@ -545,14 +568,28 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 - **Dynamic & Auto FEC (`src/video_fec.*`):**
   - Negotiates Foundation `a=x-ss-video[0].fecControlVersion:1`, `x-ml-video.fecPercentage` (`-2`=Host, `-1`=Auto, `0–100%` fixed), `x-ml-video.fecSummaryVersion:1`, and control packets `0x5510` (FEC summary) and `0x5506` (`type=4` live FEC changes).
   - Maintains a 10-second sliding loss window and selects the lowest Reed-Solomon redundancy percentage meeting the `0.001` frame-failure target (`0%` on zero-loss LAN links).
+  - When effective video FEC is `0%`, omits trailing zero-padding on the final video shard (`src/stream.cpp`).
 - **Adaptive Bitrate (`src/abr.*`, `src/nvhttp.cpp`, `src/stream.cpp`):**
-  - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
+  - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), runtime `GET /bitrate`, capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
   - Provides Web UI Advanced options (`auto_fec`, `auto_bitrate`) for host-driven fallback using standard `IDX_LOSS_STATS` (`0x0201`) and post-warmup `IDX_REQUEST_IDR_FRAME`/`IDX_INVALIDATE_REF_FRAMES` recovery signals for VoidLink and standard clients.
 
 ### macOS HDR10 Capture & Network Controls
 
 - **ScreenCaptureKit HDR10 (`src/platform/macos/hdr_capture.h`, `sc_capture.m`, `display.mm`):** Set `capture_dynamic_range_macos` (`sdr`, `hdr_local`, or `hdr_canonical`, default `sdr`) to capture 10-bit EDR content when the host display supports HDR, with automatic SDR fallback when unavailable. Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides.
 - **Network & Resolution Controls (`src/config.*`, `src/stream.cpp`, `src/nvhttp.cpp`, `src/rtsp.cpp`):** Use `dscp_tagging` (default `enabled`) to toggle DSCP QoS packet marking on audio/video sockets, and `max_stream_resolution` (`<width>x<height>`) to cap client-requested stream dimensions with even aspect-ratio scaling.
+
+### Idle Bandwidth & Power Optimizations
+
+- **Staged Idle FPS Ramp-Down & SCK Idle Filtering (`src/video.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from the active framerate to half FPS after 2 seconds and to 1 FPS after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content.
+- **FEC-Aligned Audio Silence Gate (`src/audio.cpp`):** When `continuous_audio` is disabled, `encodeThread` suppresses pure-silence audio packets after a 500ms hangover, aligned strictly to audio FEC block boundaries so decoders do not experience FEC block desynchronization.
+
+### Client Microphone Streaming & Mixer
+
+- **Client-to-Host Microphone (`src/mic_mixer.*`, `src/platform/macos/microphone.mm`, `src/stream.cpp`):** Controlled by `stream_mic` (default `enabled`). Decodes incoming client microphone streams, mixes audio in `mic_mixer`, and outputs via CoreAudio AUHAL to a virtual macOS microphone device (e.g., `BlackHole 2ch` via `brew install blackhole-2ch`, or a custom `virtual_sink`), while excluding that device from host system-audio capture to prevent feedback loops.
+
+### Bidirectional Clipboard Sync
+
+- **Foundation `0x5508` Clipboard Protocol (`src/clipboard.*`, `src/platform/macos/clipboard.mm`, `src/nvhttp.cpp`):** Controlled by `clipboard_sync` (default `enabled`). Synchronizes UTF-8 text and PNG images between macOS pasteboard and compatible Moonlight clients using authenticated HTTPS blob transfer, size/MIME validation, per-flavor echo suppression, and session-isolated, TTL/size-bounded compound reassembly.
 
 ---
 
