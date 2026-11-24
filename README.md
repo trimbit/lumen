@@ -15,7 +15,7 @@ Upstream Sunshine has significant issues on macOS:
 | Problem | Sunshine (upstream) | Lumen |
 |---------|-------------------|-------|
 | **Build on macOS** | Fails with C++ toolchain errors on modern Xcode/CLT | Builds cleanly with automated dependency management |
-| **System audio** | No capture — requires BlackHole virtual audio device | Native ScreenCaptureKit audio — zero-config, no extra software |
+| **System audio** | No capture — requires BlackHole virtual audio device | Native Core Audio System Tap (macOS 14.2+) with ScreenCaptureKit fallback — zero-config, no extra software |
 | **Virtual displays** | Manual setup with BetterDisplay ($15 app) | Automatic — creates/destroys virtual displays on connect/disconnect |
 | **Gamepad support** | None on macOS | Virtual HID gamepad via IOHIDUserDevice (works with Dolphin, Steam, etc.) |
 | **H.264 encoding** | All-IDR bug on Apple Silicon (every frame is a keyframe) | Fixed — proper P-frame generation, 3x bandwidth reduction |
@@ -25,11 +25,13 @@ Upstream Sunshine has significant issues on macOS:
 
 ## Features
 
-- **Zero-config system audio** — ScreenCaptureKit captures all desktop audio natively. No BlackHole, no Soundflower, no virtual audio devices to install or configure.
+- **Zero-config system audio** — Captures desktop audio natively via macOS Core Audio System Tap (macOS 14.2+, with drift compensation, host-mute support, and lock-free wakeup), falling back automatically to ScreenCaptureKit. No BlackHole, no Soundflower, no virtual audio devices required for host audio.
 
 - **Automatic virtual displays** — When a Moonlight client connects, Lumen creates a virtual display matching the client's requested resolution and refresh rate (e.g., 4K@60Hz). When the last client disconnects, the virtual display is destroyed. No third-party display managers needed.
 
 - **Hardware-accelerated encoding** — Native macOS `VTCompressionSession` H.264 and HEVC encoding (directly submitting IOSurface `CVPixelBuffer`s without FFmpeg `videotoolboxenc`). On Apple M4, 1440p120 HEVC encodes in ~4.8ms average with bounded 2-frame async backpressure and zero lag ratchet across framerate transitions.
+
+- **Native macOS keyboard & media keys** — Supports native Caps Lock state toggling / input-source switching and volume/media transport keys (`src/platform/macos/keyboard_input.h`, `input.mm`).
 
 - **Virtual gamepad** — Creates a system-wide virtual HID gamepad that appears as a real controller to any application. Works with SDL-based games, Dolphin Emulator, Steam, Ryujinx, and more. Requires one-time security configuration (see [Gamepad Setup](#gamepad-setup-optional)).
 
@@ -194,7 +196,7 @@ Config files live in `~/.config/sunshine/`:
 ### Key Settings (sunshine.conf)
 
 ```ini
-# Audio source — "system" uses ScreenCaptureKit (recommended)
+# Audio source — "system" uses Core Audio System Tap (macOS 14.2+) with ScreenCaptureKit fallback (recommended)
 audio_sink = system
 
 # Stream client microphone into a virtual macOS mic device (e.g., BlackHole 2ch)
@@ -402,10 +404,10 @@ mDNS/DNS-SD is used for automatic discovery on the local network — Moonlight w
 | Problem | Solution |
 |---------|----------|
 | "No screen capture permission" | Grant Screen Recording in System Settings > Privacy & Security |
-| No audio in stream | Ensure `audio_sink = system` in sunshine.conf and Screen Recording permission is granted |
+| No audio in stream | Ensure `audio_sink = system` in `sunshine.conf` and System Audio Recording / Screen Recording permissions are granted |
 | Black screen / no video | Check that the virtual display was created (look for "Created virtual display" in logs) |
 | Gamepad not detected | Ensure AMFI is disabled and binary is signed (see [Gamepad Setup](#gamepad-setup-optional)) |
-| High latency (>5ms) | Use H.264 instead of HEVC — H.264 encodes faster on Apple Silicon (~15ms vs ~18ms for 1080p) |
+| High latency or stutter | Check Wi-Fi/network loss, try toggling `dscp_tagging = disabled` if your router drops tagged packets, or cap resolution via `max_stream_resolution` (native `VTCompressionSession` HEVC encodes 1440p120 in ~4.8ms avg on M4) |
 | Build fails with C++ include errors | The install script handles this automatically. If building manually, ensure `-nostdinc++` and `-cxx-isystem` flags point to your SDK's C++ headers (see [macOS Build Fixes](#macos-build-fixes)). |
 | `libminiupnpc` not found | Run `brew install miniupnpc` |
 | App opens on wrong display | Launch scripts should use `/tmp/sunshine_vd_id` to find the virtual display position. See `scripts/launch_dolphin.sh`. |
@@ -438,13 +440,12 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
   │    └─ Network stream → Moonlight client
   │
   ├─ Audio Pipeline
-  │    └─ ScreenCaptureKit creates minimal SCStream (64x64@1fps video + audio)
-  │    └─ System audio captured as Float32 PCM (48kHz stereo)
-  │    └─ Non-interleaved → interleaved conversion
-  │    └─ TPCircularBuffer → Opus encoding → Network stream
+  │    └─ Core Audio System Tap (macOS 14.2+, preferred, with drift compensation & host mute)
+  │    └─ ScreenCaptureKit minimal SCStream fallback (macOS 12.3+, 64x64@1fps video + audio)
+  │    └─ TPCircularBuffer (lock-free consumer wakeup) → Opus encoding → Network stream
   │
   ├─ Input Pipeline
-  │    └─ Keyboard: Moonlight keycodes → macOS virtual keycodes → CGEventPost
+  │    └─ Keyboard: Moonlight keycodes → macOS virtual keycodes / native Caps Lock & media keys → CGEventPost
   │    └─ Mouse: Absolute/relative → CGWarpMouseCursorPosition (virtual display coords)
   │    └─ Gamepad: IOHIDUserDevice virtual HID reports → SDL/Game Controller framework
   │
@@ -452,33 +453,33 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
        └─ Virtual display destroyed (vd_helper SIGTERM'd)
 ```
 
-### What We Changed (Complete List)
+### What We Changed (Key macOS & Core Files)
 
-#### New Files (8)
+#### Key macOS Platform Files
 
 | File | Purpose |
 |------|---------|
-| `src/platform/macos/sc_audio.h` / `.m` | ScreenCaptureKit system audio capture — creates minimal SCStream for audio, handles non-interleaved→interleaved conversion, uses TPCircularBuffer |
-| `src/platform/macos/virtual_display.h` / `.m` | Virtual display management — spawns vd_helper subprocess, manages lifecycle (create/destroy/get_id) |
-| `src/platform/macos/vd_helper.m` | Standalone subprocess for CGVirtualDisplay — uses private API to create display, SkyLight functions to activate and position it |
-| `src/platform/macos/hid_gamepad.h` / `.m` | Virtual HID gamepad via IOHIDUserDevice — creates system-wide controller with generic VID/PID for SDL compatibility |
+| `src/platform/macos/vt_encoder.h` / `.mm` | Native macOS `VTCompressionSession` encoder — async callback output, `kMaxInFlight = 2` backpressure, zero-copy IOSurface `CVPixelBuffer` submission, AVCC/HVCC → Annex-B conversion, HDR10 ST.2086/CLL metadata, `MaxKeyFrameInterval = INT_MAX`, live bitrate control, and race-free teardown |
+| `src/platform/macos/av_audio.h` / `.mm` | Core Audio System Tap (macOS 14.2+) with drift compensation, host-mute support, and lock-free consumer wakeup (`audio_capture.h`, `audio_consumer_gate.h`, `coreaudio_helpers.h`), plus AVFoundation device capture |
+| `src/platform/macos/sc_audio.h` / `.m` | ScreenCaptureKit system audio capture fallback (macOS 12.3+) — creates minimal SCStream for audio, handles non-interleaved → interleaved conversion via `TPCircularBuffer` |
+| `src/platform/macos/virtual_display.h` / `.m` & `vd_helper.m` | On-demand `CGVirtualDisplay` lifecycle management via standalone subprocess, SkyLight activation, Retina/HiDPI geometry (`virtual_display_geometry.*`), and stable display identity (`virtual_display_identity.h`) |
+| `src/platform/macos/hid_gamepad.h` / `.m` | Virtual HID gamepad via `IOHIDUserDevice` — creates system-wide controller with generic VID/PID for SDL compatibility |
+| `src/platform/macos/keyboard_input.h`, `unicode_input.h` | Native macOS Caps Lock state/input-source handling, volume/media transport key mapping, and Unicode input helpers |
+| `src/platform/macos/hdr_capture.h` | ScreenCaptureKit EDR/HDR10 mastering luminance derivation and metadata helpers |
+| `src/platform/macos/clipboard.mm` | Bidirectional macOS pasteboard sync for Foundation `0x5508` clipboard protocol |
 | `src/platform/macos/get_display_origin.m` | Helper utility to query a display's screen coordinates — used by app launch scripts to position windows on the virtual display |
 
-#### Modified Files (14)
+#### Key Modified Core & Build Files
 
 | File | Change |
 |------|--------|
-| `src/platform/macos/av_audio.m` | Updated AVFoundation device discovery API for macOS 14+ (`AVCaptureDeviceTypeMicrophone`, `AVCaptureDeviceTypeExternal`) with backward compatibility |
-| `src/platform/macos/microphone.mm` | Unified audio source selection: Core Audio System Tap (`av_audio.mm`) → ScreenCaptureKit → AVFoundation fallback chain |
-| `src/platform/macos/display.mm` | Virtual display detection and preferential capture; synthetic dummy frame for encoder probing (avoids capture timeout) |
-| `src/platform/macos/input.mm` | Dynamic virtual display targeting — mouse/keyboard input redirected to virtual display coordinates |
-| `src/platform/macos/sc_capture.h` / `.m` | Added frame caching and re-delivery for ScreenCaptureKit idle-frame handling |
-| `src/video.cpp` | Removed `max_ref_frames=1` for H.264 VT (fixes all-IDR bug); enabled `PARALLEL_ENCODING` flag |
-| `src/config.h` / `.cpp` | Added `virtual_display` and validated `virtual_display_scale` (`1.0`–`2.0`) |
-| `src/display_device.cpp` / `.h` | Virtual display create/destroy hooks and per-session stream/display geometry |
-| `src/platform/macos/virtual_display_geometry.h` / `.cpp` | Shared deterministic stream/logical/Retina geometry and stable display identity calculation |
-| `src/platform/common.h` | Declared `virtual_display_create/destroy/get_id` platform functions |
-| `cmake/compile_definitions/macos.cmake` | Added ScreenCaptureKit, IOKit linking; sc_audio, hid_gamepad, virtual_display build targets; vd_helper compilation with ARC |
+| `src/platform/macos/microphone.mm` | Unified audio source selection: Core Audio System Tap (`av_audio.mm`) → ScreenCaptureKit (`sc_audio.m`) → AVFoundation fallback chain, plus client-mic AUHAL mixer output |
+| `src/platform/macos/display.mm` & `sc_capture.h` / `.m` | Virtual display detection, zero-copy `CVPixelBuffer` delivery to native VT encoder, optional 10-bit EDR/HDR10 capture, and idle frame filtering |
+| `src/platform/macos/input.mm` | Dynamic virtual display targeting, native Caps Lock toggle/input switching, and volume/media keys |
+| `src/video.h` / `.cpp` & `src/cbs.h` / `.cpp` | Replaced legacy FFmpeg `videotoolboxenc` (and removed `nv12_zero_device`) with native `VTCompressionSession` (`h264_vt`/`hevc_vt`/`av1_vt`), raw-buffer CBS VUI validation/patching, `PARALLEL_ENCODING`, and staged idle FPS ramp-down |
+| `src/config.h` / `.cpp` & `src/display_device.h` / `.cpp` | Added macOS virtual display, scaling, HDR10, ABR/FEC, clipboard, and mic configuration plus virtual display lifecycle hooks |
+| `src/platform/common.h` | Declared `virtual_display_create/destroy/get_id` and native platform encoder interfaces |
+| `cmake/compile_definitions/macos.cmake` | Added ScreenCaptureKit, VideoToolbox, Core Audio, IOKit linking; native `vt_encoder`, `av_audio.mm`, `sc_audio`, `hid_gamepad`, `virtual_display`, and `vd_helper` targets |
 | `cmake/dependencies/common.cmake` | Fixed Opus include path (parent directory for `opus/opus_multistream.h`) |
 
 ### Virtual Display System (CGVirtualDisplay)
@@ -500,25 +501,22 @@ Lumen uses Apple's private `CGVirtualDisplay` API (available on macOS 14+) to cr
 
 **Bounded stable display identity.** To prevent macOS ColorSync from accumulating duplicate ICC display profiles across sessions, native 1x geometries reuse a single shared product ID (`0x5678`) across resolutions and refresh rates, while HiDPI modes derive a deterministic product ID from the `(logical, backing)` geometry pair only (excluding refresh rate).
 
-### ScreenCaptureKit Audio Capture
+### Native System Audio Capture (Core Audio Tap & ScreenCaptureKit Fallback)
 
-macOS has no public API for directly capturing system audio output. Previously, this required routing audio through a virtual loopback device like BlackHole. Lumen uses ScreenCaptureKit's audio capture capability instead:
+Lumen captures macOS system audio natively without requiring BlackHole or other virtual loopback devices:
 
-1. Creates a minimal SCStream targeting a 64x64 pixel region at 1fps (minimal CPU/GPU usage)
-2. Enables `capturesAudio = YES` on the stream configuration
-3. Sets `excludesCurrentProcessAudio = YES` to avoid feedback loops
-4. Receives non-interleaved Float32 stereo PCM at 48kHz
-5. Interleaves the L/R channels and writes to a TPCircularBuffer
-6. The Opus encoder reads from the ring buffer for network delivery
-
-This approach requires **Screen Recording permission** (which is needed for video capture anyway) and works on macOS 12.3+.
+1. **Primary path — Core Audio System Tap (macOS 14.2+, `src/platform/macos/av_audio.mm`):** Uses macOS Core Audio process taps to capture desktop audio directly with clock drift compensation, host-audio mute support, and lock-free consumer wakeup (`audio_consumer_gate.h`) into `TPCircularBuffer`.
+2. **Automatic fallback — ScreenCaptureKit (macOS 12.3+, `src/platform/macos/sc_audio.m`):** Creates a minimal 64x64@1fps `SCStream` with `capturesAudio = YES` and `excludesCurrentProcessAudio = YES`, interleaves Float32 stereo PCM into `TPCircularBuffer`, and feeds the Opus encoder.
+3. **Device capture — AVFoundation:** Used when `audio_sink` points to an explicit physical or virtual audio input device.
 
 ### Native VideoToolbox Encoder & H.264 Fix
 
-Lumen encodes directly via Apple's native `VTCompressionSession` API (`src/platform/macos/vt_encoder.{h,mm}`), replacing FFmpeg's `videotoolboxenc` wrapper:
+Lumen encodes directly via Apple's native `VTCompressionSession` API (`src/platform/macos/vt_encoder.{h,mm}`), completely replacing FFmpeg's `videotoolboxenc` wrapper and removing the legacy `nv12_zero_device` path:
 
-- **Zero-copy IOSurface submission** (`NV12` 8-bit video/full range, `P010` 10-bit HDR10) with native AVCC/HVCC → Annex-B framing and CBS VUI validation/patching.
-- **Bounded async backpressure (`kMaxInFlight = 2`)** and monotonic wall-clock microsecond PTS prevent encoder queue buildup and latency ratcheting across `120Hz → 60Hz → 1Hz idle → 120Hz` transitions.
+- **Zero-copy IOSurface submission:** Submits ScreenCaptureKit `CVPixelBuffer`s directly (`NV12` 8-bit video/full range, `P010` 10-bit HDR10) with native AVCC/HVCC → Annex-B framing, raw-buffer CBS VUI validation/patching (`src/cbs.{h,cpp}`), and async-safe `flush()` during encoder probing.
+- **Bounded async backpressure (`kMaxInFlight = 2`) & monotonic PTS:** Prevents encoder queue buildup and latency ratcheting across `120Hz → 60Hz → 1Hz idle → 120Hz` transitions, with race-free session teardown.
+- **On-demand IDR only (`MaxKeyFrameInterval = INT_MAX`):** Sets `kVTCompressionPropertyKey_MaxKeyFrameInterval` to `INT_MAX` and `MaxKeyFrameIntervalDuration` to `0.0` so Apple Silicon VideoToolbox does not emit unsolicited periodic IDRs every ~2 seconds.
+- **HDR10 static metadata:** Packs SMPTE ST.2086 mastering display color volume and Content Light Level (`MaxCLL`/`MaxFALL`) metadata directly onto the `VTCompressionSession`.
 - **Apple Silicon H.264 reference buffer fix:** Setting `kVTCompressionPropertyKey_ReferenceBufferCount = 1` on Apple Silicon H.264 causes every frame to become an IDR keyframe (~10x frame size, 2–3x bitrate overshoot), while leaving it unset can stall M1 after the initial IDR. Lumen explicitly sets `ReferenceBufferCount = max(2, numRefFrames)` for H.264 and defaults to `1` for HEVC.
 
 ### Virtual HID Gamepad
