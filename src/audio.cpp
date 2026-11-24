@@ -155,7 +155,12 @@ namespace audio {
                     << stream.bitrate / 1000 << " kbps (total), LOWDELAY"sv;
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
+    silence_gate_t silence_gate {config.flags[config_t::CONTINUOUS_AUDIO], config.packetDuration};
     while (auto sample = samples->pop()) {
+      if (!silence_gate.should_send(*sample)) {
+        continue;
+      }
+
       buffer_t packet {1400};
 
       int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), (opus_int32) packet.size());
@@ -278,7 +283,6 @@ namespace audio {
     });
 
     int samples_per_frame = frame_size * stream.channelCount;
-    silence_gate_t silence_gate {continuous_audio, config.packetDuration};
     std::uint64_t reported_overflows {};
     auto next_overflow_report = std::chrono::steady_clock::now() + overflow_report_interval;
 
@@ -309,10 +313,6 @@ namespace audio {
           continue;
         default:
           return;
-      }
-
-      if (!silence_gate.should_send(sample_buffer)) {
-        continue;
       }
 
       samples->raise(std::move(sample_buffer));

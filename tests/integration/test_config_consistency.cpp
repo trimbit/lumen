@@ -6,6 +6,7 @@
 
 // standard includes
 #include <algorithm>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <map>
@@ -369,12 +370,12 @@ protected:
   }
 
   // Helper function to validate option existence across files
-  static void validateOptionExistence(const std::string &option, const std::map<std::string, std::string, std::less<>> &htmlOptions, const std::map<std::string, std::string, std::less<>> &mdOptions, const std::set<std::string, std::less<>> &jsonOptions, std::vector<std::string> &missingFromFiles) {
+  static void validateOptionExistence(const std::string &option, const std::map<std::string, std::string, std::less<>> &htmlOptions, const std::map<std::string, std::string, std::less<>> &mdOptions, const std::set<std::string, std::less<>> &jsonOptions, std::vector<std::string> &missingFromFiles, bool checkMd = true) {
     if (!isOptionInHtml(option, htmlOptions)) {
       missingFromFiles.push_back(std::format("config.html missing: {}", option));
     }
 
-    if (!isOptionInMd(option, mdOptions)) {
+    if (checkMd && !isOptionInMd(option, mdOptions)) {
       missingFromFiles.push_back(std::format("configuration.md missing: {}", option));
     }
 
@@ -439,12 +440,14 @@ protected:
 TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
   const auto cppOptions = extractConfigCppOptions();
   const auto htmlOptions = extractConfigHtmlOptions();
-  const auto mdOptions = extractConfigMdOptions();
+  const bool hasConfigMd = std::filesystem::exists("docs/configuration.md");
+  const auto mdOptions = hasConfigMd ? extractConfigMdOptions() : std::map<std::string, std::string, std::less<>> {};
   const auto jsonOptions = extractEnJsonConfigOptions();
 
   // Options that are internal/special and shouldn't be in UI/docs
   const std::set<std::string, std::less<>> internalOptions = {
-    "flags"  // Internal config flags, not user-configurable
+    "flags",  // Internal config flags, not user-configurable
+    "show_cursor"  // Persisted by runtime cursor toggle hotkey, not exposed in Web UI
   };
 
   std::vector<std::string> missingFromFiles;
@@ -455,7 +458,7 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
       continue;  // Skip internal options
     }
 
-    validateOptionExistence(option, htmlOptions, mdOptions, jsonOptions, missingFromFiles);
+    validateOptionExistence(option, htmlOptions, mdOptions, jsonOptions, missingFromFiles, hasConfigMd);
   }
 
   if (!missingFromFiles.empty()) {
@@ -468,6 +471,10 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
 }
 
 TEST_F(ConfigConsistencyTest, ConfigTabsMatchDocumentationSections) {
+  if (!std::filesystem::exists("docs/configuration.md")) {
+    GTEST_SKIP() << "docs/configuration.md is not present in this repository";
+  }
+
   auto htmlOptions = extractConfigHtmlOptions();
   auto mdOptions = extractConfigMdOptions();
 

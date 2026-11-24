@@ -461,10 +461,6 @@ namespace platf {
             BOOST_LOG(debug) << "Video: skipped "sv << (skipped - reported_idle_skips) << " idle sample buffers, "sv << skipped << " total"sv;
             reported_idle_skips = skipped;
           }
-          NSString *stats = [sc_capture dirtyRectStatsSummary];
-          if (stats) {
-            BOOST_LOG(debug) << "Video SCK stats: "sv << stats.UTF8String;
-          }
         }
 
         std::shared_ptr<img_t> probe_img;

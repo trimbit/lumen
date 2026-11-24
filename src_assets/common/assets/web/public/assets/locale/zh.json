@@ -284,7 +284,7 @@
     "max_stream_resolution": "最大串流分辨率",
     "max_stream_resolution_desc": "Sunshine 进行串流编码的最大分辨率（格式为 宽x高，例如 2560x1440）。超出此限制的客户端请求将按原始宽高比等比例缩放。降低此值可在编码器无法跟上高分辨率请求时降低编码延迟；留空则使用 Moonlight 请求的分辨率。",
     "minimum_fps_target": "最低FPS 目标",
-    "minimum_fps_target_desc": "一个流可以达到的最低有效的FPS值。0的值被处理为流的 FPS 的大约一半。 如果您流 24 或 30 fps 内容，建议设置为 20。",
+    "minimum_fps_target_desc": "画面深度静置时可达到的最低有效 FPS。设为 0 时启用自动三段降帧（活跃保持高跟手度 → 静置 2 秒降为一半帧率 → 静置 10 秒降为 1 FPS，操作瞬时唤醒）；设为正数则作为深度静置帧率下限。",
     "min_log_level": "日志级别",
     "min_log_level_0": "Verbose",
     "min_log_level_1": "Debug",

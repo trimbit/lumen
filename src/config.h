@@ -183,7 +183,7 @@ namespace config {
     bool show_cursor;  ///< Whether to show the cursor in the captured stream.
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
-    double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
+    double minimum_fps_target;  ///< Deep-idle minimum framerate (0 = staged ramp-down: active hold -> half FPS after 2s -> 1 FPS after 10s). Range 0-1000.
   };
 
   struct audio_t {

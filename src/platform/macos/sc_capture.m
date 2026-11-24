@@ -17,15 +17,6 @@ API_AVAILABLE(macos(12.3))
 
   /// ScreenCaptureKit deliveries that carried no image content and were not forwarded downstream.
   NSUInteger _idleSampleBuffersSkipped;
-
-  /// Tracks whether at least one complete frame has been delivered in the active capture cycle.
-  BOOL _hasDeliveredFrame;
-
-  /// Diagnostic counters for ScreenCaptureKit dirty-rect behavior.
-  NSUInteger _deliveredFrameCount;
-  NSUInteger _framesWithoutDirtyRectsKey;
-  NSUInteger _lastDirtyRectCount;
-  CGRect _lastDirtyUnionRect;
 }
 
 + (BOOL)isAvailable {
@@ -166,30 +157,6 @@ API_AVAILABLE(macos(12.3))
     os_unfair_lock_unlock(&_stateLock);
 }
 
-- (NSString *)dirtyRectStatsSummary {
-    NSUInteger delivered;
-    NSUInteger skipped;
-    NSUInteger noDirtyKey;
-    NSUInteger rectCount;
-    CGRect unionRect;
-    os_unfair_lock_lock(&_stateLock);
-    delivered = _deliveredFrameCount;
-    skipped = _idleSampleBuffersSkipped;
-    noDirtyKey = _framesWithoutDirtyRectsKey;
-    rectCount = _lastDirtyRectCount;
-    unionRect = _lastDirtyUnionRect;
-    os_unfair_lock_unlock(&_stateLock);
-    return [NSString stringWithFormat:@"delivered=%lu skipped=%lu no_dirty_key=%lu last_dirty_rects=%lu union=%.0fx%.0f@%.0f,%.0f",
-            (unsigned long) delivered,
-            (unsigned long) skipped,
-            (unsigned long) noDirtyKey,
-            (unsigned long) rectCount,
-            unionRect.size.width,
-            unionRect.size.height,
-            unionRect.origin.x,
-            unionRect.origin.y];
-}
-
 - (NSUInteger)idleSampleBuffersSkipped {
     os_unfair_lock_lock(&_stateLock);
     NSUInteger skipped = _idleSampleBuffersSkipped;
@@ -256,13 +223,6 @@ API_AVAILABLE(macos(12.3))
         }
 
         self.stopping = NO;  // Reset stopping flag for new capture cycle
-        os_unfair_lock_lock(&_stateLock);
-        _hasDeliveredFrame = NO;
-        _deliveredFrameCount = 0;
-        _framesWithoutDirtyRectsKey = 0;
-        _lastDirtyRectCount = 0;
-        _lastDirtyUnionRect = CGRectZero;
-        os_unfair_lock_unlock(&_stateLock);
         self.videoCallback = videoCallback;
         self.audioCallback = audioCallback;
         self.captureSignal = dispatch_semaphore_create(0);
@@ -492,34 +452,6 @@ API_AVAILABLE(macos(12.3))
                     os_unfair_lock_unlock(&_stateLock);
                     return;
                 }
-
-                // Do not skip SCFrameStatusComplete frames when dirtyRects is empty: macOS may
-                // report empty dirty rects for hardware cursor moves or lightweight IME updates.
-                NSArray *dirtyRects = (NSArray *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
-                if (dirtyRects && [dirtyRects isKindOfClass:[NSArray class]]) {
-                    CGRect unionRect = CGRectNull;
-                    NSUInteger rectCount = 0;
-                    for (id rectObj in dirtyRects) {
-                        if (CFGetTypeID((__bridge CFTypeRef) rectObj) == CFDictionaryGetTypeID()) {
-                            CGRect rect = CGRectZero;
-                            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rectObj, &rect) &&
-                                rect.size.width > 0.0 && rect.size.height > 0.0) {
-                                unionRect = CGRectIsNull(unionRect) ? rect : CGRectUnion(unionRect, rect);
-                                ++rectCount;
-                            }
-                        }
-                    }
-                    os_unfair_lock_lock(&_stateLock);
-                    _lastDirtyRectCount = rectCount;
-                    _lastDirtyUnionRect = CGRectIsNull(unionRect) ? CGRectZero : unionRect;
-                    os_unfair_lock_unlock(&_stateLock);
-                } else {
-                    os_unfair_lock_lock(&_stateLock);
-                    ++_framesWithoutDirtyRectsKey;
-                    _lastDirtyRectCount = 0;
-                    _lastDirtyUnionRect = CGRectZero;
-                    os_unfair_lock_unlock(&_stateLock);
-                }
             }
         }
 
@@ -540,11 +472,6 @@ API_AVAILABLE(macos(12.3))
         }
 
         bool continueCapture = callback(delivered) ? true : false;
-
-        os_unfair_lock_lock(&_stateLock);
-        _hasDeliveredFrame = YES;
-        ++_deliveredFrameCount;
-        os_unfair_lock_unlock(&_stateLock);
 
         CFRelease(delivered);
         Block_release(callback);

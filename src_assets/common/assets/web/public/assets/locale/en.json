@@ -284,7 +284,7 @@
     "max_stream_resolution": "Maximum Stream Resolution",
     "max_stream_resolution_desc": "The maximum resolution (formatted as WIDTHxHEIGHT, e.g. 2560x1440) that Sunshine will stream at. Larger client requests are downscaled, preserving aspect ratio. Lowering this reduces encoding latency on hosts where the encoder cannot keep up with the requested resolution. If empty, the resolution requested by Moonlight is used.",
     "minimum_fps_target": "Minimum FPS Target",
-    "minimum_fps_target_desc": "The lowest effective FPS a stream can reach. A value of 0 is treated as roughly half of the stream's FPS. A setting of 20 is recommended if you stream 24 or 30fps content.",
+    "minimum_fps_target_desc": "The lowest effective FPS a stream can reach during deep idle. A value of 0 enables automatic staged ramp-down (active responsiveness -> half FPS after 2s idle -> 1 FPS after 10s idle). Set a positive value to raise the deep-idle floor.",
     "min_log_level": "Log Level",
     "min_log_level_0": "Verbose",
     "min_log_level_1": "Debug",
