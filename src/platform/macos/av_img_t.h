@@ -12,6 +12,83 @@
 #include "src/platform/common.h"
 
 namespace platf {
+  /**
+   * @brief Return the byte size of a single pixel in plane 0 of a CoreVideo pixel format.
+   *
+   * Packed formats that are not explicitly handled are reported as 32-bit, matching the
+   * historical behaviour for the BGRA frames produced by the capture backends.
+   *
+   * @param format CoreVideo pixel format four-character code.
+   * @return Number of bytes occupied by one pixel of plane 0.
+   */
+  inline int pixel_pitch_for_format(OSType format) {
+    switch (format) {
+      case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_422YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+        return 1;
+
+      case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+      case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
+      case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+        return 2;
+
+      default:
+        return 4;
+    }
+  }
+
+  /**
+   * @brief Fill the geometry fields of an image from a CoreVideo pixel buffer.
+   *
+   * Plane 0 row pitch is used so that planar (NV12/P010) buffers report the stride of the luma
+   * plane instead of a value derived from a packed pixel count.
+   *
+   * @param img Image to update.
+   * @param buffer Pixel buffer describing the frame.
+   */
+  inline void fill_img_geometry(img_t *img, CVPixelBufferRef buffer) {
+    img->width = (int) CVPixelBufferGetWidth(buffer);
+    img->height = (int) CVPixelBufferGetHeight(buffer);
+    img->row_pitch = (int) CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    img->pixel_pitch = pixel_pitch_for_format(CVPixelBufferGetPixelFormatType(buffer));
+  }
+
+  /**
+   * @brief Decide whether a captured frame will be consumed through img_t::data.
+   *
+   * display_t::make_avcodec_encode_device() picks the encode path from the pixel format: NV12 and
+   * P010 get nv12_zero_device, which hands the CVPixelBufferRef straight to VideoToolbox and never
+   * reads img_t::data, while yuv420p returns a device without a hardware input buffer, which makes
+   * the generic FFmpeg software device scale from img_t::data. Only the second case needs the CPU
+   * base address, and taking it is what touches the IOSurface on every captured frame.
+   *
+   * @param buffer Pixel buffer produced by the capture backend.
+   * @return True when the frame has to be readable from CPU memory.
+   */
+  inline bool requires_cpu_copy(CVPixelBufferRef buffer) {
+    switch (CVPixelBufferGetPixelFormatType(buffer)) {
+      case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+      case kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_422YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+        return false;
+      default:
+        // Anything else may reach the software scaler, which needs a CPU pointer
+        return true;
+    }
+  }
+
   struct av_sample_buf_t {
     CMSampleBufferRef buf;
 
@@ -28,25 +105,35 @@ namespace platf {
 
   struct av_pixel_buf_t {
     CVPixelBufferRef buf;
+    mutable bool locked {};
 
     // Constructor
     explicit av_pixel_buf_t(CMSampleBufferRef sb):
         buf(
           CMSampleBufferGetImageBuffer(sb)
         ) {
-      if (buf) {
-        CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-      }
     }
 
     [[nodiscard]] uint8_t *data() const {
-      return buf ? static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buf)) : nullptr;
+      if (buf == nullptr) {
+        return nullptr;
+      }
+
+      if (!locked) {
+        if (CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+          return nullptr;
+        }
+        locked = true;
+      }
+
+      return static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buf));
     }
 
     // Destructor
     ~av_pixel_buf_t() {
-      if (buf != nullptr) {
+      if (buf != nullptr && locked) {
         CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+        locked = false;
       }
     }
   };

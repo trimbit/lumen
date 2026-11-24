@@ -6,9 +6,12 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
 #include <filesystem>
 #include <format>
+#include <mutex>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -147,6 +150,17 @@ namespace nvhttp {
 
   // uniqueID, session
   std::unordered_map<std::string, pair_session_t> map_id_sess;
+
+  std::recursive_mutex &map_id_sess_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+  }
+
+  std::recursive_mutex &client_auth_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+  }
+
   client_t client_root;
   std::atomic<uint32_t> session_id_counter;
 
@@ -174,6 +188,7 @@ namespace nvhttp {
   }
 
   void save_state() {
+    std::lock_guard lock {client_auth_mutex()};
     pt::ptree root;
 
     if (fs::exists(config::nvhttp.file_state)) {
@@ -213,6 +228,63 @@ namespace nvhttp {
       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
       return;
     }
+  }
+
+  /**
+   * @brief Convert a PEM certificate to Sunshine's canonical OpenSSL serialization.
+   */
+  std::string canonical_certificate_pem(const std::string_view cert_pem) {
+    auto certificate = crypto::x509(cert_pem);
+    return certificate ? crypto::pem(certificate) : std::string {};
+  }
+
+  /**
+   * @brief Rebuild the GameStream trust stores from paired-client records.
+   *
+   * @note The caller must hold `client_auth_mutex()`.
+   */
+  void rebuild_client_cert_chain() {
+    cert_chain.clear();
+    for (const auto &named_cert : client_root.named_devices) {
+      auto certificate = crypto::x509(named_cert.cert);
+      if (!certificate) {
+        BOOST_LOG(warning) << "Ignoring invalid paired-client certificate"sv;
+        continue;
+      }
+
+      cert_chain.add(std::move(certificate));
+    }
+  }
+
+  /**
+   * @brief Check whether a certificate matches exactly one paired-client record.
+   *
+   * @note The caller must hold `client_auth_mutex()`.
+   */
+  bool is_unique_paired_client(const X509 *certificate) {
+    bool matched = false;
+    for (const auto &named_cert : client_root.named_devices) {
+      if (auto stored_certificate = crypto::x509(named_cert.cert); !stored_certificate || X509_cmp(stored_certificate.get(), certificate) != 0) {
+        continue;
+      }
+      if (matched) {
+        return false;
+      }
+      matched = true;
+    }
+    return matched;
+  }
+
+  /**
+   * @brief Verify a client certificate against the exact paired identity.
+   *
+   * @note The caller must hold `client_auth_mutex()`.
+   */
+  const char *verify_client_certificate(X509 *certificate) {
+    if (const auto verification_error = cert_chain.verify(certificate); verification_error) {
+      return verification_error;
+    }
+    return is_unique_paired_client(certificate) ? nullptr : "Client certificate identity is duplicated or unknown";
   }
 
   void load_state() {
@@ -277,16 +349,21 @@ namespace nvhttp {
       }
     }
 
-    // Empty certificate chain and import certs from file
-    cert_chain.clear();
     for (auto &named_cert : client.named_devices) {
-      cert_chain.add(crypto::x509(named_cert.cert));
+      auto canonical_certificate = canonical_certificate_pem(named_cert.cert);
+      if (!canonical_certificate.empty()) {
+        named_cert.cert = std::move(canonical_certificate);
+      }
     }
 
-    client_root = client;
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      client_root = std::move(client);
+      rebuild_client_cert_chain();
+    }
 
     // Populate client scale overrides into config
-    for (const auto &dev : client.named_devices) {
+    for (const auto &dev : client_root.named_devices) {
       if (dev.scale >= 1.0 && dev.scale <= 2.0) {
         const auto norm_uuid = config::normalize_virtual_display_client_id(dev.uuid);
         const auto norm_name = config::normalize_virtual_display_client_id(dev.name);
@@ -299,18 +376,46 @@ namespace nvhttp {
     }
   }
 
-  void add_authorized_client(const std::string &name, std::string &&cert, std::string unique_id = {}) {
-    client_t &client = client_root;
+  /**
+   * @brief Add authorized client data.
+   *
+   * A completed pairing replaces all records with the same exact X.509 identity so legacy duplicate
+   * records cannot make the newly paired client fail authorization.
+   */
+  std::string add_authorized_client(const std::string &name, std::string &&cert, std::string unique_id = {}) {
+    auto certificate = crypto::x509(cert);
+    if (!certificate) {
+      return {};
+    }
+
     named_cert_t named_cert;
     named_cert.name = name;
-    named_cert.cert = std::move(cert);
+    named_cert.cert = crypto::pem(certificate);
     named_cert.uuid = uuid_util::uuid_t::generate().string();
     named_cert.unique_id = std::move(unique_id);
-    client.named_devices.emplace_back(named_cert);
+    const auto uuid = named_cert.uuid;
+
+    std::lock_guard lock {client_auth_mutex()};
+    std::erase_if(client_root.named_devices, [&certificate, &named_cert](const named_cert_t &existing_client) {
+      auto existing_certificate = crypto::x509(existing_client.cert);
+      if (existing_certificate && X509_cmp(existing_certificate.get(), certificate.get()) == 0) {
+        if (named_cert.unique_id.empty() && !existing_client.unique_id.empty()) {
+          named_cert.unique_id = existing_client.unique_id;
+        }
+        if (named_cert.scale == 0.0 && existing_client.scale > 0.0) {
+          named_cert.scale = existing_client.scale;
+        }
+        return true;
+      }
+      return false;
+    });
+    client_root.named_devices.emplace_back(std::move(named_cert));
+    rebuild_client_cert_chain();
 
     if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
       save_state();
     }
+    return uuid;
   }
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
@@ -338,6 +443,10 @@ namespace nvhttp {
       }
       x++;
     }
+    // Cap the session resolution up front so downstream consumers (e.g. the display device
+    // configuration that switches the host display mode) target the actual streamed size
+    // instead of the uncapped client request.
+    config::cap_stream_resolution(launch_session->width, launch_session->height);
     launch_session->unique_id = (get_arg(args, "uniqueid", "unknown"));
     launch_session->appid = (int) util::from_view(get_arg(args, "appid", "unknown"));
     launch_session->enable_sops = util::from_view(get_arg(args, "sops", "0"));
@@ -372,7 +481,19 @@ namespace nvhttp {
   }
 
   void remove_session(const pair_session_t &sess) {
+    std::scoped_lock lock {map_id_sess_mutex()};
     map_id_sess.erase(sess.client.uniqueID);
+  }
+
+  bool evict_abandoned_pair_session(const std::string &unique_id) {
+    std::scoped_lock lock {map_id_sess_mutex()};
+    const auto sess_it = map_id_sess.find(unique_id);
+    if (sess_it == map_id_sess.end() || sess_it->second.last_phase == PAIR_PHASE::NONE) {
+      return false;
+    }
+
+    map_id_sess.erase(sess_it);
+    return true;
   }
 
   void fail_pair(pair_session_t &sess, pt::ptree &tree, const std::string status_msg) {
@@ -607,15 +728,29 @@ namespace nvhttp {
     args_t::const_iterator it;
     if (it = args.find("phrase"); it != std::end(args)) {
       if (it->second == "getservercert"sv) {
-        pair_session_t sess;
+        auto make_session = [&]() {
+          pair_session_t fresh_sess;
+          fresh_sess.client.uniqueID = uniqID;
+          fresh_sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
+          fresh_sess.async_insert_pin.salt = get_arg(args, "salt");
+          BOOST_LOG(debug) << fresh_sess.client.cert;
+          return fresh_sess;
+        };
 
-        sess.client.uniqueID = std::move(uniqID);
-        sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
+        std::scoped_lock lock {map_id_sess_mutex()};
+        if (auto existing = map_id_sess.find(uniqID); existing != map_id_sess.end()) {
+          if (existing->second.last_phase == PAIR_PHASE::NONE) {
+            tree.put("root.paired", 0);
+            tree.put("root.<xmlattr>.status_code", 409);
+            tree.put("root.<xmlattr>.status_message", "A pairing session with this uniqueid already exists");
+            return;
+          }
+          // The previous handshake was abandoned mid-flight; evict it so the retry can proceed.
+          map_id_sess.erase(existing);
+        }
 
-        BOOST_LOG(debug) << sess.client.cert;
-        auto ptr = map_id_sess.emplace(sess.client.uniqueID, std::move(sess)).first;
+        auto ptr = map_id_sess.emplace(uniqID, make_session()).first;
 
-        ptr->second.async_insert_pin.salt = std::move(get_arg(args, "salt"));
         if (config::sunshine.flags[config::flag::PIN_STDIN]) {
           std::string pin;
 
@@ -623,6 +758,7 @@ namespace nvhttp {
           std::getline(std::cin, pin);
 
           getservercert(ptr->second, tree, pin);
+          return;
         } else {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
           system_tray::update_tray_require_pin();
@@ -639,6 +775,7 @@ namespace nvhttp {
       }
     }
 
+    std::scoped_lock lock {map_id_sess_mutex()};
     auto sess_it = map_id_sess.find(uniqID);
     if (sess_it == std::end(map_id_sess)) {
       tree.put("root.<xmlattr>.status_code", 400);
@@ -664,10 +801,6 @@ namespace nvhttp {
 
   bool pin(std::string pin, std::string name) {
     pt::ptree tree;
-    if (map_id_sess.empty()) {
-      return false;
-    }
-
     // ensure pin is 4 digits
     if (pin.size() != 4) {
       tree.put("root.paired", 0);
@@ -687,27 +820,71 @@ namespace nvhttp {
       return false;
     }
 
-    auto &sess = std::begin(map_id_sess)->second;
-    getservercert(sess, tree, pin);
-    sess.client.name = name;
+    decltype(pair_session_t::async_insert_pin.response) async_response;
+    {
+      std::scoped_lock lock {map_id_sess_mutex()};
+      const auto sess_it = std::ranges::find_if(map_id_sess, [](const auto &entry) {
+        return entry.second.last_phase == PAIR_PHASE::NONE;
+      });
+      if (sess_it == map_id_sess.end()) {
+        return false;
+      }
+
+      auto &sess = sess_it->second;
+      sess.client.name = std::move(name);
+      async_response = std::move(sess.async_insert_pin.response);
+      sess.async_insert_pin.response = std::decay_t<decltype(async_response.left())>();
+      getservercert(sess, tree, pin);
+    }
 
     // response to the request for pin
     std::ostringstream data;
     pt::write_xml(data, tree);
 
-    auto &async_response = sess.async_insert_pin.response;
     if (async_response.has_left() && async_response.left()) {
+      async_response.left()->close_connection_after_response = true;
       async_response.left()->write(data.str());
     } else if (async_response.has_right() && async_response.right()) {
+      async_response.right()->close_connection_after_response = true;
       async_response.right()->write(data.str());
     } else {
       return false;
     }
 
-    // reset async_response
-    async_response = std::decay_t<decltype(async_response.left())>();
     // response to the current request
     return true;
+  }
+
+  uint32_t get_codec_mode_flags() {
+    uint32_t codec_mode_flags = SCM_H264;
+    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
+      codec_mode_flags |= SCM_H264_HIGH8_444;
+    }
+    if (video::active_hevc_mode >= 2) {
+      codec_mode_flags |= SCM_HEVC;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
+        codec_mode_flags |= SCM_HEVC_REXT8_444;
+      }
+    }
+    if ((video::active_hevc_mode == 3 || video::active_hevc_mode == 5) && video::last_encoder_probe_supported_dynamic_range_for_codec[1]) {
+      codec_mode_flags |= SCM_HEVC_MAIN10;
+    }
+    if ((video::active_hevc_mode == 4 || video::active_hevc_mode == 5) && video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[1]) {
+      codec_mode_flags |= SCM_HEVC_REXT10_444;
+    }
+    if (video::active_av1_mode >= 2) {
+      codec_mode_flags |= SCM_AV1_MAIN8;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
+        codec_mode_flags |= SCM_AV1_HIGH8_444;
+      }
+    }
+    if ((video::active_av1_mode == 3 || video::active_av1_mode == 5) && video::last_encoder_probe_supported_dynamic_range_for_codec[2]) {
+      codec_mode_flags |= SCM_AV1_MAIN10;
+    }
+    if ((video::active_av1_mode == 4 || video::active_av1_mode == 5) && video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2]) {
+      codec_mode_flags |= SCM_AV1_HIGH10_444;
+    }
+    return codec_mode_flags;
   }
 
   template<class T>
@@ -761,35 +938,7 @@ namespace nvhttp {
       tree.put("root.LocalIP", net::addr_to_normalized_string(local_endpoint.address()));
     }
 
-    uint32_t codec_mode_flags = SCM_H264;
-    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
-      codec_mode_flags |= SCM_H264_HIGH8_444;
-    }
-    if (video::active_hevc_mode >= 2) {
-      codec_mode_flags |= SCM_HEVC;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT8_444;
-      }
-    }
-    if (video::active_hevc_mode >= 3) {
-      codec_mode_flags |= SCM_HEVC_MAIN10;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT10_444;
-      }
-    }
-    if (video::active_av1_mode >= 2) {
-      codec_mode_flags |= SCM_AV1_MAIN8;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH8_444;
-      }
-    }
-    if (video::active_av1_mode >= 3) {
-      codec_mode_flags |= SCM_AV1_MAIN10;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH10_444;
-      }
-    }
-    tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+    tree.put("root.ServerCodecModeSupport", get_codec_mode_flags());
 
     auto current_appid = proc::proc.running();
     tree.put("root.PairStatus", pair_status);
@@ -804,6 +953,7 @@ namespace nvhttp {
   }
 
   nlohmann::json get_all_clients() {
+    std::lock_guard lock {client_auth_mutex()};
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     client_t &client = client_root;
     for (auto &named_cert : client.named_devices) {
@@ -823,6 +973,7 @@ namespace nvhttp {
       return false;
     }
 
+    std::lock_guard lock {client_auth_mutex()};
     client_t &client = client_root;
     for (auto &named_cert : client.named_devices) {
       if (named_cert.uuid == uuid) {
@@ -873,7 +1024,7 @@ namespace nvhttp {
     for (auto &proc : proc::proc.get_apps()) {
       pt::ptree app;
 
-      app.put("IsHdrSupported"s, video::active_hevc_mode == 3 ? 1 : 0);
+      app.put("IsHdrSupported"s, video::active_hevc_mode >= 3 ? 1 : 0);
       app.put("AppTitle"s, proc.name);
       app.put("ID", proc.id);
 
@@ -943,6 +1094,7 @@ namespace nvhttp {
 #endif
           if (peer) {
             crypto::x509_t peer_x509 {peer};
+            std::lock_guard lock {client_auth_mutex()};
             for (auto &dev : client_root.named_devices) {
               auto dev_x509 = crypto::x509(dev.cert);
               if (dev_x509 && X509_cmp(peer_x509.get(), dev_x509.get()) == 0) {
@@ -969,6 +1121,7 @@ namespace nvhttp {
 
     // Fallback match by unique_id if peer cert wasn't matched
     if (launch_session->client_name.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
+      std::lock_guard lock {client_auth_mutex()};
       for (auto &dev : client_root.named_devices) {
         if (!dev.unique_id.empty() && dev.unique_id == launch_session->unique_id) {
           launch_session->client_name = dev.name;
@@ -1644,10 +1797,10 @@ namespace nvhttp {
         X509_NAME_oneline(X509_get_subject_name(cert.get()), subject_name, sizeof(subject_name));
 
         BOOST_LOG(debug) << "Added cert ["sv << subject_name << ']';
-        cert_chain.add(std::move(cert));
       }
 
-      auto err_str = cert_chain.verify(x509.get());
+      std::lock_guard lock {client_auth_mutex()};
+      auto err_str = verify_client_certificate(x509.get());
       if (err_str) {
         BOOST_LOG(warning) << "SSL Verification error :: "sv << err_str;
 
@@ -1742,26 +1895,106 @@ namespace nvhttp {
   }
 
   void erase_all_clients() {
-    client_t client;
-    client_root = client;
+    std::lock_guard lock {client_auth_mutex()};
+    client_root = {};
     cert_chain.clear();
     save_state();
   }
 
   bool unpair_client(const std::string_view uuid) {
+    std::lock_guard lock {client_auth_mutex()};
     bool removed = false;
-    client_t &client = client_root;
-    for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
+    for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
       if ((*it).uuid == uuid) {
-        it = client.named_devices.erase(it);
+        it = client_root.named_devices.erase(it);
         removed = true;
       } else {
         ++it;
       }
     }
 
+    rebuild_client_cert_chain();
     save_state();
-    load_state();
     return removed;
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void pair_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    ) {
+      static auto test_add_cert = std::make_shared<safe::queue_t<crypto::x509_t>>(30);
+      pair<SimpleWeb::HTTP>(test_add_cert, std::move(response), std::move(request));
+    }
+
+    void reset_pairing_sessions() {
+      std::scoped_lock lock {map_id_sess_mutex()};
+      map_id_sess.clear();
+    }
+
+    bool has_pairing_session(const std::string_view unique_id, PAIR_PHASE *phase_out) {
+      std::scoped_lock lock {map_id_sess_mutex()};
+      const auto it = map_id_sess.find(std::string {unique_id});
+      if (it == map_id_sess.end()) {
+        return false;
+      }
+      if (phase_out) {
+        *phase_out = it->second.last_phase;
+      }
+      return true;
+    }
+
+    void reset_client_state() {
+      std::lock_guard lock {client_auth_mutex()};
+      client_root = {};
+      cert_chain.clear();
+    }
+
+    std::string add_client(const std::string &name, std::string cert) {
+      return add_authorized_client(name, std::move(cert));
+    }
+
+    bool duplicate_client(const std::string_view uuid) {
+      std::lock_guard lock {client_auth_mutex()};
+      const auto client_it = std::ranges::find(client_root.named_devices, uuid, &named_cert_t::uuid);
+      if (client_it == client_root.named_devices.end()) {
+        return false;
+      }
+
+      auto duplicate = *client_it;
+      duplicate.uuid = uuid_util::uuid_t::generate().string();
+      client_root.named_devices.emplace_back(std::move(duplicate));
+      rebuild_client_cert_chain();
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        save_state();
+      }
+      return true;
+    }
+
+    bool authorize_client_certificate(const std::string_view cert) {
+      auto certificate = crypto::x509(cert);
+      if (!certificate) {
+        return false;
+      }
+
+      std::lock_guard lock {client_auth_mutex()};
+      return verify_client_certificate(certificate.get()) == nullptr;
+    }
+
+    std::string get_cert_by_uuid(const std::string_view uuid) {
+      std::lock_guard lock {client_auth_mutex()};
+      for (const auto &named_cert : client_root.named_devices) {
+        if (named_cert.uuid == uuid) {
+          return named_cert.cert;
+        }
+      }
+      return {};
+    }
+
+    void reload_client_state() {
+      load_state();
+    }
+  }  // namespace test_support
+#endif
 }  // namespace nvhttp

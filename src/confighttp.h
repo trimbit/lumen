@@ -5,7 +5,11 @@
 #pragma once
 
 // standard includes
+#include <map>
 #include <string>
+
+// lib includes
+#include <Simple-Web-Server/server_https.hpp>
 
 // local includes
 #include "thread_safe.h"
@@ -15,6 +19,14 @@
 namespace confighttp {
   constexpr auto PORT_HTTPS = 1;
   void start();
+
+  /**
+   * @brief Save an application with optional fields normalized before persistence.
+   */
+  void saveApp(
+    std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> response,
+    std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request> request
+  );
 }  // namespace confighttp
 
 // mime types map

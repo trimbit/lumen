@@ -450,6 +450,7 @@
           "exit-timeout": 5,
           "prep-cmd": [],
           detached: [],
+          "working-dir": "",
           "image-path": ""
         };
         this.editForm.index = -1;
@@ -458,23 +459,21 @@
       editApp(id) {
         this.editForm = JSON.parse(JSON.stringify(this.apps[id]));
         this.editForm.index = id;
-        if (this.editForm["prep-cmd"] === undefined)
-          this.editForm["prep-cmd"] = [];
-        if (this.editForm["detached"] === undefined)
-          this.editForm["detached"] = [];
-        if (this.editForm["exclude-global-prep-cmd"] === undefined)
-          this.editForm["exclude-global-prep-cmd"] = false;
-        if (this.editForm["elevated"] === undefined && this.platform === 'windows') {
-          this.editForm["elevated"] = false;
-        }
-        if (this.editForm["auto-detach"] === undefined) {
-          this.editForm["auto-detach"] = true;
-        }
-        if (this.editForm["wait-all"] === undefined) {
-          this.editForm["wait-all"] = true;
-        }
-        if (this.editForm["exit-timeout"] === undefined) {
-          this.editForm["exit-timeout"] = 5;
+        const defaults = {
+          "prep-cmd": [],
+          detached: [],
+          "exclude-global-prep-cmd": false,
+          elevated: false,
+          "auto-detach": true,
+          "wait-all": true,
+          "exit-timeout": 5,
+          cmd: "",
+          output: "",
+          "working-dir": "",
+          "image-path": ""
+        };
+        for (const [key, value] of Object.entries(defaults)) {
+          this.editForm[key] ??= value;
         }
         this.showEditForm = true;
       },
@@ -606,7 +605,13 @@
           .finally(() => this.coverFinderBusy = false);
       },
       save() {
-        this.editForm["image-path"] = this.editForm["image-path"].toString().replace(/"/g, '');
+        const currentImagePath = this.editForm["image-path"] == null ? "" : String(this.editForm["image-path"]).trim();
+        const imagePath = currentImagePath.replace(/"/g, '');
+        if (!imagePath) {
+          delete this.editForm["image-path"];
+        } else {
+          this.editForm["image-path"] = imagePath;
+        }
         fetch("./api/apps", {
           method: "POST",
           headers: {

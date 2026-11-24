@@ -5,8 +5,19 @@
  */
 #import "sc_capture.h"
 
+// system includes
+#import <Block.h>
+#import <os/lock.h>
+
 API_AVAILABLE(macos(12.3))
-@implementation SCCapture
+@implementation SCCapture {
+  /// Guards the scalar capture settings and the skipped-frame counter, which are written from
+  /// the capture and encoder threads and read on the ScreenCaptureKit sample queues.
+  os_unfair_lock _stateLock;
+
+  /// ScreenCaptureKit deliveries that carried no image content and were not forwarded downstream.
+  NSUInteger _idleSampleBuffersSkipped;
+}
 
 + (BOOL)isAvailable {
     if (@available(macOS 12.3, *)) {
@@ -51,6 +62,8 @@ API_AVAILABLE(macos(12.3))
     if (self) {
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
 
+        _stateLock = (os_unfair_lock) OS_UNFAIR_LOCK_INIT;
+
         self.displayID = displayID;
         self.frameRate = frameRate;
         self.pixelFormat = kCVPixelFormatType_32BGRA;
@@ -73,7 +86,6 @@ API_AVAILABLE(macos(12.3))
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, DISPATCH_QUEUE_PRIORITY_HIGH);
         self.videoQueue = dispatch_queue_create("dev.lizardbyte.sunshine.videoQueue", qos);
         self.audioQueue = dispatch_queue_create("dev.lizardbyte.sunshine.audioQueue", qos);
-        self.deliveryQueue = dispatch_queue_create("dev.lizardbyte.sunshine.deliveryQueue", qos);
 
         // Ensure display is awake before querying ScreenCaptureKit shareable content
         macos_wake_display();
@@ -106,9 +118,50 @@ API_AVAILABLE(macos(12.3))
     [super dealloc];
 }
 
+- (void)setFrameWidth:(int)frameWidth {
+    os_unfair_lock_lock(&_stateLock);
+    _frameWidth = frameWidth;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)setFrameHeight:(int)frameHeight {
+    os_unfair_lock_lock(&_stateLock);
+    _frameHeight = frameHeight;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)setPixelFormat:(OSType)pixelFormat {
+    os_unfair_lock_lock(&_stateLock);
+    _pixelFormat = pixelFormat;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)setCaptureDynamicRange:(NSInteger)captureDynamicRange {
+    os_unfair_lock_lock(&_stateLock);
+    _captureDynamicRange = captureDynamicRange;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)setStopping:(BOOL)stopping {
+    os_unfair_lock_lock(&_stateLock);
+    _stopping = stopping;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
 - (void)setFrameWidth:(int)frameWidth frameHeight:(int)frameHeight {
-    self.frameWidth = frameWidth;
-    self.frameHeight = frameHeight;
+    // Write the pair as one update: nv12_zero_device calls this from the encoder thread while the
+    // capture thread may be building an SCStreamConfiguration.
+    os_unfair_lock_lock(&_stateLock);
+    _frameWidth = frameWidth;
+    _frameHeight = frameHeight;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (NSUInteger)idleSampleBuffersSkipped {
+    os_unfair_lock_lock(&_stateLock);
+    NSUInteger skipped = _idleSampleBuffersSkipped;
+    os_unfair_lock_unlock(&_stateLock);
+    return skipped;
 }
 
 - (SCDisplay *)findDisplayWithID:(CGDirectDisplayID)displayID {
@@ -185,14 +238,62 @@ API_AVAILABLE(macos(12.3))
 
         // Configure the stream
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        config.width = self.frameWidth;
-        config.height = self.frameHeight;
-        config.minimumFrameInterval = CMTimeMake(1, self.frameRate);
-        config.pixelFormat = self.pixelFormat;
-        config.queueDepth = 3;
-        config.showsCursor = self.showsCursor;
+
+        // Snapshot the settings as one consistent set: nv12_zero_device can change the capture
+        // size/format from the encoder thread while the capture thread starts a new stream.
+        int captureWidth;
+        int captureHeight;
+        int captureSourceWidth;
+        int captureSourceHeight;
+        int captureFrameRate;
+        OSType capturePixelFormat;
+        BOOL captureShowsCursor;
+        NSInteger captureDynamicRange;
+
+        os_unfair_lock_lock(&_stateLock);
+        captureWidth = _frameWidth;
+        captureHeight = _frameHeight;
+        captureSourceWidth = _sourceWidth;
+        captureSourceHeight = _sourceHeight;
+        captureFrameRate = _frameRate;
+        capturePixelFormat = _pixelFormat;
+        captureShowsCursor = _showsCursor;
+        captureDynamicRange = _captureDynamicRange;
+        os_unfair_lock_unlock(&_stateLock);
+
+        config.width = captureWidth;
+        config.height = captureHeight;
+        config.minimumFrameInterval = CMTimeMake(1, captureFrameRate);
+        config.pixelFormat = capturePixelFormat;
+        // The capture thread keeps a pool of images plus frames in flight through the encoder.
+        // A queue shallower than that lets ScreenCaptureKit recycle buffers that are still
+        // referenced, so the encoder would read recycled pixels.
+        config.queueDepth = 16;
+        config.showsCursor = captureShowsCursor;
+
+        // An HDR picture needs the dynamic range and an explicit Rec.2100 color space together. Asking
+        // for the dynamic range alone leaves ScreenCaptureKit tagging frames with the display's SDR ICC
+        // profile, which is a silent failure: the stream would carry SDR pixels under HDR labels. Only
+        // Apple Silicon on macOS 15 or newer can deliver an HDR capture at all, which the caller has
+        // already checked.
+        if (captureDynamicRange != 0) {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+            if (@available(macOS 15.0, *)) {
+                config.captureDynamicRange = (SCCaptureDynamicRange) captureDynamicRange;
+                if (self.hdrColorSpaceName.length > 0) {
+                    config.colorSpaceName = (__bridge CFStringRef) self.hdrColorSpaceName;
+                }
+                NSLog(@"[SCCapture] HDR capture requested: dynamicRange=%ld colorSpace=%s", (long) captureDynamicRange,
+                      self.hdrColorSpaceName.UTF8String ?: "<unset>");
+            } else {
+                NSLog(@"[SCCapture] HDR capture requested, but ScreenCaptureKit needs macOS 15 or newer; capturing SDR");
+            }
+#else
+            NSLog(@"[SCCapture] HDR capture requested, but built without macOS 15 SDK; capturing SDR");
+#endif
+        }
         NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz",
-              self.sourceWidth, self.sourceHeight, self.frameWidth, self.frameHeight, self.frameRate);
+              captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate);
 
         // Enable audio capture - this is the key feature!
         if (self.captureAudio) {
@@ -231,9 +332,9 @@ API_AVAILABLE(macos(12.3))
         dispatch_semaphore_t startSemaphore = dispatch_semaphore_create(0);
         __block BOOL startSuccess = NO;
 
-        [self.stream startCaptureWithCompletionHandler:^(NSError *error) {
-            if (error) {
-                NSLog(@"[SCCapture] Failed to start capture: %@", error.localizedDescription);
+        [self.stream startCaptureWithCompletionHandler:^(NSError *startError) {
+            if (startError) {
+                NSLog(@"[SCCapture] Failed to start capture: %@", startError.localizedDescription);
             } else {
                 NSLog(@"[SCCapture] Capture started successfully with%@ audio", self.captureAudio ? @"" : @"out");
                 startSuccess = YES;
@@ -253,11 +354,8 @@ API_AVAILABLE(macos(12.3))
 
 - (void)stopCapture {
     @synchronized(self) {
-        // Cancel the frame delivery timer first
-        if (self.frameDeliveryTimer) {
-            dispatch_source_cancel(self.frameDeliveryTimer);
-            self.frameDeliveryTimer = nil;
-        }
+        // Reject queued frame deliveries before tearing anything down
+        self.stopping = YES;
 
         if (self.stream) {
             dispatch_semaphore_t stopSemaphore = dispatch_semaphore_create(0);
@@ -280,17 +378,14 @@ API_AVAILABLE(macos(12.3))
 
         self.videoCallback = nil;
         self.audioCallback = nil;
-
-        if (self.lastValidSampleBuffer) {
-            CFRelease(self.lastValidSampleBuffer);
-            self.lastValidSampleBuffer = NULL;
-        }
     }
 }
 
 - (void)updateShowsCursor:(BOOL)showsCursor {
     @synchronized(self) {
+        os_unfair_lock_lock(&_stateLock);
         _showsCursor = showsCursor;
+        os_unfair_lock_unlock(&_stateLock);
         // If stream is already running, we need to restart it to apply the new setting
         if (self.stream) {
             // Save current callback blocks
@@ -335,36 +430,58 @@ API_AVAILABLE(macos(12.3))
     if (type == SCStreamOutputTypeScreen) {
         CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
         if (!pixelBuffer) {
-            // Null frame — re-deliver cached frame to fill gaps
-            @synchronized(self) {
-                if (self.lastValidSampleBuffer && !self.stopping && self.videoCallback) {
-                    self.videoCallback(self.lastValidSampleBuffer);
-                }
-            }
+            // ScreenCaptureKit emits status deliveries with no image content while the display is
+            // idle. video::captureThread() already maintains the minimum frame rate by re-encoding
+            // the previous frame, so forwarding the last valid sample here only pushed the same
+            // IOSurface through the capture pool a second time.
+            os_unfair_lock_lock(&_stateLock);
+            ++_idleSampleBuffersSkipped;
+            os_unfair_lock_unlock(&_stateLock);
             return;
         }
 
-        // Cache this valid frame for re-delivery during idle periods
+        // Take our own reference to the callback under the lock, then deliver outside of it:
+        // stopCapture can be called from another thread at any point and releases the callback.
+        VideoFrameCallbackBlock callback = nil;
+        CMSampleBufferRef delivered = NULL;
+
         @synchronized(self) {
-            if (self.lastValidSampleBuffer) {
-                CFRelease(self.lastValidSampleBuffer);
+            if (!self.stopping && self.videoCallback) {
+                callback = Block_copy(self.videoCallback);
+                delivered = (CMSampleBufferRef) CFRetain(sampleBuffer);
             }
-            self.lastValidSampleBuffer = (CMSampleBufferRef)CFRetain(sampleBuffer);
         }
 
-        if (self.stopping) return;
-        if (self.videoCallback) {
-            if (!self.videoCallback(sampleBuffer)) {
-                self.stopping = YES;
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    [self stopCapture];
-                });
-            }
+        if (!callback || !delivered) {
+            return;
+        }
+
+        bool continueCapture = callback(delivered) ? true : false;
+
+        CFRelease(delivered);
+        Block_release(callback);
+
+        if (!continueCapture) {
+            self.stopping = YES;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [self stopCapture];
+            });
         }
     } else if (type == SCStreamOutputTypeAudio) {
-        if (self.audioCallback) {
-            self.audioCallback(sampleBuffer);
+        AudioSampleCallbackBlock callback = nil;
+
+        @synchronized(self) {
+            if (!self.stopping && self.audioCallback) {
+                callback = Block_copy(self.audioCallback);
+            }
         }
+
+        if (!callback) {
+            return;
+        }
+
+        callback(sampleBuffer);
+        Block_release(callback);
     }
 }
 

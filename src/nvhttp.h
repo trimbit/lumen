@@ -6,7 +6,9 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <string>
+#include <string_view>
 
 // lib includes
 #include <boost/property_tree/ptree.hpp>
@@ -106,6 +108,20 @@ namespace nvhttp {
      */
     PAIR_PHASE last_phase = PAIR_PHASE::NONE;
   };
+
+  /**
+   * @brief Evict an abandoned in-progress pairing session for a client.
+   *
+   * A fresh `getservercert` request means the client abandoned its previous handshake and
+   * started over: the phase machine never accepts `getservercert` twice for one session, so
+   * the old handshake cannot resume. Evicting it lets the retry proceed instead of failing
+   * with 409. Sessions still waiting for operator PIN approval (`last_phase == NONE`) are
+   * left untouched, so a pending approval cannot be displaced by a stray `getservercert`.
+   *
+   * @param unique_id Client-provided pairing-session identifier.
+   * @return `true` when an in-progress session was evicted.
+   */
+  bool evict_abandoned_pair_session(const std::string &unique_id);
 
   /**
    * @brief removes the temporary pairing session
@@ -208,4 +224,66 @@ namespace nvhttp {
    * @examples_end
    */
   void erase_all_clients();
+
+  /**
+   * @brief Get codec mode flags.
+   *
+   * @return Moonlight codec capability bitmask for the currently probed encoders.
+   */
+  uint32_t get_codec_mode_flags();
+
+#ifdef SUNSHINE_TESTS
+  /**
+   * @brief Test-only accessors for pairing sessions and paired-client authorization state.
+   */
+  namespace test_support {
+    /**
+     * @brief Dispatch a plain-HTTP pairing request through the production handler.
+     */
+    void pair_http(
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
+      std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
+    );
+
+    /**
+     * @brief Clear all in-memory pairing sessions.
+     */
+    void reset_pairing_sessions();
+
+    /**
+     * @brief Check whether a pairing session exists for `unique_id`, and optionally read its phase.
+     */
+    bool has_pairing_session(std::string_view unique_id, PAIR_PHASE *phase_out = nullptr);
+
+    /**
+     * @brief Clear in-memory paired-client records without changing persisted state.
+     */
+    void reset_client_state();
+
+    /**
+     * @brief Add a paired-client record for authorization tests.
+     */
+    std::string add_client(const std::string &name, std::string cert);
+
+    /**
+     * @brief Duplicate a paired-client record to simulate legacy conflicting state.
+     */
+    bool duplicate_client(std::string_view uuid);
+
+    /**
+     * @brief Run the production certificate authorization checks against PEM input.
+     */
+    bool authorize_client_certificate(std::string_view cert);
+
+    /**
+     * @brief Get the stored PEM certificate for a paired client UUID.
+     */
+    std::string get_cert_by_uuid(std::string_view uuid);
+
+    /**
+     * @brief Reload paired-client authorization state from the configured state file.
+     */
+    void reload_client_state();
+  }  // namespace test_support
+#endif
 }  // namespace nvhttp

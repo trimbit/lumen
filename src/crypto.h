@@ -55,6 +55,12 @@ namespace crypto {
 
   creds_t gen_creds(const std::string_view &cn, std::uint32_t key_bits);
 
+  /**
+   * @brief Return the certificate signature bytes using the available OpenSSL length API.
+   *
+   * @param x Certificate containing the signature.
+   * @return A view of the binary signature owned by the certificate.
+   */
   std::string_view signature(const x509_t &x);
 
   std::string rand(std::size_t bytes);

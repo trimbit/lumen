@@ -29,6 +29,9 @@ namespace config {
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
 
+    int max_stream_width;  ///< Maximum streamed video width; larger client requests are downscaled. 0 disables the cap.
+    int max_stream_height;  ///< Maximum streamed video height; larger client requests are downscaled. 0 disables the cap.
+
     struct {
       std::string sw_preset;
       std::string sw_tune;
@@ -75,6 +78,39 @@ namespace config {
       int vt_require_sw;
       int vt_realtime;
       int vt_coder;
+
+      /**
+       * @brief The dynamic range to ask ScreenCaptureKit for on macOS: `sdr`, `hdr_local` or `hdr_canonical`.
+       *
+       * macOS has no HDR display-mode API, so this switch plus the captured screen's EDR headroom is what
+       * makes a stream HDR.
+       */
+      std::string capture_dynamic_range_macos {"sdr"};
+
+      /**
+       * @brief The HDR10 mastering peak luminance to declare for a macOS screen, in cd/m2.
+       *
+       * -1 derives it from the captured screen: 100 cd/m2 of SDR white times its EDR headroom.
+       */
+      double hdr_max_luminance_macos {-1.0};
+
+      /**
+       * @brief The HDR10 mastering black luminance to declare, in cd/m2; -1 uses 0.005 cd/m2.
+       */
+      double hdr_min_luminance_macos {-1.0};
+
+      /**
+       * @brief The content light level to declare, in cd/m2.
+       *
+       * -1 follows the resolved maximum luminance, 0 leaves the content light level side data out of the
+       * stream, and anything larger than the declared peak is clamped down to it.
+       */
+      double hdr_max_cll_macos {-1.0};
+
+      /**
+       * @brief The frame average light level to declare, in cd/m2; -1 and 0 both leave it out.
+       */
+      double hdr_max_fall_macos {-1.0};
     } vt;
 
     struct {
@@ -174,6 +210,8 @@ namespace config {
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;
     int wan_encryption_mode;
+
+    bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
   };
 
   struct nvhttp_t {
@@ -293,4 +331,15 @@ namespace config {
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
   void save_show_cursor(bool show_cursor);
+
+  /**
+   * @brief Apply the configured stream resolution cap to a client-requested resolution.
+   *
+   * The result preserves the aspect ratio of the request and is rounded down to even
+   * dimensions as required by encoders and decoders.
+   * @param width Client-requested width, updated in place when the cap applies.
+   * @param height Client-requested height, updated in place when the cap applies.
+   * @return `true` when the resolution was capped.
+   */
+  bool cap_stream_resolution(int &width, int &height);
 }  // namespace config
