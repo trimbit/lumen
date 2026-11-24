@@ -16,6 +16,8 @@
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Lumen needs screen recording access for game streaming.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Lumen requires access to system audio to capture and stream audio output.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>This app requires access to your microphone to stream audio.</string>
 </dict>

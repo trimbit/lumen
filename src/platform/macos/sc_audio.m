@@ -170,7 +170,9 @@ API_AVAILABLE(macos(12.3))
     }
 
     // Signal any waiting threads
-    [self.samplesArrivedSignal signal];
+    [self.samplesArrivedSignal lock];
+    [self.samplesArrivedSignal broadcast];
+    [self.samplesArrivedSignal unlock];
 
     // Clean up the buffer
     TPCircularBufferCleanup(&_audioSampleBuffer);
@@ -181,7 +183,9 @@ API_AVAILABLE(macos(12.3))
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     NSLog(@"[SCAudioCapture] Stream stopped with error: %@", error.localizedDescription);
     self.isCapturing = NO;
-    [self.samplesArrivedSignal signal];
+    [self.samplesArrivedSignal lock];
+    [self.samplesArrivedSignal broadcast];
+    [self.samplesArrivedSignal unlock];
 }
 
 #pragma mark - SCStreamOutput
@@ -274,7 +278,9 @@ API_AVAILABLE(macos(12.3))
                 }
 
                 // Signal that samples have arrived
+                [self.samplesArrivedSignal lock];
                 [self.samplesArrivedSignal signal];
+                [self.samplesArrivedSignal unlock];
             } else {
                 // Unsupported format
                 static BOOL unknownFormatLogged = NO;

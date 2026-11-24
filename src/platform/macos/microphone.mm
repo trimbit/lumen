@@ -2,15 +2,16 @@
  * @file src/platform/macos/microphone.mm
  * @brief Definitions for microphone/audio capture and virtual microphone output on macOS.
  * @details Supports:
- *   - System audio capture via ScreenCaptureKit (macOS 12.3+, preferred)
- *   - BlackHole virtual audio device (fallback for system audio)
- *   - Physical microphone capture via AVFoundation
+ *   - System audio capture via Core Audio System Tap (macOS 14.2+, preferred, with drift compensation & host mute)
+ *   - System audio capture via ScreenCaptureKit (macOS 12.3+, fallback)
+ *   - BlackHole / physical microphone capture via AVFoundation
  *   - Virtual microphone output via CoreAudio AUHAL (e.g. BlackHole 2ch / Lumen Microphone)
  */
 // standard includes
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -25,6 +26,8 @@
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/audio_capture.h"
+#include "src/platform/macos/audio_consumer_gate.h"
 #include "src/platform/macos/av_audio.h"
 #include "src/platform/macos/sc_audio.h"
 
@@ -227,7 +230,7 @@ namespace platf {
   }  // namespace
 
   /**
-   * @brief Microphone capture using AVFoundation (for physical mics and BlackHole)
+   * @brief macOS audio capture via Core Audio System Tap or AVFoundation.
    */
   struct av_mic_t: public mic_t {
     AVAudio *av_audio_capture {};
@@ -237,36 +240,89 @@ namespace platf {
     }
 
     capture_e sample(std::vector<float> &sample_in) override {
-      auto sample_size = sample_in.size();
+      const uint32_t neededBytes = static_cast<uint32_t>(sample_in.size() * sizeof(float));
+      uint8_t *dst = reinterpret_cast<uint8_t *>(sample_in.data());
 
-      uint32_t length = 0;
-      void *byteSampleBuffer = TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &length);
+      uint32_t remaining = neededBytes;
 
-      int wait_count = 0;
-      while (length < sample_size * sizeof(float)) {
-        [av_audio_capture.samplesArrivedSignal lock];
-        [av_audio_capture.samplesArrivedSignal waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        [av_audio_capture.samplesArrivedSignal unlock];
-        byteSampleBuffer = TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &length);
-        // After 500ms of no data, return timeout so the caller can check shutdown_event
-        if (++wait_count > 5 && length < sample_size * sizeof(float)) {
-          return capture_e::timeout;
+      while (remaining > 0) {
+        uint32_t avail = 0;
+        void *tail = TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &avail);
+
+        if (avail == 0) {
+          const auto wait_started = std::chrono::steady_clock::now();
+          const auto status = platf::audio_wait_for_data(
+            av_audio_capture->audioSemaphore,
+            av_audio_capture->consumerWaiting,
+            audio_wait_timeout,
+            [this]() {
+              uint32_t pending = 0;
+              TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &pending);
+              return pending > 0;
+            }
+          );
+
+          report_audio_wait(status, std::chrono::steady_clock::now() - wait_started);
+
+          if (status == platf::audio_wait_e::timed_out) {
+            BOOST_LOG(warning) << "Audio sample timeout - no audio data received within "sv << audio_wait_timeout.count() << "ms"sv;
+
+            // Silence is returned to the pipeline, which still submits the frame, so the client
+            // keeps receiving audio at the expected rate instead of a gap
+            std::fill(sample_in.begin(), sample_in.end(), 0.0f);
+            return capture_e::timeout;
+          }
+
+          continue;
         }
+
+        const uint32_t toCopy = (avail < remaining) ? avail : remaining;
+        std::memcpy(dst, tail, toCopy);
+
+        TPCircularBufferConsume(&av_audio_capture->audioSampleBuffer, toCopy);
+
+        dst += toCopy;
+        remaining -= toCopy;
       }
-
-      const float *sampleBuffer = (float *) byteSampleBuffer;
-      std::vector<float> vectorBuffer(sampleBuffer, sampleBuffer + sample_size);
-
-      std::copy_n(std::begin(vectorBuffer), sample_size, std::begin(sample_in));
-
-      TPCircularBufferConsume(&av_audio_capture->audioSampleBuffer, (uint32_t) sample_size * sizeof(float));
 
       return capture_e::ok;
     }
+
+    void report_audio_wait(platf::audio_wait_e status, std::chrono::steady_clock::duration waited) {
+      wait_latency_logger.collect_and_log(std::chrono::duration<double, std::milli> {waited}.count());
+
+      if (status == platf::audio_wait_e::spurious) {
+        ++stale_wakeups;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_audio_report < audio_report_interval) {
+        return;
+      }
+      last_audio_report = now;
+
+      const auto failures = av_audio_capture->converterFailures.load(std::memory_order_relaxed);
+      if (stale_wakeups > 0) {
+        BOOST_LOG(warning) << "Audio: "sv << stale_wakeups << " stale wakeups since the last report"sv;
+        stale_wakeups = 0;
+      }
+      if (failures != reported_converter_failures) {
+        BOOST_LOG(warning) << "Audio: "sv << failures << " converter failures total, silence substituted for the affected frames"sv;
+        reported_converter_failures = failures;
+      }
+    }
+
+    logging::min_max_avg_periodic_logger<double> wait_latency_logger {debug, "Audio: consumer wait", "ms"};
+    static constexpr std::chrono::milliseconds audio_wait_timeout {200};
+    static constexpr std::chrono::seconds audio_report_interval {10};
+
+    uint64_t stale_wakeups {};
+    uint64_t reported_converter_failures {};
+    std::chrono::steady_clock::time_point last_audio_report {std::chrono::steady_clock::now()};
   };
 
   /**
-   * @brief System audio capture using ScreenCaptureKit (macOS 12.3+)
+   * @brief System audio capture using ScreenCaptureKit (macOS 12.3+, fallback)
    */
   struct sc_mic_t: public mic_t {
     SCAudioCapture *sc_audio_capture API_AVAILABLE(macos(12.3)) {};
@@ -279,33 +335,34 @@ namespace platf {
 
     capture_e sample(std::vector<float> &sample_in) override {
       if (@available(macOS 12.3, *)) {
-        auto sample_size = sample_in.size();
+        const auto sample_size = sample_in.size();
+        const auto needed_bytes = static_cast<uint32_t>(sample_size * sizeof(float));
 
         uint32_t length = 0;
         TPCircularBuffer *buffer = [sc_audio_capture getAudioBuffer];
         void *byteSampleBuffer = TPCircularBufferTail(buffer, &length);
 
         int wait_count = 0;
-        while (length < sample_size * sizeof(float)) {
+        while (length < needed_bytes) {
           if (!sc_audio_capture.isCapturing) {
             return capture_e::error;
           }
           [sc_audio_capture.samplesArrivedSignal lock];
-          [sc_audio_capture.samplesArrivedSignal waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-          [sc_audio_capture.samplesArrivedSignal unlock];
           byteSampleBuffer = TPCircularBufferTail(buffer, &length);
-          // After 500ms of no data, return timeout so the caller can check shutdown_event
-          if (++wait_count > 5 && length < sample_size * sizeof(float)) {
+          if (length < needed_bytes && sc_audio_capture.isCapturing) {
+            [sc_audio_capture.samplesArrivedSignal waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            byteSampleBuffer = TPCircularBufferTail(buffer, &length);
+          }
+          [sc_audio_capture.samplesArrivedSignal unlock];
+          // After 500ms of no data, return silence with timeout so the caller can check shutdown_event
+          if (++wait_count > 5 && length < needed_bytes) {
+            std::fill(sample_in.begin(), sample_in.end(), 0.0f);
             return capture_e::timeout;
           }
         }
 
-        const float *sampleBuffer = (float *) byteSampleBuffer;
-        std::vector<float> vectorBuffer(sampleBuffer, sampleBuffer + sample_size);
-
-        std::copy_n(std::begin(vectorBuffer), sample_size, std::begin(sample_in));
-
-        TPCircularBufferConsume(buffer, (uint32_t) sample_size * sizeof(float));
+        std::memcpy(sample_in.data(), byteSampleBuffer, needed_bytes);
+        TPCircularBufferConsume(buffer, needed_bytes);
 
         return capture_e::ok;
       }
@@ -601,44 +658,61 @@ namespace platf {
       return static_cast<int>(bytes_to_write);
     }
 
-    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio) override {
+    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, bool host_audio_enabled) override {
       const char *audio_sink = "";
 
       if (!config::audio.sink.empty()) {
         audio_sink = config::audio.sink.c_str();
       }
 
-      // Check if user wants system audio or has no sink specified
-      bool want_system_audio = config::audio.sink.empty() ||
-                               strcasecmp(audio_sink, "system") == 0 ||
-                               strcasecmp(audio_sink, "desktop") == 0 ||
-                               strcasecmp(audio_sink, "screencapturekit") == 0;
+      const bool want_system_audio = macos::is_system_audio_sink(config::audio.sink);
 
-      // Try ScreenCaptureKit for system audio (macOS 12.3+)
       if (want_system_audio) {
+        // Primary: native Core Audio System Tap (macOS 14.2+) with drift compensation,
+        // AudioConverter format conversion, and native host audio mute support.
+        auto mic = std::make_unique<av_mic_t>();
+        mic->av_audio_capture = [[AVAudio alloc] init];
+        mic->av_audio_capture.hostAudioEnabled = host_audio_enabled ? YES : NO;
+
+        BOOST_LOG(info) << "Using macOS Core Audio system tap for capture (sample_rate="sv << sample_rate
+                        << ", frame_size="sv << frame_size << ", channels="sv << channels
+                        << ", host_audio="sv << (host_audio_enabled ? "enabled"sv : "muted"sv) << ")"sv;
+
+        if ([mic->av_audio_capture setupSystemTap:sample_rate frameSize:frame_size channels:channels] == 0) {
+          return mic;
+        }
+
+        // Release any partial aggregate device before trying fallbacks.
+        mic.reset();
+        BOOST_LOG(warning) << "Core Audio system tap failed; falling back to ScreenCaptureKit audio capture."sv;
+
+        // Fallback 1: ScreenCaptureKit system audio capture (macOS 12.3+)
         if (@available(macOS 12.3, *)) {
           if ([SCAudioCapture isAvailable]) {
-            BOOST_LOG(info) << "Attempting native system audio capture via ScreenCaptureKit..."sv;
-
             auto sc_mic = std::make_unique<sc_mic_t>();
             sc_mic->sc_audio_capture = [[SCAudioCapture alloc] init];
 
-            if ([sc_mic->sc_audio_capture startCaptureWithSampleRate:sample_rate channels:channels] == 0) {
-              BOOST_LOG(info) << "System audio capture enabled via ScreenCaptureKit!"sv;
+            if (sc_mic->sc_audio_capture &&
+                [sc_mic->sc_audio_capture startCaptureWithSampleRate:sample_rate channels:channels] == 0) {
+              if (!host_audio_enabled) {
+                BOOST_LOG(warning) << "ScreenCaptureKit fallback cannot mute host audio."sv;
+              }
+              BOOST_LOG(info) << "System audio capture enabled via ScreenCaptureKit fallback!"sv;
               return sc_mic;
-            } else {
-              BOOST_LOG(warning) << "ScreenCaptureKit audio capture failed, falling back to other methods"sv;
-              // sc_mic owns the allocated capture object and releases it in
-              // its destructor. Do not release it here as well: doing so
-              // leaves a dangling pointer and causes a double-release when
-              // the temporary unique_ptr is destroyed.
             }
+            BOOST_LOG(warning) << "ScreenCaptureKit audio capture failed, falling back to AVFoundation"sv;
           }
         }
       }
 
-      // Fall back to AVFoundation-based capture (microphones, BlackHole, etc.)
+      // Configured named audio sink or final AVFoundation fallback (microphones, BlackHole, etc.)
+      if (!request_microphone_permission()) {
+        return nullptr;
+      }
+
       auto mic = std::make_unique<av_mic_t>();
+      mic->av_audio_capture = [[AVAudio alloc] init];
+      mic->av_audio_capture.hostAudioEnabled = host_audio_enabled ? YES : NO;
 
       // Try to find the specified audio source
       audio_capture_device = [AVAudio findMicrophone:[NSString stringWithUTF8String:audio_sink]];
@@ -681,7 +755,10 @@ namespace platf {
         }
 
         // Check macOS version and provide appropriate guidance
-        if (@available(macOS 12.3, *)) {
+        if (@available(macOS 14.2, *)) {
+          BOOST_LOG(info) << "Tip: For system audio capture, grant System Audio Recording permission in System Settings -> Privacy & Security."sv;
+          BOOST_LOG(info) << "     Set audio_sink = system in your config to use Core Audio System Tap."sv;
+        } else if (@available(macOS 12.3, *)) {
           BOOST_LOG(info) << "Tip: For system audio capture, ensure Screen Recording permission is granted in System Settings."sv;
           BOOST_LOG(info) << "     Set audio_sink = system in your config to use ScreenCaptureKit."sv;
         } else {
@@ -692,8 +769,6 @@ namespace platf {
         return nullptr;
       }
 
-      mic->av_audio_capture = [[AVAudio alloc] init];
-
       if ([mic->av_audio_capture setupMicrophone:audio_capture_device sampleRate:sample_rate frameSize:frame_size channels:channels]) {
         BOOST_LOG(error) << "Failed to setup microphone."sv;
         return nullptr;
@@ -703,8 +778,10 @@ namespace platf {
     }
 
     bool is_sink_available(const std::string &sink) override {
-      // Check for ScreenCaptureKit availability
-      if (sink.empty() || sink == "system" || sink == "desktop" || sink == "screencapturekit") {
+      if (macos::is_system_audio_sink(sink)) {
+        if (@available(macOS 14.2, *)) {
+          return true;
+        }
         if (@available(macOS 12.3, *)) {
           return [SCAudioCapture isAvailable];
         }
@@ -718,7 +795,9 @@ namespace platf {
       sink_t sink;
 
       // Report available audio sources
-      if (@available(macOS 12.3, *)) {
+      if (@available(macOS 14.2, *)) {
+        sink.host = "System Audio (Core Audio Tap)";
+      } else if (@available(macOS 12.3, *)) {
         if ([SCAudioCapture isAvailable]) {
           sink.host = "System Audio (ScreenCaptureKit)";
         }

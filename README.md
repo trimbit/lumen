@@ -37,7 +37,7 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Bidirectional clipboard sync** — Foundation Sunshine (`0x5508`) text and PNG clipboard synchronization with the macOS pasteboard (`clipboard_sync = enabled`).
 
-- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream VideoToolbox bitrate updates, sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), staged idle FPS ramp-down, and FEC-aligned audio silence gating.
+- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream VideoToolbox bitrate updates, sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), and staged idle FPS ramp-down.
 
 - **Optional HDR10 capture** — 10-bit ScreenCaptureKit EDR/HDR10 capture with automatic SDR fallback.
 
@@ -469,7 +469,7 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 | File | Change |
 |------|--------|
 | `src/platform/macos/av_audio.m` | Updated AVFoundation device discovery API for macOS 14+ (`AVCaptureDeviceTypeMicrophone`, `AVCaptureDeviceTypeExternal`) with backward compatibility |
-| `src/platform/macos/microphone.mm` | Unified audio source selection: ScreenCaptureKit → BlackHole → AVFoundation fallback chain |
+| `src/platform/macos/microphone.mm` | Unified audio source selection: Core Audio System Tap (`av_audio.mm`) → ScreenCaptureKit → AVFoundation fallback chain |
 | `src/platform/macos/display.mm` | Virtual display detection and preferential capture; synthetic dummy frame for encoder probing (avoids capture timeout) |
 | `src/platform/macos/input.mm` | Dynamic virtual display targeting — mouse/keyboard input redirected to virtual display coordinates |
 | `src/platform/macos/sc_capture.h` / `.m` | Added frame caching and re-delivery for ScreenCaptureKit idle-frame handling |
@@ -581,7 +581,6 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 ### Idle Bandwidth & Power Optimizations
 
 - **Staged Idle FPS Ramp-Down & SCK Idle Filtering (`src/video.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from the active framerate to half FPS after 2 seconds and to 1 FPS after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content.
-- **FEC-Aligned Audio Silence Gate (`src/audio.cpp`):** When `continuous_audio` is disabled, `encodeThread` suppresses pure-silence audio packets after a 500ms hangover, aligned strictly to audio FEC block boundaries so decoders do not experience FEC block desynchronization.
 
 ### Client Microphone Streaming & Mixer
 

@@ -3,9 +3,7 @@
  * @brief Definitions for audio capture and encoding.
  */
 // standard includes
-#include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <thread>
 
 // lib includes
@@ -86,46 +84,6 @@ namespace audio {
     },
   };
 
-  silence_gate_t::silence_gate_t(bool continuous_audio, int packet_duration_ms, float threshold):
-      _continuous_audio {continuous_audio},
-      _hangover_frames {static_cast<std::size_t>(std::max(1, 500 / std::max(1, packet_duration_ms)))},
-      _threshold {threshold} {
-  }
-
-  bool silence_gate_t::should_send(const std::vector<float> &samples) {
-    if (_continuous_audio) {
-      return true;
-    }
-
-    bool is_silent = true;
-    for (float s : samples) {
-      if (std::fabs(s) >= _threshold) {
-        is_silent = false;
-        break;
-      }
-    }
-
-    if (!is_silent) {
-      _consecutive_silent_frames = 0;
-      _suppressed = false;
-      _frames_in_block = (_frames_in_block + 1) % fec_block_size;
-      return true;
-    }
-
-    if (_suppressed) {
-      return false;
-    }
-
-    ++_consecutive_silent_frames;
-    if (_consecutive_silent_frames > _hangover_frames && _frames_in_block == 0) {
-      _suppressed = true;
-      return false;
-    }
-
-    _frames_in_block = (_frames_in_block + 1) % fec_block_size;
-    return true;
-  }
-
   void encodeThread(sample_queue_t samples, config_t config, void *channel_data) {
     auto packets = mail::man->queue<packet_t>(mail::audio_packets);
     auto stream = stream_configs[map_stream(config.channels, config.flags[config_t::HIGH_QUALITY])];
@@ -155,12 +113,7 @@ namespace audio {
                     << stream.bitrate / 1000 << " kbps (total), LOWDELAY"sv;
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
-    silence_gate_t silence_gate {config.flags[config_t::CONTINUOUS_AUDIO], config.packetDuration};
     while (auto sample = samples->pop()) {
-      if (!silence_gate.should_send(*sample)) {
-        continue;
-      }
-
       buffer_t packet {1400};
 
       int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), (opus_int32) packet.size());
@@ -257,8 +210,9 @@ namespace audio {
     }
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
+    bool host_audio = config.flags[config_t::HOST_AUDIO];
     bool continuous_audio = config.flags[config_t::CONTINUOUS_AUDIO];
-    auto mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio);
+    auto mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
     if (!mic) {
       return;
     }
@@ -300,12 +254,15 @@ namespace audio {
         case platf::capture_e::ok:
           break;
         case platf::capture_e::timeout:
-          continue;
+          // The platform produced no samples within its wait window and handed back silence.
+          // Submitting it keeps the client fed at the expected rate; skipping the frame would
+          // turn a short capture hiccup into an audible gap.
+          break;
         case platf::capture_e::reinit:
           BOOST_LOG(info) << "Reinitializing audio capture"sv;
           mic.reset();
           do {
-            mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio);
+            mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
             if (!mic) {
               BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
             }
