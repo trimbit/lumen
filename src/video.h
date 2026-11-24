@@ -259,6 +259,13 @@ namespace video {
       idr_requested_at.reset();
     }
 
+    /**
+     * @brief Dynamically update the encoder target bitrate in Kbps without tearing down the session.
+     */
+    virtual bool set_bitrate(int bitrate_kbps) {
+      return false;
+    }
+
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
 
     bool idr_pending {false};

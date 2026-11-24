@@ -5,6 +5,7 @@
 
 // standard includes
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <future>
 #include <queue>
@@ -23,6 +24,7 @@ extern "C" {
 }
 
 // local includes
+#include "abr.h"
 #include "clipboard.h"
 #include "config.h"
 #include "display_device.h"
@@ -38,6 +40,7 @@ extern "C" {
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "video_fec.h"
 
 #define IDX_START_A 0
 #define IDX_START_B 1
@@ -56,6 +59,7 @@ extern "C" {
 #define IDX_SET_ADAPTIVE_TRIGGERS 15
 #define IDX_MIC_DATA 16
 #define IDX_MIC_CONFIG 17
+#define IDX_DYNAMIC_PARAM_CHANGE 18
 #define IDX_CLIPBOARD 20
 
 static const short packetTypes[] = {
@@ -436,6 +440,7 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
+      safe::mail_raw_t::event_t<int> bitrate_events;
 
       std::unique_ptr<platf::deinit_t> qos;
     } video;
@@ -473,15 +478,132 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
+      safe::mail_raw_t::event_t<int> host_bitrate_notify_events;
     } control;
 
     std::uint32_t launch_session_id;
+
+    std::string client_name;
+    std::string client_address;
+    std::string client_key;
+
+    video_fec::controller_t fec_controller;
+    std::atomic<int> last_logged_fec_percentage {-1};
+    std::atomic<int> current_total_bitrate_kbps {0};
+    std::atomic<int> current_video_bitrate_kbps {0};
+    std::atomic<std::uint32_t> packets_sent_since_loss_stats {0};
+    std::atomic<bool> client_abr_active {false};
+
+    std::chrono::steady_clock::time_point started_at {};
+    std::uint64_t measured_video_bytes {0};
+    std::chrono::steady_clock::time_point measured_video_window_start {};
+    std::mutex loss_fallback_mutex;
+    std::chrono::steady_clock::time_point last_loss_signal_at {};
+    std::chrono::steady_clock::time_point last_fallback_abr_at {};
+    int recent_idr_loss_signals = 0;
 
     safe::mail_raw_t::event_t<bool> shutdown_event;
     safe::signal_t controlEnd;
 
     std::atomic<session::state_e> state;
   };
+
+  namespace {
+    std::mutex g_active_sessions_mutex;
+    std::vector<session_t *> g_active_sessions;
+
+    std::int64_t steady_now_ms() {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+    }
+
+    bool apply_session_total_bitrate(session_t &session, int total_bitrate_kbps, bool notify_client) {
+      if (total_bitrate_kbps <= 0 || total_bitrate_kbps > dynamic_param::max_bitrate_kbps) {
+        return false;
+      }
+
+      int effective_total = total_bitrate_kbps;
+      if (config::video.max_bitrate > 0) {
+        effective_total = std::min(effective_total, config::video.max_bitrate);
+      }
+      const int floor_kbps = (config::video.max_bitrate > 0 && config::video.max_bitrate < dynamic_param::min_bitrate_kbps) ?
+                               std::max(1, config::video.max_bitrate) :
+                               dynamic_param::min_bitrate_kbps;
+      effective_total = std::max(effective_total, floor_kbps);
+
+      const int budget_fec = static_cast<int>(session.fec_controller.percentage(100, 0, steady_now_ms()));
+      const int video_kbps = dynamic_param::compute_video_bitrate_kbps(
+        effective_total,
+        budget_fec,
+        session.config.audio.channels,
+        session.config.audio.flags[audio::config_t::HIGH_QUALITY],
+        config::video.max_bitrate
+      );
+
+      session.current_total_bitrate_kbps.store(effective_total, std::memory_order_relaxed);
+      session.current_video_bitrate_kbps.store(video_kbps, std::memory_order_relaxed);
+      session.video.bitrate_events->raise(video_kbps);
+
+      if (notify_client &&
+          (static_cast<std::uint32_t>(session.config.mlFeatureFlags) & platf::platform_caps::bitrate_callback) != 0) {
+        session.control.host_bitrate_notify_events->raise(effective_total);
+      }
+      return true;
+    }
+
+    void record_unrecoverable_frame_signal(session_t *session) {
+      if (!session || session->config.fec_feedback) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (session->started_at == std::chrono::steady_clock::time_point {} || (now - session->started_at) < 2s) {
+        return;
+      }
+
+      int burst = 1;
+      bool can_notify_abr = false;
+      {
+        std::lock_guard lg {session->loss_fallback_mutex};
+        if (session->last_loss_signal_at != std::chrono::steady_clock::time_point {} &&
+            (now - session->last_loss_signal_at) <= 2s) {
+          ++session->recent_idr_loss_signals;
+        } else {
+          session->recent_idr_loss_signals = 1;
+        }
+        burst = session->recent_idr_loss_signals;
+        session->last_loss_signal_at = now;
+
+        if (burst >= 2 ||
+            session->last_fallback_abr_at == std::chrono::steady_clock::time_point {} ||
+            (now - session->last_fallback_abr_at) >= 1s) {
+          can_notify_abr = true;
+          session->last_fallback_abr_at = now;
+        }
+      }
+
+      session->fec_controller.report_loss_stats(5, 100, steady_now_ms());
+
+      if (can_notify_abr && config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
+        const double synthetic_loss = (burst >= 2) ? 6.0 : 2.5;
+        const auto action = abr::process_feedback(
+          session->client_key,
+          abr::network_feedback_t {
+            synthetic_loss,
+            0.0,
+            0.0,
+            0,
+            session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+          },
+          now
+        );
+        if (action.new_bitrate_kbps > 0) {
+          BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+          apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+        }
+      }
+    }
+  }  // namespace
 
   /**
    * First part of cipher must be struct of type control_encrypted_t
@@ -877,7 +999,9 @@ namespace stream {
         shards_p[x] = (uint8_t *) next;
         next += blocksize;
       }
-      payload_buffers.emplace_back(std::begin(payload), aligned_data_shards * blocksize);
+      if (aligned_data_shards > 0) {
+        payload_buffers.emplace_back(std::begin(payload), aligned_data_shards * blocksize);
+      }
 
       // If the last data shard needs to be zero-padded, we must use the shards buffer
       if (pad) {
@@ -894,8 +1018,10 @@ namespace stream {
         }
       }
 
-      // Add a payload buffer describing the shard buffer
-      payload_buffers.emplace_back(std::begin(shards), shards.size());
+      // Add a payload buffer describing the shard buffer when non-empty
+      if (shards.size() > 0) {
+        payload_buffers.emplace_back(std::begin(shards), shards.size());
+      }
 
       if (fecpercentage != 0) {
         // Point into our allocated buffer for the parity shards
@@ -1150,6 +1276,36 @@ namespace stream {
     return 0;
   }
 
+  int send_host_bitrate_update(session_t *session, std::int32_t bitrate_kbps) {
+    if (!session || !session->control.peer) {
+      return -1;
+    }
+    if ((static_cast<std::uint32_t>(session->config.mlFeatureFlags) & platf::platform_caps::bitrate_callback) == 0) {
+      return -1;
+    }
+
+    const auto param_bytes = dynamic_param::encode_bitrate_update(bitrate_kbps);
+    std::array<std::uint8_t, sizeof(control_header_v2) + 8> plaintext {};
+    auto *header = reinterpret_cast<control_header_v2 *>(plaintext.data());
+    header->type = util::endian::little<std::uint16_t>(dynamic_param::control_type);
+    header->payloadLength = util::endian::little<std::uint16_t>(static_cast<std::uint16_t>(param_bytes.size()));
+    std::copy(param_bytes.begin(), param_bytes.end(), plaintext.begin() + sizeof(control_header_v2));
+
+    std::array<std::uint8_t,
+      sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+    auto encoded = encode_control(
+      session,
+      std::string_view(reinterpret_cast<const char *>(plaintext.data()), plaintext.size()),
+      encrypted_payload);
+    if (encoded.empty() || session->broadcast_ref->control_server.send(encoded, session->control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send 0x5506 host bitrate update to client"sv;
+      return -1;
+    }
+    BOOST_LOG(debug) << "Sent 0x5506 host bitrate callback: "sv << bitrate_kbps << " Kbps"sv;
+    return 0;
+  }
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -1164,11 +1320,14 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_LOSS_STATS], [&](session_t *session, const std::string_view &payload) {
-      int32_t *stats = (int32_t *) payload.data();
-      auto count = stats[0];
-      std::chrono::milliseconds t {stats[1]};
-
-      auto lastGoodFrame = stats[3];
+      if (payload.size() < 4 * sizeof(std::int32_t)) {
+        return;
+      }
+      std::int32_t stats[4] {};
+      std::memcpy(stats, payload.data(), sizeof(stats));
+      const auto count = stats[0];
+      const std::chrono::milliseconds t {stats[1]};
+      const auto lastGoodFrame = stats[3];
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1177,12 +1336,80 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+
+      const auto sent = session->packets_sent_since_loss_stats.exchange(0, std::memory_order_relaxed);
+      const auto now = std::chrono::steady_clock::now();
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+
+      bool recent_idr_loss = false;
+      bool can_probe_recovery = false;
+      {
+        std::lock_guard lg {session->loss_fallback_mutex};
+        recent_idr_loss = (session->last_loss_signal_at != std::chrono::steady_clock::time_point {}) &&
+                          ((now - session->last_loss_signal_at) < 1500ms);
+        if (count > 0) {
+          session->last_loss_signal_at = now;
+        } else if (!recent_idr_loss &&
+                   (session->last_loss_signal_at == std::chrono::steady_clock::time_point {} ||
+                    (now - session->last_loss_signal_at) >= 2s) &&
+                   (session->last_fallback_abr_at == std::chrono::steady_clock::time_point {} ||
+                    (now - session->last_fallback_abr_at) >= 1s)) {
+          can_probe_recovery = true;
+          session->last_fallback_abr_at = now;
+        }
+      }
+
+      if (count > 0) {
+        const auto lost = static_cast<std::uint32_t>(count);
+        const auto total_sent = std::max(sent, lost);
+        session->fec_controller.report_loss_stats(lost, total_sent, now_ms);
+
+        if (config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed) && total_sent > 0) {
+          const double loss_pct = std::clamp(100.0 * static_cast<double>(lost) / static_cast<double>(total_sent), 0.0, 100.0);
+          const auto action = abr::process_feedback(
+            session->client_key,
+            abr::network_feedback_t {
+              loss_pct,
+              0.0,
+              0.0,
+              0,
+              session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+            },
+            now
+          );
+          if (action.new_bitrate_kbps > 0) {
+            BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+          }
+        }
+      } else if (!recent_idr_loss && sent > 0) {
+        session->fec_controller.report_loss_stats(0, sent, now_ms);
+
+        if (can_probe_recovery && config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
+          const auto action = abr::process_feedback(
+            session->client_key,
+            abr::network_feedback_t {
+              0.0,
+              0.0,
+              0.0,
+              0,
+              session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+            },
+            now
+          );
+          if (action.new_bitrate_kbps > 0) {
+            BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+          }
+        }
+      }
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
       session->video.idr_events->raise(true);
+      record_unrecoverable_frame_signal(session);
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
@@ -1196,6 +1423,86 @@ namespace stream {
         << "lastFrame [" << lastFrame << ']';
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
+      record_unrecoverable_frame_signal(session);
+    });
+
+    server->map(dynamic_param::fec_summary_control_type, [](session_t *session, const std::string_view &payload) {
+      if (!session->config.fec_feedback || payload.size() != 12) {
+        return;
+      }
+
+      std::uint32_t values[3] {};
+      std::memcpy(values, payload.data(), sizeof(values));
+      const auto seq = util::endian::big(values[0]);
+      const auto data = util::endian::big(values[1]);
+      const auto missing = util::endian::big(values[2]);
+      const auto now = std::chrono::steady_clock::now();
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+
+      if (session->fec_controller.report_fec_summary(seq, data, missing, now_ms)) {
+        BOOST_LOG(verbose) << "0x5510 FEC summary: seq="sv << seq << ", data="sv << data << ", missing="sv << missing;
+        if (config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
+          bool can_eval = false;
+          {
+            std::lock_guard lg {session->loss_fallback_mutex};
+            if (session->last_fallback_abr_at == std::chrono::steady_clock::time_point {} ||
+                (now - session->last_fallback_abr_at) >= 1s) {
+              can_eval = true;
+              session->last_fallback_abr_at = now;
+            }
+          }
+          if (can_eval) {
+            const double loss_pct = std::clamp(100.0 * static_cast<double>(missing) / static_cast<double>(data), 0.0, 100.0);
+            const auto action = abr::process_feedback(
+              session->client_key,
+              abr::network_feedback_t {
+                loss_pct,
+                0.0,
+                0.0,
+                0,
+                session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+              },
+              now
+            );
+            if (action.new_bitrate_kbps > 0) {
+              BOOST_LOG(info) << "Host ABR from 0x5510 ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+              apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+            }
+          }
+        }
+      }
+    });
+
+    server->map(packetTypes[IDX_DYNAMIC_PARAM_CHANGE], [](session_t *session, const std::string_view &payload) {
+      std::int32_t param_type = -1;
+      std::int32_t param_value = 0;
+      if (!dynamic_param::decode_i32_param(payload, param_type, param_value)) {
+        BOOST_LOG(warning) << "Invalid 0x5506 payload size: "sv << payload.size();
+        return;
+      }
+
+      switch (static_cast<dynamic_param::type_e>(param_type)) {
+        case dynamic_param::type_e::bitrate:
+          if (apply_session_total_bitrate(*session, param_value, true)) {
+            const int applied = session->current_total_bitrate_kbps.load(std::memory_order_relaxed);
+            abr::update_current_bitrate(session->client_key, applied, config::video.max_bitrate);
+            BOOST_LOG(info) << "Dynamic 0x5506 bitrate change -> total="sv << applied
+                            << " Kbps, video="sv << session->current_video_bitrate_kbps.load(std::memory_order_relaxed) << " Kbps"sv;
+          } else {
+            BOOST_LOG(warning) << "Rejected out-of-range 0x5506 bitrate: "sv << param_value;
+          }
+          break;
+        case dynamic_param::type_e::fec_percentage:
+          if (session->fec_controller.set_runtime_preference(param_value)) {
+            BOOST_LOG(info) << "Dynamic 0x5506 FEC preference changed to "sv << param_value;
+          } else {
+            BOOST_LOG(warning) << "Rejected invalid 0x5506 FEC preference: "sv << param_value;
+          }
+          break;
+        default:
+          BOOST_LOG(debug) << "Unsupported 0x5506 dynamic param type: "sv << param_type;
+          break;
+      }
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
@@ -1365,6 +1672,13 @@ namespace stream {
               auto hdr_info = hdr_queue->pop();
 
               send_hdr_mode(session, std::move(hdr_info));
+            }
+
+            auto &bitrate_notify_queue = session->control.host_bitrate_notify_events;
+            while (session->control.peer && bitrate_notify_queue->peek()) {
+              if (auto target_kbps = bitrate_notify_queue->pop(0ms)) {
+                send_host_bitrate_update(session, *target_kbps);
+              }
             }
           }
 
@@ -2187,14 +2501,25 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
-
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
       auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
 
       payload = std::string_view {(char *) payload_new.data(), payload_new.size()};
+
+      const auto frame_data_shards = std::max<std::size_t>(1, (payload.size() + blocksize - 1) / blocksize);
+      const auto fec_now_ms = steady_now_ms();
+      auto fecPercentage = static_cast<int>(
+        session->fec_controller.percentage(
+          frame_data_shards,
+          static_cast<unsigned>(std::max(0, session->config.minRequiredFecPackets)),
+          fec_now_ms
+        )
+      );
+      if (fecPercentage != session->last_logged_fec_percentage.exchange(fecPercentage, std::memory_order_relaxed)) {
+        BOOST_LOG(info) << "Video FEC percentage active for "sv << session->client_key << ": "sv << fecPercentage << '%';
+      }
 
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
       constexpr auto MAX_FEC_BLOCKS = 4;
@@ -2425,9 +2750,33 @@ namespace stream {
 
           ++blockIndex;
           lowseq += shards.size();
+          session->packets_sent_since_loss_stats.fetch_add(static_cast<std::uint32_t>(shards.size()), std::memory_order_relaxed);
         });
 
         session->video.lowseq = lowseq;
+
+        const auto measured_now = std::chrono::steady_clock::now();
+        if (session->measured_video_window_start == std::chrono::steady_clock::time_point {}) {
+          session->measured_video_window_start = measured_now;
+        }
+        session->measured_video_bytes += packet->data_size();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          measured_now - session->measured_video_window_start
+        ).count();
+        if (elapsed_ms >= 3000) {
+          const double mbps = (static_cast<double>(session->measured_video_bytes) * 8.0) /
+                              (static_cast<double>(elapsed_ms) * 1000.0);
+          BOOST_LOG(debug) << std::format(
+            "Measured video output for {}: {:.2f} Mbps (target_video={} Kbps, target_total={} Kbps, fec={}%)",
+            session->client_key,
+            mbps,
+            session->current_video_bitrate_kbps.load(std::memory_order_relaxed),
+            session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+            fecPercentage
+          );
+          session->measured_video_bytes = 0;
+          session->measured_video_window_start = measured_now;
+        }
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
@@ -2772,6 +3121,12 @@ namespace stream {
     }
 
     void join(session_t &session) {
+      {
+        std::lock_guard lg {g_active_sessions_mutex};
+        std::erase(g_active_sessions, &session);
+      }
+      abr::cleanup(session.client_key);
+
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
@@ -2839,6 +3194,25 @@ namespace stream {
       clipboard::bridge_t::instance().session_started(session.launch_session_id);
 
       auto addr = boost::asio::ip::make_address(addr_string);
+      const auto normalized_addr = net::addr_to_normalized_string(addr);
+      session.client_address = normalized_addr;
+      session.client_key = !session.client_name.empty() ? session.client_name : normalized_addr;
+      session.started_at = std::chrono::steady_clock::now();
+
+      if (config::stream.auto_bitrate) {
+        abr::config_t cfg;
+        cfg.enabled = true;
+        cfg.min_bitrate_kbps = 2000;
+        cfg.max_bitrate_kbps = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
+        cfg.mode = abr::mode_e::balanced;
+        abr::enable(
+          session.client_key,
+          cfg,
+          session.current_total_bitrate_kbps.load(std::memory_order_relaxed),
+          config::video.max_bitrate
+        );
+      }
+
       session.video.peer.address(addr);
       session.video.peer.port(0);
 
@@ -2860,6 +3234,10 @@ namespace stream {
         session.broadcast_ref->control_server._sessions->push_back(&session);
         session.state.store(state_e::RUNNING, std::memory_order_release);
       }
+      {
+        std::lock_guard lg {g_active_sessions_mutex};
+        g_active_sessions.push_back(&session);
+      }
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
@@ -2879,12 +3257,44 @@ namespace stream {
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
+      session->client_name = launch_session.client_name;
 
       session->config = config;
+
+      const int initial_total_kbps = (config.configuredBitrateKbps > 0) ?
+                                       config.configuredBitrateKbps :
+                                       config.monitor.bitrate;
+      session->current_total_bitrate_kbps.store(initial_total_kbps, std::memory_order_relaxed);
+      session->current_video_bitrate_kbps.store(config.monitor.bitrate, std::memory_order_relaxed);
+
+      video_fec::mode_e fec_mode = video_fec::mode_e::host;
+      unsigned fixed_fec_pct = static_cast<unsigned>(std::clamp(config::stream.fec_percentage, 0, 100));
+      if (config.client_fec_preference) {
+        if (*config.client_fec_preference == video_fec::automatic_preference) {
+          fec_mode = video_fec::mode_e::automatic;
+        } else if (*config.client_fec_preference >= 0) {
+          fec_mode = video_fec::mode_e::fixed;
+          fixed_fec_pct = static_cast<unsigned>(*config.client_fec_preference);
+        }
+      }
+      const bool allow_loss_stats_fallback = config::stream.auto_fec ||
+                                             (config.client_fec_preference &&
+                                              *config.client_fec_preference == video_fec::automatic_preference &&
+                                              !config.fec_feedback);
+      session->fec_controller.configure(
+        fec_mode,
+        fixed_fec_pct,
+        static_cast<unsigned>(std::clamp(config::stream.fec_percentage, 0, 255)),
+        config::stream.auto_fec,
+        config.fec_feedback,
+        allow_loss_stats_fallback,
+        steady_now_ms()
+      );
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
+      session->control.host_bitrate_notify_events = mail->event<int>(mail::host_bitrate_notify);
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
         launch_session.gcm_key,
@@ -2893,6 +3303,7 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.bitrate_events = mail->event<int>(mail::bitrate);
       session->video.lowseq = 0;
       session->video.frame_index = 1;
       session->video.ping_payload = launch_session.av_ping_payload;
@@ -2944,6 +3355,103 @@ namespace stream {
       session->mail = std::move(mail);
 
       return session;
+    }
+
+    std::optional<active_session_info_t> find_running_session_by_address(const std::string &normalized_address) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->client_address == normalized_address) {
+          return active_session_info_t {
+            session->client_key,
+            session->client_name,
+            session->client_address,
+            session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+            session->current_video_bitrate_kbps.load(std::memory_order_relaxed),
+            session->launch_session_id,
+          };
+        }
+      }
+      return std::nullopt;
+    }
+
+    std::optional<active_session_info_t> find_running_session_by_client_or_address(
+      const std::string &client_name,
+      const std::string &normalized_address
+    ) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      auto make_info = [](const session_t *session) {
+        return active_session_info_t {
+          session->client_key,
+          session->client_name,
+          session->client_address,
+          session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+          session->current_video_bitrate_kbps.load(std::memory_order_relaxed),
+          session->launch_session_id,
+        };
+      };
+
+      if (!client_name.empty()) {
+        for (auto *session : g_active_sessions) {
+          if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+            continue;
+          }
+          if (session->client_name == client_name) {
+            return make_info(session);
+          }
+        }
+      }
+
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->client_address == normalized_address) {
+          return make_info(session);
+        }
+      }
+      return std::nullopt;
+    }
+
+    bool set_session_bitrate(const std::string &client_key, int total_bitrate_kbps, bool notify_client) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->client_key == client_key) {
+          return apply_session_total_bitrate(*session, total_bitrate_kbps, notify_client);
+        }
+      }
+      return false;
+    }
+
+    bool set_session_fec(const std::string &client_key, int fec_preference) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->client_key == client_key) {
+          return session->fec_controller.set_runtime_preference(fec_preference);
+        }
+      }
+      return false;
+    }
+
+    void set_session_client_abr_active(const std::string &client_key, bool active) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->client_key == client_key) {
+          session->client_abr_active.store(active, std::memory_order_relaxed);
+          return;
+        }
+      }
     }
   }  // namespace session
 }  // namespace stream

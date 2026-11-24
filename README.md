@@ -521,6 +521,18 @@ Lumen enables `PARALLEL_ENCODING` for the VideoToolbox encoder, which decouples 
 - Encode thread processes frames from the queue independently
 - This eliminates frame drops caused by encoder stalls and improves overall throughput
 
+### Adaptive Bitrate (ABR) & Dynamic/Auto Video FEC
+
+Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error Correction (FEC)** for both **Moonlight V+ (6.5.0+/6.5.4)** and standard Moonlight clients such as **VoidLink**:
+
+- **Live VideoToolbox Bitrate Control:** Uses `VTSessionSetProperty(..., kVTCompressionPropertyKey_AverageBitRate, ...)` to update encoding bitrate seamlessly without tearing down the VideoToolbox session or applying `DataRateLimits` (avoiding Apple Silicon IDR starvation).
+- **Dynamic & Auto FEC (`src/video_fec.*`):**
+  - Negotiates Foundation `a=x-ss-video[0].fecControlVersion:1`, `x-ml-video.fecPercentage` (`-2`=Host, `-1`=Auto, `0–100%` fixed), `x-ml-video.fecSummaryVersion:1`, and control packets `0x5510` (FEC summary) and `0x5506` (`type=4` live FEC changes).
+  - Maintains a 10-second sliding loss window and selects the lowest Reed-Solomon redundancy percentage meeting the `0.001` frame-failure target (`0%` on zero-loss LAN links).
+- **Adaptive Bitrate (`src/abr.*`, `src/nvhttp.cpp`, `src/stream.cpp`):**
+  - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
+  - Provides Web UI Advanced options (`auto_fec`, `auto_bitrate`) for host-driven fallback using standard `IDX_LOSS_STATS` (`0x0201`) and post-warmup `IDX_REQUEST_IDR_FRAME`/`IDX_INVALIDATE_REF_FRAMES` recovery signals for VoidLink and standard clients.
+
 ---
 
 ## Acknowledgments

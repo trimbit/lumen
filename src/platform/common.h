@@ -281,6 +281,7 @@ namespace platf {
     constexpr caps_t controller_touch = 0x02;  // Controller touch events
     constexpr caps_t clipboard_text = 0x04;  // Foundation Sunshine clipboard text sync
     constexpr caps_t clipboard_image = 0x08;  // Foundation Sunshine clipboard PNG sync
+    constexpr caps_t bitrate_callback = 0x4000;  // Foundation Sunshine 0x5506 host bitrate update callback
   };  // namespace platform_caps
 
   struct gamepad_state_t {

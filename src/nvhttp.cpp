@@ -22,6 +22,7 @@
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
+#include "abr.h"
 #include "clipboard.h"
 #include "config.h"
 #include "display_device.h"
@@ -34,6 +35,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
+#include "stream.h"
 #include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
@@ -1269,6 +1271,316 @@ namespace nvhttp {
     response->write(SimpleWeb::StatusCode::success_ok, body, headers);
   }
 
+  namespace {
+    SimpleWeb::CaseInsensitiveMultimap abr_json_headers() {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      return headers;
+    }
+
+    void write_abr_json(
+      const resp_https_t &response,
+      SimpleWeb::StatusCode status,
+      const nlohmann::json &body
+    ) {
+      response->write(status, body.dump(), abr_json_headers());
+    }
+  }  // namespace
+
+  void abr_capabilities(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    nlohmann::json reply {
+      {"supported", true},
+      {"version", 1},
+      {"features", nlohmann::json::array({"fallback_threshold", "bitrate_cap"})},
+      {"llmEnabled", false},
+      {"hostMaxBitrate", std::max(config::video.max_bitrate, 0)},
+    };
+    write_abr_json(response, SimpleWeb::StatusCode::success_ok, reply);
+  }
+
+  void abr_configure(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    try {
+      const auto client_addr = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto session_info = stream::session::find_running_session_by_address(client_addr);
+      if (!session_info) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"success", false}, {"error", "No active streaming session for this client"}}
+        );
+        return;
+      }
+
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto body = nlohmann::json::parse(ss.str());
+      const bool enabled = body.value("enabled", false);
+
+      if (!enabled) {
+        abr::disable(session_info->client_key);
+        stream::session::set_session_client_abr_active(session_info->client_key, false);
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::success_ok,
+          {{"success", true}, {"enabled", false}}
+        );
+        return;
+      }
+
+      const std::string mode_str = body.value("mode", std::string("balanced"));
+      const auto parsed_mode = abr::parse_mode(mode_str);
+      if (!parsed_mode) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"success", false}, {"error", "Invalid mode: must be 'balanced', 'quality', or 'lowLatency'"}}
+        );
+        return;
+      }
+
+      const int min_bitrate = body.value("minBitrate", 0);
+      const int max_bitrate = body.value("maxBitrate", 0);
+      if (min_bitrate < 0 || max_bitrate < 0) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"success", false}, {"error", "minBitrate and maxBitrate must be non-negative"}}
+        );
+        return;
+      }
+      if (min_bitrate > 0 && max_bitrate > 0 && min_bitrate > max_bitrate) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"success", false}, {"error", "minBitrate must not exceed maxBitrate"}}
+        );
+        return;
+      }
+
+      const int host_max = std::max(config::video.max_bitrate, 0);
+      int effective_max = max_bitrate;
+      if (host_max > 0) {
+        effective_max = (max_bitrate > 0) ? std::min(max_bitrate, host_max) : host_max;
+      } else if (effective_max <= 0) {
+        effective_max = 150000;
+      }
+      int effective_min = (min_bitrate > 0) ?
+                            std::max(min_bitrate, dynamic_param::min_bitrate_kbps) :
+                            std::min(2000, effective_max);
+      if (effective_min > effective_max) {
+        effective_min = effective_max;
+      }
+
+      const bool capped_by_host = host_max > 0 && max_bitrate > 0 && effective_max < max_bitrate;
+      const bool inherited_host_cap = host_max > 0 && max_bitrate <= 0;
+
+      int initial_bitrate = session_info->total_bitrate_kbps > 0 ?
+                              session_info->total_bitrate_kbps :
+                              effective_max;
+      initial_bitrate = std::clamp(initial_bitrate, effective_min, effective_max);
+
+      abr::config_t cfg;
+      cfg.enabled = true;
+      cfg.min_bitrate_kbps = effective_min;
+      cfg.max_bitrate_kbps = effective_max;
+      cfg.mode = *parsed_mode;
+      abr::enable(session_info->client_key, cfg, initial_bitrate, host_max);
+      stream::session::set_session_client_abr_active(session_info->client_key, true);
+
+      bool bitrate_applied = true;
+      if (session_info->total_bitrate_kbps > 0 && session_info->total_bitrate_kbps > effective_max) {
+        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, effective_max, true);
+      }
+
+      nlohmann::json reply {
+        {"success", true},
+        {"enabled", true},
+        {"mode", std::string(abr::mode_to_string(*parsed_mode))},
+        {"minBitrate", effective_min},
+        {"maxBitrate", effective_max},
+        {"initialBitrate", initial_bitrate},
+        {"requestedMaxBitrate", max_bitrate},
+        {"hostMaxBitrate", host_max},
+        {"maxBitrateCapped", capped_by_host},
+        {"maxBitrateInheritedFromHost", inherited_host_cap},
+        {"bitrateApplied", bitrate_applied},
+      };
+      if (!bitrate_applied) {
+        reply["bitrateApplyError"] = "ABR configured, but failed to apply bitrate to the active session";
+      }
+      BOOST_LOG(info) << "ABR configured for " << session_info->client_key
+                      << " (mode=" << abr::mode_to_string(*parsed_mode)
+                      << ", range=[" << effective_min << "," << effective_max << "] Kbps, initial=" << initial_bitrate << " Kbps)";
+      write_abr_json(response, SimpleWeb::StatusCode::success_ok, reply);
+    } catch (const nlohmann::json::exception &e) {
+      BOOST_LOG(warning) << "ABR configure: JSON parse error: " << e.what();
+      write_abr_json(
+        response,
+        SimpleWeb::StatusCode::client_error_bad_request,
+        {{"success", false}, {"error", "Invalid JSON body"}}
+      );
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "ABR configure error: " << e.what();
+      write_abr_json(
+        response,
+        SimpleWeb::StatusCode::server_error_internal_server_error,
+        {{"success", false}, {"error", e.what()}}
+      );
+    }
+  }
+
+  void abr_feedback(resp_https_t response, req_https_t request) {
+    try {
+      const auto client_addr = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto session_info = stream::session::find_running_session_by_address(client_addr);
+      if (!session_info) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"error", "No active streaming session for this client"}}
+        );
+        return;
+      }
+
+      if (!abr::is_enabled(session_info->client_key)) {
+        write_abr_json(
+          response,
+          SimpleWeb::StatusCode::client_error_bad_request,
+          {{"error", "ABR not enabled for this client"}}
+        );
+        return;
+      }
+
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto body = nlohmann::json::parse(ss.str());
+
+      abr::network_feedback_t fb;
+      fb.packet_loss = body.value("packetLoss", 0.0);
+      fb.rtt_ms = body.value("rttMs", 0.0);
+      fb.decode_fps = body.value("decodeFps", 0.0);
+      fb.dropped_frames = body.value("droppedFrames", 0);
+      fb.current_bitrate_kbps = body.value("currentBitrate", session_info->total_bitrate_kbps);
+
+      const auto action = abr::process_feedback(session_info->client_key, fb);
+      BOOST_LOG(debug) << "ABR feedback from " << session_info->client_key
+                       << ": loss=" << fb.packet_loss << "%, rtt=" << fb.rtt_ms
+                       << "ms, cur=" << fb.current_bitrate_kbps << " Kbps -> reason="
+                       << action.reason << ", new=" << action.new_bitrate_kbps << " Kbps";
+      bool bitrate_applied = true;
+      if (action.new_bitrate_kbps > 0) {
+        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, action.new_bitrate_kbps, true);
+        if (bitrate_applied) {
+          BOOST_LOG(info) << "ABR adjusted bitrate for " << session_info->client_key
+                          << " -> " << action.new_bitrate_kbps << " Kbps (" << action.reason << ")";
+        }
+      }
+
+      nlohmann::json reply {
+        {"bitrateApplied", bitrate_applied},
+        {"reason", action.reason},
+      };
+      if (action.new_bitrate_kbps > 0 && bitrate_applied) {
+        reply["newBitrate"] = action.new_bitrate_kbps;
+      }
+      if (!bitrate_applied) {
+        reply["bitrateApplyError"] = "Failed to apply ABR bitrate update to the active session";
+      }
+      write_abr_json(response, SimpleWeb::StatusCode::success_ok, reply);
+    } catch (const nlohmann::json::exception &) {
+      write_abr_json(
+        response,
+        SimpleWeb::StatusCode::client_error_bad_request,
+        {{"error", "Invalid JSON body"}}
+      );
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "ABR feedback error: " << e.what();
+      write_abr_json(
+        response,
+        SimpleWeb::StatusCode::server_error_internal_server_error,
+        {{"error", e.what()}}
+      );
+    }
+  }
+
+  void change_bitrate(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    pt::ptree tree;
+    auto fg = util::fail_guard([&]() {
+      std::ostringstream data;
+      pt::write_xml(data, tree);
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    });
+
+    try {
+      auto args = request->parse_query_string();
+      const auto bitrate_it = args.find("bitrate");
+      if (bitrate_it == args.end() || bitrate_it->second.empty()) {
+        tree.put("root.bitrate", 0);
+        tree.put("root.<xmlattr>.status_code", 400);
+        tree.put("root.<xmlattr>.status_message", "Missing bitrate parameter");
+        return;
+      }
+
+      std::size_t parsed_len = 0;
+      const int bitrate = std::stoi(bitrate_it->second, &parsed_len);
+      if (parsed_len != bitrate_it->second.size() || bitrate <= 0 || bitrate > dynamic_param::max_bitrate_kbps) {
+        tree.put("root.bitrate", 0);
+        tree.put("root.<xmlattr>.status_code", 400);
+        tree.put("root.<xmlattr>.status_message", "Invalid bitrate value. Must be between 1 and 800000 Kbps");
+        return;
+      }
+
+      const auto clientname_it = args.find("clientname");
+      const std::string client_name = (clientname_it != args.end()) ? clientname_it->second : std::string {};
+      const auto client_addr = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto session_info = stream::session::find_running_session_by_client_or_address(client_name, client_addr);
+      if (!session_info) {
+        tree.put("root.bitrate", 0);
+        tree.put("root.<xmlattr>.status_code", 404);
+        tree.put("root.<xmlattr>.status_message", "No active streaming session found");
+        return;
+      }
+
+      if (!stream::session::set_session_bitrate(session_info->client_key, bitrate, true)) {
+        tree.put("root.bitrate", 0);
+        tree.put("root.<xmlattr>.status_code", 400);
+        tree.put("root.<xmlattr>.status_message", "Failed to apply bitrate change");
+        return;
+      }
+
+      const auto updated = stream::session::find_running_session_by_client_or_address(client_name, client_addr);
+      const int effective = updated ? updated->total_bitrate_kbps : bitrate;
+      abr::update_current_bitrate(session_info->client_key, effective, config::video.max_bitrate);
+
+      tree.put("root.bitrate", 1);
+      tree.put("root.<xmlattr>.status_code", 200);
+      tree.put("root.<xmlattr>.bitrate", effective);
+      tree.put("root.<xmlattr>.clientname", session_info->client_key);
+      tree.put("root.<xmlattr>.status_message", "Bitrate change request sent to client session");
+
+      BOOST_LOG(info) << "NVHTTP API: /bitrate updated " << session_info->client_key
+                      << " -> requested=" << bitrate << " Kbps, effective=" << effective << " Kbps";
+    } catch (const std::invalid_argument &) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid bitrate parameter");
+    } catch (const std::out_of_range &) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Bitrate parameter out of range");
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "ChangeBitrate: "sv << e.what();
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 500);
+      tree.put("root.<xmlattr>.status_message", "Internal server error");
+    }
+  }
+
   void setup(const std::string &pkey, const std::string &cert) {
     conf_intern.pkey = pkey;
     conf_intern.servercert = cert;
@@ -1378,6 +1690,10 @@ namespace nvhttp {
     https_server.resource["^/cancel$"]["GET"] = cancel;
     https_server.resource["^/api/v1/clipboard/blob$"]["POST"] = upload_clipboard_blob;
     https_server.resource["^/api/v1/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = get_clipboard_blob;
+    https_server.resource["^/api/abr/capabilities$"]["GET"] = abr_capabilities;
+    https_server.resource["^/api/abr$"]["POST"] = abr_configure;
+    https_server.resource["^/api/abr/feedback$"]["POST"] = abr_feedback;
+    https_server.resource["^/bitrate$"]["GET"] = change_bitrate;
 
     https_server.config.reuse_address = true;
     // Simple-Web-Server rejects oversized fixed and chunked bodies while

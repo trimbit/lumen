@@ -1,0 +1,94 @@
+/**
+ * @file src/abr.h
+ * @brief Foundation dynamic parameter protocol helpers and local Adaptive Bitrate (ABR) engine.
+ */
+#pragma once
+
+// standard includes
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace dynamic_param {
+  constexpr std::uint16_t control_type = 0x5506;
+  constexpr std::uint16_t fec_summary_control_type = 0x5510;
+  constexpr std::uint32_t bitrate_callback_feature = 0x4000;
+
+  enum class type_e : std::int32_t {
+    resolution = 0,
+    fps = 1,
+    bitrate = 2,
+    qp = 3,
+    fec_percentage = 4,
+  };
+
+  constexpr std::int32_t min_bitrate_kbps = 1000;
+  constexpr std::int32_t max_bitrate_kbps = 800000;
+
+  std::array<std::uint8_t, 8> encode_i32_param(type_e type, std::int32_t value);
+  bool decode_i32_param(std::string_view payload, std::int32_t &type_out, std::int32_t &value_out);
+  std::array<std::uint8_t, 8> encode_bitrate_update(std::int32_t bitrate_kbps);
+
+  /**
+   * @brief Compute video encoder bitrate after subtracting FEC, audio, and framing overheads.
+   */
+  int compute_video_bitrate_kbps(
+    int total_bitrate_kbps,
+    int fec_percentage,
+    int audio_channels,
+    bool high_quality_audio,
+    int host_max_bitrate_kbps
+  );
+}  // namespace dynamic_param
+
+namespace abr {
+  enum class mode_e {
+    balanced,
+    quality,
+    low_latency,
+  };
+
+  std::optional<mode_e> parse_mode(std::string_view text);
+  std::string_view mode_to_string(mode_e mode);
+
+  struct config_t {
+    bool enabled = false;
+    int min_bitrate_kbps = 2000;
+    int max_bitrate_kbps = 150000;
+    mode_e mode = mode_e::balanced;
+  };
+
+  struct network_feedback_t {
+    double packet_loss = 0.0;
+    double rtt_ms = 0.0;
+    double decode_fps = 0.0;
+    int dropped_frames = 0;
+    int current_bitrate_kbps = 0;
+  };
+
+  struct action_t {
+    int new_bitrate_kbps = 0;
+    std::string reason;
+  };
+
+  void enable(
+    const std::string &client_key,
+    config_t cfg,
+    int initial_bitrate_kbps,
+    int host_max_bitrate_kbps
+  );
+
+  void disable(const std::string &client_key);
+  void cleanup(const std::string &client_key);
+  [[nodiscard]] bool is_enabled(const std::string &client_key);
+  void update_current_bitrate(const std::string &client_key, int bitrate_kbps, int host_max_bitrate_kbps = 0);
+
+  action_t process_feedback(
+    const std::string &client_key,
+    const network_feedback_t &raw_feedback,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+  );
+}  // namespace abr

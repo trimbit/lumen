@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import PlatformLayout from '../../PlatformLayout.vue'
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps([
   'platform',
@@ -19,6 +20,22 @@ const config = ref(props.config)
       <input type="text" class="form-control" id="fec_percentage" placeholder="20" v-model="config.fec_percentage" />
       <div class="form-text">{{ $t('config.fec_percentage_desc') }}</div>
     </div>
+
+    <!-- Auto FEC -->
+    <Checkbox class="mb-3"
+              id="auto_fec"
+              locale-prefix="config"
+              v-model="config.auto_fec"
+              default="false"
+    ></Checkbox>
+
+    <!-- Auto Bitrate -->
+    <Checkbox class="mb-3"
+              id="auto_bitrate"
+              locale-prefix="config"
+              v-model="config.auto_bitrate"
+              default="false"
+    ></Checkbox>
 
     <!-- Quantization Parameter -->
     <div class="mb-3">

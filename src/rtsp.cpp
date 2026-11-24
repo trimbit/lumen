@@ -22,6 +22,7 @@ extern "C" {
 #include <boost/bind.hpp>
 
 // local includes
+#include "abr.h"
 #include "clipboard.h"
 #include "config.h"
 #include "globals.h"
@@ -32,6 +33,7 @@ extern "C" {
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
+#include "video_fec.h"
 
 namespace asio = boost::asio;
 
@@ -767,6 +769,7 @@ namespace rtsp_stream {
     if (config::input.clipboard_sync && clipboard::available()) {
       platform_capabilities |= platf::platform_caps::clipboard_text | platf::platform_caps::clipboard_image;
     }
+    platform_capabilities |= platf::platform_caps::bitrate_callback;
     ss << "a=x-ss-general.featureFlags:" << platform_capabilities << std::endl;
 
     // Always request new control stream encryption if the client supports it
@@ -791,6 +794,7 @@ namespace rtsp_stream {
     // Report supported and required encryption flags
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
+    ss << "a=x-ss-video[0].fecControlVersion:1" << std::endl;
 
     if (video::last_encoder_probe_supported_ref_frames_invalidation) {
       ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
@@ -1021,6 +1025,18 @@ namespace rtsp_stream {
       config.videoQosType = (int) util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
       config.encryptionFlagsEnabled = (uint32_t) util::from_view(args.at("x-ss-general.encryptionEnabled"sv));
 
+      const auto fec_summary_it = args.find("x-ml-video.fecSummaryVersion"sv);
+      config.fec_feedback = fec_summary_it != args.end() && fec_summary_it->second == "1" && config.controlProtocolType == 13;
+      if (const auto requested = args.find("x-ml-video.fecPercentage"sv); requested != args.end()) {
+        const auto parsed = video_fec::parse_preference(requested->second);
+        if (!parsed) {
+          BOOST_LOG(warning) << "Invalid client FEC preference: "sv << requested->second;
+          respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+          return;
+        }
+        config.client_fec_preference = *parsed;
+      }
+
       // Legacy clients use nvFeatureFlags to indicate support for audio encryption
       if (util::from_view(args.at("x-nv-general.featureFlags"sv)) & 0x20) {
         config.encryptionFlagsEnabled |= SS_ENC_AUDIO;
@@ -1084,30 +1100,29 @@ namespace rtsp_stream {
       config.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
     }
 
-    // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
-    // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
-    // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
-    // down to nearly nothing.
-    if (configuredBitrateKbps) {
+    config.configuredBitrateKbps = static_cast<int>(configuredBitrateKbps);
+    if (configuredBitrateKbps > 0) {
       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
 
-      // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
-      // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      if (config::stream.fec_percentage <= 80) {
-        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
+      int initial_fec_pct = config::stream.fec_percentage;
+      if (config.client_fec_preference) {
+        if (*config.client_fec_preference >= 0) {
+          initial_fec_pct = *config.client_fec_preference;
+        } else if (*config.client_fec_preference == video_fec::automatic_preference || config::stream.auto_fec) {
+          initial_fec_pct = std::min(config::stream.fec_percentage, 10);
+        }
+      } else if (config::stream.auto_fec) {
+        initial_fec_pct = std::min(config::stream.fec_percentage, 10);
       }
 
-      // Adjust the bitrate to account for audio traffic bandwidth usage (capped at 20% reduction).
-      // The bitrate per channel is 256 Kbps for high quality mode and 96 Kbps for normal quality.
-      auto audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
-      configuredBitrateKbps -= std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
-
-      // Reduce it by another 500Kbps to account for A/V packet overhead and control data
-      // traffic (capped at 10% reduction).
-      configuredBitrateKbps -= std::min((std::int64_t) 500, configuredBitrateKbps / 10);
-
-      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
-      config.monitor.bitrate = (int) configuredBitrateKbps;
+      config.monitor.bitrate = dynamic_param::compute_video_bitrate_kbps(
+        static_cast<int>(configuredBitrateKbps),
+        initial_fec_pct,
+        config.audio.channels,
+        config.audio.flags[audio::config_t::HIGH_QUALITY],
+        config::video.max_bitrate
+      );
+      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << config.monitor.bitrate << " Kbps"sv;
     }
 
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {

@@ -74,6 +74,83 @@ namespace video {
       BOOST_LOG(error) << "No display devices are active at the moment! Cannot probe the encoders.";
       return false;
     }
+
+#ifdef __APPLE__
+    /**
+     * @brief Extract the underlying VTCompressionSessionRef from FFmpeg's videotoolboxenc priv_data.
+     */
+    VTCompressionSessionRef get_vt_compression_session(AVCodecContext *ctx) {
+      if (!ctx || !ctx->priv_data || !ctx->codec || !ctx->codec->name) {
+        return nullptr;
+      }
+      if (!std::string_view(ctx->codec->name).ends_with("_videotoolbox"sv)) {
+        return nullptr;
+      }
+      struct vt_priv_prefix_t {
+        void *av_class;
+        int codec_id;
+        int padding;
+        VTCompressionSessionRef session;
+      };
+      auto *vt_priv = static_cast<vt_priv_prefix_t *>(ctx->priv_data);
+      return vt_priv->session;
+    }
+
+    /**
+     * @brief Apply AverageBitRate together with a loose 1.5x/2.0s DataRateLimits window.
+     * @details Pure AverageBitRate lets Apple Silicon hardware encoders overshoot substantially,
+     *          while FFmpeg's rigid 1.0x/1.0s limit can starve keyframes; 1.5x over 2s enforces
+     *          the requested rate without dropping forced IDRs.
+     */
+    bool apply_vt_bitrate(VTCompressionSessionRef vt_session, int bitrate_kbps, AVCodecContext *ctx) {
+      if (!vt_session || bitrate_kbps <= 0) {
+        return false;
+      }
+
+      const std::int64_t bps64 = std::clamp<std::int64_t>(
+        static_cast<std::int64_t>(bitrate_kbps) * 1000LL,
+        1'000'000LL,
+        800'000'000LL
+      );
+      const std::int32_t bps = static_cast<std::int32_t>(bps64);
+      CFNumberRef bitrate_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
+      if (!bitrate_num) {
+        return false;
+      }
+      const OSStatus avg_status = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
+      CFRelease(bitrate_num);
+
+      constexpr double window_sec = 2.0;
+      const std::int64_t limit_bytes = std::max<std::int64_t>(
+        65536,
+        static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * 1.5 * window_sec)
+      );
+      OSStatus drl_status = -1;
+      CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
+      CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
+      if (bytes_num && secs_num) {
+        const void *values[2] = {bytes_num, secs_num};
+        CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
+        if (limits) {
+          drl_status = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_DataRateLimits, limits);
+          CFRelease(limits);
+        }
+      }
+      if (bytes_num) {
+        CFRelease(bytes_num);
+      }
+      if (secs_num) {
+        CFRelease(secs_num);
+      }
+
+      if (avg_status == noErr && ctx) {
+        ctx->bit_rate = bps64;
+      }
+      BOOST_LOG(info) << "VideoToolbox: updated bitrate to "sv << bitrate_kbps
+                      << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
+      return avg_status == noErr;
+    }
+#endif
   }  // namespace
 
   void free_ctx(AVCodecContext *ctx) {
@@ -372,6 +449,18 @@ namespace video {
     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
       BOOST_LOG(error) << "Encoder doesn't support reference frame invalidation";
       request_idr_frame();
+    }
+
+    bool set_bitrate(int bitrate_kbps) override {
+      if (!avcodec_ctx || bitrate_kbps <= 0) {
+        return false;
+      }
+#ifdef __APPLE__
+      if (VTCompressionSessionRef vt_session = get_vt_compression_session(avcodec_ctx.get())) {
+        return apply_vt_bitrate(vt_session, bitrate_kbps, avcodec_ctx.get());
+      }
+#endif
+      return false;
     }
 
     avcodec_ctx_t avcodec_ctx;
@@ -1890,28 +1979,25 @@ namespace video {
     }
 
 #ifdef __APPLE__
-    if (encoder.name == "videotoolbox") {
-      struct vt_priv_prefix_t {
-        void *av_class;
-        int codec_id;
-        int padding;
-        VTCompressionSessionRef session;
-      };
-      auto *vt_priv = (vt_priv_prefix_t *) ctx->priv_data;
-      if (vt_priv && vt_priv->session) {
-        int zero = 0;
-        CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
-        if (zero_num) {
-          OSStatus s = VTSessionSetProperty(vt_priv->session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero_num);
-          BOOST_LOG(info) << "VideoToolbox: set MaxFrameDelayCount=0: status="sv << s;
-          CFRelease(zero_num);
-        }
-        int fps = config.framerate;
-        CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
-        if (fps_num) {
-          VTSessionSetProperty(vt_priv->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
-          CFRelease(fps_num);
-        }
+    if (VTCompressionSessionRef vt_session = get_vt_compression_session(ctx.get())) {
+      int zero = 0;
+      CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
+      if (zero_num) {
+        OSStatus s = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero_num);
+        BOOST_LOG(info) << "VideoToolbox: set MaxFrameDelayCount=0: status="sv << s;
+        CFRelease(zero_num);
+      }
+      int fps = config.framerate;
+      CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
+      if (fps_num) {
+        VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
+        CFRelease(fps_num);
+      }
+      const int initial_kbps = (config::video.max_bitrate > 0) ?
+                                 std::min(config.bitrate, config::video.max_bitrate) :
+                                 config.bitrate;
+      if (initial_kbps > 0) {
+        apply_vt_bitrate(vt_session, initial_kbps, ctx.get());
       }
     }
 #endif
@@ -2015,7 +2101,7 @@ namespace video {
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
-    config_t config,
+    config_t &config,
     std::shared_ptr<platf::display_t> disp,
     std::unique_ptr<platf::encode_device_t> encode_device,
     safe::signal_t &reinit_event,
@@ -2053,6 +2139,7 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto bitrate_events = mail->event<int>(mail::bitrate);
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2086,6 +2173,20 @@ namespace video {
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           session->invalidate_ref_frames(frames->first, frames->second);
+        }
+      }
+
+      if (bitrate_events->peek()) {
+        if (auto new_bitrate_kbps = bitrate_events->pop(0ms)) {
+          int clamped_kbps = *new_bitrate_kbps;
+          if (config::video.max_bitrate > 0) {
+            clamped_kbps = std::min(clamped_kbps, config::video.max_bitrate);
+          }
+          clamped_kbps = std::max(clamped_kbps, 1000);
+          config.bitrate = clamped_kbps;
+          if (!session->set_bitrate(clamped_kbps)) {
+            BOOST_LOG(warning) << "Encoder does not support live bitrate change to "sv << clamped_kbps << " Kbps"sv;
+          }
         }
       }
 
