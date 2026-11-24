@@ -23,7 +23,15 @@
   - 系统依赖：Xcode Command Line Tools（获取 SDK 路径及 C++ 头文件）
 
 ### 构建方式
-1. **Agent 和日常开发使用的纯构建脚本**：
+1. **日常改代码后的快速增量构建（优先使用，几秒完成）**：
+   当当前 worktree 已存在 `build/CMakeCache.txt`（且 `CMAKE_HOME_DIRECTORY` 指向当前 worktree），且未修改 `CMakeLists.txt`、CMake 选项或前端 `src_assets/` 时，**禁止重复跑 `./scripts/build.sh`**：
+   ```bash
+   cmake --build build --target sunshine test_sunshine --parallel $(sysctl -n hw.ncpu)
+   ```
+   - **原因**：`./scripts/build.sh` 每次都会重新执行 `cmake -S ... -B ...`，一旦 `git commit` 变更了 commit hash 或 dirty 状态，`PROJECT_VERSION` 宏定义会发生变化，导致 `sunshine` 与 `test_sunshine` 全部源文件编译参数失效并触发 1–2 分钟全量重编。
+   - 仅在**首次构建**、修改了 `CMakeLists.txt`/编译选项、需要重编 `web-ui` 或切换/新建 worktree 时，才运行 `./scripts/build.sh`。
+
+2. **首次构建 / 完整配置构建脚本**：
    ```bash
    ./scripts/build.sh
    ```
@@ -32,7 +40,7 @@
    `./install.sh`，禁止修改 `~/.config/sunshine`、
    `~/.local/share/lumen`、LaunchAgent、代码签名或正在运行的 Lumen。
 
-2. **显式部署到当前用户环境**（仅在用户明确要求部署时）：
+3. **显式部署到当前用户环境**（仅在用户明确要求部署时）：
    ```bash
    ./install.sh --deploy
    ```
@@ -41,7 +49,7 @@
    才可使用 `./install.sh --deploy --reset-config`；该选项也不得删除
    `sunshine_state.json`。
 
-3. **手动 CMake 构建**：
+4. **手动 CMake 构建**：
    ```bash
    SDK_PATH=$(xcrun --show-sdk-path)
    OPENSSL_PREFIX=$(brew --prefix openssl@3)

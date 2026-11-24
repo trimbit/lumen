@@ -3,7 +3,9 @@
  * @brief Definitions for audio capture and encoding.
  */
 // standard includes
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 // lib includes
@@ -83,6 +85,46 @@ namespace audio {
       2048000,
     },
   };
+
+  silence_gate_t::silence_gate_t(bool continuous_audio, int packet_duration_ms, float threshold):
+      _continuous_audio {continuous_audio},
+      _hangover_frames {static_cast<std::size_t>(std::max(1, 500 / std::max(1, packet_duration_ms)))},
+      _threshold {threshold} {
+  }
+
+  bool silence_gate_t::should_send(const std::vector<float> &samples) {
+    if (_continuous_audio) {
+      return true;
+    }
+
+    bool is_silent = true;
+    for (float s : samples) {
+      if (std::fabs(s) >= _threshold) {
+        is_silent = false;
+        break;
+      }
+    }
+
+    if (!is_silent) {
+      _consecutive_silent_frames = 0;
+      _suppressed = false;
+      _frames_in_block = (_frames_in_block + 1) % fec_block_size;
+      return true;
+    }
+
+    if (_suppressed) {
+      return false;
+    }
+
+    ++_consecutive_silent_frames;
+    if (_consecutive_silent_frames > _hangover_frames && _frames_in_block == 0) {
+      _suppressed = true;
+      return false;
+    }
+
+    _frames_in_block = (_frames_in_block + 1) % fec_block_size;
+    return true;
+  }
 
   void encodeThread(sample_queue_t samples, config_t config, void *channel_data) {
     auto packets = mail::man->queue<packet_t>(mail::audio_packets);
@@ -236,6 +278,7 @@ namespace audio {
     });
 
     int samples_per_frame = frame_size * stream.channelCount;
+    silence_gate_t silence_gate {continuous_audio, config.packetDuration};
     std::uint64_t reported_overflows {};
     auto next_overflow_report = std::chrono::steady_clock::now() + overflow_report_interval;
 
@@ -266,6 +309,10 @@ namespace audio {
           continue;
         default:
           return;
+      }
+
+      if (!silence_gate.should_send(sample_buffer)) {
+        continue;
       }
 
       samples->raise(std::move(sample_buffer));

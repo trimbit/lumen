@@ -17,6 +17,9 @@ API_AVAILABLE(macos(12.3))
 
   /// ScreenCaptureKit deliveries that carried no image content and were not forwarded downstream.
   NSUInteger _idleSampleBuffersSkipped;
+
+  /// Tracks whether at least one complete frame has been delivered in the active capture cycle.
+  BOOL _hasDeliveredFrame;
 }
 
 + (BOOL)isAvailable {
@@ -223,6 +226,9 @@ API_AVAILABLE(macos(12.3))
         }
 
         self.stopping = NO;  // Reset stopping flag for new capture cycle
+        os_unfair_lock_lock(&_stateLock);
+        _hasDeliveredFrame = NO;
+        os_unfair_lock_unlock(&_stateLock);
         self.videoCallback = videoCallback;
         self.audioCallback = audioCallback;
         self.captureSignal = dispatch_semaphore_create(0);
@@ -440,6 +446,49 @@ API_AVAILABLE(macos(12.3))
             return;
         }
 
+        CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        if (attachmentsArray && CFArrayGetCount(attachmentsArray) > 0) {
+            CFDictionaryRef attachments = (CFDictionaryRef) CFArrayGetValueAtIndex(attachmentsArray, 0);
+            if (attachments && CFGetTypeID(attachments) == CFDictionaryGetTypeID()) {
+                NSNumber *statusValue = (NSNumber *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoStatus);
+                if (statusValue && [statusValue isKindOfClass:[NSNumber class]] &&
+                    statusValue.integerValue != SCFrameStatusComplete) {
+                    os_unfair_lock_lock(&_stateLock);
+                    ++_idleSampleBuffersSkipped;
+                    os_unfair_lock_unlock(&_stateLock);
+                    return;
+                }
+
+                BOOL alreadyDelivered;
+                os_unfair_lock_lock(&_stateLock);
+                alreadyDelivered = _hasDeliveredFrame;
+                os_unfair_lock_unlock(&_stateLock);
+
+                if (alreadyDelivered) {
+                    NSArray *dirtyRects = (NSArray *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
+                    if (dirtyRects && [dirtyRects isKindOfClass:[NSArray class]]) {
+                        BOOL hasNonEmptyDirtyRect = NO;
+                        for (id rectObj in dirtyRects) {
+                            if (CFGetTypeID((__bridge CFTypeRef) rectObj) == CFDictionaryGetTypeID()) {
+                                CGRect rect = CGRectZero;
+                                if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rectObj, &rect) &&
+                                    rect.size.width > 0.0 && rect.size.height > 0.0) {
+                                    hasNonEmptyDirtyRect = YES;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasNonEmptyDirtyRect) {
+                            os_unfair_lock_lock(&_stateLock);
+                            ++_idleSampleBuffersSkipped;
+                            os_unfair_lock_unlock(&_stateLock);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         // Take our own reference to the callback under the lock, then deliver outside of it:
         // stopCapture can be called from another thread at any point and releases the callback.
         VideoFrameCallbackBlock callback = nil;
@@ -457,6 +506,10 @@ API_AVAILABLE(macos(12.3))
         }
 
         bool continueCapture = callback(delivered) ? true : false;
+
+        os_unfair_lock_lock(&_stateLock);
+        _hasDeliveredFrame = YES;
+        os_unfair_lock_unlock(&_stateLock);
 
         CFRelease(delivered);
         Block_release(callback);
