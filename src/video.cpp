@@ -165,6 +165,63 @@ namespace video {
     av_buffer_unref(&ref);
   }
 
+  min_fps_pacing_t compute_min_fps_pacing(double configured_min_fps, int framerate, int framerateX100) {
+    double target_fps = (framerateX100 > 0) ? (static_cast<double>(framerateX100) / 100.0) : static_cast<double>(framerate);
+    if (target_fps <= 0.0) {
+      target_fps = 60.0;
+    }
+
+    const double target_frametime_ms = 1000.0 / target_fps;
+    const double requested_min_fps = (configured_min_fps > 0.0) ? std::min(configured_min_fps, target_fps) : (target_fps / 2.0);
+    const double clamped_min_fps = std::max(requested_min_fps, 0.1);
+
+    // Keep duplicate-frame timeouts at least 1.5x the target frame period so normal
+    // capture scheduling jitter at target_fps never races with real frames.
+    const double min_duplicate_timeout_ms = target_frametime_ms * 1.5;
+    const double duplicate_timeout_ms = std::max(1000.0 / clamped_min_fps, min_duplicate_timeout_ms);
+    const double effective_min_fps = 1000.0 / duplicate_timeout_ms;
+
+    return min_fps_pacing_t {
+      target_fps,
+      effective_min_fps,
+      std::chrono::duration<double, std::milli> {target_frametime_ms},
+      std::chrono::duration<double, std::milli> {duplicate_timeout_ms},
+    };
+  }
+
+  duplicate_frame_pacer_t::duplicate_frame_pacer_t(min_fps_pacing_t pacing):
+      _pacing {pacing} {
+  }
+
+  std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::next_wait_timeout(
+    std::chrono::steady_clock::time_point now
+  ) const {
+    if (!_last_frame_time) {
+      return _pacing.duplicate_timeout;
+    }
+
+    const auto duplicate_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(_pacing.duplicate_timeout);
+    auto deadline = *_last_frame_time + duplicate_step;
+    if (_next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
+      deadline = *_next_allowed_duplicate;
+    }
+
+    if (deadline <= now) {
+      return std::chrono::duration<double, std::milli> {0.0};
+    }
+
+    return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(deadline - now);
+  }
+
+  void duplicate_frame_pacer_t::on_frame_encoded(std::chrono::steady_clock::time_point now) {
+    _last_frame_time = now;
+
+    const auto target_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(_pacing.target_frametime);
+    const auto base = (_next_allowed_duplicate && *_next_allowed_duplicate > now) ? *_next_allowed_duplicate : now;
+    const auto max_slot = now + target_step * 2;
+    _next_allowed_duplicate = std::min(base + target_step, max_slot);
+  }
+
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config) {
     if (!config.dynamicRange) {
       return config;
@@ -2159,9 +2216,10 @@ namespace video {
     });
 
     // set max frame time based on client-requested target framerate.
-    double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target : config.framerate;
-    std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 2) << "fps ("sv << max_frametime.count() * 2 << "ms)"sv;
+    const auto pacing = compute_min_fps_pacing(config::video.minimum_fps_target, config.framerate, config.framerateX100);
+    duplicate_frame_pacer_t pacer {pacing};
+    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << pacing.effective_min_fps
+                    << "fps ("sv << pacing.duplicate_timeout.count() << "ms)"sv;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2239,7 +2297,8 @@ namespace video {
       // wait up to 1000ms for the first real frame before prematurely encoding the dummy buffer.
       // This avoids blank/white-screen cold start on virtual displays.
       auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
-                            std::chrono::milliseconds(1000) : max_frametime;
+                            std::chrono::duration<double, std::milli> {1000.0} :
+                            pacer.next_wait_timeout(now);
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
@@ -2270,6 +2329,7 @@ namespace video {
         session->request_idr_frame();
       }
 
+      pacer.on_frame_encoded(std::chrono::steady_clock::now());
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;

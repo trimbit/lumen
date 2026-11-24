@@ -4,6 +4,10 @@
  */
 #pragma once
 
+// standard includes
+#include <chrono>
+#include <optional>
+
 // local includes
 #include "input.h"
 #include "platform/common.h"
@@ -449,6 +453,45 @@ namespace video {
   extern std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
   extern std::array<bool, 3> last_encoder_probe_supported_dynamic_range_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
   extern std::array<bool, 3> last_encoder_probe_supported_dynamic_range_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
+
+  /**
+   * @brief Computed frame pacing parameters for minimum-FPS duplicate emission.
+   */
+  struct min_fps_pacing_t {
+    double target_fps;
+    double effective_min_fps;
+    std::chrono::duration<double, std::milli> target_frametime;
+    std::chrono::duration<double, std::milli> duplicate_timeout;
+  };
+
+  /**
+   * @brief Compute effective minimum-FPS pacing parameters for an encode session.
+   *
+   * When configured_min_fps is 0, defaults to half of the stream's target framerate.
+   * Clamps the duplicate timeout to at least 1.5x the target frame period so capture
+   * jitter at the requested framerate does not race with real frames and double-fire.
+   */
+  min_fps_pacing_t compute_min_fps_pacing(double configured_min_fps, int framerate, int framerateX100 = 0);
+
+  /**
+   * @brief Tracks duplicate-frame timeout deadlines without delaying real captured frames.
+   *
+   * Real frames are always encoded immediately when received. Duplicate keep-alive frames
+   * are paced by both the minimum-FPS timeout and a target-FPS leaky bucket so real frames
+   * and timeout duplicates cannot stack above the client's requested framerate.
+   */
+  class duplicate_frame_pacer_t {
+  public:
+    explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing);
+
+    std::chrono::duration<double, std::milli> next_wait_timeout(std::chrono::steady_clock::time_point now) const;
+    void on_frame_encoded(std::chrono::steady_clock::time_point now);
+
+  private:
+    min_fps_pacing_t _pacing;
+    std::optional<std::chrono::steady_clock::time_point> _last_frame_time;
+    std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
+  };
 
   /**
    * @brief Resolve a client-requested dynamic range against probed encoder capabilities.

@@ -505,3 +505,107 @@ TEST_F(EncoderProbeResultsTest, SubsequentProbeReplacesPriorResults) {
     EXPECT_FALSE(video::last_encoder_probe_supported_dynamic_range_yuv444_for_codec[i]) << i;
   }
 }
+
+TEST(MinFpsPacingTest, DefaultZeroUsesHalfOfTargetFramerate) {
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  EXPECT_DOUBLE_EQ(pacing.target_fps, 60.0);
+  EXPECT_NEAR(pacing.effective_min_fps, 30.0, 1e-6);
+  EXPECT_NEAR(pacing.duplicate_timeout.count(), 1000.0 / 30.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, RespectsLowerExplicitMinimumFps) {
+  const auto pacing = video::compute_min_fps_pacing(10.0, 60);
+  EXPECT_NEAR(pacing.effective_min_fps, 10.0, 1e-6);
+  EXPECT_NEAR(pacing.duplicate_timeout.count(), 100.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, ClampsEqualOrHigherMinimumFpsWithJitterMargin) {
+  const auto equal_pacing = video::compute_min_fps_pacing(60.0, 60);
+  EXPECT_NEAR(equal_pacing.duplicate_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(equal_pacing.effective_min_fps, 40.0, 1e-6);
+
+  const auto higher_pacing = video::compute_min_fps_pacing(120.0, 60);
+  EXPECT_NEAR(higher_pacing.duplicate_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(higher_pacing.effective_min_fps, 40.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, SupportsFractionalFramerateX100AndZeroFallback) {
+  const auto ntsc = video::compute_min_fps_pacing(0.0, 60, 5994);
+  EXPECT_NEAR(ntsc.target_fps, 59.94, 1e-6);
+  EXPECT_NEAR(ntsc.effective_min_fps, 29.97, 1e-6);
+
+  const auto fallback = video::compute_min_fps_pacing(0.0, 0, 0);
+  EXPECT_DOUBLE_EQ(fallback.target_fps, 60.0);
+  EXPECT_NEAR(fallback.effective_min_fps, 30.0, 1e-6);
+}
+
+TEST(DuplicateFramePacerTest, RealSixtyHzWithJitterNeverTriggersDuplicate) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(60.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  auto t = steady_clock::time_point {};
+  // Simulate 60Hz real frames with +-2.5ms scheduling jitter and 2ms encode time.
+  const double intervals_ms[] = {16.7, 18.8, 14.9, 19.2, 15.1, 17.6, 16.2, 18.4};
+  pacer.on_frame_encoded(t);
+
+  for (double gap_ms : intervals_ms) {
+    const auto after_encode = t + microseconds(2000);
+    const auto wait_ms = pacer.next_wait_timeout(after_encode).count();
+    EXPECT_GT(wait_ms, gap_ms - 2.0);
+
+    t += duration_cast<steady_clock::duration>(duration<double, std::milli>(gap_ms));
+    pacer.on_frame_encoded(t);
+  }
+}
+
+TEST(DuplicateFramePacerTest, LeakyBucketCapsAverageFpsWhenRealFrameFollowsDuplicate) {
+  using namespace std::chrono;
+  // Worst case: real frames arrive every 26ms (~38.5fps), just past 25ms duplicate timeout.
+  const auto pacing = video::compute_min_fps_pacing(60.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  auto now = steady_clock::time_point {};
+  pacer.on_frame_encoded(now);
+  int total_frames = 1;
+  auto next_real = now + milliseconds(26);
+
+  const auto end_time = now + seconds(2);
+  while (now < end_time) {
+    const auto wait = duration_cast<steady_clock::duration>(pacer.next_wait_timeout(now));
+    const auto dup_time = now + wait;
+    if (next_real <= dup_time) {
+      now = next_real;
+      next_real += milliseconds(26);
+    } else {
+      now = dup_time;
+    }
+    pacer.on_frame_encoded(now);
+    ++total_frames;
+  }
+
+  const double avg_fps = static_cast<double>(total_frames - 1) / 2.0;
+  EXPECT_LE(avg_fps, 60.5);
+  EXPECT_GE(avg_fps, 38.0);
+}
+
+TEST(DuplicateFramePacerTest, IdleScreenMaintainsEffectiveMinFps) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);  // 30fps
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  auto now = steady_clock::time_point {};
+  pacer.on_frame_encoded(now);
+  int encoded = 0;
+
+  for (int i = 0; i < 30; ++i) {
+    // 2ms encode duration each frame should still hit 30fps cadence cleanly.
+    const auto wait = duration_cast<steady_clock::duration>(pacer.next_wait_timeout(now + milliseconds(2)));
+    now = now + milliseconds(2) + wait;
+    pacer.on_frame_encoded(now);
+    ++encoded;
+  }
+
+  const double elapsed_s = duration<double>(now - steady_clock::time_point {}).count();
+  EXPECT_NEAR(static_cast<double>(encoded) / elapsed_s, 30.0, 0.5);
+}
