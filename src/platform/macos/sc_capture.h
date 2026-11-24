@@ -63,6 +63,9 @@ typedef void (^AudioSampleCallbackBlock)(CMSampleBufferRef);
 
 /// Number of ScreenCaptureKit deliveries that carried no image and were not forwarded downstream.
 - (NSUInteger)idleSampleBuffersSkipped;
+
+/// Snapshot of recent ScreenCaptureKit delivery / dirty-rect diagnostics.
+- (NSString *)dirtyRectStatsSummary;
 - (dispatch_semaphore_t)captureVideo:(VideoFrameCallbackBlock)videoCallback
                          audioCallback:(AudioSampleCallbackBlock)audioCallback;
 - (void)stopCapture;

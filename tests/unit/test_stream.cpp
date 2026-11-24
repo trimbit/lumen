@@ -8,9 +8,14 @@
 #include <string>
 #include <vector>
 
+extern "C" {
+#include <src/rswrapper.h>
+}
+
 namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
   bool test_receive_ping_endpoints(bool session_id_pings);
+  std::vector<size_t> test_fec_shard_sizes(size_t payload_size, size_t blocksize, size_t fecpercentage, size_t minparityshards);
 }
 
 #include "../tests_common.h"
@@ -49,4 +54,21 @@ TEST(ConcatAndInsertTests, ConcatSmallStrideTest) {
   auto res = stream::concat_and_insert(1, 1, std::string_view {b1, sizeof(b1)}, std::string_view {b2, sizeof(b2)});
   auto expected = std::vector<uint8_t> {0, 'a', 0, 'b', 0, 'c', 0, 'd', 0, 'e'};
   ASSERT_EQ(res, expected);
+}
+
+TEST(FecZeroPaddingTests, ZeroFecOmitsTrailingPadding) {
+  const auto single = stream::test_fec_shard_sizes(520, 1056, 0, 2);
+  EXPECT_EQ(single, (std::vector<size_t> {520}));
+
+  const auto multi = stream::test_fec_shard_sizes(2600, 1056, 0, 2);
+  EXPECT_EQ(multi, (std::vector<size_t> {1056, 1056, 488}));
+
+  const auto exact = stream::test_fec_shard_sizes(2112, 1056, 0, 2);
+  EXPECT_EQ(exact, (std::vector<size_t> {1056, 1056}));
+}
+
+TEST(FecZeroPaddingTests, ActiveFecRetainsFullBlocksizePadding) {
+  reed_solomon_init();
+  const auto padded = stream::test_fec_shard_sizes(520, 1056, 20, 2);
+  EXPECT_EQ(padded, (std::vector<size_t> {1056, 1056, 1056}));
 }

@@ -946,6 +946,7 @@ namespace stream {
       size_t percentage;
 
       size_t blocksize;
+      size_t last_shard_size;
       size_t prefixsize;
       util::buffer_t<char> shards;
       util::buffer_t<char> headers;
@@ -959,6 +960,10 @@ namespace stream {
 
       char *prefix(size_t el) {
         return prefixsize ? &headers[el * prefixsize] : nullptr;
+      }
+
+      size_t shard_size(size_t el) const {
+        return (el + 1 == nr_shards) ? last_shard_size : blocksize;
       }
 
       size_t size() const {
@@ -984,10 +989,12 @@ namespace stream {
       }
 
       auto nr_shards = data_shards + parity_shards;
+      const bool needs_zero_pad = pad && fecpercentage != 0;
+      const size_t last_shard_size = (pad && fecpercentage == 0) ? (payload_size - aligned_data_shards * blocksize) : blocksize;
 
       // If we need to store a zero-padded data shard, allocate that first to
       // to keep the shards in order and reduce buffer fragmentation
-      auto parity_shard_offset = pad ? 1 : 0;
+      auto parity_shard_offset = needs_zero_pad ? 1 : 0;
       util::buffer_t<char> shards {(parity_shard_offset + parity_shards) * blocksize};
       util::buffer_t<uint8_t *> shards_p {nr_shards};
       std::vector<platf::buffer_descriptor_t> payload_buffers;
@@ -1003,8 +1010,8 @@ namespace stream {
         payload_buffers.emplace_back(std::begin(payload), aligned_data_shards * blocksize);
       }
 
-      // If the last data shard needs to be zero-padded, we must use the shards buffer
-      if (pad) {
+      if (needs_zero_pad) {
+        // Reed-Solomon FEC requires equal-sized shards, so zero-pad the final data shard.
         shards_p[aligned_data_shards] = (uint8_t *) &shards[0];
 
         // GCC doesn't figure out that std::copy_n() can be replaced with memcpy() here
@@ -1016,6 +1023,10 @@ namespace stream {
           // Zero any additional space after the end of the payload
           std::memset(shards_p[aligned_data_shards] + copy_len, 0, blocksize - copy_len);
         }
+      } else if (pad) {
+        // When FEC is disabled (0%), send the final data shard at its exact unpadded length
+        // instead of wasting bandwidth transmitting trailing zero padding.
+        shards_p[aligned_data_shards] = (uint8_t *) next;
       }
 
       // Add a payload buffer describing the shard buffer when non-empty
@@ -1040,6 +1051,7 @@ namespace stream {
         nr_shards,
         fecpercentage,
         blocksize,
+        last_shard_size,
         prefixsize,
         std::move(shards),
         util::buffer_t<char> {nr_shards * prefixsize},
@@ -1048,6 +1060,17 @@ namespace stream {
       };
     }
   }  // namespace fec
+
+  std::vector<size_t> test_fec_shard_sizes(size_t payload_size, size_t blocksize, size_t fecpercentage, size_t minparityshards) {
+    std::string buf(payload_size, 'x');
+    auto encoded = fec::encode(buf, blocksize, fecpercentage, minparityshards, 0);
+    std::vector<size_t> sizes;
+    sizes.reserve(encoded.size());
+    for (size_t i = 0; i < encoded.size(); ++i) {
+      sizes.push_back(encoded.shard_size(i));
+    }
+    return sizes;
+  }
 
   /**
    * @brief Combines two buffers and inserts new buffers at each slice boundary of the result.
@@ -2740,7 +2763,7 @@ namespace stream {
               auto *prefix = (video_packet_enc_prefix_t *) shards.prefix(x);
               prefix->frameNumber = current_frame_index;
               std::copy(std::begin(iv), std::end(iv), prefix->iv);
-              session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag, (uint8_t *) inspect, &iv);
+              session->video.cipher->encrypt(std::string_view {(char *) inspect, shards.shard_size(x)}, prefix->tag, (uint8_t *) inspect, &iv);
             }
 
             if (x - next_shard_to_send + 1 >= send_batch_size ||
@@ -2763,28 +2786,46 @@ namespace stream {
               }
 
               size_t current_batch_size = x - next_shard_to_send + 1;
-              batch_info.block_offset = next_shard_to_send;
-              batch_info.block_count = current_batch_size;
+              const bool has_short_last_shard = (x + 1 == shards.size()) && (shards.last_shard_size < shards.blocksize);
+              const size_t full_batch_size = has_short_last_shard ? (current_batch_size - 1) : current_batch_size;
 
               frame_send_batch_latency_logger.first_point_now();
-              // Use a batched send if it's supported on this platform
-              if (!platf::send_batch(batch_info)) {
-                // Batched send is not available, so send each packet individually
-                BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                for (auto y = 0; y < current_batch_size; y++) {
-                  auto send_info = platf::send_info_t {
-                    shards.prefix(next_shard_to_send + y),
-                    shards.prefixsize,
-                    shards.data(next_shard_to_send + y),
-                    shards.blocksize,
-                    (uintptr_t) sock.native_handle(),
-                    peer_address,
-                    session->video.peer.port(),
-                    session->localAddress,
-                  };
+              if (full_batch_size > 0) {
+                batch_info.block_offset = next_shard_to_send;
+                batch_info.block_count = full_batch_size;
 
-                  platf::send(send_info);
+                // Use a batched send if it's supported on this platform
+                if (!platf::send_batch(batch_info)) {
+                  // Batched send is not available, so send each packet individually
+                  BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
+                  for (size_t y = 0; y < full_batch_size; y++) {
+                    auto send_info = platf::send_info_t {
+                      shards.prefix(next_shard_to_send + y),
+                      shards.prefixsize,
+                      shards.data(next_shard_to_send + y),
+                      shards.shard_size(next_shard_to_send + y),
+                      (uintptr_t) sock.native_handle(),
+                      peer_address,
+                      session->video.peer.port(),
+                      session->localAddress,
+                    };
+
+                    platf::send(send_info);
+                  }
                 }
+              }
+              if (has_short_last_shard) {
+                auto send_info = platf::send_info_t {
+                  shards.prefix(x),
+                  shards.prefixsize,
+                  shards.data(x),
+                  shards.shard_size(x),
+                  (uintptr_t) sock.native_handle(),
+                  peer_address,
+                  session->video.peer.port(),
+                  session->localAddress,
+                };
+                platf::send(send_info);
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
 

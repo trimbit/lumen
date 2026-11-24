@@ -20,6 +20,12 @@ API_AVAILABLE(macos(12.3))
 
   /// Tracks whether at least one complete frame has been delivered in the active capture cycle.
   BOOL _hasDeliveredFrame;
+
+  /// Diagnostic counters for ScreenCaptureKit dirty-rect behavior.
+  NSUInteger _deliveredFrameCount;
+  NSUInteger _framesWithoutDirtyRectsKey;
+  NSUInteger _lastDirtyRectCount;
+  CGRect _lastDirtyUnionRect;
 }
 
 + (BOOL)isAvailable {
@@ -160,6 +166,30 @@ API_AVAILABLE(macos(12.3))
     os_unfair_lock_unlock(&_stateLock);
 }
 
+- (NSString *)dirtyRectStatsSummary {
+    NSUInteger delivered;
+    NSUInteger skipped;
+    NSUInteger noDirtyKey;
+    NSUInteger rectCount;
+    CGRect unionRect;
+    os_unfair_lock_lock(&_stateLock);
+    delivered = _deliveredFrameCount;
+    skipped = _idleSampleBuffersSkipped;
+    noDirtyKey = _framesWithoutDirtyRectsKey;
+    rectCount = _lastDirtyRectCount;
+    unionRect = _lastDirtyUnionRect;
+    os_unfair_lock_unlock(&_stateLock);
+    return [NSString stringWithFormat:@"delivered=%lu skipped=%lu no_dirty_key=%lu last_dirty_rects=%lu union=%.0fx%.0f@%.0f,%.0f",
+            (unsigned long) delivered,
+            (unsigned long) skipped,
+            (unsigned long) noDirtyKey,
+            (unsigned long) rectCount,
+            unionRect.size.width,
+            unionRect.size.height,
+            unionRect.origin.x,
+            unionRect.origin.y];
+}
+
 - (NSUInteger)idleSampleBuffersSkipped {
     os_unfair_lock_lock(&_stateLock);
     NSUInteger skipped = _idleSampleBuffersSkipped;
@@ -228,6 +258,10 @@ API_AVAILABLE(macos(12.3))
         self.stopping = NO;  // Reset stopping flag for new capture cycle
         os_unfair_lock_lock(&_stateLock);
         _hasDeliveredFrame = NO;
+        _deliveredFrameCount = 0;
+        _framesWithoutDirtyRectsKey = 0;
+        _lastDirtyRectCount = 0;
+        _lastDirtyUnionRect = CGRectZero;
         os_unfair_lock_unlock(&_stateLock);
         self.videoCallback = videoCallback;
         self.audioCallback = audioCallback;
@@ -464,27 +498,38 @@ API_AVAILABLE(macos(12.3))
                 alreadyDelivered = _hasDeliveredFrame;
                 os_unfair_lock_unlock(&_stateLock);
 
-                if (alreadyDelivered) {
-                    NSArray *dirtyRects = (NSArray *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
-                    if (dirtyRects && [dirtyRects isKindOfClass:[NSArray class]]) {
-                        BOOL hasNonEmptyDirtyRect = NO;
-                        for (id rectObj in dirtyRects) {
-                            if (CFGetTypeID((__bridge CFTypeRef) rectObj) == CFDictionaryGetTypeID()) {
-                                CGRect rect = CGRectZero;
-                                if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rectObj, &rect) &&
-                                    rect.size.width > 0.0 && rect.size.height > 0.0) {
-                                    hasNonEmptyDirtyRect = YES;
-                                    break;
-                                }
+                NSArray *dirtyRects = (NSArray *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
+                if (dirtyRects && [dirtyRects isKindOfClass:[NSArray class]]) {
+                    BOOL hasNonEmptyDirtyRect = NO;
+                    CGRect unionRect = CGRectNull;
+                    NSUInteger rectCount = 0;
+                    for (id rectObj in dirtyRects) {
+                        if (CFGetTypeID((__bridge CFTypeRef) rectObj) == CFDictionaryGetTypeID()) {
+                            CGRect rect = CGRectZero;
+                            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rectObj, &rect) &&
+                                rect.size.width > 0.0 && rect.size.height > 0.0) {
+                                hasNonEmptyDirtyRect = YES;
+                                unionRect = CGRectIsNull(unionRect) ? rect : CGRectUnion(unionRect, rect);
+                                ++rectCount;
                             }
                         }
-                        if (!hasNonEmptyDirtyRect) {
-                            os_unfair_lock_lock(&_stateLock);
-                            ++_idleSampleBuffersSkipped;
-                            os_unfair_lock_unlock(&_stateLock);
-                            return;
-                        }
                     }
+                    if (alreadyDelivered && !hasNonEmptyDirtyRect) {
+                        os_unfair_lock_lock(&_stateLock);
+                        ++_idleSampleBuffersSkipped;
+                        os_unfair_lock_unlock(&_stateLock);
+                        return;
+                    }
+                    os_unfair_lock_lock(&_stateLock);
+                    _lastDirtyRectCount = rectCount;
+                    _lastDirtyUnionRect = CGRectIsNull(unionRect) ? CGRectZero : unionRect;
+                    os_unfair_lock_unlock(&_stateLock);
+                } else {
+                    os_unfair_lock_lock(&_stateLock);
+                    ++_framesWithoutDirtyRectsKey;
+                    _lastDirtyRectCount = 0;
+                    _lastDirtyUnionRect = CGRectZero;
+                    os_unfair_lock_unlock(&_stateLock);
                 }
             }
         }
@@ -509,6 +554,7 @@ API_AVAILABLE(macos(12.3))
 
         os_unfair_lock_lock(&_stateLock);
         _hasDeliveredFrame = YES;
+        ++_deliveredFrameCount;
         os_unfair_lock_unlock(&_stateLock);
 
         CFRelease(delivered);
