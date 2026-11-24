@@ -2,7 +2,7 @@
 
 **Native macOS game streaming, built for Apple Silicon.**
 
-Lumen is a fork of [Sunshine](https://github.com/LizardByte/Sunshine) that fixes macOS support from the ground up. Stream your Mac's display to any [Moonlight](https://moonlight-stream.org/) client — TV, phone, tablet, another PC — with native system audio, automatic virtual display management, and hardware-accelerated encoding.
+Lumen is a fork of [Sunshine](https://github.com/SunshineStream/Sunshine) that fixes macOS support from the ground up. Stream your Mac's display to any [Moonlight](https://moonlight-stream.org/) client — TV, phone, tablet, another PC — with native system audio, automatic virtual display management, and hardware-accelerated encoding.
 
 Tested on **M4 Mac Mini (16GB RAM)** — **1ms encode-to-network latency** over local network with H.264 VideoToolbox encoding.
 
@@ -48,7 +48,7 @@ Upstream Sunshine has significant issues on macOS:
 ## Quick Install
 
 ```bash
-git clone https://github.com/trollzem/Lumen.git
+git clone https://github.com/saxlamen/Lumen.git
 cd Lumen
 ./install.sh --deploy
 ```
@@ -87,7 +87,9 @@ After installation, grant these macOS permissions when prompted:
 
 ## Homebrew Installation
 
-For users with an existing Homebrew setup, Lumen is available as a tap:
+> **Note:** The legacy `saxlamen/lumen-local` Homebrew tap is deprecated/unavailable upstream; prefer building from source with `./install.sh --deploy`.
+
+For users with an existing Homebrew setup, Lumen previously shipped as a tap:
 
 ```bash
 # Add the Lumen tap
@@ -202,6 +204,20 @@ virtual_display_scale_clients = 0123456789ABCDEF=1.5,ABCDEF0123456789=1.0
 
 # UPnP port mapping for remote access
 upnp = enabled
+
+# Optional encode resolution cap (<width>x<height>); preserves aspect ratio
+# max_stream_resolution = 2560x1440
+
+# Mark audio/video packets with DSCP QoS tags (disable if Wi-Fi routers drop tagged packets)
+dscp_tagging = enabled
+
+# macOS ScreenCaptureKit dynamic range: sdr (default) | hdr_local | hdr_canonical
+capture_dynamic_range_macos = sdr
+# Optional HDR10 mastering overrides in cd/m² (-1 derives peak from host EDR headroom)
+# hdr_max_luminance_macos = -1
+# hdr_min_luminance_macos = -1
+# hdr_max_cll_macos = -1
+# hdr_max_fall_macos = -1
 ```
 
 ### Adding Apps (apps.json)
@@ -533,11 +549,16 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
   - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
   - Provides Web UI Advanced options (`auto_fec`, `auto_bitrate`) for host-driven fallback using standard `IDX_LOSS_STATS` (`0x0201`) and post-warmup `IDX_REQUEST_IDR_FRAME`/`IDX_INVALIDATE_REF_FRAMES` recovery signals for VoidLink and standard clients.
 
+### macOS HDR10 Capture & Network Controls
+
+- **ScreenCaptureKit HDR10 (`src/platform/macos/hdr_capture.h`, `sc_capture.m`, `display.mm`):** Set `capture_dynamic_range_macos` (`sdr`, `hdr_local`, or `hdr_canonical`, default `sdr`) to capture 10-bit EDR content when the host display supports HDR, with automatic SDR fallback when unavailable. Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides.
+- **Network & Resolution Controls (`src/config.*`, `src/stream.cpp`, `src/nvhttp.cpp`, `src/rtsp.cpp`):** Use `dscp_tagging` (default `enabled`) to toggle DSCP QoS packet marking on audio/video sockets, and `max_stream_resolution` (`<width>x<height>`) to cap client-requested stream dimensions with even aspect-ratio scaling.
+
 ---
 
 ## Acknowledgments
 
-- [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) — the upstream project this is forked from
+- [SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine) — the upstream project this is forked from
 - [Moonlight](https://moonlight-stream.org/) — the open-source game streaming client
 - [TPCircularBuffer](https://github.com/michaeltyson/TPCircularBuffer) — lock-free ring buffer used for audio delivery
 
