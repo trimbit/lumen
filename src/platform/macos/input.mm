@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // platform includes
@@ -16,7 +18,9 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
+#include <IOKit/hidsystem/ev_keymap.h>
 #include <mach/mach.h>
 
 // local includes
@@ -28,6 +32,7 @@
 #include "src/utility.h"
 #include "src/platform/macos/gamepad.h"
 #include "src/platform/macos/hid_gamepad.h"
+#include "src/platform/macos/keyboard_input.h"
 #include "src/platform/macos/unicode_input.h"
 
 // Maximum number of gamepads supported
@@ -48,6 +53,15 @@ namespace platf {
 
   enum class gamepad_mode_e { NONE, HID, EMULATION };
 
+  struct macos_keyboard_state_t {
+    CGEventSourceRef source {};
+    CGEventFlags kb_flags {};
+    macos::caps_lock_state_t caps_lock {};
+    std::string last_non_ascii_source_id;
+    bool alive {true};
+    std::mutex mutex;
+  };
+
   struct macos_input_t {
   public:
     CGDirectDisplayID display {};
@@ -63,9 +77,7 @@ namespace platf {
     bool virtual_mouse_location_valid {};
 
     // keyboard related stuff
-    CGEventSourceRef keyboard_source {};
-    CGEventFlags kb_flags {};
-    std::mutex keyboard_mutex;
+    std::shared_ptr<macos_keyboard_state_t> keyboard;
 
     // mouse related stuff
     CGEventRef mouse_event {};  // mouse event source
@@ -251,7 +263,7 @@ const KeyCodeMap kKeyCodesMap[] = {
   { 0xDD /* VKEY_OEM_6 */,                     kVK_ANSI_RightBracket   },
   { 0xDE /* VKEY_OEM_7 */,                     kVK_ANSI_Quote          },
   { 0xDF /* VKEY_OEM_8 */,                     -1                      },
-  { 0xE2 /* VKEY_OEM_102 */,                   -1                      },
+  { 0xE2 /* VKEY_OEM_102 */,                   kVK_ISO_Section         },
   { 0xE5 /* VKEY_PROCESSKEY */,                -1                      },
   { 0xE7 /* VKEY_PACKET */,                    -1                      },
   { 0xF6 /* VKEY_ATTN */,                      -1                      },
@@ -349,8 +361,217 @@ const KeyCodeMap kKeyCodesMap[] = {
     return flags;
   }
 
+  static_assert(macos::MAC_NX_KEYTYPE_SOUND_UP == NX_KEYTYPE_SOUND_UP);
+  static_assert(macos::MAC_NX_KEYTYPE_SOUND_DOWN == NX_KEYTYPE_SOUND_DOWN);
+  static_assert(macos::MAC_NX_KEYTYPE_MUTE == NX_KEYTYPE_MUTE);
+  static_assert(macos::MAC_NX_KEYTYPE_PLAY == NX_KEYTYPE_PLAY);
+  static_assert(macos::MAC_NX_KEYTYPE_NEXT == NX_KEYTYPE_NEXT);
+  static_assert(macos::MAC_NX_KEYTYPE_PREVIOUS == NX_KEYTYPE_PREVIOUS);
+
+  static void post_media_key(int media_key, bool release) {
+    @autoreleasepool {
+      const NSEventModifierFlags state_flags = release ? 0xb00 : 0xa00;
+      const NSInteger data1 = (static_cast<NSInteger>(media_key) << 16) | static_cast<NSInteger>(state_flags);
+      NSEvent *event = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                          location:NSZeroPoint
+                                     modifierFlags:state_flags
+                                         timestamp:0
+                                      windowNumber:0
+                                           context:nil
+                                           subtype:8
+                                             data1:data1
+                                             data2:-1];
+      if (!event || ![event CGEvent]) {
+        BOOST_LOG(error) << "keyboard_update: Failed to create macOS media key event."sv;
+        return;
+      }
+
+      CGEventPost(kCGHIDEventTap, [event CGEvent]);
+    }
+  }
+
+  static void post_caps_lock_flags_changed(macos_keyboard_state_t &kb, bool locked) {
+    kb.kb_flags = macos::apply_alpha_shift(kb.kb_flags, locked, kCGEventFlagMaskAlphaShift);
+    CGEventRef event = CGEventCreateKeyboardEvent(kb.source, kVK_CapsLock, locked);
+    if (!event) {
+      BOOST_LOG(error) << "keyboard_update: Failed to create macOS Caps Lock event."sv;
+      return;
+    }
+
+    CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, kVK_CapsLock);
+    CGEventSetType(event, kCGEventFlagsChanged);
+    CGEventSetFlags(event, kb.kb_flags);
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+  }
+
+  static void switch_roman_input_source_or_toggle_caps(const std::shared_ptr<macos_keyboard_state_t> &kb) {
+    std::weak_ptr<macos_keyboard_state_t> weak_kb = kb;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      auto locked_kb = weak_kb.lock();
+      if (!locked_kb) {
+        return;
+      }
+
+      @autoreleasepool {
+        TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+        if (!current) {
+          return;
+        }
+
+        CFBooleanRef current_ascii_ref = static_cast<CFBooleanRef>(
+          TISGetInputSourceProperty(current, kTISPropertyInputSourceIsASCIICapable)
+        );
+        const bool current_is_ascii = (current_ascii_ref == kCFBooleanTrue);
+
+        CFStringRef current_id_ref = static_cast<CFStringRef>(
+          TISGetInputSourceProperty(current, kTISPropertyInputSourceID)
+        );
+        std::string current_id;
+        if (current_id_ref) {
+          if (const char *utf8 = [(NSString *) current_id_ref UTF8String]) {
+            current_id = utf8;
+          }
+        }
+
+        std::string preferred_non_ascii_id;
+        {
+          std::lock_guard lock {locked_kb->mutex};
+          if (!locked_kb->alive) {
+            CFRelease(current);
+            return;
+          }
+          if (!current_is_ascii && !current_id.empty()) {
+            locked_kb->last_non_ascii_source_id = current_id;
+          }
+          preferred_non_ascii_id = locked_kb->last_non_ascii_source_id;
+        }
+
+        NSDictionary *filter = @{
+          (NSString *) kTISPropertyInputSourceCategory: (NSString *) kTISCategoryKeyboardInputSource,
+          (NSString *) kTISPropertyInputSourceIsSelectCapable: @YES,
+          (NSString *) kTISPropertyInputSourceIsEnabled: @YES,
+        };
+        CFArrayRef list = TISCreateInputSourceList((CFDictionaryRef) filter, false);
+
+        TISInputSourceRef ascii_target = nullptr;
+        TISInputSourceRef first_non_ascii = nullptr;
+        TISInputSourceRef preferred_non_ascii = nullptr;
+
+        if (list) {
+          const CFIndex count = CFArrayGetCount(list);
+          for (CFIndex i = 0; i < count; ++i) {
+            auto src = static_cast<TISInputSourceRef>(
+              const_cast<void *>(CFArrayGetValueAtIndex(list, i))
+            );
+            CFBooleanRef ascii_ref = static_cast<CFBooleanRef>(
+              TISGetInputSourceProperty(src, kTISPropertyInputSourceIsASCIICapable)
+            );
+            if (ascii_ref == kCFBooleanTrue) {
+              if (!ascii_target) {
+                ascii_target = src;
+              }
+            } else {
+              if (!first_non_ascii) {
+                first_non_ascii = src;
+              }
+              if (!preferred_non_ascii_id.empty()) {
+                CFStringRef id_ref = static_cast<CFStringRef>(
+                  TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
+                );
+                if (id_ref) {
+                  const char *utf8 = [(NSString *) id_ref UTF8String];
+                  if (utf8 && preferred_non_ascii_id == utf8) {
+                    preferred_non_ascii = src;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        TISInputSourceRef target = nullptr;
+        if (ascii_target && (preferred_non_ascii || first_non_ascii)) {
+          target = current_is_ascii ? (preferred_non_ascii ? preferred_non_ascii : first_non_ascii) : ascii_target;
+        }
+
+        if (target) {
+          const OSStatus status = TISSelectInputSource(target);
+          CFStringRef target_id_ref = static_cast<CFStringRef>(
+            TISGetInputSourceProperty(target, kTISPropertyInputSourceID)
+          );
+          const char *target_id = target_id_ref ? [(NSString *) target_id_ref UTF8String] : "(unknown)";
+          BOOST_LOG(info) << "keyboard_update: Caps Lock short tap switched input source to "sv
+                          << (target_id ? target_id : "(unknown)") << " (status="sv << status << ")"sv;
+        } else {
+          // Single-layout / ASCII-only system: fall back to toggling Caps Lock directly.
+          std::lock_guard lock {locked_kb->mutex};
+          if (locked_kb->alive && locked_kb->source) {
+            const bool system_caps_locked =
+              (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0;
+            const auto now = std::chrono::steady_clock::now();
+            const bool current_locked = locked_kb->caps_lock.effective_locked(system_caps_locked, now);
+            const auto action = locked_kb->caps_lock.set_locked(!current_locked, now);
+            post_caps_lock_flags_changed(*locked_kb, action.locked);
+          }
+        }
+
+        if (list) {
+          CFRelease(list);
+        }
+        CFRelease(current);
+      }
+    });
+  }
+
+  static void schedule_caps_lock_long_press(
+    const std::shared_ptr<macos_keyboard_state_t> &kb,
+    std::uint64_t generation
+  ) {
+    std::weak_ptr<macos_keyboard_state_t> weak_kb = kb;
+    const auto delay_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      macos::caps_lock_state_t::LONG_PRESS_THRESHOLD
+    ).count();
+    dispatch_after(
+      dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay_ns)),
+      dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+      ^{
+        auto locked_kb = weak_kb.lock();
+        if (!locked_kb) {
+          return;
+        }
+
+        std::lock_guard lock {locked_kb->mutex};
+        if (!locked_kb->alive || !locked_kb->source) {
+          return;
+        }
+
+        const bool system_caps_locked =
+          (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        const auto action = locked_kb->caps_lock.handle_long_press_timeout(generation, system_caps_locked, now);
+        if (action.effect == macos::caps_lock_effect_e::emit_caps_lock) {
+          BOOST_LOG(info) << "keyboard_update: Caps Lock long press toggled state="sv << action.locked;
+          post_caps_lock_flags_changed(*locked_kb, action.locked);
+        }
+      }
+    );
+  }
+
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, uint8_t modifiers) {
     wake_display_if_asleep();
+    auto macos_input = ((macos_input_t *) input.get());
+    auto &kb = macos_input->keyboard;
+
+    const int media_key = macos::media_key_type_for_win_keycode(modcode);
+    if (media_key >= 0) {
+      BOOST_LOG(info) << "keyboard_update: got modcode=0x"sv << std::hex << modcode
+                      << ", media_key="sv << std::dec << media_key << ", release="sv << release;
+      std::lock_guard lock {kb->mutex};
+      post_media_key(media_key, release);
+      return;
+    }
+
     auto key = keysym(modcode);
 
     BOOST_LOG(info) << "keyboard_update: got modcode=0x"sv << std::hex << modcode << ", translated=0x" << std::hex << key << ", release=" << release;
@@ -359,13 +580,45 @@ const KeyCodeMap kKeyCodesMap[] = {
       return;
     }
 
-    auto macos_input = ((macos_input_t *) input.get());
-    std::lock_guard lock {macos_input->keyboard_mutex};
+    if (key == kVK_CapsLock) {
+      macos::caps_lock_action_t action {};
+      {
+        std::lock_guard lock {kb->mutex};
+        const bool system_caps_locked =
+          (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        action = kb->caps_lock.handle_key(release, system_caps_locked, now);
+        kb->kb_flags = macos::apply_alpha_shift(kb->kb_flags, action.locked, kCGEventFlagMaskAlphaShift);
+        if (action.effect == macos::caps_lock_effect_e::emit_caps_lock) {
+          BOOST_LOG(info) << "keyboard_update: Caps Lock toggled state="sv << action.locked;
+          post_caps_lock_flags_changed(*kb, action.locked);
+        }
+      }
+
+      if (action.effect == macos::caps_lock_effect_e::schedule_long_press) {
+        schedule_caps_lock_long_press(kb, action.generation);
+      } else if (action.effect == macos::caps_lock_effect_e::switch_input_source) {
+        switch_roman_input_source_or_toggle_caps(kb);
+      }
+      return;
+    }
+
+    std::lock_guard lock {kb->mutex};
+    const bool system_caps_locked =
+      (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0;
+    const auto now = std::chrono::steady_clock::now();
+    const bool caps_locked = kb->caps_lock.effective_locked(system_caps_locked, now);
+    kb->kb_flags = macos::apply_alpha_shift(
+      kb->kb_flags,
+      caps_locked,
+      kCGEventFlagMaskAlphaShift
+    );
+
     CGEventRef event = nullptr;
     modifier_flags_t modifier_flags;
 
     if (modifier_flags_for_key(key, modifier_flags)) {
-      event = CGEventCreateKeyboardEvent(macos_input->keyboard_source, key, !release);
+      event = CGEventCreateKeyboardEvent(kb->source, key, !release);
       if (!event) {
         BOOST_LOG(error) << "keyboard_update: Failed to create macOS modifier event."sv;
         return;
@@ -373,17 +626,17 @@ const KeyCodeMap kKeyCodesMap[] = {
 
       CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, key);
       if (release) {
-        macos_input->kb_flags &= ~modifier_flags.device;
-        if ((macos_input->kb_flags & modifier_flags.all_devices) == 0) {
-          macos_input->kb_flags &= ~modifier_flags.generic;
+        kb->kb_flags &= ~modifier_flags.device;
+        if ((kb->kb_flags & modifier_flags.all_devices) == 0) {
+          kb->kb_flags &= ~modifier_flags.generic;
         }
       } else {
-        macos_input->kb_flags |= modifier_flags.generic | modifier_flags.device;
+        kb->kb_flags |= modifier_flags.generic | modifier_flags.device;
       }
 
       CGEventSetType(event, kCGEventFlagsChanged);
     } else {
-      event = CGEventCreateKeyboardEvent(macos_input->keyboard_source, key, !release);
+      event = CGEventCreateKeyboardEvent(kb->source, key, !release);
       if (!event) {
         BOOST_LOG(error) << "keyboard_update: Failed to create macOS keyboard event."sv;
         return;
@@ -397,7 +650,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     // character's Shift state cannot leak into the following characters.
     const auto event_flags = (flags & SS_KBE_FLAG_NON_NORMALIZED) && !modifier_flags_for_key(key, modifier_flags) ?
                                event_flags_for_modifiers(modifiers) :
-                               macos_input->kb_flags;
+                               kb->kb_flags;
     CGEventSetFlags(event, event_flags);
     CGEventPost(kCGSessionEventTap, event);
     CFRelease(event);
@@ -432,8 +685,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     auto macos_input = static_cast<macos_input_t *>(input.get());
-    auto key_down = CGEventCreateKeyboardEvent(macos_input->keyboard_source, 0, true);
-    auto key_up = CGEventCreateKeyboardEvent(macos_input->keyboard_source, 0, false);
+    auto &kb = macos_input->keyboard;
+    std::lock_guard lock {kb->mutex};
+    auto key_down = CGEventCreateKeyboardEvent(kb->source, 0, true);
+    auto key_up = CGEventCreateKeyboardEvent(kb->source, 0, false);
     if (!key_down || !key_up) {
       if (key_down) {
         CFRelease(key_down);
@@ -445,17 +700,14 @@ const KeyCodeMap kKeyCodesMap[] = {
       return;
     }
 
-    {
-      std::lock_guard lock {macos_input->keyboard_mutex};
-      CGEventSetFlags(key_down, macos_input->kb_flags);
-      CGEventSetFlags(key_up, macos_input->kb_flags);
-      for (const auto &[offset, chunk_length] : macos::unicode_chunks<UniChar>(characters)) {
-        const auto *chunk = characters.data() + offset;
-        CGEventKeyboardSetUnicodeString(key_down, chunk_length, chunk);
-        CGEventKeyboardSetUnicodeString(key_up, chunk_length, chunk);
-        CGEventPost(kCGSessionEventTap, key_down);
-        CGEventPost(kCGSessionEventTap, key_up);
-      }
+    CGEventSetFlags(key_down, kb->kb_flags);
+    CGEventSetFlags(key_up, kb->kb_flags);
+    for (const auto &[offset, chunk_length] : macos::unicode_chunks<UniChar>(characters)) {
+      const auto *chunk = characters.data() + offset;
+      CGEventKeyboardSetUnicodeString(key_down, chunk_length, chunk);
+      CGEventKeyboardSetUnicodeString(key_up, chunk_length, chunk);
+      CGEventPost(kCGSessionEventTap, key_down);
+      CGEventPost(kCGSessionEventTap, key_up);
     }
 
     CFRelease(key_down);
@@ -925,10 +1177,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     CFRelease(mode);
 
     macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    macos_input->keyboard_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    macos_input->keyboard = std::make_shared<macos_keyboard_state_t>();
+    macos_input->keyboard->source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    macos_input->keyboard->kb_flags = 0;
     macos_input->scroll_lines_per_detent = get_scroll_lines_per_detent(macos_input->scrollwheel_scaling);
-
-    macos_input->kb_flags = 0;
 
     macos_input->mouse_event = CGEventCreate(macos_input->source);
     macos_input->mouse_down[0] = false;
@@ -977,8 +1229,17 @@ const KeyCodeMap kKeyCodesMap[] = {
       input->gamepad_modes[i] = gamepad_mode_e::NONE;
     }
 
+    if (input->keyboard) {
+      std::lock_guard lock {input->keyboard->mutex};
+      input->keyboard->alive = false;
+      input->keyboard->caps_lock.cancel();
+      if (input->keyboard->source) {
+        CFRelease(input->keyboard->source);
+        input->keyboard->source = nullptr;
+      }
+    }
+
     CFRelease(input->source);
-    CFRelease(input->keyboard_source);
     CFRelease(input->mouse_event);
 
     delete input;

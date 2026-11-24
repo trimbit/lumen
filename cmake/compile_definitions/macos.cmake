@@ -23,12 +23,16 @@ FIND_LIBRARY(SCREEN_CAPTURE_KIT_LIBRARY ScreenCaptureKit)
 # IOKit for virtual HID gamepad (IOHIDUserDevice)
 FIND_LIBRARY(IOKIT_LIBRARY IOKit)
 
+# Carbon for Text Input Source (TIS) switching on Caps Lock short tap
+FIND_LIBRARY(CARBON_LIBRARY Carbon)
+
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${APP_KIT_LIBRARY}
         ${APP_SERVICES_LIBRARY}
         ${AUDIO_TOOLBOX_LIBRARY}
         ${AUDIO_UNIT_LIBRARY}
         ${AV_FOUNDATION_LIBRARY}
+        ${CARBON_LIBRARY}
         ${CORE_AUDIO_LIBRARY}
         ${CORE_MEDIA_LIBRARY}
         ${CORE_VIDEO_LIBRARY}
@@ -64,6 +68,7 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/display.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/clipboard.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/input.mm"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/keyboard_input.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/unicode_input.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/microphone.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/misc.mm"
