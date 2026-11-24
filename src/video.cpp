@@ -9,10 +9,6 @@
 #include <thread>
 #include <unordered_map>
 
-#ifdef __APPLE__
-#include <VideoToolbox/VideoToolbox.h>
-#endif
-
 // lib includes
 #include <boost/pointer_cast.hpp>
 
@@ -34,6 +30,10 @@ extern "C" {
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
+
+#ifdef __APPLE__
+#include "platform/macos/vt_encoder.h"
+#endif
 
 #ifdef _WIN32
 extern "C" {
@@ -74,83 +74,6 @@ namespace video {
       BOOST_LOG(error) << "No display devices are active at the moment! Cannot probe the encoders.";
       return false;
     }
-
-#ifdef __APPLE__
-    /**
-     * @brief Extract the underlying VTCompressionSessionRef from FFmpeg's videotoolboxenc priv_data.
-     */
-    VTCompressionSessionRef get_vt_compression_session(AVCodecContext *ctx) {
-      if (!ctx || !ctx->priv_data || !ctx->codec || !ctx->codec->name) {
-        return nullptr;
-      }
-      if (!std::string_view(ctx->codec->name).ends_with("_videotoolbox"sv)) {
-        return nullptr;
-      }
-      struct vt_priv_prefix_t {
-        void *av_class;
-        int codec_id;
-        int padding;
-        VTCompressionSessionRef session;
-      };
-      auto *vt_priv = static_cast<vt_priv_prefix_t *>(ctx->priv_data);
-      return vt_priv->session;
-    }
-
-    /**
-     * @brief Apply AverageBitRate together with a loose 1.5x/2.0s DataRateLimits window.
-     * @details Pure AverageBitRate lets Apple Silicon hardware encoders overshoot substantially,
-     *          while FFmpeg's rigid 1.0x/1.0s limit can starve keyframes; 1.5x over 2s enforces
-     *          the requested rate without dropping forced IDRs.
-     */
-    bool apply_vt_bitrate(VTCompressionSessionRef vt_session, int bitrate_kbps, AVCodecContext *ctx) {
-      if (!vt_session || bitrate_kbps <= 0) {
-        return false;
-      }
-
-      const std::int64_t bps64 = std::clamp<std::int64_t>(
-        static_cast<std::int64_t>(bitrate_kbps) * 1000LL,
-        1'000'000LL,
-        800'000'000LL
-      );
-      const std::int32_t bps = static_cast<std::int32_t>(bps64);
-      CFNumberRef bitrate_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
-      if (!bitrate_num) {
-        return false;
-      }
-      const OSStatus avg_status = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
-      CFRelease(bitrate_num);
-
-      constexpr double window_sec = 2.0;
-      const std::int64_t limit_bytes = std::max<std::int64_t>(
-        65536,
-        static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * 1.5 * window_sec)
-      );
-      OSStatus drl_status = -1;
-      CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
-      CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
-      if (bytes_num && secs_num) {
-        const void *values[2] = {bytes_num, secs_num};
-        CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
-        if (limits) {
-          drl_status = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_DataRateLimits, limits);
-          CFRelease(limits);
-        }
-      }
-      if (bytes_num) {
-        CFRelease(bytes_num);
-      }
-      if (secs_num) {
-        CFRelease(secs_num);
-      }
-
-      if (avg_status == noErr && ctx) {
-        ctx->bit_rate = bps64;
-      }
-      BOOST_LOG(info) << "VideoToolbox: updated bitrate to "sv << bitrate_kbps
-                      << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
-      return avg_status == noErr;
-    }
-#endif
   }  // namespace
 
   void free_ctx(AVCodecContext *ctx) {
@@ -311,7 +234,6 @@ namespace video {
   util::Either<avcodec_buffer_t, int> dxgi_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
   util::Either<avcodec_buffer_t, int> vaapi_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
   util::Either<avcodec_buffer_t, int> cuda_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
-  util::Either<avcodec_buffer_t, int> vt_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
 
   class avcodec_software_encode_device_t: public platf::avcodec_encode_device_t {
   public:
@@ -560,14 +482,7 @@ namespace video {
     }
 
     bool set_bitrate(int bitrate_kbps) override {
-      if (!avcodec_ctx || bitrate_kbps <= 0) {
-        return false;
-      }
-#ifdef __APPLE__
-      if (VTCompressionSessionRef vt_session = get_vt_compression_session(avcodec_ctx.get())) {
-        return apply_vt_bitrate(vt_session, bitrate_kbps, avcodec_ctx.get());
-      }
-#endif
+      (void) bitrate_kbps;
       return false;
     }
 
@@ -1222,67 +1137,39 @@ namespace video {
 #ifdef __APPLE__
   encoder_t videotoolbox {
     "videotoolbox"sv,
-    std::make_unique<encoder_platform_formats_avcodec>(
-      AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-      AV_HWDEVICE_TYPE_NONE,
-      AV_PIX_FMT_VIDEOTOOLBOX,
-      AV_PIX_FMT_NV12,
-      AV_PIX_FMT_P010,
-      AV_PIX_FMT_NONE,
-      AV_PIX_FMT_NONE,
-      vt_init_avcodec_hardware_input_buffer
+    std::make_unique<encoder_platform_formats_vt>(
+      platf::mem_type_e::videotoolbox,
+      platf::pix_fmt_e::nv12,
+      platf::pix_fmt_e::p010,
+      platf::pix_fmt_e::unknown,
+      platf::pix_fmt_e::unknown
     ),
     {
-      // Common options
-      {
-        {"allow_sw"s, &config::video.vt.vt_allow_sw},
-        {"require_sw"s, &config::video.vt.vt_require_sw},
-        {"realtime"s, &config::video.vt.vt_realtime},
-        {"prio_speed"s, 1},
-        {"max_ref_frames"s, 1},
-      },
+      {},  // Common options (configured natively in vt_encoder.mm)
       {},  // SDR-specific options
       {},  // HDR-specific options
       {},  // YUV444 SDR-specific options
       {},  // YUV444 HDR-specific options
       {},  // Fallback options
-      "av1_videotoolbox"s,
+      "av1_vt"s,
     },
     {
-      // Common options
-      {
-        {"allow_sw"s, &config::video.vt.vt_allow_sw},
-        {"require_sw"s, &config::video.vt.vt_require_sw},
-        {"realtime"s, &config::video.vt.vt_realtime},
-        {"prio_speed"s, 1},
-        {"max_ref_frames"s, 1},
-      },
+      {},  // Common options
       {},  // SDR-specific options
       {},  // HDR-specific options
       {},  // YUV444 SDR-specific options
       {},  // YUV444 HDR-specific options
       {},  // Fallback options
-      "hevc_videotoolbox"s,
+      "hevc_vt"s,
     },
     {
-      // Common options
-      // ReferenceBufferCount=1 produces all-IDR output on Apple Silicon,
-      // while automatic selection can stall H.264 after the initial IDR on M1.
-      // Two buffers avoid both failure modes. HEVC and AV1 retain one.
-      // See LizardByte/Sunshine#5013 and LizardByte/Sunshine#5415.
-      {
-        {"allow_sw"s, &config::video.vt.vt_allow_sw},
-        {"require_sw"s, &config::video.vt.vt_require_sw},
-        {"realtime"s, &config::video.vt.vt_realtime},
-        {"prio_speed"s, 1},
-        {"max_ref_frames"s, 2},
-      },
+      {},  // Common options
       {},  // SDR-specific options
       {},  // HDR-specific options
       {},  // YUV444 SDR-specific options
       {},  // YUV444 HDR-specific options
       {},  // Fallback options
-      "h264_videotoolbox"s,
+      "h264_vt"s,
     },
     PARALLEL_ENCODING
   };
@@ -1755,12 +1642,23 @@ namespace video {
     return 0;
   }
 
+#ifdef __APPLE__
+  int encode_vt(int64_t frame_nr, vt_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+    return session.encode_frame(frame_nr, packets, channel_data, frame_timestamp);
+  }
+#endif
+
   int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
       return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
     }
+#ifdef __APPLE__
+    else if (auto vt_session = dynamic_cast<vt_encode_session_t *>(&session)) {
+      return encode_vt(frame_nr, *vt_session, packets, channel_data, frame_timestamp);
+    }
+#endif
 
     return -1;
   }
@@ -2026,20 +1924,6 @@ namespace video {
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
 
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-      if (encoder.name == "videotoolbox") {
-        // VideoToolbox rate control on Apple Silicon:
-        // Do not set rc_max_rate so FFmpeg's videotoolboxenc does not apply
-        // kVTCompressionPropertyKey_DataRateLimits ([bitrate/8 bytes, 1.0s]).
-        // At low bitrates (e.g. 3.65-6.8Mbps), rigid 1-second DataRateLimits
-        // starve keyframe generation, causing Apple Silicon's hardware encoder
-        // to silently reject/drop kVTEncodeFrameOptionKey_ForceKeyFrame requests.
-        // kVTCompressionPropertyKey_AverageBitRate handles bitrate control,
-        // allowing bursts for IDR keyframes.
-        ctx->rc_max_rate = 0;
-        ctx->rc_min_rate = 0;
-      } else
-#endif
       if (encoder.flags & CBR_WITH_VBR) {
         // Ensure rc_max_bitrate != bit_rate to force VBR mode
         ctx->bit_rate--;
@@ -2094,30 +1978,6 @@ namespace video {
       // Successfully opened the codec
       break;
     }
-
-#ifdef __APPLE__
-    if (VTCompressionSessionRef vt_session = get_vt_compression_session(ctx.get())) {
-      int zero = 0;
-      CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
-      if (zero_num) {
-        OSStatus s = VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero_num);
-        BOOST_LOG(info) << "VideoToolbox: set MaxFrameDelayCount=0: status="sv << s;
-        CFRelease(zero_num);
-      }
-      int fps = config.framerate;
-      CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
-      if (fps_num) {
-        VTSessionSetProperty(vt_session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
-        CFRelease(fps_num);
-      }
-      const int initial_kbps = (config::video.max_bitrate > 0) ?
-                                 std::min(config.bitrate, config::video.max_bitrate) :
-                                 config.bitrate;
-      if (initial_kbps > 0) {
-        apply_vt_bitrate(vt_session, initial_kbps, ctx.get());
-      }
-    }
-#endif
 
     avcodec_frame_t frame {av_frame_alloc()};
     frame->format = ctx->pix_fmt;
@@ -2210,6 +2070,12 @@ namespace video {
       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
       return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
     }
+#ifdef __APPLE__
+    else if (dynamic_cast<platf::vt_encode_device_t *>(encode_device.get())) {
+      auto vt_encode_device = boost::dynamic_pointer_cast<platf::vt_encode_device_t>(std::move(encode_device));
+      return make_vt_encode_session(disp, encoder, config, config.width, config.height, std::move(vt_encode_device));
+    }
+#endif
 
     return nullptr;
   }
@@ -2469,6 +2335,11 @@ namespace video {
     } else if (dynamic_cast<const encoder_platform_formats_nvenc *>(encoder.platform_formats.get())) {
       result = disp.make_nvenc_encode_device(pix_fmt);
     }
+#ifdef __APPLE__
+    else if (dynamic_cast<const encoder_platform_formats_vt *>(encoder.platform_formats.get())) {
+      result = disp.make_vt_encode_device(pix_fmt);
+    }
+#endif
 
     if (result) {
       result->colorspace = colorspace;
@@ -2839,8 +2710,9 @@ namespace video {
     session->request_idr_frame();
 
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
+    int attempts = 0;
     while (!packets->peek()) {
-      if (encode(1, *session, packets, nullptr, {})) {
+      if (++attempts > 10 || encode(attempts, *session, packets, nullptr, {}) || session->flush()) {
         return -1;
       }
     }
@@ -2856,11 +2728,20 @@ namespace video {
 
     // This check only applies for H.264 and HEVC
     if (config.videoFormat <= 1) {
+      const int codec_id = config.videoFormat ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264;
       if (auto packet_avcodec = dynamic_cast<packet_raw_avcodec *>(packet.get())) {
-        if (cbs::validate_sps(packet_avcodec->av_packet, config.videoFormat ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264)) {
+        if (cbs::validate_sps(packet_avcodec->av_packet, codec_id)) {
           flag |= VUI_PARAMS;
         }
-      } else {
+      }
+#ifdef __APPLE__
+      else if (dynamic_cast<const encoder_platform_formats_vt *>(encoder.platform_formats.get())) {
+        if (cbs::validate_sps(packet->data(), packet->data_size(), codec_id)) {
+          flag |= VUI_PARAMS;
+        }
+      }
+#endif
+      else {
         // Don't check it for non-avcodec encoders.
         flag |= VUI_PARAMS;
       }
@@ -3394,19 +3275,6 @@ namespace video {
     if (status < 0) {
       char string[AV_ERROR_MAX_STRING_SIZE];
       BOOST_LOG(error) << "Failed to create a CUDA device: "sv << av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, status);
-      return -1;
-    }
-
-    return hw_device_buf;
-  }
-
-  util::Either<avcodec_buffer_t, int> vt_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *encode_device) {
-    avcodec_buffer_t hw_device_buf;
-
-    auto status = av_hwdevice_ctx_create(&hw_device_buf, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
-    if (status < 0) {
-      char string[AV_ERROR_MAX_STRING_SIZE];
-      BOOST_LOG(error) << "Failed to create a VideoToolbox device: "sv << av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, status);
       return -1;
     }
 

@@ -4,7 +4,7 @@
 
 Lumen is a fork of [Sunshine](https://github.com/SunshineStream/Sunshine) that fixes macOS support from the ground up. Stream your Mac's display to any [Moonlight](https://moonlight-stream.org/) client — TV, phone, tablet, another PC — with native system audio, automatic virtual display management, and hardware-accelerated encoding.
 
-Tested on **M4 Mac Mini (16GB RAM)** — **1ms encode-to-network latency** over local network with H.264 VideoToolbox encoding.
+Tested on **M4 Mac Mini (16GB RAM)** — native macOS `VTCompressionSession` hardware encoding (~4.8ms average per-frame encode latency at 1440p120 HEVC with zero lag ratchet).
 
 ---
 
@@ -29,7 +29,7 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Automatic virtual displays** — When a Moonlight client connects, Lumen creates a virtual display matching the client's requested resolution and refresh rate (e.g., 4K@60Hz). When the last client disconnects, the virtual display is destroyed. No third-party display managers needed.
 
-- **Hardware-accelerated encoding** — VideoToolbox H.264 and HEVC encoding with Apple Silicon hardware acceleration. H.264 at 1080p60 encodes in ~15ms on M4 (fits within the 16.67ms frame budget). HEVC available for higher quality at the cost of slightly higher latency (~18ms on M4).
+- **Hardware-accelerated encoding** — Native macOS `VTCompressionSession` H.264 and HEVC encoding (directly submitting IOSurface `CVPixelBuffer`s without FFmpeg `videotoolboxenc`). On Apple M4, 1440p120 HEVC encodes in ~4.8ms average with bounded 2-frame async backpressure and zero lag ratchet across framerate transitions.
 
 - **Virtual gamepad** — Creates a system-wide virtual HID gamepad that appears as a real controller to any application. Works with SDL-based games, Dolphin Emulator, Steam, Ryujinx, and more. Requires one-time security configuration (see [Gamepad Setup](#gamepad-setup-optional)).
 
@@ -37,11 +37,11 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Bidirectional clipboard sync** — Foundation Sunshine (`0x5508`) text and PNG clipboard synchronization with the macOS pasteboard (`clipboard_sync = enabled`).
 
-- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream VideoToolbox bitrate updates, sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), and staged idle FPS ramp-down.
+- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), and staged idle FPS ramp-down.
 
 - **Optional HDR10 capture** — 10-bit ScreenCaptureKit EDR/HDR10 capture with automatic SDR fallback.
 
-- **Low latency** — Measured 1ms encode-to-network latency on local network with H.264 VideoToolbox on M4 Mac Mini.
+- **Low latency** — Native async `VTCompressionSession` pipeline with bounded 2-frame in-flight backpressure, zero B-frame reordering, and monotonic wall-clock PTS for consistent latency across 120Hz/60Hz/idle transitions.
 
 ---
 
@@ -433,8 +433,8 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
   │
   ├─ Video Pipeline
   │    └─ ScreenCaptureKit (SCStream) captures virtual display at client's requested fps
-  │    └─ CVPixelBuffer (NV12/BGRA) → VideoToolbox H.264/HEVC hardware encoder
-  │    └─ Parallel encode pipeline (capture thread decoupled from encode thread)
+  │    └─ IOSurface CVPixelBuffer (NV12/P010) → Native VTCompressionSession (H.264/HEVC hardware encoder)
+  │    └─ Parallel encode pipeline (capture thread decoupled from encode thread, bounded 2-frame async backpressure)
   │    └─ Network stream → Moonlight client
   │
   ├─ Audio Pipeline
@@ -513,17 +513,13 @@ macOS has no public API for directly capturing system audio output. Previously, 
 
 This approach requires **Screen Recording permission** (which is needed for video capture anyway) and works on macOS 12.3+.
 
-### VideoToolbox H.264 Fix
+### Native VideoToolbox Encoder & H.264 Fix
 
-On Apple Silicon (confirmed on M4), setting `ReferenceBufferCount=1` (Sunshine's `max_ref_frames=1`) on VideoToolbox's H.264 encoder causes catastrophic behavior: **every frame becomes an IDR keyframe**. P-frames are never produced.
+Lumen encodes directly via Apple's native `VTCompressionSession` API (`src/platform/macos/vt_encoder.{h,mm}`), replacing FFmpeg's `videotoolboxenc` wrapper:
 
-The impact:
-- Each frame is ~300KB instead of ~30KB (10x larger)
-- Actual bitrate is 2-3x the configured maximum
-- Moonlight reports 30%+ "frames dropped by network"
-- Stuttering and frame drops despite low latency
-
-Lumen removes this option for H.264. HEVC is unaffected and retains `max_ref_frames=1`. This single fix dramatically improves streaming quality on Apple Silicon.
+- **Zero-copy IOSurface submission** (`NV12` 8-bit video/full range, `P010` 10-bit HDR10) with native AVCC/HVCC → Annex-B framing and CBS VUI validation/patching.
+- **Bounded async backpressure (`kMaxInFlight = 2`)** and monotonic wall-clock microsecond PTS prevent encoder queue buildup and latency ratcheting across `120Hz → 60Hz → 1Hz idle → 120Hz` transitions.
+- **Apple Silicon H.264 reference buffer fix:** Setting `kVTCompressionPropertyKey_ReferenceBufferCount = 1` on Apple Silicon H.264 causes every frame to become an IDR keyframe (~10x frame size, 2–3x bitrate overshoot), while leaving it unset can stall M1 after the initial IDR. Lumen explicitly sets `ReferenceBufferCount = max(2, numRefFrames)` for H.264 and defaults to `1` for HEVC.
 
 ### Virtual HID Gamepad
 
@@ -564,7 +560,7 @@ Lumen enables `PARALLEL_ENCODING` for the VideoToolbox encoder, which decouples 
 
 Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error Correction (FEC)** for both **Moonlight V+ (6.5.0+/6.5.4)** and standard Moonlight clients such as **VoidLink**:
 
-- **Live VideoToolbox Bitrate Control:** Uses `VTSessionSetProperty(..., kVTCompressionPropertyKey_AverageBitRate, ...)` to update encoding bitrate seamlessly without tearing down the VideoToolbox session or applying `DataRateLimits` (avoiding Apple Silicon IDR starvation).
+- **Live VideoToolbox Bitrate Control:** Uses `VTSessionSetProperty` directly on the native `VTCompressionSession` to update `kVTCompressionPropertyKey_AverageBitRate` together with a `1.5x / 2.0s` `kVTCompressionPropertyKey_DataRateLimits` window, enforcing the target rate seamlessly without tearing down the session or starving forced IDR keyframes.
 - **Dynamic & Auto FEC (`src/video_fec.*`):**
   - Negotiates Foundation `a=x-ss-video[0].fecControlVersion:1`, `x-ml-video.fecPercentage` (`-2`=Host, `-1`=Auto, `0–100%` fixed), `x-ml-video.fecSummaryVersion:1`, and control packets `0x5510` (FEC summary) and `0x5506` (`type=4` live FEC changes).
   - Maintains a 10-second sliding loss window and selects the lowest Reed-Solomon redundancy percentage meeting the `0.001` frame-failure target (`0%` on zero-loss LAN links).

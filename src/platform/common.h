@@ -456,6 +456,44 @@ namespace platf {
     nvenc::nvenc_base *nvenc = nullptr;
   };
 
+#ifdef __APPLE__
+  struct vt_encode_device_t: encode_device_t {
+    using resolution_fn_t = std::function<void(void *display, int width, int height)>;
+    using pixel_format_fn_t = std::function<void(void *display, std::uint32_t pixel_format)>;
+
+    ~vt_encode_device_t() override;
+
+    int init(
+      void *display,
+      pix_fmt_e pix_fmt,
+      resolution_fn_t resolution_fn,
+      pixel_format_fn_t pixel_format_fn
+    );
+
+    void configure_capture(int width, int height, const video::sunshine_colorspace_t &colorspace);
+
+    int convert(platf::img_t &img) override;
+
+    /**
+     * @brief Retain and return the current CVPixelBufferRef (as void*, caller must CFRelease).
+     */
+    void *retain_pixel_buffer() const;
+
+    /**
+     * @brief Directly retain a CVPixelBufferRef (used by convert() and unit tests).
+     */
+    int set_pixel_buffer(void *pixel_buffer);
+
+  private:
+    void *display_ {};
+    pix_fmt_e pix_fmt_ {pix_fmt_e::unknown};
+    resolution_fn_t resolution_fn_;
+    pixel_format_fn_t pixel_format_fn_;
+    mutable std::mutex buffer_mtx_;
+    void *pixel_buffer_ {};
+  };
+#endif
+
   enum class capture_e : int {
     ok,  ///< Success
     reinit,  ///< Need to reinitialize
@@ -514,6 +552,12 @@ namespace platf {
     virtual std::unique_ptr<nvenc_encode_device_t> make_nvenc_encode_device(pix_fmt_e pix_fmt) {
       return nullptr;
     }
+
+#ifdef __APPLE__
+    virtual std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) {
+      return nullptr;
+    }
+#endif
 
     virtual bool is_hdr() {
       return false;

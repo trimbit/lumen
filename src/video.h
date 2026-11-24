@@ -121,6 +121,24 @@ namespace video {
     }
   };
 
+#ifdef __APPLE__
+  struct encoder_platform_formats_vt: encoder_platform_formats_t {
+    encoder_platform_formats_vt(
+      const platf::mem_type_e &dev_type,
+      const platf::pix_fmt_e &pix_fmt_8bit,
+      const platf::pix_fmt_e &pix_fmt_10bit,
+      const platf::pix_fmt_e &pix_fmt_yuv444_8bit,
+      const platf::pix_fmt_e &pix_fmt_yuv444_10bit
+    ) {
+      encoder_platform_formats_t::dev_type = dev_type;
+      encoder_platform_formats_t::pix_fmt_8bit = pix_fmt_8bit;
+      encoder_platform_formats_t::pix_fmt_10bit = pix_fmt_10bit;
+      encoder_platform_formats_t::pix_fmt_yuv444_8bit = pix_fmt_yuv444_8bit;
+      encoder_platform_formats_t::pix_fmt_yuv444_10bit = pix_fmt_yuv444_10bit;
+    }
+  };
+#endif
+
   struct encoder_t {
     std::string_view name;
 
@@ -270,6 +288,14 @@ namespace video {
      */
     virtual bool set_bitrate(int bitrate_kbps) {
       return false;
+    }
+
+    /**
+     * @brief Flush any asynchronously buffered frames (no-op for synchronous encoders).
+     * @return 0 on success, non-zero on encoder error.
+     */
+    virtual int flush() {
+      return 0;
     }
 
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;

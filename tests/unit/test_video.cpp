@@ -5,6 +5,10 @@
 #include "../tests_common.h"
 
 #include <src/video.h>
+#ifdef __APPLE__
+  #include <CoreVideo/CoreVideo.h>
+  #include <src/platform/macos/vt_encoder.h>
+#endif
 
 struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
   void SetUp() override {
@@ -52,94 +56,105 @@ TEST_P(EncoderTest, ValidateEncoder) {
 #ifdef __APPLE__
 TEST(VideoToolboxTest, FlagsIncludeParallelEncoding) {
   EXPECT_TRUE(video::videotoolbox.flags & video::PARALLEL_ENCODING);
+  EXPECT_NE(
+    dynamic_cast<const video::encoder_platform_formats_vt *>(video::videotoolbox.platform_formats.get()),
+    nullptr
+  );
 }
 
 TEST(VideoToolboxTest, H264UsesTwoRefFramesPerPR5415) {
-  auto it = std::find_if(
-    video::videotoolbox.h264.common_options.begin(),
-    video::videotoolbox.h264.common_options.end(),
-    [](const auto &opt) { return opt.name == "max_ref_frames"; }
-  );
-  ASSERT_NE(it, video::videotoolbox.h264.common_options.end());
-
-  auto int_ptr = std::get_if<int>(&it->value);
-  ASSERT_NE(int_ptr, nullptr);
-  EXPECT_EQ(*int_ptr, 2);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(0, 0), 2);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(0, 1), 2);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(0, 4), 4);
 }
 
 TEST(VideoToolboxTest, H264LowBitratePFrameGeneration) {
-  const AVCodec *codec = avcodec_find_encoder_by_name("h264_videotoolbox");
-  ASSERT_NE(codec, nullptr);
+  video::config_t cfg {};
+  cfg.width = 2560;
+  cfg.height = 1440;
+  cfg.framerate = 120;
+  cfg.framerateX100 = 12000;
+  cfg.bitrate = 3200;
+  cfg.slicesPerFrame = 1;
+  cfg.numRefFrames = 1;
+  cfg.encoderCscMode = 0;  // BT.601 limited
+  cfg.videoFormat = 0;  // H.264
+  cfg.dynamicRange = 0;
+  cfg.chromaSamplingType = 0;
 
-  AVCodecContext *ctx = avcodec_alloc_context3(codec);
-  ctx->width = 2560;
-  ctx->height = 1440;
-  ctx->time_base = {1, 120};
-  ctx->framerate = {120, 1};
-  ctx->pix_fmt = AV_PIX_FMT_NV12;
-  ctx->bit_rate = 3200000;
-  ctx->rc_max_rate = 0;
-  ctx->rc_min_rate = 0;
-  ctx->gop_size = std::numeric_limits<int>::max();
+  auto device = std::make_unique<platf::vt_encode_device_t>();
+  device->colorspace = video::colorspace_from_client_config(cfg, false);
 
-  AVDictionary *opts = nullptr;
-  av_dict_set(&opts, "realtime", "1", 0);
-  av_dict_set(&opts, "max_ref_frames", "2", 0);
+  auto session = video::make_vt_encode_session(nullptr, video::videotoolbox, cfg, cfg.width, cfg.height, std::move(device));
+  ASSERT_NE(session, nullptr);
 
-  int ret = avcodec_open2(ctx, codec, &opts);
-  av_dict_free(&opts);
-  ASSERT_GE(ret, 0);
+  auto *empty = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  const void *keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
+  const void *values[] = {empty};
+  auto *attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
-  AVFrame *frame = av_frame_alloc();
-  frame->width = ctx->width;
-  frame->height = ctx->height;
-  frame->format = ctx->pix_fmt;
-  av_frame_get_buffer(frame, 32);
+  CVPixelBufferRef pixel_buffer = nullptr;
+  const CVReturn cv_ret = CVPixelBufferCreate(
+    kCFAllocatorDefault,
+    cfg.width,
+    cfg.height,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    attrs,
+    &pixel_buffer
+  );
+  CFRelease(attrs);
+  CFRelease(empty);
+  ASSERT_EQ(cv_ret, kCVReturnSuccess);
+  ASSERT_NE(pixel_buffer, nullptr);
+
+  auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+  while (packets->peek()) {
+    packets->pop();
+  }
+
+  for (int i = 0; i < 20; ++i) {
+    CVPixelBufferLockBaseAddress(pixel_buffer, 0);
+    if (void *y_base = CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0)) {
+      const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
+      std::memset(y_base, static_cast<uint8_t>(16 + (i * 7) % 200), y_stride * 10);
+    }
+    if (void *uv_base = CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1)) {
+      const size_t uv_bytes = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1) * CVPixelBufferGetHeightOfPlane(pixel_buffer, 1);
+      std::memset(uv_base, 0x80, uv_bytes);
+    }
+    CVPixelBufferUnlockBaseAddress(pixel_buffer, 0);
+
+    if (i == 0) {
+      session->request_idr_frame();
+    } else {
+      session->request_normal_frame();
+    }
+    ASSERT_EQ(session->encode_pixel_buffer(pixel_buffer, i + 1, packets), 0);
+  }
+
+  ASSERT_EQ(session->flush(), 0);
+  CVPixelBufferRelease(pixel_buffer);
 
   int keyframes = 0;
   int pframes = 0;
-  AVPacket *pkt = av_packet_alloc();
-
-  for (int i = 0; i < 20; ++i) {
-    frame->pts = i;
-    frame->pict_type = (i == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-    if (frame->data[0]) {
-      std::memset(frame->data[0], (uint8_t)(i * 7), ctx->width * 10);
-    }
-
-    ret = avcodec_send_frame(ctx, frame);
-    while (ret >= 0) {
-      ret = avcodec_receive_packet(ctx, pkt);
-      if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-        break;
-      }
-      if (ret >= 0) {
-        if (pkt->flags & AV_PKT_FLAG_KEY) {
-          keyframes++;
-        } else {
-          pframes++;
-        }
-        av_packet_unref(pkt);
-      }
+  while (packets->peek()) {
+    auto pkt = packets->pop();
+    ASSERT_NE(pkt, nullptr);
+    if (pkt->is_idr()) {
+      ++keyframes;
+    } else {
+      ++pframes;
     }
   }
-
-  av_packet_free(&pkt);
-  av_frame_free(&frame);
-  avcodec_free_context(&ctx);
 
   EXPECT_EQ(keyframes, 1);
   EXPECT_GT(pframes, 0);
 }
 
 TEST(VideoToolboxTest, HevcRetainsSingleRefFrame) {
-  auto it_hevc = std::find_if(
-    video::videotoolbox.hevc.common_options.begin(),
-    video::videotoolbox.hevc.common_options.end(),
-    [](const auto &opt) { return opt.name == "max_ref_frames"; }
-  );
-  ASSERT_NE(it_hevc, video::videotoolbox.hevc.common_options.end());
-  EXPECT_EQ(std::get<int>(it_hevc->value), 1);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(1, 0), 1);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(1, 1), 1);
+  EXPECT_EQ(video::vt::resolve_ref_buffer_count(1, 3), 3);
 }
 #endif
 

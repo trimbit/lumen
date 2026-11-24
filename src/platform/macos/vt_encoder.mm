@@ -1,0 +1,1192 @@
+/**
+ * @file src/platform/macos/vt_encoder.mm
+ * @brief Native macOS VTCompressionSession encoder implementation.
+ */
+#include "src/platform/macos/vt_encoder.h"
+
+// standard includes
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <utility>
+
+// platform includes
+#include <CoreFoundation/CoreFoundation.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+// local includes
+#include "src/cbs.h"
+#include "src/config.h"
+#include "src/logging.h"
+#include "src/platform/macos/av_img_t.h"
+#include "src/utility.h"
+
+using namespace std::literals;
+
+namespace platf {
+  vt_encode_device_t::~vt_encode_device_t() {
+    void *old_buffer = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(buffer_mtx_);
+      old_buffer = pixel_buffer_;
+      pixel_buffer_ = nullptr;
+    }
+    if (old_buffer) {
+      CFRelease(old_buffer);
+    }
+  }
+
+  int vt_encode_device_t::init(
+    void *display,
+    pix_fmt_e pix_fmt,
+    resolution_fn_t resolution_fn,
+    pixel_format_fn_t pixel_format_fn
+  ) {
+    display_ = display;
+    pix_fmt_ = pix_fmt;
+    resolution_fn_ = std::move(resolution_fn);
+    pixel_format_fn_ = std::move(pixel_format_fn);
+
+    // Apply initial capture pixel format immediately; configure_capture() refines
+    // full-range vs video-range once colorspace is populated.
+    if (pixel_format_fn_) {
+      const OSType initial_fmt = (pix_fmt == pix_fmt_e::p010) ?
+                                   kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
+                                   kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      pixel_format_fn_(display_, initial_fmt);
+    }
+    return 0;
+  }
+
+  void vt_encode_device_t::configure_capture(int width, int height, const video::sunshine_colorspace_t &cs) {
+    colorspace = cs;
+
+    OSType cv_fmt;
+    if (pix_fmt_ == pix_fmt_e::p010 || cs.bit_depth == 10) {
+      cv_fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    } else {
+      cv_fmt = cs.full_range ?
+                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+                 kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    }
+
+    if (pixel_format_fn_) {
+      pixel_format_fn_(display_, cv_fmt);
+    }
+    if (resolution_fn_ && width > 0 && height > 0) {
+      resolution_fn_(display_, width, height);
+    }
+  }
+
+  int vt_encode_device_t::convert(platf::img_t &img) {
+    auto *av_img = dynamic_cast<av_img_t *>(&img);
+    if (!av_img || !av_img->pixel_buffer || !av_img->pixel_buffer->buf) {
+      return -1;
+    }
+    return set_pixel_buffer(av_img->pixel_buffer->buf);
+  }
+
+  void *vt_encode_device_t::retain_pixel_buffer() const {
+    std::lock_guard<std::mutex> lk(buffer_mtx_);
+    if (!pixel_buffer_) {
+      return nullptr;
+    }
+    return const_cast<void *>(CFRetain(pixel_buffer_));
+  }
+
+  int vt_encode_device_t::set_pixel_buffer(void *pixel_buffer) {
+    if (!pixel_buffer) {
+      return -1;
+    }
+
+    CFRetain(pixel_buffer);
+    void *old_buffer = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(buffer_mtx_);
+      old_buffer = pixel_buffer_;
+      pixel_buffer_ = pixel_buffer;
+    }
+    if (old_buffer) {
+      CFRelease(old_buffer);
+    }
+    return 0;
+  }
+}  // namespace platf
+
+namespace video::vt {
+  namespace {
+    constexpr std::array<std::uint8_t, 4> kAnnexBStartCode {0x00, 0x00, 0x00, 0x01};
+
+    void write_be16(std::uint8_t *dst, std::uint16_t v) {
+      dst[0] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+      dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
+    }
+
+    void write_be32(std::uint8_t *dst, std::uint32_t v) {
+      dst[0] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+      dst[1] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+      dst[2] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+      dst[3] = static_cast<std::uint8_t>(v & 0xFFu);
+    }
+  }  // namespace
+
+  int resolve_ref_buffer_count(int video_format, int num_ref_frames) {
+    if (video_format == 0) {
+      // H.264 on Apple Silicon: 1 triggers all-IDR output, unset can stall M1 after initial IDR.
+      return std::max(2, num_ref_frames);
+    }
+    // HEVC: retain single reference frame by default unless client asks for more.
+    return num_ref_frames > 0 ? num_ref_frames : 1;
+  }
+
+  int clamp_bitrate_kbps(int bitrate_kbps, int max_bitrate_kbps) {
+    int effective = bitrate_kbps;
+    if (max_bitrate_kbps > 0) {
+      effective = std::min(effective, max_bitrate_kbps);
+    }
+    return std::clamp(effective, 1000, 800000);
+  }
+
+  bool avcc_to_annexb(const std::uint8_t *data, std::size_t size, int nal_length_size, std::vector<std::uint8_t> &out) {
+    if (!data || size == 0) {
+      return false;
+    }
+    if (nal_length_size != 1 && nal_length_size != 2 && nal_length_size != 4) {
+      return false;
+    }
+
+    const std::size_t orig_size = out.size();
+    const std::size_t hdr_len = static_cast<std::size_t>(nal_length_size);
+    std::size_t offset = 0;
+
+    while (offset < size) {
+      if (size - offset < hdr_len) {
+        out.resize(orig_size);
+        return false;
+      }
+
+      std::size_t nal_size = 0;
+      for (std::size_t i = 0; i < hdr_len; ++i) {
+        nal_size = (nal_size << 8) | static_cast<std::size_t>(data[offset + i]);
+      }
+      offset += hdr_len;
+
+      if (nal_size == 0 || nal_size > size - offset) {
+        out.resize(orig_size);
+        return false;
+      }
+
+      out.insert(out.end(), kAnnexBStartCode.begin(), kAnnexBStartCode.end());
+      out.insert(out.end(), data + offset, data + offset + nal_size);
+      offset += nal_size;
+    }
+
+    return out.size() > orig_size;
+  }
+
+  bool serialize_param_sets_annexb(
+    const std::vector<std::pair<const std::uint8_t *, std::size_t>> &param_sets,
+    std::vector<std::uint8_t> &out
+  ) {
+    if (param_sets.empty()) {
+      return false;
+    }
+
+    const std::size_t orig_size = out.size();
+    for (const auto &[ptr, len] : param_sets) {
+      if (!ptr || len == 0) {
+        out.resize(orig_size);
+        return false;
+      }
+      out.insert(out.end(), kAnnexBStartCode.begin(), kAnnexBStartCode.end());
+      out.insert(out.end(), ptr, ptr + len);
+    }
+
+    return true;
+  }
+
+  bool extract_param_sets_annexb(
+    CMFormatDescriptionRef format_desc,
+    bool is_hevc,
+    std::vector<std::uint8_t> &out,
+    int *out_nal_length_size
+  ) {
+    if (!format_desc) {
+      return false;
+    }
+
+    std::size_t param_count = 0;
+    int nal_header_len = 0;
+    OSStatus status = noErr;
+
+    if (is_hevc) {
+      status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        format_desc,
+        0,
+        nullptr,
+        nullptr,
+        &param_count,
+        &nal_header_len
+      );
+    } else {
+      status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        format_desc,
+        0,
+        nullptr,
+        nullptr,
+        &param_count,
+        &nal_header_len
+      );
+    }
+
+    if (status != noErr || param_count == 0) {
+      return false;
+    }
+    if (nal_header_len != 1 && nal_header_len != 2 && nal_header_len != 4) {
+      return false;
+    }
+    if (out_nal_length_size) {
+      *out_nal_length_size = nal_header_len;
+    }
+
+    const std::size_t orig_size = out.size();
+    for (std::size_t i = 0; i < param_count; ++i) {
+      const std::uint8_t *ps_ptr = nullptr;
+      std::size_t ps_size = 0;
+      if (is_hevc) {
+        status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+          format_desc,
+          i,
+          &ps_ptr,
+          &ps_size,
+          nullptr,
+          nullptr
+        );
+      } else {
+        status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+          format_desc,
+          i,
+          &ps_ptr,
+          &ps_size,
+          nullptr,
+          nullptr
+        );
+      }
+
+      if (status != noErr || !ps_ptr || ps_size == 0) {
+        out.resize(orig_size);
+        return false;
+      }
+
+      out.insert(out.end(), kAnnexBStartCode.begin(), kAnnexBStartCode.end());
+      out.insert(out.end(), ps_ptr, ps_ptr + ps_size);
+    }
+
+    return true;
+  }
+
+  std::optional<std::array<std::uint8_t, 24>> pack_hdr10_mdcv(const SS_HDR_METADATA &metadata) {
+    if (metadata.displayPrimaries[0].x == 0 || metadata.maxDisplayLuminance == 0) {
+      return std::nullopt;
+    }
+
+    // ISO/IEC 23008-2 D.2.28 mastering_display_colour_volume SEI payload:
+    // Primaries are ordered Green, Blue, Red (NOT RGB!).
+    // SS_HDR_METADATA::displayPrimaries is ordered [0]=Red, [1]=Green, [2]=Blue.
+    std::array<std::uint8_t, 24> out {};
+    write_be16(&out[0], metadata.displayPrimaries[1].x);  // Green X
+    write_be16(&out[2], metadata.displayPrimaries[1].y);  // Green Y
+    write_be16(&out[4], metadata.displayPrimaries[2].x);  // Blue X
+    write_be16(&out[6], metadata.displayPrimaries[2].y);  // Blue Y
+    write_be16(&out[8], metadata.displayPrimaries[0].x);  // Red X
+    write_be16(&out[10], metadata.displayPrimaries[0].y);  // Red Y
+    write_be16(&out[12], metadata.whitePoint.x);  // White X
+    write_be16(&out[14], metadata.whitePoint.y);  // White Y
+
+    const std::uint32_t max_lum = static_cast<std::uint32_t>(metadata.maxDisplayLuminance) * 10000u;
+    const std::uint32_t min_lum = static_cast<std::uint32_t>(metadata.minDisplayLuminance);
+    write_be32(&out[16], max_lum);
+    write_be32(&out[20], min_lum);
+
+    return out;
+  }
+
+  std::optional<std::array<std::uint8_t, 4>> pack_hdr10_clli(const SS_HDR_METADATA &metadata) {
+    if (metadata.maxContentLightLevel == 0 && metadata.maxFrameAverageLightLevel == 0) {
+      return std::nullopt;
+    }
+
+    std::array<std::uint8_t, 4> out {};
+    write_be16(&out[0], metadata.maxContentLightLevel);
+    write_be16(&out[2], metadata.maxFrameAverageLightLevel);
+    return out;
+  }
+
+  bool patch_nal_in_place(
+    std::vector<std::uint8_t> &buffer,
+    const std::uint8_t *old_nal,
+    std::size_t old_size,
+    const std::uint8_t *new_nal,
+    std::size_t new_size,
+    std::size_t max_search_len
+  ) {
+    const std::size_t search_limit = std::min(buffer.size(), max_search_len);
+    if (!old_nal || old_size == 0 || !new_nal || new_size == 0 || search_limit < old_size) {
+      return false;
+    }
+
+    auto search_end = buffer.begin() + static_cast<std::ptrdiff_t>(search_limit);
+    auto pos = std::search(buffer.begin(), search_end, old_nal, old_nal + old_size);
+    if (pos == search_end) {
+      return false;
+    }
+
+    const auto offset = static_cast<std::size_t>(std::distance(buffer.begin(), pos));
+    if (new_size == old_size) {
+      std::memcpy(buffer.data() + offset, new_nal, new_size);
+    } else {
+      std::vector<std::uint8_t> patched;
+      patched.reserve(buffer.size() - old_size + new_size);
+      patched.insert(patched.end(), buffer.begin(), pos);
+      patched.insert(patched.end(), new_nal, new_nal + new_size);
+      patched.insert(patched.end(), pos + static_cast<std::ptrdiff_t>(old_size), buffer.end());
+      buffer.swap(patched);
+    }
+    return true;
+  }
+}  // namespace video::vt
+
+namespace video {
+  namespace {
+    struct frame_ctx_t {
+      int64_t frame_nr;
+      std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      void *channel_data;
+      safe::mail_raw_t::queue_t<packet_t> packets;
+    };
+
+    OSStatus set_vt_bool(VTCompressionSessionRef session, CFStringRef key, bool value) {
+      return VTSessionSetProperty(session, key, value ? kCFBooleanTrue : kCFBooleanFalse);
+    }
+
+    OSStatus set_vt_int(VTCompressionSessionRef session, CFStringRef key, int value) {
+      CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
+      if (!num) {
+        return kVTAllocationFailedErr;
+      }
+      OSStatus status = VTSessionSetProperty(session, key, num);
+      CFRelease(num);
+      return status;
+    }
+
+    OSStatus set_vt_double(VTCompressionSessionRef session, CFStringRef key, double value) {
+      CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &value);
+      if (!num) {
+        return kVTAllocationFailedErr;
+      }
+      OSStatus status = VTSessionSetProperty(session, key, num);
+      CFRelease(num);
+      return status;
+    }
+
+    /**
+     * @brief Apply AverageBitRate together with a 1.5x / 2.0s DataRateLimits window.
+     *
+     * Pure AverageBitRate lets Apple Silicon hardware encoders overshoot substantially, while a
+     * rigid 1.0x/1.0s limit can starve forced keyframes. A 1.5x window over 2.0 seconds enforces
+     * the requested rate while leaving headroom for IDR frames.
+     */
+    bool apply_vt_bitrate_locked(VTCompressionSessionRef session, int bitrate_kbps, bool log_update) {
+      if (!session || bitrate_kbps <= 0) {
+        return false;
+      }
+
+      const int clamped_kbps = vt::clamp_bitrate_kbps(bitrate_kbps);
+      const std::int64_t bps64 = static_cast<std::int64_t>(clamped_kbps) * 1000LL;
+      const std::int32_t bps = static_cast<std::int32_t>(bps64);
+
+      CFNumberRef bitrate_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bps);
+      if (!bitrate_num) {
+        return false;
+      }
+      const OSStatus avg_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
+      CFRelease(bitrate_num);
+
+      constexpr double window_sec = 2.0;
+      const std::int64_t limit_bytes = std::max<std::int64_t>(
+        65536,
+        static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * 1.5 * window_sec)
+      );
+      OSStatus drl_status = -1;
+      CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
+      CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
+      if (bytes_num && secs_num) {
+        const void *values[2] = {bytes_num, secs_num};
+        CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
+        if (limits) {
+          drl_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+          CFRelease(limits);
+        }
+      }
+      if (bytes_num) {
+        CFRelease(bytes_num);
+      }
+      if (secs_num) {
+        CFRelease(secs_num);
+      }
+
+      if (log_update) {
+        BOOST_LOG(info) << "VideoToolbox: updated bitrate to "sv << clamped_kbps
+                        << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
+      } else {
+        BOOST_LOG(debug) << "VideoToolbox: set initial bitrate to "sv << clamped_kbps
+                         << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
+      }
+      return avg_status == noErr;
+    }
+
+    int query_nal_length_size(CMFormatDescriptionRef format_desc, bool is_hevc) {
+      if (!format_desc) {
+        return 0;
+      }
+      int nal_header_len = 0;
+      OSStatus status = is_hevc ?
+                          CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format_desc, 0, nullptr, nullptr, nullptr, &nal_header_len) :
+                          CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format_desc, 0, nullptr, nullptr, nullptr, &nal_header_len);
+      if (status != noErr) {
+        return 0;
+      }
+      return (nal_header_len == 1 || nal_header_len == 2 || nal_header_len == 4) ? nal_header_len : 0;
+    }
+
+    bool is_sample_buffer_keyframe(CMSampleBufferRef sample_buffer) {
+      CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
+      if (!attachments || CFArrayGetCount(attachments) == 0) {
+        return true;
+      }
+      auto dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
+      if (!dict) {
+        return true;
+      }
+      const void *not_sync = CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+      return not_sync != kCFBooleanTrue;
+    }
+  }  // namespace
+
+  struct vt_encode_session_t::impl_t {
+    VTCompressionSessionRef session_ {};
+    std::unique_ptr<platf::vt_encode_device_t> device_;
+
+    bool is_hevc_ {false};
+    int inject_ {0};  // 0 = none, 1 = H.264 SPS VUI, 2 = HEVC VPS/SPS VUI
+    cbs::color_info_t color_info_ {};
+    bool cbs_cached_ {false};
+    cbs::nal_t vps_;
+    cbs::nal_t sps_;
+
+    // Monotonic wall-clock PTS state (encoder thread only)
+    std::chrono::steady_clock::time_point start_time_ {std::chrono::steady_clock::now()};
+    int64_t last_pts_us_ {-1};
+
+    // Protects session_ during set_bitrate() and final CFRelease.
+    // Never held across in_flight_cv_ waits, CompleteFrames, or Invalidate.
+    std::mutex session_mtx_;
+
+    // Protects in_flight_, consecutive_timeouts_, force_idr_, idr_pending_, idr_requested_at_, max_in_flight_observed_.
+    mutable std::mutex state_mtx_;
+    std::condition_variable in_flight_cv_;
+    static constexpr int kMaxConsecutiveTimeouts = 6;
+    int in_flight_ {0};
+    int max_in_flight_observed_ {0};
+    int consecutive_timeouts_ {0};
+    bool force_idr_ {false};
+    bool idr_pending_ {false};
+    std::optional<std::chrono::steady_clock::time_point> idr_requested_at_;
+
+    std::atomic<bool> shutting_down_ {false};
+    std::atomic<bool> fatal_error_ {false};
+
+    ~impl_t() {
+      {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        shutting_down_.store(true, std::memory_order_release);
+        in_flight_cv_.notify_all();
+      }
+      {
+        // Drain any concurrent set_bitrate() call before invalidating the session.
+        std::lock_guard<std::mutex> lk(session_mtx_);
+      }
+      if (session_) {
+        // Must NOT hold state_mtx_ or session_mtx_ across CompleteFrames / Invalidate,
+        // because VT invokes the output callback which acquires state_mtx_.
+        VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(session_);
+        {
+          std::lock_guard<std::mutex> lk(session_mtx_);
+          CFRelease(session_);
+          session_ = nullptr;
+        }
+      }
+      device_.reset();
+    }
+
+    void mark_idr_completed() {
+      std::lock_guard<std::mutex> lk(state_mtx_);
+      idr_pending_ = false;
+      idr_requested_at_.reset();
+    }
+
+    static void output_callback(
+      void *output_callback_refcon,
+      void *source_frame_refcon,
+      OSStatus status,
+      VTEncodeInfoFlags info_flags,
+      CMSampleBufferRef sample_buffer
+    ) {
+      auto *self = static_cast<impl_t *>(output_callback_refcon);
+      std::unique_ptr<frame_ctx_t> ctx(static_cast<frame_ctx_t *>(source_frame_refcon));
+
+      // Always release the in-flight slot on every exit path (including errors/drops/shutdown).
+      auto slot_guard = util::fail_guard([self]() {
+        std::lock_guard<std::mutex> lk(self->state_mtx_);
+        if (self->in_flight_ > 0) {
+          --self->in_flight_;
+        }
+        self->consecutive_timeouts_ = 0;
+        self->in_flight_cv_.notify_one();
+      });
+
+      if (self->shutting_down_.load(std::memory_order_acquire)) {
+        return;
+      }
+
+      if (status != noErr) {
+        BOOST_LOG(error) << "VideoToolbox: encode callback error status="sv << status;
+        self->fatal_error_.store(true, std::memory_order_release);
+        return;
+      }
+
+      if ((info_flags & kVTEncodeInfo_FrameDropped) != 0 || !sample_buffer || !CMSampleBufferDataIsReady(sample_buffer)) {
+        BOOST_LOG(debug) << "VideoToolbox: frame "sv << (ctx ? ctx->frame_nr : -1) << " dropped or not ready"sv;
+        return;
+      }
+
+      CMFormatDescriptionRef format_desc = CMSampleBufferGetFormatDescription(sample_buffer);
+      CMBlockBufferRef block_buffer = CMSampleBufferGetDataBuffer(sample_buffer);
+      if (!format_desc || !block_buffer) {
+        BOOST_LOG(warning) << "VideoToolbox: sample buffer missing format description or block buffer"sv;
+        return;
+      }
+
+      const bool is_idr = is_sample_buffer_keyframe(sample_buffer);
+
+      size_t len_at_offset = 0;
+      size_t total_len = 0;
+      char *data_ptr = nullptr;
+      const OSStatus bb_status = CMBlockBufferGetDataPointer(block_buffer, 0, &len_at_offset, &total_len, &data_ptr);
+      if (bb_status != kCMBlockBufferNoErr || total_len == 0) {
+        BOOST_LOG(warning) << "VideoToolbox: failed to access CMBlockBuffer (status="sv << bb_status << ")"sv;
+        return;
+      }
+
+      std::vector<std::uint8_t> out;
+      out.reserve(total_len + (is_idr ? 256 : 64));
+
+      int nal_length_size = 0;
+      std::size_t param_sets_end = 0;
+      if (is_idr) {
+        if (!vt::extract_param_sets_annexb(format_desc, self->is_hevc_, out, &nal_length_size)) {
+          BOOST_LOG(warning) << "VideoToolbox: failed to extract parameter sets for IDR frame"sv;
+          return;
+        }
+        param_sets_end = out.size();
+      } else {
+        nal_length_size = query_nal_length_size(format_desc, self->is_hevc_);
+        if (nal_length_size == 0) {
+          BOOST_LOG(warning) << "VideoToolbox: failed to query NAL length size"sv;
+          return;
+        }
+      }
+
+      std::vector<std::uint8_t> scratch;
+      const std::uint8_t *avcc_data = nullptr;
+      if (len_at_offset >= total_len && data_ptr != nullptr) {
+        avcc_data = reinterpret_cast<const std::uint8_t *>(data_ptr);
+      } else {
+        scratch.resize(total_len);
+        if (CMBlockBufferCopyDataBytes(block_buffer, 0, total_len, scratch.data()) != kCMBlockBufferNoErr) {
+          BOOST_LOG(warning) << "VideoToolbox: CMBlockBufferCopyDataBytes failed"sv;
+          return;
+        }
+        avcc_data = scratch.data();
+      }
+
+      if (!vt::avcc_to_annexb(avcc_data, total_len, nal_length_size, out)) {
+        BOOST_LOG(warning) << "VideoToolbox: failed to convert AVCC/HVCC payload to Annex-B"sv;
+        return;
+      }
+
+      if (is_idr) {
+        BOOST_LOG(debug) << "VideoToolbox: frame "sv << (ctx ? ctx->frame_nr : -1) << " IDR keyframe ("sv << out.size() << " bytes)"sv;
+        self->mark_idr_completed();
+
+        if (self->inject_ != 0) {
+          if (!self->cbs_cached_) {
+            if (self->inject_ == 1) {
+              auto h264 = cbs::make_sps_h264(self->color_info_, out.data(), out.size());
+              self->sps_ = std::move(h264.sps);
+            } else if (self->inject_ == 2) {
+              auto hevc = cbs::make_sps_hevc(self->color_info_, out.data(), out.size());
+              self->vps_ = std::move(hevc.vps);
+              self->sps_ = std::move(hevc.sps);
+            }
+            self->cbs_cached_ = true;
+          }
+
+          if (self->vps_.old.size() > 0 && self->vps_._new.size() > 0 &&
+              vt::patch_nal_in_place(out, self->vps_.old.begin(), self->vps_.old.size(), self->vps_._new.begin(), self->vps_._new.size(), param_sets_end)) {
+            param_sets_end = param_sets_end - self->vps_.old.size() + self->vps_._new.size();
+          }
+          if (self->sps_.old.size() > 0 && self->sps_._new.size() > 0) {
+            vt::patch_nal_in_place(out, self->sps_.old.begin(), self->sps_.old.size(), self->sps_._new.begin(), self->sps_._new.size(), param_sets_end);
+          }
+        }
+      }
+
+      if (!ctx || !ctx->packets || self->shutting_down_.load(std::memory_order_acquire)) {
+        return;
+      }
+
+      auto packet = std::make_unique<packet_raw_generic>(std::move(out), ctx->frame_nr, is_idr);
+      packet->replacements = nullptr;
+      packet->channel_data = ctx->channel_data;
+      packet->supports_ref_frames_invalidation = false;
+      packet->after_ref_frame_invalidation = false;
+      packet->frame_timestamp = ctx->frame_timestamp;
+
+      ctx->packets->raise(std::move(packet));
+    }
+  };
+
+  vt_encode_session_t::vt_encode_session_t(std::unique_ptr<impl_t> impl):
+      impl_(std::move(impl)) {
+  }
+
+  vt_encode_session_t::~vt_encode_session_t() = default;
+
+  int vt_encode_session_t::convert(platf::img_t &img) {
+    if (!impl_ || !impl_->device_) {
+      return -1;
+    }
+    return impl_->device_->convert(img);
+  }
+
+  int vt_encode_session_t::encode_frame(
+    int64_t frame_nr,
+    safe::mail_raw_t::queue_t<packet_t> &packets,
+    void *channel_data,
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp
+  ) {
+    if (!impl_ || !impl_->device_) {
+      return -1;
+    }
+
+    auto pixel_buffer = static_cast<CVPixelBufferRef>(impl_->device_->retain_pixel_buffer());
+    if (!pixel_buffer) {
+      BOOST_LOG(error) << "VideoToolbox: encode_frame called without a converted pixel buffer"sv;
+      return -1;
+    }
+    auto release_pb = util::fail_guard([pixel_buffer]() {
+      CFRelease(pixel_buffer);
+    });
+
+    return encode_pixel_buffer(pixel_buffer, frame_nr, packets, channel_data, frame_timestamp);
+  }
+
+  int vt_encode_session_t::encode_pixel_buffer(
+    CVPixelBufferRef pixel_buffer,
+    int64_t frame_nr,
+    safe::mail_raw_t::queue_t<packet_t> &packets,
+    void *channel_data,
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp
+  ) {
+    if (!impl_ || !impl_->session_ || !pixel_buffer) {
+      return -1;
+    }
+
+    if (impl_->fatal_error_.load(std::memory_order_acquire)) {
+      return -1;
+    }
+
+    bool do_idr = false;
+    {
+      std::unique_lock<std::mutex> lk(impl_->state_mtx_);
+      const bool slot_ready = impl_->in_flight_cv_.wait_for(
+        lk,
+        std::chrono::milliseconds(500),
+        [&]() {
+          return impl_->in_flight_ < vt::kMaxInFlight || impl_->shutting_down_.load(std::memory_order_acquire);
+        }
+      );
+
+      if (impl_->shutting_down_.load(std::memory_order_acquire)) {
+        return -1;
+      }
+
+      if (!slot_ready) {
+        ++impl_->consecutive_timeouts_;
+        if (impl_->consecutive_timeouts_ >= vt_encode_session_t::impl_t::kMaxConsecutiveTimeouts) {
+          BOOST_LOG(error) << "VideoToolbox: encoder stalled ("sv << impl_->consecutive_timeouts_
+                           << " consecutive backpressure timeouts, depth="sv << impl_->in_flight_
+                           << "); triggering session reinit"sv;
+          impl_->fatal_error_.store(true, std::memory_order_release);
+          return -1;
+        }
+        BOOST_LOG(warning) << "VideoToolbox: in-flight queue saturated (depth="sv << impl_->in_flight_
+                           << ", timeout "sv << impl_->consecutive_timeouts_ << '/'
+                           << vt_encode_session_t::impl_t::kMaxConsecutiveTimeouts
+                           << "), dropping frame "sv << frame_nr;
+        return 0;
+      }
+
+      impl_->consecutive_timeouts_ = 0;
+      ++impl_->in_flight_;
+      if (impl_->in_flight_ > impl_->max_in_flight_observed_) {
+        impl_->max_in_flight_observed_ = impl_->in_flight_;
+      }
+
+      do_idr = impl_->force_idr_;
+      impl_->force_idr_ = false;
+    }
+
+    // Monotonic wall-clock microsecond PTS so DataRateLimits measures true bitrate across
+    // variable capture rates (e.g., 120Hz -> 60Hz -> 1Hz idle ramp-down).
+    const auto now = std::chrono::steady_clock::now();
+    int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(now - impl_->start_time_).count();
+    if (pts_us <= impl_->last_pts_us_) {
+      pts_us = impl_->last_pts_us_ + 1;
+    }
+    impl_->last_pts_us_ = pts_us;
+
+    const CMTime pts = CMTimeMake(pts_us, 1'000'000);
+    const CMTime duration = kCMTimeInvalid;
+
+    CFDictionaryRef frame_props = nullptr;
+    if (do_idr) {
+      const void *keys[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+      const void *values[1] = {kCFBooleanTrue};
+      frame_props = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        keys,
+        values,
+        1,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+      );
+    }
+    auto release_props = util::fail_guard([frame_props]() {
+      if (frame_props) {
+        CFRelease(frame_props);
+      }
+    });
+
+    auto *ctx = new frame_ctx_t {
+      frame_nr,
+      frame_timestamp,
+      channel_data,
+      packets,
+    };
+
+    VTEncodeInfoFlags info_flags = 0;
+    const OSStatus status = VTCompressionSessionEncodeFrame(
+      impl_->session_,
+      pixel_buffer,
+      pts,
+      duration,
+      frame_props,
+      ctx,
+      &info_flags
+    );
+
+    if (status != noErr) {
+      delete ctx;
+      {
+        std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+        if (impl_->in_flight_ > 0) {
+          --impl_->in_flight_;
+        }
+        impl_->in_flight_cv_.notify_one();
+      }
+      BOOST_LOG(error) << "VideoToolbox: VTCompressionSessionEncodeFrame failed (status="sv << status << ")"sv;
+      impl_->fatal_error_.store(true, std::memory_order_release);
+      return -1;
+    }
+
+    return 0;
+  }
+
+  int vt_encode_session_t::flush() {
+    if (!impl_ || !impl_->session_ || impl_->shutting_down_.load(std::memory_order_acquire)) {
+      return -1;
+    }
+
+    const OSStatus status = VTCompressionSessionCompleteFrames(impl_->session_, kCMTimeInvalid);
+    if (status != noErr) {
+      BOOST_LOG(warning) << "VideoToolbox: VTCompressionSessionCompleteFrames failed (status="sv << status << ")"sv;
+      return -1;
+    }
+
+    return impl_->fatal_error_.load(std::memory_order_acquire) ? -1 : 0;
+  }
+
+  void vt_encode_session_t::request_idr_frame() {
+    if (!impl_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    impl_->force_idr_ = true;
+    impl_->idr_pending_ = true;
+    impl_->idr_requested_at_ = std::chrono::steady_clock::now();
+  }
+
+  void vt_encode_session_t::request_normal_frame() {
+    if (!impl_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    impl_->force_idr_ = false;
+  }
+
+  bool vt_encode_session_t::is_idr_pending() const {
+    if (!impl_) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    return impl_->idr_pending_;
+  }
+
+  bool vt_encode_session_t::check_idr_timeout(std::chrono::steady_clock::time_point now) {
+    if (!impl_) {
+      return false;
+    }
+    bool timed_out = false;
+    {
+      std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+      if (impl_->idr_pending_ && impl_->idr_requested_at_ && (now - *impl_->idr_requested_at_) >= IDR_PENDING_TIMEOUT) {
+        impl_->idr_pending_ = false;
+        impl_->idr_requested_at_.reset();
+        timed_out = true;
+      }
+    }
+    if (timed_out) {
+      BOOST_LOG(warning) << "VideoToolbox: IDR request timed out after "sv
+                         << IDR_PENDING_TIMEOUT.count()
+                         << "ms without keyframe from encoder"sv;
+    }
+    return timed_out;
+  }
+
+  void vt_encode_session_t::on_idr_completed() {
+    if (!impl_) {
+      return;
+    }
+    impl_->mark_idr_completed();
+  }
+
+  bool vt_encode_session_t::set_bitrate(int bitrate_kbps) {
+    if (!impl_ || bitrate_kbps <= 0) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->session_mtx_);
+    if (!impl_->session_ || impl_->shutting_down_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, true);
+  }
+
+  void vt_encode_session_t::invalidate_ref_frames(int64_t first_frame, int64_t last_frame) {
+    (void) first_frame;
+    (void) last_frame;
+    BOOST_LOG(error) << "VideoToolbox: encoder does not support reference frame invalidation; requesting IDR"sv;
+    request_idr_frame();
+  }
+
+  int vt_encode_session_t::in_flight_count() const {
+    if (!impl_) {
+      return 0;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    return impl_->in_flight_;
+  }
+
+  int vt_encode_session_t::max_in_flight_observed() const {
+    if (!impl_) {
+      return 0;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    return impl_->max_in_flight_observed_;
+  }
+
+  std::unique_ptr<vt_encode_session_t> make_vt_encode_session(
+    platf::display_t *disp,
+    const encoder_t &encoder,
+    const config_t &config,
+    int width,
+    int height,
+    std::unique_ptr<platf::vt_encode_device_t> encode_device,
+    const SS_HDR_METADATA *hdr_metadata_override
+  ) {
+    if (!encode_device) {
+      return nullptr;
+    }
+
+    CMVideoCodecType codec_type = 0;
+    bool is_hevc = false;
+    switch (config.videoFormat) {
+      case 0:
+        codec_type = kCMVideoCodecType_H264;
+        is_hevc = false;
+        break;
+      case 1:
+        codec_type = kCMVideoCodecType_HEVC;
+        is_hevc = true;
+        break;
+      default:
+        BOOST_LOG(info) << "VideoToolbox: unsupported videoFormat="sv << config.videoFormat;
+        return nullptr;
+    }
+
+    if (width <= 0 || height <= 0) {
+      BOOST_LOG(error) << "VideoToolbox: invalid encode dimensions "sv << width << 'x' << height;
+      return nullptr;
+    }
+
+    if (config.chromaSamplingType == 1) {
+      BOOST_LOG(info) << "VideoToolbox: YUV 4:4:4 chroma sampling is not supported"sv;
+      return nullptr;
+    }
+
+    // Configure capture pixel format (full vs video range) and resolution BEFORE any dummy_img() call.
+    const auto colorspace = encode_device->colorspace;
+    if (!is_hevc && (config.dynamicRange > 0 || colorspace.bit_depth == 10)) {
+      BOOST_LOG(warning) << "VideoToolbox: 10-bit H.264 encoding is not supported"sv;
+      return nullptr;
+    }
+    encode_device->configure_capture(width, height, colorspace);
+
+    CFMutableDictionaryRef encoder_spec = CFDictionaryCreateMutable(
+      kCFAllocatorDefault,
+      4,
+      &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks
+    );
+    if (!encoder_spec) {
+      return nullptr;
+    }
+    auto release_spec = util::fail_guard([encoder_spec]() {
+      CFRelease(encoder_spec);
+    });
+
+    if (config::video.vt.vt_require_sw) {
+      CFDictionarySetValue(encoder_spec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanFalse);
+    } else {
+      CFDictionarySetValue(encoder_spec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
+      if (!config::video.vt.vt_allow_sw) {
+        CFDictionarySetValue(encoder_spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
+      }
+    }
+    // Note: Do NOT enable kVTVideoEncoderSpecification_EnableLowLatencyRateControl by default —
+    // empirically ~27% slower per frame on Apple Silicon M4 and can reject DataRateLimits.
+
+    auto impl = std::make_unique<vt_encode_session_t::impl_t>();
+    impl->is_hevc_ = is_hevc;
+
+    VTCompressionSessionRef session = nullptr;
+    const OSStatus create_status = VTCompressionSessionCreate(
+      kCFAllocatorDefault,
+      width,
+      height,
+      codec_type,
+      encoder_spec,
+      nullptr,  // Pass external IOSurface CVPixelBuffers directly without internal pool copies
+      kCFAllocatorDefault,
+      &vt_encode_session_t::impl_t::output_callback,
+      impl.get(),
+      &session
+    );
+
+    if (create_status != noErr || !session) {
+      BOOST_LOG(error) << "VideoToolbox: VTCompressionSessionCreate failed for "sv
+                       << (is_hevc ? "HEVC"sv : "H.264"sv) << " ("sv << width << 'x' << height
+                       << ") status="sv << create_status;
+      return nullptr;
+    }
+    impl->session_ = session;
+
+    // Real-time & low-latency pipeline properties
+    const bool realtime = config::video.vt.vt_realtime != 0;
+    set_vt_bool(session, kVTCompressionPropertyKey_RealTime, realtime);
+    if (@available(macOS 11.0, *)) {
+      set_vt_bool(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true);
+    }
+    set_vt_bool(session, kVTCompressionPropertyKey_AllowTemporalCompression, true);
+    set_vt_bool(session, kVTCompressionPropertyKey_AllowFrameReordering, false);
+    set_vt_bool(session, kVTCompressionPropertyKey_AllowOpenGOP, false);
+    // On Apple Silicon VideoToolbox, MaxKeyFrameInterval=0 means "unspecified" (hardware defaults
+    // to a periodic keyframe every 2 seconds / 120 frames at 60fps). Use INT32_MAX for infinite GOP
+    // so IDRs are emitted only on demand, and MaxKeyFrameIntervalDuration=0.0 (documented "no limit").
+    set_vt_int(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, std::numeric_limits<int>::max());
+    set_vt_double(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 0.0);
+
+    const double expected_fps = config.framerateX100 > 0 ?
+                                  static_cast<double>(config.framerateX100) / 100.0 :
+                                  static_cast<double>(config.framerate);
+    if (expected_fps > 0.0) {
+      set_vt_double(session, kVTCompressionPropertyKey_ExpectedFrameRate, expected_fps);
+    }
+
+    // Profile / Level & H.264 entropy coding
+    if (is_hevc) {
+      const bool is_10bit = config.dynamicRange > 0 || colorspace.bit_depth == 10;
+      CFStringRef profile = is_10bit ?
+                              kVTProfileLevel_HEVC_Main10_AutoLevel :
+                              kVTProfileLevel_HEVC_Main_AutoLevel;
+      const OSStatus profile_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile);
+      if (profile_status != noErr) {
+        BOOST_LOG(warning) << "VideoToolbox: failed to set HEVC ProfileLevel (status="sv << profile_status << ")"sv;
+      }
+    } else {
+      const OSStatus profile_status = VTSessionSetProperty(
+        session,
+        kVTCompressionPropertyKey_ProfileLevel,
+        kVTProfileLevel_H264_High_AutoLevel
+      );
+      if (profile_status != noErr) {
+        BOOST_LOG(warning) << "VideoToolbox: failed to set H.264 ProfileLevel (status="sv << profile_status << ")"sv;
+      }
+
+      if (config::video.vt.vt_coder == 1) {
+        const OSStatus entropy_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+        if (entropy_status != noErr) {
+          BOOST_LOG(warning) << "VideoToolbox: failed to set H.264 CABAC entropy mode (status="sv << entropy_status << ")"sv;
+        }
+      } else if (config::video.vt.vt_coder == 2) {
+        const OSStatus entropy_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
+        if (entropy_status != noErr) {
+          BOOST_LOG(warning) << "VideoToolbox: failed to set H.264 CAVLC entropy mode (status="sv << entropy_status << ")"sv;
+        }
+      }
+    }
+
+    // Reference buffer count (H.264 >= 2 avoids Apple Silicon all-IDR/M1 stall; HEVC defaults to 1)
+    const int ref_count = vt::resolve_ref_buffer_count(config.videoFormat, config.numRefFrames);
+    if (@available(macOS 13.0, *)) {
+      const OSStatus ref_status = set_vt_int(session, kVTCompressionPropertyKey_ReferenceBufferCount, ref_count);
+      if (ref_status != noErr) {
+        BOOST_LOG(debug) << "VideoToolbox: ReferenceBufferCount="sv << ref_count
+                         << " returned status="sv << ref_status;
+      }
+    }
+
+    // Rate control: AverageBitRate + 1.5x / 2.0s DataRateLimits
+    const int initial_kbps = vt::clamp_bitrate_kbps(config.bitrate, config::video.max_bitrate);
+    BOOST_LOG(info) << "VideoToolbox: streaming bitrate is "sv << (static_cast<int64_t>(initial_kbps) * 1000LL);
+    apply_vt_bitrate_locked(session, initial_kbps, false);
+
+    // Colorimetry
+    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+    CFStringRef transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+    CFStringRef matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    switch (colorspace.colorspace) {
+      case colorspace_e::rec601:
+        primaries = kCVImageBufferColorPrimaries_SMPTE_C;
+        transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        break;
+      case colorspace_e::rec709:
+        primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
+        transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        break;
+      case colorspace_e::bt2020sdr:
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+        transfer = kCVImageBufferTransferFunction_ITU_R_2020;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+        break;
+      case colorspace_e::bt2020:
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020;
+        transfer = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+        break;
+    }
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
+
+    // HDR10 static metadata (ST.2086 Mastering Display + Content Light Level)
+    if (colorspace_is_hdr(colorspace)) {
+      SS_HDR_METADATA hdr_metadata {};
+      bool have_hdr_metadata = false;
+      if (hdr_metadata_override) {
+        hdr_metadata = *hdr_metadata_override;
+        have_hdr_metadata = true;
+      } else if (disp && disp->get_hdr_metadata(hdr_metadata)) {
+        have_hdr_metadata = true;
+      } else {
+        BOOST_LOG(warning) << "VideoToolbox: couldn't obtain display HDR metadata for HDR colorspace"sv;
+      }
+
+      if (have_hdr_metadata) {
+        if (@available(macOS 11.0, *)) {
+          if (const auto mdcv = vt::pack_hdr10_mdcv(hdr_metadata)) {
+            CFDataRef mdcv_data = CFDataCreate(kCFAllocatorDefault, mdcv->data(), static_cast<CFIndex>(mdcv->size()));
+            if (mdcv_data) {
+              VTSessionSetProperty(session, kVTCompressionPropertyKey_MasteringDisplayColorVolume, mdcv_data);
+              CFRelease(mdcv_data);
+            }
+          }
+          if (const auto clli = vt::pack_hdr10_clli(hdr_metadata)) {
+            CFDataRef clli_data = CFDataCreate(kCFAllocatorDefault, clli->data(), static_cast<CFIndex>(clli->size()));
+            if (clli_data) {
+              VTSessionSetProperty(session, kVTCompressionPropertyKey_ContentLightLevelInfo, clli_data);
+              CFRelease(clli_data);
+            }
+          }
+        }
+      }
+    }
+
+    const OSStatus prep_status = VTCompressionSessionPrepareToEncodeFrames(session);
+    if (prep_status != noErr) {
+      BOOST_LOG(error) << "VideoToolbox: VTCompressionSessionPrepareToEncodeFrames failed (status="sv << prep_status << ")"sv;
+      return nullptr;
+    }
+
+    // Configure CBS VUI injection if probe flagged VUI_PARAMETERS missing (or FORCE_VIDEO_HEADER_REPLACE)
+    const auto &video_format = encoder.codec_from_config(config);
+    impl->inject_ = (config.videoFormat <= 1 && !video_format[encoder_t::VUI_PARAMETERS]) ? (1 + config.videoFormat) : 0;
+
+    const auto av_cs = avcodec_colorspace_from_sunshine_colorspace(colorspace);
+    // 10-bit ScreenCaptureKit capture always uses kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    // so keep VUI color_range consistent with MPEG video range for 10-bit streams.
+    impl->color_info_ = cbs::color_info_t {
+      ref_count,
+      (colorspace.bit_depth == 10) ? static_cast<int>(AVCOL_RANGE_MPEG) : static_cast<int>(av_cs.range),
+      static_cast<int>(av_cs.primaries),
+      static_cast<int>(av_cs.transfer_function),
+      static_cast<int>(av_cs.matrix),
+    };
+    impl->device_ = std::move(encode_device);
+
+    BOOST_LOG(info) << "VideoToolbox: native VTCompressionSession ready ("sv
+                    << (is_hevc ? "HEVC"sv : "H.264"sv) << ", "sv << width << 'x' << height
+                    << ", fps="sv << expected_fps << ", refs="sv << ref_count
+                    << ", realtime="sv << (realtime ? "true"sv : "false"sv) << ")"sv;
+
+    return std::make_unique<vt_encode_session_t>(std::move(impl));
+  }
+}  // namespace video

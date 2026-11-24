@@ -149,7 +149,7 @@ API_AVAILABLE(macos(12.3))
 }
 
 - (void)setFrameWidth:(int)frameWidth frameHeight:(int)frameHeight {
-    // Write the pair as one update: nv12_zero_device calls this from the encoder thread while the
+    // Write the pair as one update: vt_encode_device_t calls this from the encoder thread while the
     // capture thread may be building an SCStreamConfiguration.
     os_unfair_lock_lock(&_stateLock);
     _frameWidth = frameWidth;
@@ -239,7 +239,7 @@ API_AVAILABLE(macos(12.3))
         // Configure the stream
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
 
-        // Snapshot the settings as one consistent set: nv12_zero_device can change the capture
+        // Snapshot the settings as one consistent set: vt_encode_device_t can change the capture
         // size/format from the encoder thread while the capture thread starts a new stream.
         int captureWidth;
         int captureHeight;

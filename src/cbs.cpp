@@ -86,132 +86,218 @@ namespace cbs {
     return write(cbs_ctx, nal, uh, codec_id);
   }
 
+  namespace {
+    h264_t make_sps_h264_impl(const color_info_t &info, const AVBufferRef *buf, const std::uint8_t *data, std::size_t size) {
+      if (!data || size == 0) {
+        return {};
+      }
+
+      cbs::ctx_t ctx;
+      if (ff_cbs_init(&ctx, AV_CODEC_ID_H264, nullptr)) {
+        return {};
+      }
+
+      cbs::frag_t frag;
+
+      int err = ff_cbs_read(ctx.get(), &frag, buf, data, size);
+      if (err < 0) {
+        char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+        BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
+
+        return {};
+      }
+
+      auto sps_p = ((CodedBitstreamH264Context *) ctx->priv_data)->active_sps;
+      if (!sps_p) {
+        return {};
+      }
+
+      // This is a very large struct that cannot safely be stored on the stack
+      auto sps = std::make_unique<H264RawSPS>(*sps_p);
+
+      if (info.refs > 0) {
+        sps->max_num_ref_frames = info.refs;
+      }
+
+      sps->vui_parameters_present_flag = 1;
+
+      auto &vui = sps->vui;
+      std::memset(&vui, 0, sizeof(vui));
+
+      vui.video_format = 5;
+      vui.colour_description_present_flag = 1;
+      vui.video_signal_type_present_flag = 1;
+      vui.video_full_range_flag = info.color_range == AVCOL_RANGE_JPEG;
+      vui.colour_primaries = info.color_primaries;
+      vui.transfer_characteristics = info.color_trc;
+      vui.matrix_coefficients = info.colorspace;
+
+      vui.low_delay_hrd_flag = 1 - vui.fixed_frame_rate_flag;
+
+      vui.bitstream_restriction_flag = 1;
+      vui.motion_vectors_over_pic_boundaries_flag = 1;
+      vui.log2_max_mv_length_horizontal = 16;
+      vui.log2_max_mv_length_vertical = 16;
+      vui.max_num_reorder_frames = 0;
+      vui.max_dec_frame_buffering = sps->max_num_ref_frames;
+
+      cbs::ctx_t write_ctx;
+      ff_cbs_init(&write_ctx, AV_CODEC_ID_H264, nullptr);
+
+      return h264_t {
+        write(write_ctx, sps->nal_unit_header.nal_unit_type, (void *) &sps->nal_unit_header, AV_CODEC_ID_H264),
+        write(ctx, sps_p->nal_unit_header.nal_unit_type, (void *) &sps_p->nal_unit_header, AV_CODEC_ID_H264)
+      };
+    }
+
+    hevc_t make_sps_hevc_impl(const color_info_t &info, const AVBufferRef *buf, const std::uint8_t *data, std::size_t size) {
+      if (!data || size == 0) {
+        return {};
+      }
+
+      cbs::ctx_t ctx;
+      if (ff_cbs_init(&ctx, AV_CODEC_ID_H265, nullptr)) {
+        return {};
+      }
+
+      cbs::frag_t frag;
+
+      int err = ff_cbs_read(ctx.get(), &frag, buf, data, size);
+      if (err < 0) {
+        char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+        BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
+
+        return {};
+      }
+
+      auto vps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_vps;
+      auto sps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps;
+      if (!vps_p || !sps_p) {
+        return {};
+      }
+
+      // These are very large structs that cannot safely be stored on the stack
+      auto sps = std::make_unique<H265RawSPS>(*sps_p);
+      auto vps = std::make_unique<H265RawVPS>(*vps_p);
+
+      vps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
+      sps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
+
+      auto &vui = sps->vui;
+      std::memset(&vui, 0, sizeof(vui));
+
+      sps->vui_parameters_present_flag = 1;
+
+      // skip sample aspect ratio
+
+      vui.video_format = 5;
+      vui.colour_description_present_flag = 1;
+      vui.video_signal_type_present_flag = 1;
+      vui.video_full_range_flag = info.color_range == AVCOL_RANGE_JPEG;
+      vui.colour_primaries = info.color_primaries;
+      vui.transfer_characteristics = info.color_trc;
+      vui.matrix_coefficients = info.colorspace;
+
+      vui.vui_timing_info_present_flag = vps->vps_timing_info_present_flag;
+      vui.vui_num_units_in_tick = vps->vps_num_units_in_tick;
+      vui.vui_time_scale = vps->vps_time_scale;
+      vui.vui_poc_proportional_to_timing_flag = vps->vps_poc_proportional_to_timing_flag;
+      vui.vui_num_ticks_poc_diff_one_minus1 = vps->vps_num_ticks_poc_diff_one_minus1;
+      vui.vui_hrd_parameters_present_flag = 0;
+
+      vui.bitstream_restriction_flag = 1;
+      vui.motion_vectors_over_pic_boundaries_flag = 1;
+      vui.restricted_ref_pic_lists_flag = 1;
+      vui.max_bytes_per_pic_denom = 0;
+      vui.max_bits_per_min_cu_denom = 0;
+      vui.log2_max_mv_length_horizontal = 15;
+      vui.log2_max_mv_length_vertical = 15;
+
+      cbs::ctx_t write_ctx;
+      ff_cbs_init(&write_ctx, AV_CODEC_ID_H265, nullptr);
+
+      return hevc_t {
+        nal_t {
+          write(write_ctx, vps->nal_unit_header.nal_unit_type, (void *) &vps->nal_unit_header, AV_CODEC_ID_H265),
+          write(ctx, vps_p->nal_unit_header.nal_unit_type, (void *) &vps_p->nal_unit_header, AV_CODEC_ID_H265),
+        },
+
+        nal_t {
+          write(write_ctx, sps->nal_unit_header.nal_unit_type, (void *) &sps->nal_unit_header, AV_CODEC_ID_H265),
+          write(ctx, sps_p->nal_unit_header.nal_unit_type, (void *) &sps_p->nal_unit_header, AV_CODEC_ID_H265),
+        },
+      };
+    }
+
+    bool validate_sps_impl(const AVBufferRef *buf, const std::uint8_t *data, std::size_t size, int codec_id) {
+      if (!data || size == 0) {
+        return false;
+      }
+
+      cbs::ctx_t ctx;
+      if (ff_cbs_init(&ctx, (AVCodecID) codec_id, nullptr)) {
+        return false;
+      }
+
+      cbs::frag_t frag;
+
+      int err = ff_cbs_read(ctx.get(), &frag, buf, data, size);
+      if (err < 0) {
+        char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
+        BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
+
+        return false;
+      }
+
+      if (codec_id == AV_CODEC_ID_H264) {
+        auto h264 = (CodedBitstreamH264Context *) ctx->priv_data;
+
+        if (!h264->active_sps || !h264->active_sps->vui_parameters_present_flag) {
+          return false;
+        }
+
+        return true;
+      }
+
+      auto h265 = (CodedBitstreamH265Context *) ctx->priv_data;
+      return h265->active_sps && h265->active_sps->vui_parameters_present_flag;
+    }
+  }  // namespace
+
+  h264_t make_sps_h264(const color_info_t &info, const std::uint8_t *data, std::size_t size) {
+    return make_sps_h264_impl(info, nullptr, data, size);
+  }
+
   h264_t make_sps_h264(const AVCodecContext *avctx, const AVPacket *packet) {
-    cbs::ctx_t ctx;
-    if (ff_cbs_init(&ctx, AV_CODEC_ID_H264, nullptr)) {
+    if (!avctx || !packet) {
       return {};
     }
-
-    cbs::frag_t frag;
-
-    int err = ff_cbs_read_packet(ctx.get(), &frag, packet);
-    if (err < 0) {
-      char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
-      BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
-
-      return {};
-    }
-
-    auto sps_p = ((CodedBitstreamH264Context *) ctx->priv_data)->active_sps;
-
-    // This is a very large struct that cannot safely be stored on the stack
-    auto sps = std::make_unique<H264RawSPS>(*sps_p);
-
-    if (avctx->refs > 0) {
-      sps->max_num_ref_frames = avctx->refs;
-    }
-
-    sps->vui_parameters_present_flag = 1;
-
-    auto &vui = sps->vui;
-    std::memset(&vui, 0, sizeof(vui));
-
-    vui.video_format = 5;
-    vui.colour_description_present_flag = 1;
-    vui.video_signal_type_present_flag = 1;
-    vui.video_full_range_flag = avctx->color_range == AVCOL_RANGE_JPEG;
-    vui.colour_primaries = avctx->color_primaries;
-    vui.transfer_characteristics = avctx->color_trc;
-    vui.matrix_coefficients = avctx->colorspace;
-
-    vui.low_delay_hrd_flag = 1 - vui.fixed_frame_rate_flag;
-
-    vui.bitstream_restriction_flag = 1;
-    vui.motion_vectors_over_pic_boundaries_flag = 1;
-    vui.log2_max_mv_length_horizontal = 16;
-    vui.log2_max_mv_length_vertical = 16;
-    vui.max_num_reorder_frames = 0;
-    vui.max_dec_frame_buffering = sps->max_num_ref_frames;
-
-    cbs::ctx_t write_ctx;
-    ff_cbs_init(&write_ctx, AV_CODEC_ID_H264, nullptr);
-
-    return h264_t {
-      write(write_ctx, sps->nal_unit_header.nal_unit_type, (void *) &sps->nal_unit_header, AV_CODEC_ID_H264),
-      write(ctx, sps_p->nal_unit_header.nal_unit_type, (void *) &sps_p->nal_unit_header, AV_CODEC_ID_H264)
+    const color_info_t info {
+      avctx->refs,
+      avctx->color_range,
+      avctx->color_primaries,
+      avctx->color_trc,
+      avctx->colorspace,
     };
+    return make_sps_h264_impl(info, packet->buf, packet->data, static_cast<std::size_t>(packet->size));
+  }
+
+  hevc_t make_sps_hevc(const color_info_t &info, const std::uint8_t *data, std::size_t size) {
+    return make_sps_hevc_impl(info, nullptr, data, size);
   }
 
   hevc_t make_sps_hevc(const AVCodecContext *avctx, const AVPacket *packet) {
-    cbs::ctx_t ctx;
-    if (ff_cbs_init(&ctx, AV_CODEC_ID_H265, nullptr)) {
+    if (!avctx || !packet) {
       return {};
     }
-
-    cbs::frag_t frag;
-
-    int err = ff_cbs_read_packet(ctx.get(), &frag, packet);
-    if (err < 0) {
-      char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
-      BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
-
-      return {};
-    }
-
-    auto vps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_vps;
-    auto sps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps;
-
-    // These are very large structs that cannot safely be stored on the stack
-    auto sps = std::make_unique<H265RawSPS>(*sps_p);
-    auto vps = std::make_unique<H265RawVPS>(*vps_p);
-
-    vps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
-    sps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
-
-    auto &vui = sps->vui;
-    std::memset(&vui, 0, sizeof(vui));
-
-    sps->vui_parameters_present_flag = 1;
-
-    // skip sample aspect ratio
-
-    vui.video_format = 5;
-    vui.colour_description_present_flag = 1;
-    vui.video_signal_type_present_flag = 1;
-    vui.video_full_range_flag = avctx->color_range == AVCOL_RANGE_JPEG;
-    vui.colour_primaries = avctx->color_primaries;
-    vui.transfer_characteristics = avctx->color_trc;
-    vui.matrix_coefficients = avctx->colorspace;
-
-    vui.vui_timing_info_present_flag = vps->vps_timing_info_present_flag;
-    vui.vui_num_units_in_tick = vps->vps_num_units_in_tick;
-    vui.vui_time_scale = vps->vps_time_scale;
-    vui.vui_poc_proportional_to_timing_flag = vps->vps_poc_proportional_to_timing_flag;
-    vui.vui_num_ticks_poc_diff_one_minus1 = vps->vps_num_ticks_poc_diff_one_minus1;
-    vui.vui_hrd_parameters_present_flag = 0;
-
-    vui.bitstream_restriction_flag = 1;
-    vui.motion_vectors_over_pic_boundaries_flag = 1;
-    vui.restricted_ref_pic_lists_flag = 1;
-    vui.max_bytes_per_pic_denom = 0;
-    vui.max_bits_per_min_cu_denom = 0;
-    vui.log2_max_mv_length_horizontal = 15;
-    vui.log2_max_mv_length_vertical = 15;
-
-    cbs::ctx_t write_ctx;
-    ff_cbs_init(&write_ctx, AV_CODEC_ID_H265, nullptr);
-
-    return hevc_t {
-      nal_t {
-        write(write_ctx, vps->nal_unit_header.nal_unit_type, (void *) &vps->nal_unit_header, AV_CODEC_ID_H265),
-        write(ctx, vps_p->nal_unit_header.nal_unit_type, (void *) &vps_p->nal_unit_header, AV_CODEC_ID_H265),
-      },
-
-      nal_t {
-        write(write_ctx, sps->nal_unit_header.nal_unit_type, (void *) &sps->nal_unit_header, AV_CODEC_ID_H265),
-        write(ctx, sps_p->nal_unit_header.nal_unit_type, (void *) &sps_p->nal_unit_header, AV_CODEC_ID_H265),
-      },
+    const color_info_t info {
+      avctx->refs,
+      avctx->color_range,
+      avctx->color_primaries,
+      avctx->color_trc,
+      avctx->colorspace,
     };
+    return make_sps_hevc_impl(info, packet->buf, packet->data, static_cast<std::size_t>(packet->size));
   }
 
   /**
@@ -220,31 +306,13 @@ namespace cbs {
    * This is done for both H264 and H265 codecs.
    */
   bool validate_sps(const AVPacket *packet, int codec_id) {
-    cbs::ctx_t ctx;
-    if (ff_cbs_init(&ctx, (AVCodecID) codec_id, nullptr)) {
+    if (!packet || packet->size <= 0) {
       return false;
     }
+    return validate_sps_impl(packet->buf, packet->data, static_cast<std::size_t>(packet->size), codec_id);
+  }
 
-    cbs::frag_t frag;
-
-    int err = ff_cbs_read_packet(ctx.get(), &frag, packet);
-    if (err < 0) {
-      char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
-      BOOST_LOG(error) << "Couldn't read packet: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, err);
-
-      return false;
-    }
-
-    if (codec_id == AV_CODEC_ID_H264) {
-      auto h264 = (CodedBitstreamH264Context *) ctx->priv_data;
-
-      if (!h264->active_sps->vui_parameters_present_flag) {
-        return false;
-      }
-
-      return true;
-    }
-
-    return ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps->vui_parameters_present_flag;
+  bool validate_sps(const std::uint8_t *data, std::size_t size, int codec_id) {
+    return validate_sps_impl(nullptr, data, size, codec_id);
   }
 }  // namespace cbs

@@ -16,7 +16,6 @@
 #include "src/platform/macos/capture_guard.h"
 #include "src/platform/macos/hdr_capture.h"
 #include "src/platform/macos/misc.h"
-#include "src/platform/macos/nv12_zero_device.h"
 #include "src/utility.h"
 #import "src/platform/macos/sc_capture.h"
 
@@ -158,14 +157,19 @@ namespace platf {
       if (pix_fmt == pix_fmt_e::yuv420p) {
         av_capture.pixelFormat = kCVPixelFormatType_32BGRA;
         return std::make_unique<avcodec_encode_device_t>();
-      } else if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
-        auto device = std::make_unique<nv12_zero_device>();
+      }
+      BOOST_LOG(error) << "Unsupported Pixel Format."sv;
+      return nullptr;
+    }
+
+    std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
+      if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
+        auto device = std::make_unique<vt_encode_device_t>();
         device->init(static_cast<void *>(av_capture), pix_fmt, setResolution, setPixelFormat);
         return device;
-      } else {
-        BOOST_LOG(error) << "Unsupported Pixel Format."sv;
-        return nullptr;
       }
+      BOOST_LOG(error) << "Unsupported VideoToolbox Pixel Format."sv;
+      return nullptr;
     }
 
     int dummy_img(img_t *img) override {
@@ -240,7 +244,7 @@ namespace platf {
     /**
      * @brief Update the AVFoundation capture resolution.
      *
-     * Called by nv12_zero_device on the encoder thread, so the backend stores the value under its
+     * Called by vt_encode_device_t on the encoder thread, so the backend stores the value under its
      * own lock.
      */
     static void setResolution(void *display, int width, int height) {
@@ -250,7 +254,7 @@ namespace platf {
     /**
      * @brief Update the AVFoundation capture pixel format.
      *
-     * Called by nv12_zero_device on the encoder thread.
+     * Called by vt_encode_device_t on the encoder thread.
      */
     static void setPixelFormat(void *display, OSType pixelFormat) {
       static_cast<AVVideo *>(display).pixelFormat = pixelFormat;
@@ -503,14 +507,19 @@ namespace platf {
       if (pix_fmt == pix_fmt_e::yuv420p) {
         sc_capture.pixelFormat = kCVPixelFormatType_32BGRA;
         return std::make_unique<avcodec_encode_device_t>();
-      } else if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
-        auto device = std::make_unique<nv12_zero_device>();
+      }
+      BOOST_LOG(error) << "Unsupported Pixel Format."sv;
+      return nullptr;
+    }
+
+    std::unique_ptr<vt_encode_device_t> make_vt_encode_device(pix_fmt_e pix_fmt) override {
+      if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
+        auto device = std::make_unique<vt_encode_device_t>();
         device->init(static_cast<void *>(sc_capture), pix_fmt, setResolution, setPixelFormat);
         return device;
-      } else {
-        BOOST_LOG(error) << "Unsupported Pixel Format."sv;
-        return nullptr;
       }
+      BOOST_LOG(error) << "Unsupported VideoToolbox Pixel Format."sv;
+      return nullptr;
     }
 
     int dummy_img(img_t *img) override {
@@ -587,7 +596,7 @@ namespace platf {
     /**
      * @brief Update the ScreenCaptureKit capture resolution.
      *
-     * Called by nv12_zero_device on the encoder thread, so the backend stores the value under its
+     * Called by vt_encode_device_t on the encoder thread, so the backend stores the value under its
      * own lock.
      */
     static void setResolution(void *display, int width, int height) {
@@ -597,7 +606,7 @@ namespace platf {
     /**
      * @brief Update the ScreenCaptureKit capture pixel format.
      *
-     * Called by nv12_zero_device on the encoder thread.
+     * Called by vt_encode_device_t on the encoder thread.
      */
     static void setPixelFormat(void *display, OSType pixelFormat) {
       static_cast<SCCapture *>(display).pixelFormat = pixelFormat;
@@ -682,6 +691,14 @@ namespace platf {
           // display may be a larger Retina backing framebuffer; ScreenCaptureKit
           // performs this conversion in its GPU-backed capture path.
           [disp->sc_capture setFrameWidth:config.width frameHeight:config.height];
+          if (hwdevice_type == platf::mem_type_e::videotoolbox) {
+            const auto initial_cs = video::colorspace_from_client_config(config, disp->is_hdr());
+            disp->sc_capture.pixelFormat = (initial_cs.bit_depth == 10) ?
+                                             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
+                                             (initial_cs.full_range ?
+                                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+                                                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+          }
           disp->width = config.width;
           disp->height = config.height;
           disp->env_width = disp->width;
@@ -713,6 +730,14 @@ namespace platf {
     }
 
     [disp->av_capture setFrameWidth:config.width frameHeight:config.height];
+    if (hwdevice_type == platf::mem_type_e::videotoolbox) {
+      const auto initial_cs = video::colorspace_from_client_config(config, disp->is_hdr());
+      disp->av_capture.pixelFormat = (initial_cs.bit_depth == 10) ?
+                                       kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
+                                       (initial_cs.full_range ?
+                                          kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+                                          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    }
     disp->width = config.width;
     disp->height = config.height;
     disp->env_width = disp->width;

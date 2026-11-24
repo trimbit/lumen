@@ -63,11 +63,11 @@ namespace platf {
   /**
    * @brief Decide whether a captured frame will be consumed through img_t::data.
    *
-   * display_t::make_avcodec_encode_device() picks the encode path from the pixel format: NV12 and
-   * P010 get nv12_zero_device, which hands the CVPixelBufferRef straight to VideoToolbox and never
-   * reads img_t::data, while yuv420p returns a device without a hardware input buffer, which makes
-   * the generic FFmpeg software device scale from img_t::data. Only the second case needs the CPU
-   * base address, and taking it is what touches the IOSurface on every captured frame.
+   * Native VideoToolbox encodes NV12 and P010 via vt_encode_device_t, which hands the
+   * CVPixelBufferRef straight to VTCompressionSession and never reads img_t::data. Software
+   * fallback requests yuv420p (32BGRA capture) through display_t::make_avcodec_encode_device(),
+   * which makes the generic FFmpeg software device scale from img_t::data. Only the second case
+   * needs the CPU base address, and taking it is what touches the IOSurface on every captured frame.
    *
    * @param buffer Pixel buffer produced by the capture backend.
    * @return True when the frame has to be readable from CPU memory.
