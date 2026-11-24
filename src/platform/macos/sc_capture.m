@@ -493,14 +493,10 @@ API_AVAILABLE(macos(12.3))
                     return;
                 }
 
-                BOOL alreadyDelivered;
-                os_unfair_lock_lock(&_stateLock);
-                alreadyDelivered = _hasDeliveredFrame;
-                os_unfair_lock_unlock(&_stateLock);
-
+                // Do not skip SCFrameStatusComplete frames when dirtyRects is empty: macOS may
+                // report empty dirty rects for hardware cursor moves or lightweight IME updates.
                 NSArray *dirtyRects = (NSArray *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
                 if (dirtyRects && [dirtyRects isKindOfClass:[NSArray class]]) {
-                    BOOL hasNonEmptyDirtyRect = NO;
                     CGRect unionRect = CGRectNull;
                     NSUInteger rectCount = 0;
                     for (id rectObj in dirtyRects) {
@@ -508,17 +504,10 @@ API_AVAILABLE(macos(12.3))
                             CGRect rect = CGRectZero;
                             if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rectObj, &rect) &&
                                 rect.size.width > 0.0 && rect.size.height > 0.0) {
-                                hasNonEmptyDirtyRect = YES;
                                 unionRect = CGRectIsNull(unionRect) ? rect : CGRectUnion(unionRect, rect);
                                 ++rectCount;
                             }
                         }
-                    }
-                    if (alreadyDelivered && !hasNonEmptyDirtyRect) {
-                        os_unfair_lock_lock(&_stateLock);
-                        ++_idleSampleBuffersSkipped;
-                        os_unfair_lock_unlock(&_stateLock);
-                        return;
                     }
                     os_unfair_lock_lock(&_stateLock);
                     _lastDirtyRectCount = rectCount;

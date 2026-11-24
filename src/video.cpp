@@ -172,20 +172,31 @@ namespace video {
     }
 
     const double target_frametime_ms = 1000.0 / target_fps;
-    const double requested_min_fps = (configured_min_fps > 0.0) ? std::min(configured_min_fps, target_fps) : (target_fps / 2.0);
-    const double clamped_min_fps = std::max(requested_min_fps, 0.1);
-
     // Keep duplicate-frame timeouts at least 1.5x the target frame period so normal
     // capture scheduling jitter at target_fps never races with real frames.
-    const double min_duplicate_timeout_ms = target_frametime_ms * 1.5;
-    const double duplicate_timeout_ms = std::max(1000.0 / clamped_min_fps, min_duplicate_timeout_ms);
-    const double effective_min_fps = 1000.0 / duplicate_timeout_ms;
+    const double active_timeout_ms = target_frametime_ms * 1.5;
+    const double active_min_fps = 1000.0 / active_timeout_ms;
+
+    // Default (0) ramps down to 1 FPS in deep idle; explicit > 0 sets the deep-idle floor.
+    const double requested_deep_fps = (configured_min_fps > 0.0) ?
+                                        std::clamp(configured_min_fps, 0.1, target_fps) :
+                                        std::min(1.0, target_fps);
+    const double deep_idle_timeout_ms = std::max(1000.0 / requested_deep_fps, active_timeout_ms);
+    const double deep_idle_min_fps = 1000.0 / deep_idle_timeout_ms;
+
+    const double requested_half_fps = std::max(target_fps / 2.0, deep_idle_min_fps);
+    const double half_timeout_ms = std::max(1000.0 / requested_half_fps, active_timeout_ms);
+    const double half_min_fps = 1000.0 / half_timeout_ms;
 
     return min_fps_pacing_t {
       target_fps,
-      effective_min_fps,
+      active_min_fps,
+      half_min_fps,
+      deep_idle_min_fps,
       std::chrono::duration<double, std::milli> {target_frametime_ms},
-      std::chrono::duration<double, std::milli> {duplicate_timeout_ms},
+      std::chrono::duration<double, std::milli> {active_timeout_ms},
+      std::chrono::duration<double, std::milli> {half_timeout_ms},
+      std::chrono::duration<double, std::milli> {deep_idle_timeout_ms},
     };
   }
 
@@ -193,14 +204,32 @@ namespace video {
       _pacing {pacing} {
   }
 
+  std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::current_stage_timeout(
+    std::chrono::steady_clock::time_point now
+  ) const {
+    if (!_last_real_frame_time) {
+      return _pacing.active_timeout;
+    }
+
+    const auto idle = now - *_last_real_frame_time;
+    if (idle >= _pacing.stage2_hold) {
+      return _pacing.deep_idle_timeout;
+    }
+    if (idle >= _pacing.stage1_hold) {
+      return _pacing.half_timeout;
+    }
+    return _pacing.active_timeout;
+  }
+
   std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::next_wait_timeout(
     std::chrono::steady_clock::time_point now
   ) const {
+    const auto stage_timeout = current_stage_timeout(now);
     if (!_last_frame_time) {
-      return _pacing.duplicate_timeout;
+      return stage_timeout;
     }
 
-    const auto duplicate_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(_pacing.duplicate_timeout);
+    const auto duplicate_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(stage_timeout);
     auto deadline = *_last_frame_time + duplicate_step;
     if (_next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
       deadline = *_next_allowed_duplicate;
@@ -213,8 +242,11 @@ namespace video {
     return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(deadline - now);
   }
 
-  void duplicate_frame_pacer_t::on_frame_encoded(std::chrono::steady_clock::time_point now) {
+  void duplicate_frame_pacer_t::on_frame_encoded(std::chrono::steady_clock::time_point now, bool is_real_frame) {
     _last_frame_time = now;
+    if (is_real_frame) {
+      _last_real_frame_time = now;
+    }
 
     const auto target_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(_pacing.target_frametime);
     const auto base = (_next_allowed_duplicate && *_next_allowed_duplicate > now) ? *_next_allowed_duplicate : now;
@@ -2218,8 +2250,12 @@ namespace video {
     // set max frame time based on client-requested target framerate.
     const auto pacing = compute_min_fps_pacing(config::video.minimum_fps_target, config.framerate, config.framerateX100);
     duplicate_frame_pacer_t pacer {pacing};
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << pacing.effective_min_fps
-                    << "fps ("sv << pacing.duplicate_timeout.count() << "ms)"sv;
+    BOOST_LOG(info) << "Minimum FPS pacing: active ~"sv << pacing.active_min_fps
+                    << "fps ("sv << pacing.active_timeout.count() << "ms) -> "sv
+                    << (pacing.stage1_hold.count() / 1000) << "s idle ~"sv << pacing.half_min_fps
+                    << "fps ("sv << pacing.half_timeout.count() << "ms) -> "sv
+                    << (pacing.stage2_hold.count() / 1000) << "s idle ~"sv << pacing.deep_idle_min_fps
+                    << "fps ("sv << pacing.deep_idle_timeout.count() << "ms)"sv;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2301,8 +2337,10 @@ namespace video {
                             pacer.next_wait_timeout(now);
 
       // Encode at a minimum FPS to avoid image quality issues with static content
+      bool got_real_frame = false;
       if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
         if (auto img = images->pop(wait_timeout)) {
+          got_real_frame = true;
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2329,7 +2367,7 @@ namespace video {
         session->request_idr_frame();
       }
 
-      pacer.on_frame_encoded(std::chrono::steady_clock::now());
+      pacer.on_frame_encoded(std::chrono::steady_clock::now(), got_real_frame);
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;

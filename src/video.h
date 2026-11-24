@@ -455,41 +455,50 @@ namespace video {
   extern std::array<bool, 3> last_encoder_probe_supported_dynamic_range_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
 
   /**
-   * @brief Computed frame pacing parameters for minimum-FPS duplicate emission.
+   * @brief Computed staged frame pacing parameters for minimum-FPS duplicate emission.
    */
   struct min_fps_pacing_t {
     double target_fps;
-    double effective_min_fps;
+    double active_min_fps;
+    double half_min_fps;
+    double deep_idle_min_fps;
     std::chrono::duration<double, std::milli> target_frametime;
-    std::chrono::duration<double, std::milli> duplicate_timeout;
+    std::chrono::duration<double, std::milli> active_timeout;
+    std::chrono::duration<double, std::milli> half_timeout;
+    std::chrono::duration<double, std::milli> deep_idle_timeout;
+    std::chrono::milliseconds stage1_hold {2000};
+    std::chrono::milliseconds stage2_hold {10000};
   };
 
   /**
-   * @brief Compute effective minimum-FPS pacing parameters for an encode session.
+   * @brief Compute staged minimum-FPS pacing parameters for an encode session.
    *
-   * When configured_min_fps is 0, defaults to half of the stream's target framerate.
-   * Clamps the duplicate timeout to at least 1.5x the target frame period so capture
-   * jitter at the requested framerate does not race with real frames and double-fire.
+   * Keeps duplicate keep-alive responsive during active use (jitter-safe >=1.5x target period),
+   * steps down to half of target_fps after stage1_hold of idle time, and down to the deep-idle
+   * floor (1 FPS when configured_min_fps == 0, or configured_min_fps when > 0) after stage2_hold.
    */
   min_fps_pacing_t compute_min_fps_pacing(double configured_min_fps, int framerate, int framerateX100 = 0);
 
   /**
    * @brief Tracks duplicate-frame timeout deadlines without delaying real captured frames.
    *
-   * Real frames are always encoded immediately when received. Duplicate keep-alive frames
-   * are paced by both the minimum-FPS timeout and a target-FPS leaky bucket so real frames
-   * and timeout duplicates cannot stack above the client's requested framerate.
+   * Real frames are always encoded immediately when received and reset the idle timer back to
+   * Stage 1. Duplicate keep-alive frames step down through active -> half -> deep-idle stages
+   * while a target-FPS leaky bucket prevents real + duplicate frames from exceeding target_fps.
    */
   class duplicate_frame_pacer_t {
   public:
     explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing);
 
     std::chrono::duration<double, std::milli> next_wait_timeout(std::chrono::steady_clock::time_point now) const;
-    void on_frame_encoded(std::chrono::steady_clock::time_point now);
+    void on_frame_encoded(std::chrono::steady_clock::time_point now, bool is_real_frame = true);
 
   private:
+    std::chrono::duration<double, std::milli> current_stage_timeout(std::chrono::steady_clock::time_point now) const;
+
     min_fps_pacing_t _pacing;
     std::optional<std::chrono::steady_clock::time_point> _last_frame_time;
+    std::optional<std::chrono::steady_clock::time_point> _last_real_frame_time;
     std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
   };
 
