@@ -350,6 +350,8 @@
     "search_options": "搜索配置选项...",
     "stream_audio": "流音频",
     "stream_audio_desc": "是否播放音频。禁用此选项可有助于流媒体无头显示作为第二个显示器。",
+    "stream_mic": "串流麦克风",
+    "stream_mic_desc": "接收来自兼容基地版 Moonlight 客户端的麦克风语音并转发到宿主机虚拟麦克风设备（如 BlackHole 2ch）。",
     "sunshine_name": "Sunshine 主机名称",
     "sunshine_name_desc": "在 Moonlight 中显示的名称。如果未指定，则使用 PC 的主机名",
     "sw_preset": "软件编码预设",

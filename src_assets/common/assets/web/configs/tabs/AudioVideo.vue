@@ -65,6 +65,15 @@ const config = ref(props.config)
                   default="true"
         ></Checkbox>
       </template>
+      <template #macos>
+        <!-- Virtual Sink -->
+        <div class="mb-3">
+          <label for="virtual_sink" class="form-label">{{ $t('config.virtual_sink') }}</label>
+          <input type="text" class="form-control" id="virtual_sink" placeholder="BlackHole 2ch"
+                 v-model="config.virtual_sink" />
+          <div class="form-text">{{ $t('config.virtual_sink_desc') }}</div>
+        </div>
+      </template>
     </PlatformLayout>
 
     <!-- Disable Audio -->
@@ -72,6 +81,14 @@ const config = ref(props.config)
               id="stream_audio"
               locale-prefix="config"
               v-model="config.stream_audio"
+              default="true"
+    ></Checkbox>
+
+    <!-- Stream Microphone -->
+    <Checkbox class="mb-3"
+              id="stream_mic"
+              locale-prefix="config"
+              v-model="config.stream_mic"
               default="true"
     ></Checkbox>
 

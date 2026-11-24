@@ -578,6 +578,30 @@ namespace platf {
 
     virtual std::optional<sink_t> sink_info() = 0;
 
+    /**
+     * @brief Write mono 48 kHz signed 16-bit PCM to the virtual microphone device.
+     * @param samples Pointer to the PCM samples.
+     * @param frame_count Number of mono frames to write.
+     * @returns Number of bytes written, 0 when the current frame was dropped due to backpressure,
+     *          -1 on a generic error, or -2 when the active output backend became unavailable.
+     */
+    virtual int write_mic_pcm(const std::int16_t *samples, std::size_t frame_count) {
+      return -1;
+    }
+
+    /**
+     * @brief Initialize the microphone redirect device.
+     * @returns 0 on success, -1 on error.
+     */
+    virtual int init_mic_redirect_device() {
+      return -1;
+    }
+
+    /**
+     * @brief Release the microphone redirect device.
+     */
+    virtual void release_mic_redirect_device() {}
+
     virtual ~audio_control_t() = default;
   };
 

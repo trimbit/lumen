@@ -350,6 +350,8 @@
     "search_options": "搜尋配置選項...",
     "stream_audio": "串流音訊",
     "stream_audio_desc": "是否串流音訊。停用此功能對於串流無頭顯示器作為第二台顯示器很有用。",
+    "stream_mic": "串流麥克風",
+    "stream_mic_desc": "接收來自相容基地版 Moonlight 用戶端的麥克風語音並轉發到主機虛擬麥克風裝置（如 BlackHole 2ch）。",
     "sunshine_name": "Sunshine 名稱",
     "sunshine_name_desc": "Moonlight 顯示的名稱。如果未指定，則使用 PC 的主機名稱。",
     "sw_preset": "SW 預設值",

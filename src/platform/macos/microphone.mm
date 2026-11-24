@@ -1,11 +1,26 @@
 /**
  * @file src/platform/macos/microphone.mm
- * @brief Definitions for microphone/audio capture on macOS.
+ * @brief Definitions for microphone/audio capture and virtual microphone output on macOS.
  * @details Supports:
  *   - System audio capture via ScreenCaptureKit (macOS 12.3+, preferred)
  *   - BlackHole virtual audio device (fallback for system audio)
  *   - Physical microphone capture via AVFoundation
+ *   - Virtual microphone output via CoreAudio AUHAL (e.g. BlackHole 2ch / Lumen Microphone)
  */
+// standard includes
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// platform includes
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
+
 // local includes
 #include "src/config.h"
 #include "src/logging.h"
@@ -15,6 +30,201 @@
 
 namespace platf {
   using namespace std::literals;
+
+  namespace {
+    constexpr std::uint32_t kMicSampleRate = 48000;
+    constexpr std::uint32_t kMicFrameSamples = 960;  // 20 ms @ 48 kHz
+    constexpr std::uint32_t kMicRingBufferFrames = 12;  // 240 ms bounded ring buffer
+    constexpr std::uint32_t kMicRingBufferBytes = kMicFrameSamples * sizeof(std::int16_t) * kMicRingBufferFrames;
+    constexpr std::uint32_t kMicOutputChannels = 2;  // Duplicate mono to L+R for stereo virtual devices
+
+    std::string cfstring_to_utf8(CFStringRef str) {
+      if (!str) {
+        return {};
+      }
+      CFIndex length = CFStringGetLength(str);
+      CFIndex max_size = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+      std::string buffer(static_cast<std::size_t>(max_size), '\0');
+      if (CFStringGetCString(str, buffer.data(), max_size, kCFStringEncodingUTF8)) {
+        buffer.resize(std::strlen(buffer.c_str()));
+        return buffer;
+      }
+      return {};
+    }
+
+    std::string to_lower_ascii(std::string_view input) {
+      std::string out(input);
+      std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return out;
+    }
+
+    bool contains_case_insensitive(std::string_view haystack, std::string_view needle) {
+      if (needle.empty()) {
+        return false;
+      }
+      return to_lower_ascii(haystack).find(to_lower_ascii(needle)) != std::string::npos;
+    }
+
+    std::string get_audio_device_string_property(AudioDeviceID device_id, AudioObjectPropertySelector selector) {
+      AudioObjectPropertyAddress addr {
+        selector,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+      };
+      CFStringRef value = nullptr;
+      UInt32 size = sizeof(value);
+      OSStatus status = AudioObjectGetPropertyData(device_id, &addr, 0, nullptr, &size, &value);
+      if (status != noErr || !value) {
+        return {};
+      }
+      std::string result = cfstring_to_utf8(value);
+      CFRelease(value);
+      return result;
+    }
+
+    std::uint32_t get_audio_device_channel_count(AudioDeviceID device_id, AudioObjectPropertyScope scope) {
+      AudioObjectPropertyAddress addr {
+        kAudioDevicePropertyStreamConfiguration,
+        scope,
+        kAudioObjectPropertyElementMain
+      };
+      UInt32 size = 0;
+      if (AudioObjectGetPropertyDataSize(device_id, &addr, 0, nullptr, &size) != noErr || size == 0) {
+        return 0;
+      }
+      std::vector<std::uint8_t> storage(size);
+      auto *buffer_list = reinterpret_cast<AudioBufferList *>(storage.data());
+      if (AudioObjectGetPropertyData(device_id, &addr, 0, nullptr, &size, buffer_list) != noErr) {
+        return 0;
+      }
+      std::uint32_t channels = 0;
+      for (UInt32 i = 0; i < buffer_list->mNumberBuffers; ++i) {
+        channels += buffer_list->mBuffers[i].mNumberChannels;
+      }
+      return channels;
+    }
+
+    bool is_audio_device_alive(AudioDeviceID device_id) {
+      if (device_id == kAudioObjectUnknown) {
+        return false;
+      }
+      AudioObjectPropertyAddress addr {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+      };
+      UInt32 alive = 0;
+      UInt32 size = sizeof(alive);
+      if (AudioObjectGetPropertyData(device_id, &addr, 0, nullptr, &size, &alive) != noErr) {
+        return false;
+      }
+      return alive != 0;
+    }
+
+    AudioDeviceID get_default_audio_device(AudioObjectPropertySelector selector) {
+      AudioObjectPropertyAddress addr {
+        selector,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+      };
+      AudioDeviceID device_id = kAudioObjectUnknown;
+      UInt32 size = sizeof(device_id);
+      if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &device_id) != noErr) {
+        return kAudioObjectUnknown;
+      }
+      return device_id;
+    }
+
+    bool set_default_audio_device(AudioObjectPropertySelector selector, AudioDeviceID device_id) {
+      if (device_id == kAudioObjectUnknown) {
+        return false;
+      }
+      AudioObjectPropertyAddress addr {
+        selector,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+      };
+      UInt32 size = sizeof(device_id);
+      return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, size, &device_id) == noErr;
+    }
+
+    struct audio_device_info_t {
+      AudioDeviceID id {kAudioObjectUnknown};
+      std::string name;
+      std::string uid;
+      std::uint32_t input_channels {0};
+      std::uint32_t output_channels {0};
+    };
+
+    std::vector<audio_device_info_t> enumerate_audio_devices() {
+      AudioObjectPropertyAddress addr {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+      };
+      UInt32 size = 0;
+      if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, nullptr, &size) != noErr || size == 0) {
+        return {};
+      }
+      const std::size_t count = size / sizeof(AudioDeviceID);
+      std::vector<AudioDeviceID> ids(count);
+      if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, ids.data()) != noErr) {
+        return {};
+      }
+      std::vector<audio_device_info_t> devices;
+      devices.reserve(count);
+      for (AudioDeviceID id : ids) {
+        audio_device_info_t info;
+        info.id = id;
+        info.name = get_audio_device_string_property(id, kAudioObjectPropertyName);
+        info.uid = get_audio_device_string_property(id, kAudioDevicePropertyDeviceUID);
+        info.input_channels = get_audio_device_channel_count(id, kAudioDevicePropertyScopeInput);
+        info.output_channels = get_audio_device_channel_count(id, kAudioDevicePropertyScopeOutput);
+        devices.push_back(std::move(info));
+      }
+      return devices;
+    }
+
+    std::optional<audio_device_info_t> find_virtual_mic_device(std::string_view configured_virtual_sink) {
+      const auto devices = enumerate_audio_devices();
+      if (!configured_virtual_sink.empty()) {
+        for (const auto &dev : devices) {
+          if (dev.output_channels > 0 && (dev.name == configured_virtual_sink || dev.uid == configured_virtual_sink)) {
+            return dev;
+          }
+        }
+        for (const auto &dev : devices) {
+          if (dev.output_channels > 0 &&
+              (contains_case_insensitive(dev.name, configured_virtual_sink) ||
+               contains_case_insensitive(dev.uid, configured_virtual_sink))) {
+            return dev;
+          }
+        }
+        return std::nullopt;
+      }
+
+      constexpr std::string_view kPreferredNames[] = {
+        "Lumen Microphone"sv,
+        "BlackHole 2ch"sv,
+        "BlackHole"sv,
+        "Soundflower (2ch)"sv,
+        "Soundflower"sv,
+        "VB-Cable"sv
+      };
+
+      for (auto candidate : kPreferredNames) {
+        for (const auto &dev : devices) {
+          if (dev.output_channels > 0 && dev.input_channels > 0 &&
+              (dev.name == candidate || contains_case_insensitive(dev.name, candidate))) {
+            return dev;
+          }
+        }
+      }
+      return std::nullopt;
+    }
+  }  // namespace
 
   /**
    * @brief Microphone capture using AVFoundation (for physical mics and BlackHole)
@@ -105,11 +315,290 @@ namespace platf {
 
   struct macos_audio_control_t: public audio_control_t {
     AVCaptureDevice *audio_capture_device {};
+    std::mutex mic_redirect_mutex_;
+    AudioUnit mic_output_unit_ {nullptr};
+    AudioDeviceID mic_device_id_ {kAudioObjectUnknown};
+    AudioDeviceID saved_default_input_device_ {kAudioObjectUnknown};
+    bool restore_default_input_ {false};
+    TPCircularBuffer mic_ring_buffer_ {};
+    bool mic_ring_buffer_initialized_ {false};
+    std::atomic<bool> mic_primed_ {false};
+    std::string active_mic_redirect_device_name_;
+
+    static OSStatus mic_render_callback(
+      void *in_ref_con,
+      AudioUnitRenderActionFlags *io_action_flags,
+      const AudioTimeStamp *in_time_stamp,
+      UInt32 in_bus_number,
+      UInt32 in_number_frames,
+      AudioBufferList *io_data
+    ) {
+      (void) io_action_flags;
+      (void) in_time_stamp;
+      (void) in_bus_number;
+
+      auto *self = static_cast<macos_audio_control_t *>(in_ref_con);
+      if (!self || !io_data || io_data->mNumberBuffers == 0) {
+        return noErr;
+      }
+
+      AudioBuffer &out_buf = io_data->mBuffers[0];
+      auto *dst = static_cast<float *>(out_buf.mData);
+      const UInt32 channels = std::max<UInt32>(1, out_buf.mNumberChannels);
+      if (!dst) {
+        return noErr;
+      }
+
+      uint32_t available_bytes = 0;
+      auto *src = static_cast<const std::int16_t *>(TPCircularBufferTail(&self->mic_ring_buffer_, &available_bytes));
+      const UInt32 available_frames = src ? static_cast<UInt32>(available_bytes / sizeof(std::int16_t)) : 0;
+      if (available_frames == 0) {
+        self->mic_primed_.store(false, std::memory_order_relaxed);
+      } else if (!self->mic_primed_.load(std::memory_order_relaxed) &&
+                 available_frames >= static_cast<UInt32>(kMicFrameSamples * 2)) {
+        self->mic_primed_.store(true, std::memory_order_relaxed);
+      }
+
+      if (!self->mic_primed_.load(std::memory_order_relaxed)) {
+        std::fill_n(dst, in_number_frames * channels, 0.0f);
+        out_buf.mDataByteSize = in_number_frames * channels * sizeof(float);
+        return noErr;
+      }
+
+      const UInt32 frames_to_copy = std::min<UInt32>(in_number_frames, available_frames);
+
+      for (UInt32 frame = 0; frame < frames_to_copy; ++frame) {
+        const float sample = static_cast<float>(src[frame]) / 32768.0f;
+        for (UInt32 ch = 0; ch < channels; ++ch) {
+          dst[frame * channels + ch] = sample;
+        }
+      }
+
+      if (frames_to_copy > 0) {
+        TPCircularBufferConsume(&self->mic_ring_buffer_, static_cast<uint32_t>(frames_to_copy * sizeof(std::int16_t)));
+      }
+
+      if (frames_to_copy < in_number_frames) {
+        std::fill_n(dst + frames_to_copy * channels, (in_number_frames - frames_to_copy) * channels, 0.0f);
+      }
+
+      out_buf.mDataByteSize = in_number_frames * channels * sizeof(float);
+      return noErr;
+    }
+
+    void release_mic_redirect_device_locked() {
+      if (mic_output_unit_) {
+        AudioOutputUnitStop(mic_output_unit_);
+        AudioUnitUninitialize(mic_output_unit_);
+        AudioComponentInstanceDispose(mic_output_unit_);
+        mic_output_unit_ = nullptr;
+      }
+
+      if (mic_ring_buffer_initialized_) {
+        TPCircularBufferCleanup(&mic_ring_buffer_);
+        mic_ring_buffer_initialized_ = false;
+      }
+      mic_primed_.store(false, std::memory_order_relaxed);
+
+      if (restore_default_input_ && saved_default_input_device_ != kAudioObjectUnknown) {
+        const auto current_input = get_default_audio_device(kAudioHardwarePropertyDefaultInputDevice);
+        if (current_input == mic_device_id_ && is_audio_device_alive(saved_default_input_device_)) {
+          if (set_default_audio_device(kAudioHardwarePropertyDefaultInputDevice, saved_default_input_device_)) {
+            BOOST_LOG(info) << "Restored macOS default input device (id="sv << saved_default_input_device_ << ")"sv;
+          }
+        }
+      }
+
+      restore_default_input_ = false;
+      saved_default_input_device_ = kAudioObjectUnknown;
+      mic_device_id_ = kAudioObjectUnknown;
+      active_mic_redirect_device_name_.clear();
+    }
 
   public:
+    ~macos_audio_control_t() override {
+      std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+      release_mic_redirect_device_locked();
+    }
+
     int set_sink(const std::string &sink) override {
       BOOST_LOG(warning) << "audio_control_t::set_sink() unimplemented: "sv << sink;
       return 0;
+    }
+
+    int init_mic_redirect_device() override {
+      std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+      if (mic_output_unit_ && is_audio_device_alive(mic_device_id_)) {
+        return 0;
+      }
+      release_mic_redirect_device_locked();
+
+      const auto target = find_virtual_mic_device(config::audio.virtual_sink);
+      if (!target) {
+        if (!config::audio.virtual_sink.empty()) {
+          BOOST_LOG(error) << "Configured virtual microphone device '"sv << config::audio.virtual_sink
+                           << "' not found. Install BlackHole (brew install blackhole-2ch) or update virtual_sink."sv;
+        } else {
+          BOOST_LOG(error) << "No virtual microphone loopback device found (e.g. 'BlackHole 2ch' or 'Lumen Microphone'). "
+                           << "Install BlackHole with: brew install blackhole-2ch"sv;
+        }
+        return -1;
+      }
+
+      if (!TPCircularBufferInit(&mic_ring_buffer_, kMicRingBufferBytes)) {
+        BOOST_LOG(error) << "Failed to allocate circular buffer for virtual microphone"sv;
+        return -1;
+      }
+      mic_ring_buffer_initialized_ = true;
+
+      AudioComponentDescription desc {};
+      desc.componentType = kAudioUnitType_Output;
+      desc.componentSubType = kAudioUnitSubType_HALOutput;
+      desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+
+      AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+      if (!comp || AudioComponentInstanceNew(comp, &mic_output_unit_) != noErr || !mic_output_unit_) {
+        BOOST_LOG(error) << "Failed to create HALOutput AudioUnit for virtual microphone"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      UInt32 enable_output = 1;
+      UInt32 disable_input = 0;
+      AudioUnitSetProperty(
+        mic_output_unit_,
+        kAudioOutputUnitProperty_EnableIO,
+        kAudioUnitScope_Output,
+        0,
+        &enable_output,
+        sizeof(enable_output)
+      );
+      AudioUnitSetProperty(
+        mic_output_unit_,
+        kAudioOutputUnitProperty_EnableIO,
+        kAudioUnitScope_Input,
+        1,
+        &disable_input,
+        sizeof(disable_input)
+      );
+
+      AudioDeviceID device_id = target->id;
+      OSStatus status = AudioUnitSetProperty(
+        mic_output_unit_,
+        kAudioOutputUnitProperty_CurrentDevice,
+        kAudioUnitScope_Global,
+        0,
+        &device_id,
+        sizeof(device_id)
+      );
+      if (status != noErr) {
+        BOOST_LOG(error) << "Failed to bind HALOutput AudioUnit to device '"sv << target->name << "' (status="sv << status << ")"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      AudioStreamBasicDescription stream_format {};
+      stream_format.mSampleRate = static_cast<Float64>(kMicSampleRate);
+      stream_format.mFormatID = kAudioFormatLinearPCM;
+      stream_format.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
+      stream_format.mFramesPerPacket = 1;
+      stream_format.mChannelsPerFrame = kMicOutputChannels;
+      stream_format.mBitsPerChannel = sizeof(float) * 8;
+      stream_format.mBytesPerFrame = kMicOutputChannels * sizeof(float);
+      stream_format.mBytesPerPacket = stream_format.mBytesPerFrame;
+
+      status = AudioUnitSetProperty(
+        mic_output_unit_,
+        kAudioUnitProperty_StreamFormat,
+        kAudioUnitScope_Input,
+        0,
+        &stream_format,
+        sizeof(stream_format)
+      );
+      if (status != noErr) {
+        BOOST_LOG(error) << "Failed to set stream format on virtual microphone AudioUnit (status="sv << status << ")"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      AURenderCallbackStruct callback_struct {};
+      callback_struct.inputProc = &macos_audio_control_t::mic_render_callback;
+      callback_struct.inputProcRefCon = this;
+
+      status = AudioUnitSetProperty(
+        mic_output_unit_,
+        kAudioUnitProperty_SetRenderCallback,
+        kAudioUnitScope_Input,
+        0,
+        &callback_struct,
+        sizeof(callback_struct)
+      );
+      if (status != noErr) {
+        BOOST_LOG(error) << "Failed to set render callback on virtual microphone AudioUnit (status="sv << status << ")"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      status = AudioUnitInitialize(mic_output_unit_);
+      if (status != noErr) {
+        BOOST_LOG(error) << "Failed to initialize virtual microphone AudioUnit (status="sv << status << ")"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      status = AudioOutputUnitStart(mic_output_unit_);
+      if (status != noErr) {
+        BOOST_LOG(error) << "Failed to start virtual microphone AudioUnit (status="sv << status << ")"sv;
+        release_mic_redirect_device_locked();
+        return -1;
+      }
+
+      mic_device_id_ = target->id;
+      active_mic_redirect_device_name_ = target->name;
+
+      if (target->input_channels > 0) {
+        const auto current_input = get_default_audio_device(kAudioHardwarePropertyDefaultInputDevice);
+        if (current_input != kAudioObjectUnknown && current_input != target->id) {
+          saved_default_input_device_ = current_input;
+          restore_default_input_ = true;
+        }
+        if (current_input != target->id) {
+          if (set_default_audio_device(kAudioHardwarePropertyDefaultInputDevice, target->id)) {
+            BOOST_LOG(info) << "Set macOS default input device to virtual microphone '"sv << target->name << "'"sv;
+          } else {
+            BOOST_LOG(warning) << "Could not set macOS default input device to '"sv << target->name << "'"sv;
+          }
+        }
+      }
+
+      BOOST_LOG(info) << "Initialized macOS virtual microphone output on '"sv << target->name
+                      << "' (id="sv << target->id << ",48kHz)"sv;
+      return 0;
+    }
+
+    void release_mic_redirect_device() override {
+      std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+      release_mic_redirect_device_locked();
+    }
+
+    int write_mic_pcm(const std::int16_t *samples, std::size_t frame_count) override {
+      if (!samples || frame_count == 0) {
+        return -1;
+      }
+
+      std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+      if (!mic_output_unit_ || !mic_ring_buffer_initialized_) {
+        return -1;
+      }
+      if (!is_audio_device_alive(mic_device_id_)) {
+        return -2;
+      }
+
+      const auto bytes_to_write = static_cast<uint32_t>(frame_count * sizeof(std::int16_t));
+      if (!TPCircularBufferProduceBytes(&mic_ring_buffer_, samples, bytes_to_write)) {
+        return 0;
+      }
+      return static_cast<int>(bytes_to_write);
     }
 
     std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio) override {
@@ -157,10 +646,25 @@ namespace platf {
       // If no specific sink configured or the configured one isn't found, try to auto-detect BlackHole
       if (audio_capture_device == nullptr && (config::audio.sink.empty() || strlen(audio_sink) == 0 || want_system_audio)) {
         NSArray<NSString *> *availableInputs = [AVAudio microphoneNames];
+        std::string excluded_mic_device;
+        {
+          std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+          excluded_mic_device = active_mic_redirect_device_name_;
+        }
+        if (excluded_mic_device.empty() && config::audio.stream_mic) {
+          if (auto reserved = find_virtual_mic_device(config::audio.virtual_sink)) {
+            excluded_mic_device = reserved->name;
+          }
+        }
 
         // Look for BlackHole as it enables system audio capture
         for (NSString *name in availableInputs) {
           if ([name containsString:@"BlackHole"]) {
+            if (!excluded_mic_device.empty() && std::string_view([name UTF8String]) == excluded_mic_device) {
+              BOOST_LOG(info) << "Skipping '"sv << excluded_mic_device
+                              << "' for system audio capture because it is reserved for client microphone input"sv;
+              continue;
+            }
             BOOST_LOG(info) << "Auto-detected BlackHole audio device for system audio capture: "sv << [name UTF8String];
             audio_capture_device = [AVAudio findMicrophone:name];
             break;

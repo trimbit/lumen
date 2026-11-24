@@ -451,6 +451,20 @@ namespace safe {
       return ptr_t {this};
     }
 
+    [[nodiscard]] bool has_ref() {
+      std::lock_guard lg {_lock};
+      return _count > 0;
+    }
+
+    [[nodiscard]] ptr_t try_ref() {
+      std::lock_guard lg {_lock};
+      if (!_count) {
+        return ptr_t {nullptr};
+      }
+      ++_count;
+      return ptr_t {this};
+    }
+
   private:
     construct_f _construct;
     destruct_f _destruct;

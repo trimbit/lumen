@@ -246,9 +246,16 @@ namespace audio {
     }
   }
 
+  namespace {
+    auto control_shared = safe::make_shared<audio_ctx_t>(start_audio_control, stop_audio_control);
+  }
+
   audio_ctx_ref_t get_audio_ctx_ref() {
-    static auto control_shared {safe::make_shared<audio_ctx_t>(start_audio_control, stop_audio_control)};
     return control_shared.ref();
+  }
+
+  audio_ctx_ref_t try_get_audio_ctx_ref() {
+    return control_shared.try_ref();
   }
 
   bool is_audio_ctx_sink_available(const audio_ctx_t &ctx) {
@@ -323,5 +330,29 @@ namespace audio {
     stream.streams = params.streams;
     stream.coupledStreams = params.coupledStreams;
     stream.mapping = params.mapping;
+  }
+
+  int init_mic_redirect_device() {
+    auto ref = try_get_audio_ctx_ref();
+    if (!ref || !ref->control) {
+      return -1;
+    }
+    return ref->control->init_mic_redirect_device();
+  }
+
+  void release_mic_redirect_device() {
+    auto ref = try_get_audio_ctx_ref();
+    if (!ref || !ref->control) {
+      return;
+    }
+    ref->control->release_mic_redirect_device();
+  }
+
+  int write_mic_pcm(const std::int16_t *samples, std::size_t frame_count) {
+    auto ref = try_get_audio_ctx_ref();
+    if (!ref || !ref->control) {
+      return -1;
+    }
+    return ref->control->write_mic_pcm(samples, frame_count);
   }
 }  // namespace audio

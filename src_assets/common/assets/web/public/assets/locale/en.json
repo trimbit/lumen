@@ -350,6 +350,8 @@
     "search_options": "Search configuration options...",
     "stream_audio": "Stream Audio",
     "stream_audio_desc": "Whether to stream audio or not. Disabling this can be useful for streaming headless displays as second monitors.",
+    "stream_mic": "Stream Microphone",
+    "stream_mic_desc": "Receive microphone audio from compatible Moonlight clients and route it to a virtual microphone device on the host (e.g. BlackHole 2ch).",
     "sunshine_name": "Sunshine Name",
     "sunshine_name_desc": "The name displayed by Moonlight. If not specified, the PC's hostname is used",
     "sw_preset": "SW Presets",

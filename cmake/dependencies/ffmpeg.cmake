@@ -112,12 +112,20 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libhdr10plus.a")
         set(HDR10_PLUS_LIBRARY "${FFMPEG_PREPARED_BINARIES}/lib/libhdr10plus.a")
     endif()
+    if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libswresample.a")
+        set(SWRESAMPLE_LIBRARY "${FFMPEG_PREPARED_BINARIES}/lib/libswresample.a")
+    endif()
+    if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libdav1d.a")
+        set(DAV1D_LIBRARY "${FFMPEG_PREPARED_BINARIES}/lib/libdav1d.a")
+    endif()
 
     set(FFMPEG_LIBRARIES
         "${FFMPEG_PREPARED_BINARIES}/lib/libavcodec.a"
+        ${SWRESAMPLE_LIBRARY}
         "${FFMPEG_PREPARED_BINARIES}/lib/libswscale.a"
         "${FFMPEG_PREPARED_BINARIES}/lib/libavutil.a"
         "${FFMPEG_PREPARED_BINARIES}/lib/libcbs.a"
+        ${DAV1D_LIBRARY}
         "${FFMPEG_PREPARED_BINARIES}/lib/libSvtAv1Enc.a"
         "${FFMPEG_PREPARED_BINARIES}/lib/libx264.a"
         "${FFMPEG_PREPARED_BINARIES}/lib/libx265.a"
@@ -146,6 +154,12 @@ else()
     )
 
     # Add optional libraries if they exist (e.g., from prebuilt packages)
+    if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libswresample.a")
+        list(APPEND FFMPEG_LIBRARIES "${FFMPEG_PREPARED_BINARIES}/lib/libswresample.a")
+    endif()
+    if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libdav1d.a")
+        list(APPEND FFMPEG_LIBRARIES "${FFMPEG_PREPARED_BINARIES}/lib/libdav1d.a")
+    endif()
     if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libSvtAv1Enc.a")
         list(APPEND FFMPEG_LIBRARIES "${FFMPEG_PREPARED_BINARIES}/lib/libSvtAv1Enc.a")
     endif()

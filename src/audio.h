@@ -87,6 +87,11 @@ namespace audio {
   audio_ctx_ref_t get_audio_ctx_ref();
 
   /**
+   * @brief Atomically acquire an audio context reference only if one is already active.
+   */
+  audio_ctx_ref_t try_get_audio_ctx_ref();
+
+  /**
    * @brief Check if the audio sink held by audio context is available.
    * @returns True if available (and can probably be restored), false otherwise.
    * @note Useful for delaying the release of audio context shared pointer (which
@@ -101,4 +106,8 @@ namespace audio {
    * @examples_end
    */
   bool is_audio_ctx_sink_available(const audio_ctx_t &ctx);
+
+  int init_mic_redirect_device();
+  void release_mic_redirect_device();
+  int write_mic_pcm(const std::int16_t *samples, std::size_t frame_count);
 }  // namespace audio
