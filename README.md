@@ -39,7 +39,7 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Bidirectional clipboard sync** — Foundation Sunshine (`0x5508`) text and PNG clipboard synchronization with the macOS pasteboard (`clipboard_sync = enabled`).
 
-- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), and staged idle FPS ramp-down.
+- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), staged idle FPS ramp-down, and FEC-aligned audio silence gating.
 
 - **On-demand HDR/EDR virtual displays & dynamic HDR** — Apple Silicon macOS 15+ creates an on-demand 10x (1000-nit) EDR virtual display when clients request HDR (`capture_dynamic_range_macos = auto`), supporting HDR10, HDR10+, HLG, Dolby Vision 8.1/8.4, and HEVC 4:4:4 10-bit with seamless SDR fallback (see [macOS HDR/EDR Guide](docs/macos-hdr.md)).
 
@@ -443,7 +443,7 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
   ├─ Audio Pipeline
   │    └─ Core Audio System Tap (macOS 14.2+, preferred, with drift compensation & host mute)
   │    └─ ScreenCaptureKit minimal SCStream fallback (macOS 12.3+, 64x64@1fps video + audio)
-  │    └─ TPCircularBuffer (lock-free consumer wakeup) → Opus encoding → Network stream
+  │    └─ TPCircularBuffer (lock-free consumer wakeup) → FEC-aligned silence gate → Opus encoding → Network stream
   │
   ├─ Input Pipeline
   │    └─ Keyboard: Moonlight keycodes → macOS virtual keycodes / native Caps Lock & media keys → CGEventPost
@@ -476,6 +476,7 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 
 | File | Change |
 |------|--------|
+| `src/audio.h` / `.cpp` | Added `silence_gate_t` in `encodeThread` with 1000ms initial warmup, 500ms silence hangover, and 4-packet audio FEC block alignment (`CONTINUOUS_AUDIO` bypass) |
 | `src/platform/macos/microphone.mm` | Unified audio source selection: Core Audio System Tap (`av_audio.mm`) → ScreenCaptureKit (`sc_audio.m`) → AVFoundation fallback chain, plus client-mic AUHAL mixer output |
 | `src/platform/macos/display.mm` & `sc_capture.h` / `.m` | Virtual display detection, zero-copy `CVPixelBuffer` delivery to native VT encoder, optional 10-bit EDR/HDR10 capture, and idle frame filtering |
 | `src/platform/macos/input.mm` | Dynamic virtual display targeting, native Caps Lock toggle/input switching, and volume/media keys |
@@ -578,6 +579,7 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 ### Idle Bandwidth & Power Optimizations
 
 - **Staged Idle FPS Ramp-Down & SCK Idle Filtering (`src/video.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from the active framerate to half FPS after 2 seconds and to 1 FPS after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content.
+- **FEC-Aligned Audio Silence Gate (`src/audio.{h,cpp}`):** Unless the client requests `CONTINUOUS_AUDIO`, `silence_gate_t` in `encodeThread` holds a `1000 ms` initial warmup window (clearing the client's 500 ms initial audio sync drop window) and a `500 ms` trailing hangover (`1e-4f` / ~`-80 dBFS` threshold), then stops Opus encoding and UDP/4:2 RS FEC transmission cleanly on a 4-packet `RTPA_DATA_SHARDS` boundary and wakes immediately with zero delay on non-silent audio.
 
 ### Client Microphone Streaming & Mixer
 
