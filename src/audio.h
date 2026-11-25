@@ -11,6 +11,7 @@
 
 #include <bitset>
 #include <cstddef>
+#include <vector>
 
 namespace audio {
   enum stream_config_e : int {
@@ -72,6 +73,44 @@ namespace audio {
   using buffer_t = util::buffer_t<std::uint8_t>;
   using packet_t = std::pair<void *, buffer_t>;
   using audio_ctx_ref_t = safe::shared_t<audio_ctx_t>::ptr_t;
+
+  /**
+   * @brief Suppresses sustained silent audio frames when continuous audio is not requested.
+   * @details Keeps an initial warmup window for client stream resync, then holds a trailing
+   *          hangover and enters suppression only on a 4-packet audio FEC block boundary so
+   *          audio Reed-Solomon parity blocks stay cleanly aligned.
+   */
+  class silence_gate_t {
+  public:
+    static constexpr std::size_t fec_block_size = 4;  ///< Matches RTPA_DATA_SHARDS
+    static constexpr float default_threshold = 1e-4f;  ///< ~-80 dBFS
+    static constexpr int default_hangover_ms = 500;
+    static constexpr int default_initial_warmup_ms = 1000;
+
+    explicit silence_gate_t(
+      bool continuous_audio,
+      int packet_duration_ms,
+      float threshold = default_threshold,
+      int hangover_ms = default_hangover_ms,
+      int initial_warmup_ms = default_initial_warmup_ms
+    );
+
+    bool should_send(const std::vector<float> &samples);
+
+    bool suppressed() const {
+      return _suppressed;
+    }
+
+  private:
+    bool _continuous_audio;
+    std::size_t _hangover_frames;
+    std::size_t _initial_warmup_frames;
+    float _threshold;
+    std::size_t _total_sent_frames {0};
+    std::size_t _consecutive_silent_frames {0};
+    std::size_t _frames_in_block {0};
+    bool _suppressed {false};
+  };
 
   void capture(safe::mail_t mail, config_t config, void *channel_data);
 
