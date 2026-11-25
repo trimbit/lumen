@@ -41,7 +41,7 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), and staged idle FPS ramp-down.
 
-- **Optional HDR10 capture** — 10-bit ScreenCaptureKit EDR/HDR10 capture with automatic SDR fallback.
+- **On-demand HDR/EDR virtual displays & dynamic HDR** — Apple Silicon macOS 15+ creates an on-demand 10x (1000-nit) EDR virtual display when clients request HDR (`capture_dynamic_range_macos = auto`), supporting HDR10, HDR10+, HLG, Dolby Vision 8.1/8.4, and HEVC 4:4:4 10-bit with seamless SDR fallback (see [macOS HDR/EDR Guide](docs/macos-hdr.md)).
 
 - **Low latency** — Native async `VTCompressionSession` pipeline with bounded 2-frame in-flight backpressure, zero B-frame reordering, and monotonic wall-clock PTS for consistent latency across 120Hz/60Hz/idle transitions.
 
@@ -411,6 +411,7 @@ mDNS/DNS-SD is used for automatic discovery on the local network — Moonlight w
 | Build fails with C++ include errors | The install script handles this automatically. If building manually, ensure `-nostdinc++` and `-cxx-isystem` flags point to your SDK's C++ headers (see [macOS Build Fixes](#macos-build-fixes)). |
 | `libminiupnpc` not found | Run `brew install miniupnpc` |
 | App opens on wrong display | Launch scripts should use `/tmp/sunshine_vd_id` to find the virtual display position. See `scripts/launch_dolphin.sh`. |
+| HDR looks flat / desktop looks like SDR | macOS Reference EDR keeps SDR UI at ~100 nits; test with real HDR content (e.g., IINA with *Enable HDR support* ON and *Enable tone mapping* OFF). DRM platforms (Netflix/Apple TV+) require physical HDCP and fall back to SDR on virtual displays. See [docs/macos-hdr.md](docs/macos-hdr.md). |
 
 ### Viewing Logs
 
@@ -466,6 +467,8 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 | `src/platform/macos/hid_gamepad.h` / `.m` | Virtual HID gamepad via `IOHIDUserDevice` — creates system-wide controller with generic VID/PID for SDL compatibility |
 | `src/platform/macos/keyboard_input.h`, `unicode_input.h` | Native macOS Caps Lock state/input-source handling, volume/media transport key mapping, and Unicode input helpers |
 | `src/platform/macos/hdr_capture.h` | ScreenCaptureKit EDR/HDR10 mastering luminance derivation and metadata helpers |
+| `src/hdr_negotiation.h` & `src/platform/macos/hdr_dynamic_metadata.h` / `.cpp` | Foundation-Sunshine / MoonlightEnhanced dynamic HDR negotiation (`X-SS-Dynamic-HDR`), HDR10+ ST 2094-40 T.35 SEI, and Dolby Vision 8.1/8.4 `UNSPEC62` RPU generation |
+| `src/platform/macos/hdr_luminance_analyzer.h` / `.mm` | Zero-copy 2-pass Metal compute luminance analyzer for scene-adaptive dynamic HDR metadata |
 | `src/platform/macos/clipboard.mm` | Bidirectional macOS pasteboard sync for Foundation `0x5508` clipboard protocol |
 | `src/platform/macos/get_display_origin.m` | Helper utility to query a display's screen coordinates — used by app launch scripts to position windows on the virtual display |
 
@@ -569,7 +572,7 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 
 ### macOS Full HDR/EDR Stack & Network Controls
 
-- **Virtual Display HDR/EDR + ScreenCaptureKit + Native VideoToolbox HDR (`vd_helper.m`, `hdr_capture.h`, `hdr_negotiation.h`, `hdr_dynamic_metadata.*`, `hdr_luminance_analyzer.mm`, `sc_capture.m`, `display.mm`, `vt_encoder.mm`):** Set `capture_dynamic_range_macos` (`auto`, `sdr`, `hdr_local`, or `hdr_canonical`, default `auto`). When a client requests HDR on Apple Silicon macOS 15+, `vd_helper` creates an on-demand HDR/EDR virtual display (Display P3 primaries, PQ transfer function, reference 10x / 1000-nit headroom for both Native 1x and HiDPI 2x, keeping ColorSync identity invariant) with automatic SDR fallback. Supports **HDR10 (ST 2084 PQ)**, **HLG (ARIB STD-B67)**, **HDR10+ (ST 2094-40 per-frame prefix SEI)**, **Dolby Vision Profile 8.1 & 8.4 (UNSPEC62 RPU)** via Foundation-Sunshine / MoonlightEnhanced RTSP negotiation (`X-SS-Dynamic-HDR`), real-time zero-copy Metal luminance analysis, 10-bit Full/Video range, and hardware **HEVC 4:4:4 10-bit / 8-bit** (dynamically probed). Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides.
+- **Virtual Display HDR/EDR + ScreenCaptureKit + Native VideoToolbox HDR (`vd_helper.m`, `hdr_capture.h`, `hdr_negotiation.h`, `hdr_dynamic_metadata.*`, `hdr_luminance_analyzer.mm`, `sc_capture.m`, `display.mm`, `vt_encoder.mm`):** Set `capture_dynamic_range_macos` (`auto`, `sdr`, `hdr_local`, or `hdr_canonical`, default `auto`). When a client requests HDR on Apple Silicon macOS 15+, `vd_helper` creates an on-demand HDR/EDR virtual display (Display P3 primaries, PQ transfer function, reference 10x / 1000-nit headroom for both Native 1x and HiDPI 2x, keeping ColorSync identity invariant) with automatic SDR fallback. Supports **HDR10 (ST 2084 PQ)**, **HLG (ARIB STD-B67)**, **HDR10+ (ST 2094-40 per-frame prefix SEI)**, **Dolby Vision Profile 8.1 & 8.4 (UNSPEC62 RPU)** via Foundation-Sunshine / MoonlightEnhanced RTSP negotiation (`X-SS-Dynamic-HDR`), real-time zero-copy Metal luminance analysis, 10-bit Full/Video range, and hardware **HEVC 4:4:4 10-bit / 8-bit** (dynamically probed). Peak mastering luminance (`hdr_max_luminance_macos`, default `-1`) is automatically derived from the captured display's EDR headroom (`100 cd/m² × maxEDRRatio`) alongside optional `hdr_min_luminance_macos`, `hdr_max_cll_macos`, and `hdr_max_fall_macos` overrides. See [macOS HDR/EDR Guide](docs/macos-hdr.md) for client compatibility, player/browser setup, and HDCP/DRM limitations.
 - **Network & Resolution Controls (`src/config.*`, `src/stream.cpp`, `src/nvhttp.cpp`, `src/rtsp.cpp`):** Use `dscp_tagging` (default `enabled`) to toggle DSCP QoS packet marking on audio/video sockets, and `max_stream_resolution` (`<width>x<height>`) to cap client-requested stream dimensions with even aspect-ratio scaling.
 
 ### Idle Bandwidth & Power Optimizations
