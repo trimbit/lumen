@@ -991,7 +991,9 @@
         :visible="customButtonsState.enabled || customButtonsEditing"
         :is-streaming="isStreaming"
         :soft-keyboard-open="softKeyboardOpen"
+        :keyboard-lift-y="keyboardLiftY"
         @client-action="handleCustomClientAction"
+        @update-kb-anchor="handleCustomKbAnchorUpdate"
         @toast="showHudToast"
       />
 
@@ -2105,10 +2107,18 @@ function selectCustomProfile(profileId) {
   }
 }
 
-function handleCustomClientAction(action) {
+function handleCustomKbAnchorUpdate(anchor) {
+  if (!softKeyboardOpen.value || !anchor || !Number.isFinite(anchor.y)) return;
+  keyboardAnchorY = anchor.y;
+  updateKeyboardLift(false);
+}
+
+function handleCustomClientAction(payload) {
+  const action = typeof payload === 'string' ? payload : payload?.action;
+  const anchor = typeof payload === 'object' ? payload?.anchor : null;
   switch (action) {
     case 'soft_keyboard':
-      toggleSoftKeyboard();
+      toggleSoftKeyboard(anchor);
       break;
     case 'touch_mode':
       toggleTouchMode();

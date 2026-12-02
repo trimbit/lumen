@@ -34,10 +34,11 @@
             'cb-btn-pressed': !editing && pressedIds.has(btn.id),
             'cb-btn-toggled': !editing && isButtonActiveVisual(btn),
             'cb-btn-autotap': !editing && autoTapTimers.has(btn.id),
+            'cb-btn-runtime-movable': !editing && !btn.locked,
             'cb-btn-editing': editing,
             'cb-btn-selected': editing && selectedIds.has(btn.id),
             'cb-btn-locked': btn.locked,
-            'cb-btn-dragging': editing && dragState?.activeIds?.has(btn.id),
+            'cb-btn-dragging': (editing && dragState?.activeIds?.has(btn.id)) || (!editing && runtimeDraggingIds.has(btn.id)),
           },
         ]"
         :style="buttonStyle(btn)"
@@ -61,14 +62,17 @@
           }"
         ></span>
 
-        <!-- Edit mode badges -->
+        <!-- Edit mode badges: fixed (pinned during stream) vs free-move (draggable during stream) -->
         <span v-if="editing && btn.locked" class="cb-badge-lock" :title="$t('play.custom_locked')">
           <Lock :size="9" />
         </span>
+        <span v-else-if="editing && !btn.locked" class="cb-badge-move" :title="$t('play.custom_free_move')">
+          <Move :size="9" />
+        </span>
 
-        <!-- Corner resize handle for single selected unlocked button -->
+        <!-- Corner resize handle for single selected button in Edit Mode -->
         <span
-          v-if="editing && singleSelectedButton?.id === btn.id && !btn.locked"
+          v-if="editing && singleSelectedButton?.id === btn.id"
           class="cb-resize-handle"
           :title="$t('play.custom_resize_hint')"
           @pointerdown.prevent.stop="onResizePointerDown(btn, $event)"
@@ -366,7 +370,6 @@
       <button
         type="button"
         class="cb-tbtn cb-tbtn-danger"
-        :disabled="singleSelectedButton.locked"
         @click="deleteSelectedButtons"
         :title="$t('play.custom_delete_btn')"
       >
@@ -460,7 +463,6 @@
           <button
             type="button"
             class="cb-tbtn cb-tbtn-danger"
-            :disabled="singleSelectedButton.locked"
             @click="deleteSelectedButtons"
             :title="$t('play.custom_delete_btn')"
           >
@@ -885,10 +887,10 @@
           <div class="cb-ins-row">
             <span class="cb-ins-label">{{ $t('play.custom_nudge') }}</span>
             <div class="cb-nudge-pad">
-              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(-0.5, 0)">←</button>
-              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0, -0.5)">↑</button>
-              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0, 0.5)">↓</button>
-              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0.5, 0)">→</button>
+              <button type="button" class="cb-tbtn" @click="nudgeSelected(-0.5, 0)">←</button>
+              <button type="button" class="cb-tbtn" @click="nudgeSelected(0, -0.5)">↑</button>
+              <button type="button" class="cb-tbtn" @click="nudgeSelected(0, 0.5)">↓</button>
+              <button type="button" class="cb-tbtn" @click="nudgeSelected(0.5, 0)">→</button>
             </div>
           </div>
 
@@ -901,7 +903,6 @@
                 min="2"
                 max="98"
                 step="0.5"
-                :disabled="singleSelectedButton.locked"
                 v-model.number="singleSelectedButton.xPct"
               />
               <input
@@ -910,7 +911,6 @@
                 min="6"
                 max="96"
                 step="0.5"
-                :disabled="singleSelectedButton.locked"
                 v-model.number="singleSelectedButton.yPct"
               />
             </div>
@@ -919,10 +919,10 @@
           <div class="cb-ins-row">
             <span class="cb-ins-label">{{ $t('play.custom_quick_place') }}</span>
             <div class="cb-seg">
-              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'left')">左</button>
-              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'centerX')">中</button>
-              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'right')">右</button>
-              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'centerY')">垂中</button>
+              <button type="button" class="cb-seg-btn" @click="quickPlace(singleSelectedButton, 'left')">左</button>
+              <button type="button" class="cb-seg-btn" @click="quickPlace(singleSelectedButton, 'centerX')">中</button>
+              <button type="button" class="cb-seg-btn" @click="quickPlace(singleSelectedButton, 'right')">右</button>
+              <button type="button" class="cb-seg-btn" @click="quickPlace(singleSelectedButton, 'centerY')">垂中</button>
             </div>
           </div>
 
@@ -1089,9 +1089,10 @@ const props = defineProps({
   visible: { type: Boolean, default: false },
   isStreaming: { type: Boolean, default: false },
   softKeyboardOpen: { type: Boolean, default: false },
+  keyboardLiftY: { type: Number, default: 0 },
 });
 
-const emit = defineEmits(['update:editing', 'client-action', 'toast']);
+const emit = defineEmits(['update:editing', 'client-action', 'update-kb-anchor', 'toast']);
 
 const rootRef = ref(null);
 const selectedIds = reactive(new Set());
@@ -1121,6 +1122,10 @@ const pressedIds = reactive(new Set());
 const toggledIds = reactive(new Set());
 const autoTapTimers = reactive(new Map()); // btnId -> intervalId
 const activePointers = new Map(); // pointerId -> { btn, repeatTimer }
+const runtimeDrags = new Map(); // pointerId -> { btn, startX, startY, origX, origY, moved, holdTimer, holdLatched, isAction }
+const runtimeDraggingIds = reactive(new Set());
+let suppressClickBtnId = null;
+let suppressClickTimer = null;
 const heldVks = new Set();
 const heldMouseButtons = new Set();
 let macroRunToken = 0;
@@ -1270,6 +1275,14 @@ function isButtonActiveVisual(btn) {
   return false;
 }
 
+function computeButtonAnchor(btn) {
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  const x = Math.round((btn.xPct / 100) * vw);
+  const y = Math.round(Math.min(vh, (btn.yPct / 100) * vh + (btn.height || 40) / 2 + 12));
+  return { x, y };
+}
+
 function buttonStyle(btn) {
   const op = btn.opacity !== null && btn.opacity !== undefined ? btn.opacity : props.state.globalOpacity;
   const style = {
@@ -1283,6 +1296,16 @@ function buttonStyle(btn) {
   };
   if (btn.borderRadius !== null && btn.borderRadius !== undefined) {
     style.borderRadius = `${btn.borderRadius}px`;
+  }
+  // Keep the soft keyboard button lifted alongside the raised stream screen so it stays reachable above the OS keyboard
+  if (
+    !props.editing &&
+    props.softKeyboardOpen &&
+    props.keyboardLiftY < 0 &&
+    btn.type === 'action' &&
+    btn.action === 'soft_keyboard'
+  ) {
+    style.transform = `translate(-50%, calc(-50% + ${props.keyboardLiftY}px))`;
   }
   return style;
 }
@@ -1549,8 +1572,23 @@ function triggerButtonUp(pointerId) {
   }
 }
 
+function clearRuntimeDrag(pointerId) {
+  const rd = runtimeDrags.get(pointerId);
+  if (!rd) return null;
+  if (rd.holdTimer) clearTimeout(rd.holdTimer);
+  runtimeDrags.delete(pointerId);
+  runtimeDraggingIds.delete(rd.btn.id);
+  return rd;
+}
+
 function releaseAllVirtualInputs() {
   macroRunToken += 1;
+
+  for (const [, rd] of runtimeDrags.entries()) {
+    if (rd.holdTimer) clearTimeout(rd.holdTimer);
+  }
+  runtimeDrags.clear();
+  runtimeDraggingIds.clear();
 
   for (const [, entry] of activePointers.entries()) {
     if (entry.repeatTimer) clearInterval(entry.repeatTimer);
@@ -1595,12 +1633,9 @@ function onButtonPointerDown(btn, e) {
       selectedIds.add(btn.id);
     }
 
-    // Collect unlocked buttons in current selection for single or group drag
-    const movable = activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked);
-    if (movable.length === 0) {
-      if (btn.locked) emit('toast', '🔒 Locked — unlock to move');
-      return;
-    }
+    // In Edit Mode, ALL selected buttons (both Fixed and Free-Move) can be repositioned freely
+    const movable = activeButtons.value.filter((b) => selectedIds.has(b.id));
+    if (movable.length === 0) return;
 
     try {
       e.currentTarget?.setPointerCapture?.(e.pointerId);
@@ -1625,11 +1660,26 @@ function onButtonPointerDown(btn, e) {
   }
 
   // Runtime mode:
-  // For client actions (soft_keyboard, fullscreen, clipboard, etc.), DO NOT call
-  // preventDefault() on pointerdown; execute inside @click so iOS/mobile Safari
-  // preserves user activation and keeps the native soft keyboard open!
+  // 1) Action buttons (soft_keyboard, fullscreen, clipboard, etc.) MUST execute in @click
+  //    so iOS/mobile Safari preserves user activation and keeps the native keyboard open.
+  //    If the button is Free-Move (!btn.locked), also track movement so dragging works
+  //    directly during streaming without entering Edit Mode!
   if (btn.type === 'action') {
     pressedIds.add(btn.id);
+    if (!btn.locked) {
+      runtimeDrags.set(e.pointerId, {
+        btn,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: btn.xPct,
+        origY: btn.yPct,
+        moved: false,
+        holdTimer: null,
+        holdLatched: false,
+        isAction: true,
+        el: e.currentTarget,
+      });
+    }
     return;
   }
 
@@ -1638,12 +1688,109 @@ function onButtonPointerDown(btn, e) {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   } catch (_) {}
   pressedIds.add(btn.id);
-  triggerButtonDown(btn, e.pointerId);
+
+  // 2) Fixed button (btn.locked === true): 0ms instant response, never drags in runtime mode
+  if (btn.locked) {
+    triggerButtonDown(btn, e.pointerId);
+    return;
+  }
+
+  // 3) Free-Move button (btn.locked === false): directly draggable in runtime mode!
+  //    - Tap (< 8px move): triggers normally on release
+  //    - Drag (>= 8px move): glides smoothly to new spot with zero accidental keystroke
+  //    - Hold trigger: steady press for 170ms latches remote hold until release
+  const rd = {
+    btn,
+    startX: e.clientX,
+    startY: e.clientY,
+    origX: btn.xPct,
+    origY: btn.yPct,
+    moved: false,
+    holdTimer: null,
+    holdLatched: false,
+    isAction: false,
+    el: e.currentTarget,
+  };
+  if (btn.trigger === 'hold') {
+    rd.holdTimer = setTimeout(() => {
+      rd.holdTimer = null;
+      if (runtimeDrags.get(e.pointerId) === rd && !rd.moved) {
+        rd.holdLatched = true;
+        triggerButtonDown(btn, e.pointerId);
+      }
+    }, 170);
+  }
+  runtimeDrags.set(e.pointerId, rd);
+}
+
+function handleRuntimeDragMove(e) {
+  const rd = runtimeDrags.get(e.pointerId);
+  if (!rd || rd.holdLatched) return;
+  const dx = e.clientX - rd.startX;
+  const dy = e.clientY - rd.startY;
+  if (!rd.moved) {
+    if (Math.hypot(dx, dy) < 8) return;
+    rd.moved = true;
+    if (rd.holdTimer) {
+      clearTimeout(rd.holdTimer);
+      rd.holdTimer = null;
+    }
+    runtimeDraggingIds.add(rd.btn.id);
+    if (rd.isAction) {
+      try {
+        rd.el?.setPointerCapture?.(e.pointerId);
+      } catch (_) {}
+    }
+  }
+
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  rd.btn.xPct = Math.round(Math.max(2, Math.min(98, rd.origX + (dx / vw) * 100)) * 10) / 10;
+  rd.btn.yPct = Math.round(Math.max(6, Math.min(96, rd.origY + (dy / vh) * 100)) * 10) / 10;
+}
+
+function finishRuntimeDrag(btn, pointerId, cancelled = false) {
+  const rd = clearRuntimeDrag(pointerId);
+  if (!rd) {
+    if (btn.type !== 'action') {
+      triggerButtonUp(pointerId);
+    }
+    return;
+  }
+
+  if (rd.moved) {
+    if (rd.isAction) {
+      suppressClickBtnId = btn.id;
+      clearTimeout(suppressClickTimer);
+      suppressClickTimer = setTimeout(() => {
+        suppressClickBtnId = null;
+      }, 350);
+      if (btn.action === 'soft_keyboard' && props.softKeyboardOpen) {
+        emit('update-kb-anchor', computeButtonAnchor(btn));
+      }
+    }
+    return;
+  }
+
+  if (cancelled || rd.isAction) return;
+
+  if (rd.holdLatched) {
+    triggerButtonUp(pointerId);
+  } else if (btn.trigger === 'hold') {
+    // Quick tap on a movable hold button -> send a crisp single pulse
+    vibrateTap();
+    fireSinglePulse(btn);
+  } else {
+    triggerButtonDown(btn, pointerId);
+  }
 }
 
 function onButtonPointerMove(btn, e) {
-  if (!props.editing || !dragState.value) return;
-  if (dragState.value.pointerId !== e.pointerId) return;
+  if (!props.editing) {
+    handleRuntimeDragMove(e);
+    return;
+  }
+  if (!dragState.value || dragState.value.pointerId !== e.pointerId) return;
 
   const dxPx = e.clientX - dragState.value.startClientX;
   const dyPx = e.clientY - dragState.value.startClientY;
@@ -1726,8 +1873,8 @@ function onButtonPointerUp(btn, e) {
   pressedIds.delete(btn.id);
   if (btn.type !== 'action') {
     e.preventDefault();
-    triggerButtonUp(e.pointerId);
   }
+  finishRuntimeDrag(btn, e.pointerId, e.type === 'pointercancel');
 }
 
 function onButtonLostCapture(btn, e) {
@@ -1741,20 +1888,26 @@ function onButtonLostCapture(btn, e) {
   }
 
   pressedIds.delete(btn.id);
-  if (btn.type !== 'action') {
-    triggerButtonUp(e.pointerId);
-  }
+  finishRuntimeDrag(btn, e.pointerId, true);
 }
 
 function onButtonClick(btn) {
   if (props.editing) return;
   if (btn.type !== 'action') return;
+  if (suppressClickBtnId === btn.id) {
+    suppressClickBtnId = null;
+    return;
+  }
   vibrateTap();
   if (btn.action === 'collapse_buttons') {
     props.state.collapsed = !props.state.collapsed;
     return;
   }
-  emit('client-action', btn.action);
+  if (btn.action === 'soft_keyboard') {
+    emit('client-action', { action: 'soft_keyboard', anchor: computeButtonAnchor(btn) });
+    return;
+  }
+  emit('client-action', { action: btn.action });
 }
 
 function onButtonDblClick(btn) {
@@ -1839,9 +1992,8 @@ function onFabPointerCancel(e) {
   }
 }
 
-// Corner drag resize
+// Corner drag resize (works for all buttons in Edit Mode)
 function onResizePointerDown(btn, e) {
-  if (btn.locked) return;
   pushUndoSnapshot();
   try {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
@@ -1992,16 +2144,9 @@ function duplicateSelectedButtons() {
 
 function deleteSelectedButtons() {
   if (!activeProfile.value || selectedIds.size === 0) return;
-  const deletable = new Set(
-    activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked).map((b) => b.id)
-  );
-  if (deletable.size === 0) {
-    emit('toast', '🔒 Locked — unlock to delete');
-    return;
-  }
   pushUndoSnapshot();
   for (let i = activeProfile.value.buttons.length - 1; i >= 0; i--) {
-    if (deletable.has(activeProfile.value.buttons[i].id)) {
+    if (selectedIds.has(activeProfile.value.buttons[i].id)) {
       activeProfile.value.buttons.splice(i, 1);
     }
   }
@@ -2010,7 +2155,7 @@ function deleteSelectedButtons() {
 
 // Multi-select Alignment & Distribution (VoidLink-grade layout precision)
 function getSelectedMovable() {
-  return activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked);
+  return activeButtons.value.filter((b) => selectedIds.has(b.id));
 }
 
 function alignSelected(mode) {
@@ -2074,7 +2219,6 @@ function nudgeSelected(dx, dy) {
 }
 
 function quickPlace(btn, where) {
-  if (btn.locked) return;
   pushUndoSnapshot();
   if (where === 'left') btn.xPct = 5;
   else if (where === 'centerX') btn.xPct = 50;
@@ -2454,17 +2598,40 @@ function handleVisibilityChange() {
   }
 }
 
+function onWindowPointerMove(e) {
+  if (!props.editing && runtimeDrags.has(e.pointerId)) {
+    handleRuntimeDragMove(e);
+  }
+}
+
+function onWindowPointerUp(e) {
+  if (!props.editing && runtimeDrags.has(e.pointerId)) {
+    const rd = runtimeDrags.get(e.pointerId);
+    if (rd) {
+      pressedIds.delete(rd.btn.id);
+      finishRuntimeDrag(rd.btn, e.pointerId, e.type === 'pointercancel');
+    }
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
+  window.addEventListener('pointermove', onWindowPointerMove);
+  window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerUp);
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onBeforeUnmount(() => {
   clearFabLongPress();
+  clearTimeout(suppressClickTimer);
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
+  window.removeEventListener('pointermove', onWindowPointerMove);
+  window.removeEventListener('pointerup', onWindowPointerUp);
+  window.removeEventListener('pointercancel', onWindowPointerUp);
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   releaseAllVirtualInputs();
@@ -2619,14 +2786,18 @@ defineExpose({
   50% { box-shadow: 0 0 0 4px rgba(45, 212, 191, 0.7); }
 }
 
-/* Edit Mode button states */
+/* Edit Mode & Runtime Movable button states */
+.cb-btn-runtime-movable {
+  cursor: grab !important;
+}
+
 .cb-btn-editing {
   cursor: grab !important;
   border-style: dashed;
 }
 
 .cb-btn-editing.cb-btn-locked {
-  cursor: not-allowed !important;
+  cursor: grab !important;
   border-style: solid;
 }
 
@@ -2665,7 +2836,8 @@ defineExpose({
   box-shadow: 0 0 6px #5eead4;
 }
 
-.cb-badge-lock {
+.cb-badge-lock,
+.cb-badge-move {
   position: absolute;
   top: -5px;
   right: -5px;
@@ -2673,12 +2845,20 @@ defineExpose({
   height: 16px;
   border-radius: 50%;
   background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(251, 191, 36, 0.75);
-  color: #fbbf24;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
+}
+
+.cb-badge-lock {
+  border: 1px solid rgba(251, 191, 36, 0.75);
+  color: #fbbf24;
+}
+
+.cb-badge-move {
+  border: 1px solid rgba(56, 189, 248, 0.75);
+  color: #38bdf8;
 }
 
 .cb-resize-handle {
