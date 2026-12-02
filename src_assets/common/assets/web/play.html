@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="auto">
+
+<head>
+  <base href="/">
+  <%- header %>
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+</head>
+
+<body id="app" v-cloak>
+  <play-app></play-app>
+</body>
+
+<script type="module">
+  import { createApp } from 'vue'
+  import { initApp } from './init'
+  import PlayApp from './play/PlayApp.vue'
+
+  const app = createApp({
+    components: {
+      PlayApp,
+    },
+  })
+
+  initApp(app)
+</script>
+
+</html>

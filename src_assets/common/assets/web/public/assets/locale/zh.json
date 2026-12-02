@@ -414,7 +414,11 @@
     "wan_encryption_mode": "公网加密模式",
     "wan_encryption_mode_1": "为支持的客户端启用（默认）",
     "wan_encryption_mode_2": "强制所有客户端使用",
-    "wan_encryption_mode_desc": "这决定了在公网串流时是否加密。加密会降低串流性能，尤其是在性能较弱的主机和客户端上。"
+    "wan_encryption_mode_desc": "这决定了在公网串流时是否加密。加密会降低串流性能，尤其是在性能较弱的主机和客户端上。",
+    "web_cert": "Web UI / WebRTC TLS 证书",
+    "web_cert_desc": "可选的 PEM 证书链，仅用于 HTTPS Web UI 与 WebRTC 信令（SNI），与 Moonlight 配对证书相互独立。",
+    "web_pkey": "Web UI / WebRTC TLS 私钥",
+    "web_pkey_desc": "可选的 PEM 私钥，需与 Web UI / WebRTC TLS 证书匹配。"
   },
   "index": {
     "description": "Sunshine 是供 Moonlight 使用的自建游戏串流服务。",
@@ -440,6 +444,7 @@
     "home": "首页",
     "password": "更改密码",
     "pin": "Pin 码",
+    "play": "网页串流",
     "theme_auto": "自动操作",
     "theme_dark": "深色",
     "theme_ember": "Ember",
@@ -542,6 +547,31 @@
     "official": "官方的",
     "title": "精选应用",
     "website": "网址"
+  },
+  "play": {
+    "app": "应用程序",
+    "bitrate": "码率",
+    "codec": "编码格式",
+    "codec_auto": "自动",
+    "collapse_hud": "收起悬浮条",
+    "connect": "连接串流",
+    "connecting": "正在连接...",
+    "disconnect": "断开连接",
+    "enable_clipboard": "剪贴板同步",
+    "enable_mic": "麦克风",
+    "expand_hud": "展开悬浮条",
+    "fps": "帧率",
+    "fullscreen": "切换全屏",
+    "loading_apps": "正在加载应用列表...",
+    "match_window": "自适应窗口",
+    "no_apps": "暂无可用应用",
+    "pointer_lock": "切换指针锁定",
+    "refresh_config": "刷新主机配置",
+    "request_idr": "请求关键帧 (IDR)",
+    "resolution": "分辨率",
+    "scale": "HiDPI 缩放",
+    "sync_clipboard": "同步剪贴板到主机",
+    "title": "网页串流"
   },
   "welcome": {
     "confirm_password": "确认密码",

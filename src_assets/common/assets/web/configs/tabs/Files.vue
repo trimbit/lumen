@@ -46,6 +46,20 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.cert_desc') }}</div>
     </div>
 
+    <!-- Web Private Key -->
+    <div class="mb-3">
+      <label for="web_pkey" class="form-label">{{ $t('config.web_pkey') }}</label>
+      <input type="text" class="form-control" id="web_pkey" placeholder="/dir/web_pkey.pem" v-model="config.web_pkey" />
+      <div class="form-text">{{ $t('config.web_pkey_desc') }}</div>
+    </div>
+
+    <!-- Web Certificate -->
+    <div class="mb-3">
+      <label for="web_cert" class="form-label">{{ $t('config.web_cert') }}</label>
+      <input type="text" class="form-control" id="web_cert" placeholder="/dir/web_cert.pem" v-model="config.web_cert" />
+      <div class="form-text">{{ $t('config.web_cert_desc') }}</div>
+    </div>
+
     <!-- State File -->
     <div class="mb-3">
       <label for="file_state" class="form-label">{{ $t('config.file_state') }}</label>

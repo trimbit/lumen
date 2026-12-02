@@ -17,6 +17,12 @@
             </a>
           </li>
           <li class="nav-item">
+            <a class="nav-link" href="./play">
+              <MonitorPlay :size="18" class="icon"></MonitorPlay>
+              {{ $t('navbar.play') }}
+            </a>
+          </li>
+          <li class="nav-item">
             <a class="nav-link" href="./pin">
               <Lock :size="18" class="icon"></Lock>
               {{ $t('navbar.pin') }}
@@ -62,13 +68,14 @@
 </template>
 
 <script>
-import { Home, Lock, Layers, Star, Settings, Shield, Info } from 'lucide-vue-next'
+import { Home, MonitorPlay, Lock, Layers, Star, Settings, Shield, Info } from 'lucide-vue-next'
 import ThemeToggle from './ThemeToggle.vue'
 
 export default {
   components: {
     ThemeToggle,
     Home,
+    MonitorPlay,
     Lock,
     Layers,
     Star,
@@ -80,7 +87,8 @@ export default {
     console.log("Header mounted!")
   },
   mounted() {
-    let el = document.querySelector("a[href='" + document.location.pathname + "']");
+    let el = document.querySelector("a[href='" + document.location.pathname + "']") ||
+             document.querySelector("a[href='." + document.location.pathname + "']");
     if (el) el.classList.add("active")
   }
 }

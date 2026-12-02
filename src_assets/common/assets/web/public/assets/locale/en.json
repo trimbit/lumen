@@ -420,7 +420,11 @@
     "wan_encryption_mode": "WAN Encryption Mode",
     "wan_encryption_mode_1": "Enabled for supported clients (default)",
     "wan_encryption_mode_2": "Required for all clients",
-    "wan_encryption_mode_desc": "This determines when encryption will be used when streaming over the Internet. Encryption can reduce streaming performance, particularly on less powerful hosts and clients."
+    "wan_encryption_mode_desc": "This determines when encryption will be used when streaming over the Internet. Encryption can reduce streaming performance, particularly on less powerful hosts and clients.",
+    "web_cert": "Web UI / WebRTC TLS Certificate",
+    "web_cert_desc": "Optional PEM certificate chain used exclusively for the HTTPS Web UI and WebRTC signaling (SNI), separate from the Moonlight pairing certificate.",
+    "web_pkey": "Web UI / WebRTC TLS Private Key",
+    "web_pkey_desc": "Optional PEM private key matching the Web UI / WebRTC TLS certificate."
   },
   "index": {
     "description": "Sunshine is a self-hosted game stream host for Moonlight.",
@@ -446,6 +450,7 @@
     "home": "Home",
     "password": "Change Password",
     "pin": "PIN",
+    "play": "Play",
     "theme_auto": "Auto",
     "theme_dark": "Dark",
     "theme_ember": "Ember",
@@ -548,6 +553,31 @@
     "official": "Official",
     "title": "Featured Apps",
     "website": "Website"
+  },
+  "play": {
+    "app": "Application",
+    "bitrate": "Bitrate",
+    "codec": "Codec",
+    "codec_auto": "Auto",
+    "collapse_hud": "Collapse HUD",
+    "connect": "Connect",
+    "connecting": "Connecting...",
+    "disconnect": "Disconnect",
+    "enable_clipboard": "Clipboard Sync",
+    "enable_mic": "Microphone",
+    "expand_hud": "Expand HUD",
+    "fps": "FPS",
+    "fullscreen": "Toggle Fullscreen",
+    "loading_apps": "Loading applications...",
+    "match_window": "Match Window",
+    "no_apps": "No applications available",
+    "pointer_lock": "Toggle Pointer Lock",
+    "refresh_config": "Refresh host configuration",
+    "request_idr": "Request Keyframe (IDR)",
+    "resolution": "Resolution",
+    "scale": "HiDPI Scale",
+    "sync_clipboard": "Sync Clipboard to Host",
+    "title": "Web Play"
   },
   "welcome": {
     "confirm_password": "Confirm password",

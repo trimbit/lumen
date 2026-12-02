@@ -1,0 +1,533 @@
+/**
+ * Generic WebRTC streaming session manager for Lumen (/play).
+ *
+ * Wire contract:
+ *   GET  /api/webrtc/config -> { apps, codecs, micEnabled, clipboardEnabled, defaultPacketsize }
+ *   POST /api/webrtc/offer  -> { sessionId, sdp, type: "answer", negotiated }
+ *   POST /api/webrtc/stop   -> { sessionId }
+ */
+
+const ICE_GATHER_TIMEOUT_MS = 1200;
+const STATS_INTERVAL_MS = 500;
+const JITTER_CLEAN_HOLD_MS = 3000;
+const MOTION_BUFFER_HIGH_WATER = 65536;
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function round1(v) {
+  return Math.round((Number(v) || 0) * 10) / 10;
+}
+
+function preferVideoCodec(transceiver, requestedCodec) {
+  if (!requestedCodec || requestedCodec === 'auto') return;
+  if (
+    typeof RTCRtpReceiver === 'undefined' ||
+    typeof RTCRtpReceiver.getCapabilities !== 'function' ||
+    typeof transceiver.setCodecPreferences !== 'function'
+  ) {
+    return;
+  }
+
+  const caps = RTCRtpReceiver.getCapabilities('video');
+  if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+
+  const targetMime =
+    requestedCodec === 'hevc'
+      ? ['video/h265', 'video/hevc']
+      : requestedCodec === 'h264'
+        ? ['video/h264']
+        : [];
+  if (targetMime.length === 0) return;
+
+  const preferred = [];
+  const rtx = [];
+  const rest = [];
+
+  for (const codec of caps.codecs) {
+    const mime = (codec.mimeType || '').toLowerCase();
+    if (targetMime.includes(mime)) {
+      preferred.push(codec);
+    } else if (mime === 'video/rtx') {
+      rtx.push(codec);
+    } else {
+      rest.push(codec);
+    }
+  }
+
+  if (preferred.length === 0) return;
+
+  try {
+    transceiver.setCodecPreferences([...preferred, ...rtx, ...rest]);
+  } catch (err) {
+    console.warn('[play] Failed to set video codec preferences:', err);
+  }
+}
+
+function waitForIceGathering(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS) {
+  if (pc.iceGatheringState === 'complete') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      resolve();
+    };
+    const onStateChange = () => {
+      if (pc.iceGatheringState === 'complete') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onStateChange);
+  });
+}
+
+export async function fetchWebRtcConfig() {
+  const res = await fetch('/api/webrtc/config', {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Config request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export class WebRtcStreamSession {
+  constructor(callbacks = {}) {
+    this.callbacks = callbacks;
+    this.pc = null;
+    this.controlChannel = null;
+    this.motionChannel = null;
+    this.remoteStream = null;
+    this.micStream = null;
+    this.videoEl = null;
+    this.sessionId = null;
+    this.negotiated = null;
+    this.statsTimer = null;
+    this.prevVideoStats = null;
+    this.cleanSinceMs = null;
+    this.closed = false;
+  }
+
+  async connect(options, videoEl) {
+    this.closed = false;
+    this.videoEl = videoEl;
+    this.prevVideoStats = null;
+    this.cleanSinceMs = null;
+
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    this.pc = pc;
+    this.remoteStream = new MediaStream();
+
+    if (videoEl) {
+      videoEl.srcObject = this.remoteStream;
+      videoEl.autoplay = true;
+      videoEl.playsInline = true;
+      videoEl.muted = false;
+    }
+
+    pc.ontrack = (event) => {
+      if (!this.remoteStream) return;
+      const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
+      if (!existing) {
+        this.remoteStream.addTrack(event.track);
+      }
+      if (this.videoEl) {
+        this.videoEl.play().catch((err) => {
+          console.warn('[play] Video autoplay play() notice:', err);
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      const state = pc.connectionState;
+      this.callbacks.onStateChange?.(state);
+      if (state === 'failed' || state === 'closed') {
+        this.callbacks.onError?.(`WebRTC connection ${state}`);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'failed') {
+        this.callbacks.onError?.('WebRTC ICE connection failed');
+      }
+    };
+
+    // 1. Add video transceiver (recvonly)
+    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    preferVideoCodec(videoTransceiver, options.codec);
+
+    // 2. Add audio transceiver (sendrecv with mic if requested & available, else recvonly)
+    let micActive = false;
+    if (options.enableMic && navigator.mediaDevices?.getUserMedia) {
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        const micTrack = this.micStream.getAudioTracks()[0];
+        if (micTrack) {
+          pc.addTransceiver(micTrack, { direction: 'sendrecv', streams: [this.micStream] });
+          micActive = true;
+        }
+      } catch (err) {
+        console.warn('[play] Microphone unavailable, falling back to recvonly audio:', err);
+        this.callbacks.onWarning?.('Microphone permission denied or unavailable; continuing without mic.');
+      }
+    }
+    if (!micActive) {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    }
+
+    // 3. Create DataChannels BEFORE createOffer()
+    this.controlChannel = pc.createDataChannel('control', { ordered: true });
+    this.controlChannel.binaryType = 'arraybuffer';
+    this.controlChannel.onopen = () => {
+      this.callbacks.onChannelReady?.('control');
+    };
+    this.controlChannel.onmessage = (event) => {
+      this._handleControlMessage(event.data);
+    };
+
+    this.motionChannel = pc.createDataChannel('motion', {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    this.motionChannel.binaryType = 'arraybuffer';
+    this.motionChannel.onopen = () => {
+      this.callbacks.onChannelReady?.('motion');
+    };
+
+    // 4. Create offer and wait briefly for local ICE candidate gathering
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGathering(pc);
+
+    if (this.closed) {
+      return null;
+    }
+
+    // 5. Exchange SDP with Lumen signaling endpoint
+    const payload = {
+      sdp: pc.localDescription.sdp,
+      type: 'offer',
+      width: options.width,
+      height: options.height,
+      fps: options.fps,
+      bitrateKbps: options.bitrateKbps,
+      scale: options.scale,
+      codec: options.codec,
+      appid: options.appid,
+      enableMic: micActive,
+      enableClipboard: Boolean(options.enableClipboard),
+    };
+
+    const res = await fetch('/api/webrtc/offer', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      let detail = `Signaling failed (${res.status})`;
+      try {
+        const body = await res.json();
+        if (body?.error) detail = body.error;
+      } catch (_) {
+        // ignore parse failure
+      }
+      await this.disconnect({ notifyServer: false });
+      throw new Error(detail);
+    }
+
+    const answer = await res.json();
+    if (!answer?.sdp || !answer?.sessionId) {
+      await this.disconnect({ notifyServer: false });
+      throw new Error('Invalid signaling answer from host');
+    }
+
+    this.sessionId = answer.sessionId;
+    this.negotiated = answer.negotiated || null;
+
+    await pc.setRemoteDescription({
+      type: answer.type || 'answer',
+      sdp: answer.sdp,
+    });
+
+    this._startStatsLoop();
+    return {
+      sessionId: this.sessionId,
+      negotiated: this.negotiated,
+    };
+  }
+
+  _handleControlMessage(data) {
+    if (typeof data !== 'string') return;
+    let msg;
+    try {
+      msg = JSON.parse(data);
+    } catch (_) {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'clipboard_text' && typeof msg.text === 'string') {
+      this.callbacks.onClipboardText?.(msg.text);
+    } else if (msg.type === 'clipboard_png' && typeof msg.base64 === 'string') {
+      this.callbacks.onClipboardPng?.(msg.base64);
+    }
+  }
+
+  sendControlBinary(bytes) {
+    if (!this.controlChannel || this.controlChannel.readyState !== 'open') return false;
+    try {
+      this.controlChannel.send(bytes);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  sendMotionBinary(bytes) {
+    if (!this.motionChannel || this.motionChannel.readyState !== 'open') return false;
+    if (this.motionChannel.bufferedAmount > MOTION_BUFFER_HIGH_WATER) return false;
+    try {
+      this.motionChannel.send(bytes);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  sendControlJson(obj) {
+    if (!this.controlChannel || this.controlChannel.readyState !== 'open') return false;
+    try {
+      this.controlChannel.send(JSON.stringify(obj));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  requestIdr() {
+    return this.sendControlJson({ type: 'idr' });
+  }
+
+  sendClipboardText(text) {
+    return this.sendControlJson({ type: 'clipboard_text', text });
+  }
+
+  sendClipboardPng(base64) {
+    return this.sendControlJson({ type: 'clipboard_png', base64 });
+  }
+
+  _startStatsLoop() {
+    this._stopStatsLoop();
+    this.statsTimer = setInterval(() => {
+      this._pollStats();
+    }, STATS_INTERVAL_MS);
+  }
+
+  _stopStatsLoop() {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+
+  async _pollStats() {
+    const pc = this.pc;
+    if (!pc || this.closed) return;
+
+    let report;
+    try {
+      report = await pc.getStats();
+    } catch (_) {
+      return;
+    }
+
+    let videoInbound = null;
+    let selectedPair = null;
+
+    report.forEach((stat) => {
+      if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+        videoInbound = stat;
+      } else if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) {
+        if (!selectedPair || stat.selected) {
+          selectedPair = stat;
+        }
+      }
+    });
+
+    const now = performance.now();
+    const rttMs = selectedPair?.currentRoundTripTime != null
+      ? selectedPair.currentRoundTripTime * 1000
+      : 0;
+
+    let fps = 0;
+    let lossPct = 0;
+    let jitterMs = 0;
+    let decodeMs = 0;
+
+    if (videoInbound) {
+      jitterMs = (videoInbound.jitter || 0) * 1000;
+      const prev = this.prevVideoStats;
+      const framesDecoded = videoInbound.framesDecoded || 0;
+      const totalDecodeTime = videoInbound.totalDecodeTime || 0;
+      const packetsReceived = videoInbound.packetsReceived || 0;
+      const packetsLost = videoInbound.packetsLost || 0;
+
+      if (prev) {
+        const dtSec = Math.max((videoInbound.timestamp - prev.timestamp) / 1000, 0.001);
+        const dFrames = Math.max(0, framesDecoded - prev.framesDecoded);
+        const dDecode = Math.max(0, totalDecodeTime - prev.totalDecodeTime);
+        const dRecv = Math.max(0, packetsReceived - prev.packetsReceived);
+        const dLost = Math.max(0, packetsLost - prev.packetsLost);
+
+        fps = videoInbound.framesPerSecond != null ? videoInbound.framesPerSecond : dFrames / dtSec;
+        decodeMs = dFrames > 0 ? (dDecode / dFrames) * 1000 : 0;
+        const totalPkts = dRecv + dLost;
+        lossPct = totalPkts > 0 ? (dLost / totalPkts) * 100 : 0;
+      } else if (videoInbound.framesPerSecond != null) {
+        fps = videoInbound.framesPerSecond;
+      }
+
+      this.prevVideoStats = {
+        timestamp: videoInbound.timestamp,
+        framesDecoded,
+        totalDecodeTime,
+        packetsReceived,
+        packetsLost,
+      };
+    }
+
+    this._updateJitterBufferTarget(lossPct, rttMs, now);
+
+    const summary = {
+      rttMs: round1(rttMs),
+      lossPct: round1(lossPct),
+      jitterMs: round1(jitterMs),
+      decodeMs: round1(decodeMs),
+      fps: round1(fps),
+    };
+
+    this.callbacks.onStats?.(summary);
+    this.sendControlJson({ type: 'stats', ...summary });
+  }
+
+  _updateJitterBufferTarget(lossPct, rttMs, now) {
+    const pc = this.pc;
+    if (!pc) return;
+    const videoReceiver = pc.getReceivers().find((r) => r.track?.kind === 'video');
+    if (!videoReceiver || !('jitterBufferTarget' in videoReceiver)) return;
+
+    let targetMs = null;
+    if (lossPct > 0) {
+      this.cleanSinceMs = null;
+      targetMs = Math.round(clamp(1.5 * rttMs, 12, 40));
+    } else {
+      if (this.cleanSinceMs === null) {
+        this.cleanSinceMs = now;
+      }
+      if (now - this.cleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
+        targetMs = 0;
+      }
+    }
+
+    if (targetMs !== null) {
+      try {
+        videoReceiver.jitterBufferTarget = targetMs;
+      } catch (_) {
+        // Ignore browser-specific jitterBufferTarget validation errors
+      }
+    }
+  }
+
+  async disconnect({ beacon = false, notifyServer = true } = {}) {
+    this.closed = true;
+    this._stopStatsLoop();
+
+    const sid = this.sessionId;
+    this.sessionId = null;
+
+    if (this.controlChannel) {
+      try {
+        this.controlChannel.close();
+      } catch (_) {}
+      this.controlChannel = null;
+    }
+    if (this.motionChannel) {
+      try {
+        this.motionChannel.close();
+      } catch (_) {}
+      this.motionChannel = null;
+    }
+    if (this.pc) {
+      try {
+        this.pc.ontrack = null;
+        this.pc.onconnectionstatechange = null;
+        this.pc.oniceconnectionstatechange = null;
+        this.pc.close();
+      } catch (_) {}
+      this.pc = null;
+    }
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        track.stop();
+      }
+      this.micStream = null;
+    }
+    if (this.videoEl) {
+      this.videoEl.srcObject = null;
+    }
+    this.remoteStream = null;
+
+    if (notifyServer && sid) {
+      const body = JSON.stringify({ sessionId: sid });
+      if (beacon) {
+        try {
+          fetch('/api/webrtc/stop', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_) {
+          if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
+            const blob = new Blob([body], { type: 'application/json' });
+            navigator.sendBeacon('/api/webrtc/stop', blob);
+          }
+        }
+      } else {
+        try {
+          await fetch('/api/webrtc/stop', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+          });
+        } catch (_) {
+          // Best-effort teardown notification
+        }
+      }
+    }
+  }
+}

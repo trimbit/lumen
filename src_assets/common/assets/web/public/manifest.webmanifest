@@ -1,0 +1,30 @@
+{
+  "name": "Lumen Web Play",
+  "short_name": "Lumen Play",
+  "description": "Low-latency WebRTC remote desktop and game streaming client for Lumen",
+  "start_url": "/play",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/images/sunshine-playing.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/images/sunshine-playing.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/images/logo-sunshine-45.png",
+      "sizes": "45x45",
+      "type": "image/png"
+    }
+  ]
+}
