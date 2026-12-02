@@ -115,7 +115,7 @@ namespace stream {
     void attach_webrtc(session_t &session, std::shared_ptr<webrtc::session_sink_t> sink);
     std::shared_ptr<input::input_t> get_input(session_t &session);
     void request_idr(session_t &session);
-    bool resize_session(session_t &session, int &width_io, int &height_io, double scale);
+    bool resize_session(session_t &session, int &width_io, int &height_io, double &scale_io);
     std::string client_key(const session_t &session);
     int current_total_bitrate_kbps(const session_t &session);
     bool enqueue_webrtc_mic_packet(

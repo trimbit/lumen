@@ -323,8 +323,16 @@ export class WebRtcStreamSession {
     } else if (msg.type === 'clipboard_png' && typeof msg.base64 === 'string') {
       this.callbacks.onClipboardPng?.(msg.base64);
     } else if (msg.type === 'resized') {
-      if (msg.ok && msg.width > 0 && msg.height > 0 && this.negotiated) {
-        this.negotiated = { ...this.negotiated, width: msg.width, height: msg.height };
+      if (msg.ok && this.negotiated) {
+        const next = { ...this.negotiated };
+        if (msg.width > 0 && msg.height > 0) {
+          next.width = msg.width;
+          next.height = msg.height;
+        }
+        if (typeof msg.scale === 'number' && msg.scale >= 1.0 && msg.scale <= 2.0) {
+          next.scale = msg.scale;
+        }
+        this.negotiated = next;
       }
       this.callbacks.onResized?.(msg);
     } else if (msg.type === 'bitrate') {
@@ -376,8 +384,18 @@ export class WebRtcStreamSession {
     return this.sendControlJson({ type: 'idr' });
   }
 
-  requestResize(width, height) {
-    return this.sendControlJson({ type: 'resize', width, height });
+  requestResize(width, height, scale) {
+    const payload = { type: 'resize', width, height };
+    if (typeof scale === 'number' && Number.isFinite(scale) && scale >= 1.0 && scale <= 2.0) {
+      payload.scale = scale;
+    }
+    return this.sendControlJson(payload);
+  }
+
+  setScale(scale) {
+    const parsed = Number(scale);
+    if (!Number.isFinite(parsed) || parsed < 1.0 || parsed > 2.0) return false;
+    return this.sendControlJson({ type: 'set_scale', scale: parsed });
   }
 
   setBitrate(bitrateKbps) {

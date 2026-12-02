@@ -99,12 +99,9 @@
                 <div class="col-md-4">
                   <label for="play-scale" class="form-label">{{ $t('play.scale') }}</label>
                   <select id="play-scale" class="form-select" v-model.number="form.scale" :disabled="connecting">
-                    <option :value="1.0">1.0× (Native)</option>
-                    <option :value="1.25">1.25×</option>
-                    <option :value="1.333333">1.33× (4:3 Retina)</option>
-                    <option :value="1.5">1.5×</option>
-                    <option :value="1.75">1.75×</option>
-                    <option :value="2.0">2.0× (2× Retina)</option>
+                    <option v-for="opt in HIDPI_SCALE_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.preLabel }}
+                    </option>
                   </select>
                   <div v-if="form.scale > 1.0" class="form-text">
                     {{ $t('play.logical_preview') }}: {{ logicalPreview.width }}×{{ logicalPreview.height }}
@@ -680,6 +677,30 @@
               <span>{{ $t('play.sharpness') }}: <strong>{{ Math.round(form.sharpness * 100) }}%</strong></span>
               <input type="range" class="form-range w-50" min="0" max="0.75" step="0.05" v-model.number="form.sharpness" @input="onSharpnessChange" />
             </div>
+            <div class="mt-2">
+              <div class="play-drawer-row mb-1">
+                <span>
+                  {{ $t('play.scale') }}: <strong>{{ formatScaleLabel(liveScale) }}</strong>
+                  <span v-if="liveLogicalPreview" class="text-muted ms-1">
+                    ({{ liveLogicalPreview.width }}×{{ liveLogicalPreview.height }})
+                  </span>
+                </span>
+                <span v-if="scaleUpdating" class="small text-muted">…</span>
+              </div>
+              <div class="play-drawer-chips">
+                <button
+                  v-for="opt in HIDPI_SCALE_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: Math.abs(liveScale - opt.value) < 0.005 }"
+                  :disabled="scaleUpdating"
+                  @click="selectLiveScale(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <!-- Host Display & Cursor -->
@@ -936,6 +957,27 @@ const serverConfig = reactive({
   defaultPacketsize: 1200,
 });
 
+const HIDPI_SCALE_OPTIONS = [
+  { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
+  { value: 1.25, label: '1.25×', preLabel: '1.25×' },
+  { value: 1.333333, label: '1.33×', preLabel: '1.33× (4:3 Retina)' },
+  { value: 1.5, label: '1.5×', preLabel: '1.5×' },
+  { value: 1.75, label: '1.75×', preLabel: '1.75×' },
+  { value: 2.0, label: '2.0×', preLabel: '2.0× (2× Retina)' },
+];
+
+function snapScaleOption(scale) {
+  const s = Number(scale) || 1.0;
+  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.005);
+  return matched ? matched.value : s;
+}
+
+function formatScaleLabel(scale) {
+  const s = Number(scale) || 1.0;
+  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.005);
+  return matched ? matched.label : `${s.toFixed(2).replace(/\.?0+$/, '')}×`;
+}
+
 const DEFAULT_FORM = {
   appid: 0,
   displayMode: 'windowed',
@@ -997,6 +1039,8 @@ const keyboardInset = ref(0);
 const isPinchingViewport = ref(false);
 const viewport = reactive({ scale: 1, panX: 0, panY: 0 });
 const liveBitrateMbps = ref(20);
+const liveScale = ref(1.0);
+const scaleUpdating = ref(false);
 const abrPulse = ref(false);
 const micMuted = ref(false);
 const hasActiveMic = ref(false);
@@ -1055,6 +1099,7 @@ let webglRenderer = null;
 let wakeLockSentinel = null;
 let toastTimer = null;
 let resizeTimer = null;
+let scaleUpdateTimer = null;
 let lastClipboardText = '';
 let userInitiatedDisconnect = false;
 
@@ -1112,6 +1157,16 @@ const logicalPreview = computed(() => {
   return { width: lw, height: lh };
 });
 
+const liveLogicalPreview = computed(() => {
+  const w = negotiated.value?.width || stats.videoWidth || 0;
+  const h = negotiated.value?.height || stats.videoHeight || 0;
+  const scale = Number(liveScale.value) || 1.0;
+  if (w <= 0 || h <= 0 || scale <= 1.001) return null;
+  const lw = Math.max(320, Math.round(w / scale)) & ~1;
+  const lh = Math.max(240, Math.round((lw * h) / Math.max(1, w))) & ~1;
+  return { width: lw, height: lh };
+});
+
 const isExactOneToOne = computed(() => {
   if (!stats.videoWidth || !stats.renderWidth) return false;
   return Math.abs(stats.videoWidth - stats.renderWidth) <= 1 && Math.abs(stats.videoHeight - stats.renderHeight) <= 1;
@@ -1121,8 +1176,9 @@ const negotiatedSummary = computed(() => {
   if (!negotiated.value) return '';
   const n = negotiated.value;
   const ren = stats.renderWidth > 0 ? ` | render ${stats.renderWidth}×${stats.renderHeight} (${windowSize.dpr}× DPR)` : '';
+  const hidpi = liveScale.value > 1.005 ? ` · ${formatScaleLabel(liveScale.value)} HiDPI` : '';
   const mode = webglActive.value ? 'WebGL2' : 'Native';
-  return `${(n.codec || '').toUpperCase()} ${stats.videoWidth || n.width}×${stats.videoHeight || n.height} @ ${n.fps}fps (${mode}${ren})`;
+  return `${(n.codec || '').toUpperCase()} ${stats.videoWidth || n.width}×${stats.videoHeight || n.height} @ ${n.fps}fps${hidpi} (${mode}${ren})`;
 });
 
 const connectionDotClass = computed(() => {
@@ -1493,9 +1549,46 @@ async function startStream() {
     onClipboardText: handleIncomingClipboardText,
     onClipboardPng: handleIncomingClipboardPng,
     onResized: (msg) => {
-      if (msg?.ok && msg.width > 0 && msg.height > 0 && negotiated.value) {
-        negotiated.value = { ...negotiated.value, width: msg.width, height: msg.height };
-        showHudToast(`Resized: ${msg.width}×${msg.height}`);
+      clearTimeout(scaleUpdateTimer);
+      scaleUpdateTimer = null;
+      const wasScaleUpdating = scaleUpdating.value;
+      scaleUpdating.value = false;
+      const prevScale = liveScale.value;
+      const hasScale = typeof msg?.scale === 'number' && msg.scale >= 1.0 && msg.scale <= 2.0;
+      if (msg?.ok) {
+        if (negotiated.value) {
+          const next = { ...negotiated.value };
+          if (msg.width > 0 && msg.height > 0) {
+            next.width = msg.width;
+            next.height = msg.height;
+          }
+          if (hasScale) {
+            next.scale = msg.scale;
+          }
+          negotiated.value = next;
+        }
+        if (hasScale) {
+          const snapped = snapScaleOption(msg.scale);
+          liveScale.value = snapped;
+          form.scale = snapped;
+        }
+        const scaleChanged = hasScale && Math.abs(msg.scale - prevScale) >= 0.005;
+        if (scaleChanged || wasScaleUpdating) {
+          const w = msg.width || negotiated.value?.width || 0;
+          const h = msg.height || negotiated.value?.height || 0;
+          showHudToast(`HiDPI: ${formatScaleLabel(liveScale.value)}${w > 0 && h > 0 ? ` (${w}×${h})` : ''}`);
+        } else if (msg.width > 0 && msg.height > 0) {
+          showHudToast(`Resized: ${msg.width}×${msg.height}`);
+        }
+      } else {
+        if (hasScale) {
+          const snapped = snapScaleOption(msg.scale);
+          liveScale.value = snapped;
+          form.scale = snapped;
+        }
+        if (wasScaleUpdating) {
+          showHudToast('HiDPI switch failed (virtual display off or multi-session)');
+        }
       }
     },
     onBitrateChanged: (msg) => {
@@ -1569,6 +1662,8 @@ async function startStream() {
 
     if (!result) return;
     negotiated.value = result.negotiated;
+    liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
+    scaleUpdating.value = false;
     isStreaming.value = true;
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
@@ -1738,6 +1833,25 @@ function fitWindowNow() {
   const target = windowResolution.value;
   if (session.requestResize(target.width, target.height)) {
     showHudToast(`Resizing to ${target.width}×${target.height}...`);
+  }
+}
+
+function selectLiveScale(nextScale) {
+  if (!session || scaleUpdating.value) return;
+  const target = Number(nextScale);
+  if (!Number.isFinite(target) || target < 1.0 || target > 2.0) return;
+  if (Math.abs(target - liveScale.value) < 0.005) return;
+  scaleUpdating.value = true;
+  clearTimeout(scaleUpdateTimer);
+  scaleUpdateTimer = setTimeout(() => {
+    scaleUpdating.value = false;
+  }, 8000);
+  if (session.setScale(target)) {
+    showHudToast(`HiDPI: ${formatScaleLabel(target)}...`);
+  } else {
+    clearTimeout(scaleUpdateTimer);
+    scaleUpdateTimer = null;
+    scaleUpdating.value = false;
   }
 }
 
@@ -2028,6 +2142,9 @@ async function reconnectStream() {
 async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
   clearTimeout(resizeTimer);
   resizeTimer = null;
+  clearTimeout(scaleUpdateTimer);
+  scaleUpdateTimer = null;
+  scaleUpdating.value = false;
   releaseWakeLock();
   stopRenderer();
   if (inputHandler) {
@@ -2205,6 +2322,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(toastTimer);
   clearTimeout(resizeTimer);
+  clearTimeout(scaleUpdateTimer);
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
   clearTimeout(abrPulseTimer);
@@ -2560,6 +2678,11 @@ onBeforeUnmount(() => {
   background: rgba(59, 130, 246, 0.85);
   border-color: rgba(147, 197, 253, 0.7);
   color: #ffffff;
+}
+
+.play-chip:disabled {
+  opacity: 0.5;
+  cursor: wait !important;
 }
 
 .play-toggle-inline {

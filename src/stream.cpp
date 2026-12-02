@@ -4,6 +4,7 @@
  */
 
 // standard includes
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -502,6 +503,7 @@ namespace stream {
     std::atomic<int> last_logged_fec_percentage {-1};
     std::atomic<int> current_total_bitrate_kbps {0};
     std::atomic<int> current_video_bitrate_kbps {0};
+    double virtual_display_scale {1.0};
     std::atomic<std::uint32_t> packets_sent_since_loss_stats {0};
     std::atomic<bool> client_abr_active {false};
 
@@ -3459,6 +3461,11 @@ namespace stream {
       session->client_name = launch_session.client_name;
 
       session->config = config;
+      session->virtual_display_scale = config::virtual_display_scale_for_client(
+        launch_session.unique_id,
+        launch_session.client_uuid,
+        launch_session.client_name
+      );
 
       const int initial_total_kbps = (config.configuredBitrateKbps > 0) ?
                                        config.configuredBitrateKbps :
@@ -3667,8 +3674,11 @@ namespace stream {
       }
     }
 
-    bool resize_session(session_t &session, int &width_io, int &height_io, double scale) {
+    bool resize_session(session_t &session, int &width_io, int &height_io, double &scale_io) {
       if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        scale_io = session.virtual_display_scale;
         return false;
       }
       // Coexistence safety: never alter the shared virtual display while other clients are active.
@@ -3676,20 +3686,30 @@ namespace stream {
         BOOST_LOG(info) << "Skipping dynamic virtual display resize while multiple sessions are active"sv;
         width_io = session.config.monitor.width;
         height_io = session.config.monitor.height;
+        scale_io = session.virtual_display_scale;
         return false;
       }
 
-      int width = std::clamp(width_io, 640, 7680) & ~1;
-      int height = std::clamp(height_io, 360, 4320) & ~1;
+      const int requested_w = (width_io > 0) ? width_io : session.config.monitor.width;
+      const int requested_h = (height_io > 0) ? height_io : session.config.monitor.height;
+      int width = std::clamp(requested_w, 640, 7680) & ~1;
+      int height = std::clamp(requested_h, 360, 4320) & ~1;
       config::cap_stream_resolution(width, height);
-      width_io = width;
-      height_io = height;
 
-      if (width == session.config.monitor.width && height == session.config.monitor.height) {
+      const double effective_scale = (std::isfinite(scale_io) && scale_io >= 1.0 && scale_io <= 2.0)
+        ? scale_io
+        : session.virtual_display_scale;
+
+      constexpr double kScaleEpsilon = 1e-4;
+      const bool same_dims = (width == session.config.monitor.width && height == session.config.monitor.height);
+      const bool same_scale = (std::abs(effective_scale - session.virtual_display_scale) < kScaleEpsilon);
+      if (same_dims && same_scale) {
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        scale_io = session.virtual_display_scale;
         return true;
       }
 
-      const double effective_scale = (scale >= 1.0 && scale <= 2.0) ? scale : 1.0;
       const bool vd_ok = display_device::resize_virtual_display(
         config::video,
         width,
@@ -3699,11 +3719,18 @@ namespace stream {
         session.config.monitor.dynamicRange > 0
       );
       if (!vd_ok) {
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        scale_io = session.virtual_display_scale;
         return false;
       }
 
       session.config.monitor.width = width;
       session.config.monitor.height = height;
+      session.virtual_display_scale = effective_scale;
+      width_io = width;
+      height_io = height;
+      scale_io = effective_scale;
       session.mail->event<video::resize_t>(mail::video_resize)->raise(video::resize_t {width, height});
       mail::man->event<video::resize_t>(mail::reinit_capture)->raise(video::resize_t {width, height});
       return true;

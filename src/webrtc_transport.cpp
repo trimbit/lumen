@@ -1132,8 +1132,23 @@ namespace webrtc {
         } else if (type == "resize") {
           const int req_w = msg.value("width", 0);
           const int req_h = msg.value("height", 0);
-          if (req_w >= 640 && req_h >= 360) {
-            schedule_resize(req_w, req_h);
+          std::optional<double> req_scale;
+          if (msg.contains("scale") && msg["scale"].is_number()) {
+            const double s = msg["scale"].get<double>();
+            if (std::isfinite(s) && s >= 1.0 && s <= 2.0) {
+              req_scale = s;
+            }
+          }
+          const bool has_dims = (req_w >= 640 && req_h >= 360);
+          if (has_dims || req_scale.has_value()) {
+            schedule_resize(has_dims ? req_w : 0, has_dims ? req_h : 0, req_scale);
+          }
+        } else if (type == "set_scale") {
+          if (msg.contains("scale") && msg["scale"].is_number()) {
+            const double req_scale = msg["scale"].get<double>();
+            if (std::isfinite(req_scale) && req_scale >= 1.0 && req_scale <= 2.0) {
+              schedule_resize(0, 0, req_scale);
+            }
           }
         } else if (type == "set_bitrate") {
           const int req_kbps = std::clamp(msg.value("bitrateKbps", 0), 1000, 150000);
@@ -1548,12 +1563,17 @@ namespace webrtc {
       bool video_epoch_set_ = false;
       std::chrono::steady_clock::time_point video_epoch_ {};
 
-      void schedule_resize(int width, int height) {
+      void schedule_resize(int width, int height, std::optional<double> scale = std::nullopt) {
         bool spawn = false;
         {
           std::lock_guard lg {resize_mutex_};
-          pending_resize_w_ = width;
-          pending_resize_h_ = height;
+          if (width > 0 && height > 0) {
+            pending_resize_w_ = width;
+            pending_resize_h_ = height;
+          }
+          if (scale.has_value()) {
+            pending_resize_scale_ = *scale;
+          }
           has_pending_resize_ = true;
           if (!resize_worker_running_) {
             resize_worker_running_ = true;
@@ -1569,6 +1589,7 @@ namespace webrtc {
           while (!self->closed_.load(std::memory_order_acquire)) {
             int w = 0;
             int h = 0;
+            double target_scale = 1.0;
             {
               std::lock_guard lg {self->resize_mutex_};
               if (!self->has_pending_resize_) {
@@ -1577,6 +1598,10 @@ namespace webrtc {
               }
               w = self->pending_resize_w_;
               h = self->pending_resize_h_;
+              target_scale = self->pending_resize_scale_.value_or(self->cfg_.scale);
+              self->pending_resize_w_ = 0;
+              self->pending_resize_h_ = 0;
+              self->pending_resize_scale_.reset();
               self->has_pending_resize_ = false;
             }
             auto ss = self->lock_stream_session();
@@ -1585,7 +1610,11 @@ namespace webrtc {
               self->resize_worker_running_ = false;
               return;
             }
-            const bool ok = stream::session::resize_session(*ss, w, h, self->cfg_.scale);
+            const bool ok = stream::session::resize_session(*ss, w, h, target_scale);
+            if (ok) {
+              std::lock_guard lg {self->resize_mutex_};
+              self->cfg_.scale = target_scale;
+            }
             auto dc = self->get_control_dc();
             if (dc && dc->isOpen()) {
               nlohmann::json reply {
@@ -1593,6 +1622,7 @@ namespace webrtc {
                 {"ok", ok},
                 {"width", w},
                 {"height", h},
+                {"scale", target_scale},
               };
               try {
                 dc->send(reply.dump());
@@ -1611,6 +1641,7 @@ namespace webrtc {
       std::mutex resize_mutex_;
       int pending_resize_w_ {0};
       int pending_resize_h_ {0};
+      std::optional<double> pending_resize_scale_;
       bool has_pending_resize_ {false};
       bool resize_worker_running_ {false};
 
