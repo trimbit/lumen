@@ -1,10 +1,10 @@
 /**
- * Custom on-screen button layout schema, macOS office presets, key catalog,
- * localStorage persistence, and JSON import/export helpers.
+ * Custom on-screen button layout schema, macOS office presets, widget palette,
+ * key catalog, localStorage persistence, and JSON import/export helpers.
  *
  * Inspired by VoidLink's On-Screen Controls (OSC) architecture, tailored for
  * remote macOS productivity (keyboard shortcuts, modifiers, mouse, scroll,
- * text snippets, and client actions).
+ * macro sequences, auto-tap, text snippets, and client actions).
  */
 
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
@@ -41,11 +41,17 @@ export const CLIENT_ACTION_OPTIONS = Object.freeze([
   { value: 'fullscreen', labelKey: 'play.custom_act_fullscreen', defaultLabel: '⛶' },
   { value: 'quick_settings', labelKey: 'play.custom_act_settings', defaultLabel: '⚙' },
   { value: 'pointer_lock', labelKey: 'play.custom_act_pointer_lock', defaultLabel: '◎' },
+  { value: 'collapse_buttons', labelKey: 'play.custom_act_collapse', defaultLabel: '◧' },
 ]);
 
 export const SHAPE_OPTIONS = Object.freeze(['rounded', 'pill', 'circle']);
-export const TONE_OPTIONS = Object.freeze(['default', 'blue', 'green', 'amber', 'red']);
-export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle']);
+export const TONE_OPTIONS = Object.freeze(['default', 'ghost', 'blue', 'green', 'amber', 'red']);
+export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle', 'autotap']);
+
+export const SYMBOL_QUICK_PICKS = Object.freeze([
+  '⌘', '⌃', '⌥', '⇧', '⌫', '↵', '⇥', '⎋', '␣',
+  '↑', '↓', '←', '→', '⌨', '🖱', '📋', '✂', '🔍', '⛶', '⚙',
+]);
 
 export const KEY_GROUPS = Object.freeze([
   {
@@ -127,6 +133,110 @@ export const KEY_GROUPS = Object.freeze([
   },
 ]);
 
+/**
+ * VoidLink-style Widget Palette for rapid 1-tap button creation in Edit Mode.
+ */
+export const WIDGET_PALETTE_GROUPS = Object.freeze([
+  {
+    id: 'macos',
+    labelKey: 'play.custom_pal_macos',
+    items: [
+      { label: '⌘C', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘X', type: 'combo', modifiers: [0x5b], vk: 0x58, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘Z', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘⇧Z', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x5a, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌘A', type: 'combo', modifiers: [0x5b], vk: 0x41, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', tone: 'green', width: 52, height: 38 },
+      { label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', tone: 'blue', width: 52, height: 38 },
+      { label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘T', type: 'combo', modifiers: [0x5b], vk: 0x54, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘R', type: 'combo', modifiers: [0x5b], vk: 0x52, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
+      { label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
+      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', width: 62, height: 38 },
+      { label: '⌘⇧4', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃→', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', tone: 'red', width: 52, height: 38 },
+    ],
+  },
+  {
+    id: 'modifiers',
+    labelKey: 'play.custom_pal_modifiers',
+    items: [
+      { label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', tone: 'blue', width: 52, height: 42, fontSize: 15 },
+      { label: '⌃', type: 'key', vk: 0xa2, trigger: 'toggle', width: 52, height: 40, fontSize: 14 },
+      { label: '⌥', type: 'key', vk: 0xa4, trigger: 'toggle', width: 52, height: 40, fontSize: 14 },
+      { label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle', width: 52, height: 40, fontSize: 14 },
+    ],
+  },
+  {
+    id: 'navigation',
+    labelKey: 'play.custom_pal_nav',
+    items: [
+      { label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', width: 50, height: 38 },
+      { label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', width: 50, height: 38 },
+      { label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', width: 52, height: 38, fontSize: 14 },
+      { label: 'Del', type: 'key', vk: 0x2e, trigger: 'tap', width: 50, height: 38 },
+      { label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', tone: 'amber', width: 52, height: 38, fontSize: 14 },
+      { label: 'Space', type: 'key', vk: 0x20, trigger: 'tap', width: 76, height: 38 },
+      { label: '↑', type: 'key', vk: 0x26, trigger: 'hold', width: 46, height: 42, fontSize: 15 },
+      { label: '↓', type: 'key', vk: 0x28, trigger: 'hold', width: 46, height: 42, fontSize: 15 },
+      { label: '←', type: 'key', vk: 0x25, trigger: 'hold', width: 46, height: 42, fontSize: 15 },
+      { label: '→', type: 'key', vk: 0x27, trigger: 'hold', width: 46, height: 42, fontSize: 15 },
+      { label: 'PgUp', type: 'key', vk: 0x21, trigger: 'tap', width: 54, height: 38 },
+      { label: 'PgDn', type: 'key', vk: 0x22, trigger: 'tap', width: 54, height: 38 },
+      { label: 'Home', type: 'key', vk: 0x24, trigger: 'tap', width: 54, height: 38 },
+      { label: 'End', type: 'key', vk: 0x23, trigger: 'tap', width: 54, height: 38 },
+    ],
+  },
+  {
+    id: 'mouse',
+    labelKey: 'play.custom_pal_mouse',
+    items: [
+      { label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', tone: 'blue', width: 54, height: 42, fontSize: 14 },
+      { label: 'L锁', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'toggle', tone: 'blue', width: 54, height: 42, fontSize: 12 },
+      { label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', width: 52, height: 42, fontSize: 14 },
+      { label: 'M', type: 'mouse', mouseButton: MOUSE_BUTTON.MIDDLE, trigger: 'tap', width: 48, height: 40, fontSize: 13 },
+      { label: 'X1', type: 'mouse', mouseButton: MOUSE_BUTTON.X1, trigger: 'tap', width: 48, height: 38 },
+      { label: 'X2', type: 'mouse', mouseButton: MOUSE_BUTTON.X2, trigger: 'tap', width: 48, height: 38 },
+      { label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'hold', width: 58, height: 38, fontSize: 11 },
+      { label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'hold', width: 58, height: 38, fontSize: 11 },
+      { label: '←滚轮', type: 'scroll', scrollDir: 'left', scrollStep: 3, trigger: 'hold', width: 58, height: 38, fontSize: 11 },
+      { label: '→滚轮', type: 'scroll', scrollDir: 'right', scrollStep: 3, trigger: 'hold', width: 58, height: 38, fontSize: 11 },
+    ],
+  },
+  {
+    id: 'advanced',
+    labelKey: 'play.custom_pal_advanced',
+    items: [
+      { label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', shape: 'pill', width: 48, height: 38, fontSize: 15 },
+      { label: '🖱/👆', type: 'action', action: 'touch_mode', trigger: 'tap', shape: 'pill', width: 56, height: 38, fontSize: 12 },
+      { label: '📋', type: 'action', action: 'clipboard_sync', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      { label: '1×', type: 'action', action: 'reset_zoom', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 12 },
+      { label: '⛶', type: 'action', action: 'fullscreen', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      { label: '◧', type: 'action', action: 'collapse_buttons', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      {
+        label: '全选复制',
+        type: 'macro',
+        trigger: 'tap',
+        tone: 'green',
+        width: 72,
+        height: 38,
+        fontSize: 11,
+        macroSteps: [
+          { kind: 'combo', modifiers: [0x5b], vk: 0x41 },
+          { kind: 'delay', delayMs: 60 },
+          { kind: 'combo', modifiers: [0x5b], vk: 0x43 },
+        ],
+      },
+      { label: '文本', type: 'text', text: '', trigger: 'tap', width: 64, height: 38, fontSize: 12 },
+    ],
+  },
+]);
+
 const VK_SHORT_MAP = (() => {
   const m = new Map();
   for (const g of KEY_GROUPS) {
@@ -174,14 +284,33 @@ function clamp(v, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
+export function sanitizeMacroStep(raw = {}) {
+  const validKinds = ['key', 'combo', 'text', 'delay'];
+  const kind = validKinds.includes(raw.kind) ? raw.kind : 'combo';
+  const modifiers = Array.isArray(raw.modifiers)
+    ? Array.from(
+        new Set(
+          raw.modifiers
+            .map((m) => Number(m))
+            .filter((m) => MODIFIER_OPTIONS.some((o) => o.vk === m))
+        )
+      )
+    : [];
+  return {
+    kind,
+    vk: clamp(raw.vk, 0, 0xff, kind === 'key' ? 0x0d : 0x43),
+    modifiers,
+    text: typeof raw.text === 'string' ? raw.text.slice(0, 128) : '',
+    delayMs: Math.round(clamp(raw.delayMs, 10, 3000, 80)),
+  };
+}
+
 export function sanitizeButton(raw = {}) {
-  const validTypes = ['key', 'combo', 'mouse', 'scroll', 'text', 'action'];
+  const validTypes = ['key', 'combo', 'mouse', 'scroll', 'text', 'macro', 'action'];
   const type = validTypes.includes(raw.type) ? raw.type : 'key';
   const trigger = TRIGGER_OPTIONS.includes(raw.trigger)
     ? raw.trigger
-    : type === 'text' || type === 'action' || type === 'scroll'
-      ? 'tap'
-      : 'tap';
+    : 'tap';
   const shape = SHAPE_OPTIONS.includes(raw.shape) ? raw.shape : 'rounded';
   const tone = TONE_OPTIONS.includes(raw.tone) ? raw.tone : 'default';
 
@@ -203,6 +332,10 @@ export function sanitizeButton(raw = {}) {
   const action = CLIENT_ACTION_OPTIONS.some((a) => a.value === raw.action)
     ? raw.action
     : 'soft_keyboard';
+  const macroSteps = Array.isArray(raw.macroSteps)
+    ? raw.macroSteps.slice(0, 16).map(sanitizeMacroStep)
+    : [];
+  const autoTapMs = Math.round(clamp(raw.autoTapMs, 40, 1500, 120));
 
   const label =
     typeof raw.label === 'string' && raw.label.trim().length > 0
@@ -215,9 +348,16 @@ export function sanitizeButton(raw = {}) {
             ? MOUSE_BUTTON_OPTIONS.find((m) => m.value === mouseButton)?.shortLabel || 'L'
             : type === 'scroll'
               ? SCROLL_DIRECTION_OPTIONS.find((s) => s.value === scrollDir)?.shortLabel || '↓'
-              : type === 'text'
-                ? 'Txt'
-                : CLIENT_ACTION_OPTIONS.find((a) => a.value === action)?.defaultLabel || 'Act';
+              : type === 'macro'
+                ? 'Macro'
+                : type === 'text'
+                  ? 'Txt'
+                  : CLIENT_ACTION_OPTIONS.find((a) => a.value === action)?.defaultLabel || 'Act';
+
+  const borderRadius =
+    raw.borderRadius === null || raw.borderRadius === undefined || raw.borderRadius === ''
+      ? null
+      : Math.round(clamp(raw.borderRadius, 0, 50, 10));
 
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : createButtonId(),
@@ -230,16 +370,21 @@ export function sanitizeButton(raw = {}) {
     scrollDir,
     scrollStep,
     text,
+    macroSteps,
+    autoTapMs,
     action,
     xPct: Math.round(clamp(raw.xPct, 2, 98, 50) * 10) / 10,
     yPct: Math.round(clamp(raw.yPct, 6, 96, 50) * 10) / 10,
     width: Math.round(clamp(raw.width, 32, 180, 54)),
     height: Math.round(clamp(raw.height, 28, 120, 42)),
     shape,
+    borderRadius,
+    borderWidth: Math.round(clamp(raw.borderWidth, 0, 3, 1)),
     tone,
-    opacity: raw.opacity === null || raw.opacity === undefined || raw.opacity === ''
-      ? null
-      : Math.round(clamp(raw.opacity, 0.2, 1.0, 0.85) * 100) / 100,
+    opacity:
+      raw.opacity === null || raw.opacity === undefined || raw.opacity === ''
+        ? null
+        : Math.round(clamp(raw.opacity, 0.2, 1.0, 0.85) * 100) / 100,
     fontSize: Math.round(clamp(raw.fontSize, 10, 22, 13)),
     locked: Boolean(raw.locked),
   };
@@ -291,7 +436,6 @@ export function createBuiltinProfiles() {
       name: '终端与文档',
       builtin: true,
       buttons: [
-        // Left: arrows + Esc/Tab/Ctrl+C
         { id: 'td-ctrlc', label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', xPct: 5, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'red', fontSize: 12, locked: false },
         { id: 'td-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 14, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
         { id: 'td-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 23, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
@@ -300,9 +444,8 @@ export function createBuiltinProfiles() {
         { id: 'td-down', label: '↓', type: 'key', vk: 0x28, trigger: 'hold', xPct: 14, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
         { id: 'td-right', label: '→', type: 'key', vk: 0x27, trigger: 'hold', xPct: 23, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
 
-        // Right: Scroll, Save, Find, Editing
-        { id: 'td-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'tap', xPct: 95, yPct: 52, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
-        { id: 'td-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'tap', xPct: 95, yPct: 64, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
+        { id: 'td-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'hold', xPct: 95, yPct: 52, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
+        { id: 'td-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'hold', xPct: 95, yPct: 64, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
         { id: 'td-save', label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', xPct: 85, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'green', fontSize: 12, locked: false },
         { id: 'td-find', label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', xPct: 95, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'blue', fontSize: 12, locked: false },
         { id: 'td-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 75, yPct: 88, width: 48, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
@@ -318,6 +461,9 @@ export function createDefaultCustomButtonsState() {
   return {
     version: 1,
     enabled: false,
+    collapsed: false,
+    showFloatingBall: true,
+    fabPos: { xPct: 95, yPct: 32 },
     globalOpacity: 0.85,
     snapToGrid: true,
     activeProfileId: profiles[0].id,
@@ -343,17 +489,28 @@ export function loadCustomButtonsState() {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return fallback;
 
-    const profiles = Array.isArray(parsed.profiles) && parsed.profiles.length > 0
-      ? parsed.profiles.map(sanitizeProfile)
-      : fallback.profiles;
+    const profiles =
+      Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+        ? parsed.profiles.map(sanitizeProfile)
+        : fallback.profiles;
 
     const activeProfileId = profiles.some((p) => p.id === parsed.activeProfileId)
       ? parsed.activeProfileId
       : profiles[0].id;
 
+    const fabPos = parsed.fabPos && typeof parsed.fabPos === 'object'
+      ? {
+          xPct: Math.round(clamp(parsed.fabPos.xPct, 3, 97, 95) * 10) / 10,
+          yPct: Math.round(clamp(parsed.fabPos.yPct, 8, 94, 32) * 10) / 10,
+        }
+      : { ...fallback.fabPos };
+
     return {
       version: 1,
       enabled: Boolean(parsed.enabled),
+      collapsed: Boolean(parsed.collapsed),
+      showFloatingBall: parsed.showFloatingBall !== false,
+      fabPos,
       globalOpacity: Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100,
       snapToGrid: parsed.snapToGrid !== false,
       activeProfileId,
@@ -369,6 +526,14 @@ export function saveCustomButtonsState(state) {
     const payload = {
       version: 1,
       enabled: Boolean(state.enabled),
+      collapsed: Boolean(state.collapsed),
+      showFloatingBall: state.showFloatingBall !== false,
+      fabPos: state.fabPos
+        ? {
+            xPct: clamp(state.fabPos.xPct, 3, 97, 95),
+            yPct: clamp(state.fabPos.yPct, 8, 94, 32),
+          }
+        : { xPct: 95, yPct: 32 },
       globalOpacity: state.globalOpacity,
       snapToGrid: Boolean(state.snapToGrid),
       activeProfileId: state.activeProfileId,
@@ -436,6 +601,8 @@ export function createNewButton(overrides = {}) {
     width: 56,
     height: 42,
     shape: 'rounded',
+    borderRadius: null,
+    borderWidth: 1,
     tone: 'default',
     opacity: null,
     fontSize: 13,

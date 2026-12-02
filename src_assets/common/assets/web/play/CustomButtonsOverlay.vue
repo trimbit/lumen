@@ -4,7 +4,7 @@
     ref="rootRef"
     class="cb-layer"
     :class="{ 'cb-layer-editing': editing }"
-    @mousedown.stop
+    @mousedown="onLayerMouseDown"
     @contextmenu.prevent
     @pointerdown="onBackdropPointerDown"
   >
@@ -20,49 +20,81 @@
       :style="{ top: `${guideY}%` }"
     ></div>
 
-    <!-- Custom On-Screen Buttons -->
+    <!-- Custom On-Screen Buttons (hidden in runtime mode when collapsed) -->
+    <template v-if="editing || !state.collapsed">
+      <button
+        v-for="btn in activeButtons"
+        :key="btn.id"
+        type="button"
+        class="cb-btn"
+        :class="[
+          `cb-shape-${btn.shape}`,
+          `cb-tone-${btn.tone}`,
+          {
+            'cb-btn-pressed': !editing && pressedIds.has(btn.id),
+            'cb-btn-toggled': !editing && isButtonActiveVisual(btn),
+            'cb-btn-autotap': !editing && autoTapTimers.has(btn.id),
+            'cb-btn-editing': editing,
+            'cb-btn-selected': editing && selectedIds.has(btn.id),
+            'cb-btn-locked': btn.locked,
+            'cb-btn-dragging': editing && dragState?.activeIds?.has(btn.id),
+          },
+        ]"
+        :style="buttonStyle(btn)"
+        @pointerdown.stop="onButtonPointerDown(btn, $event)"
+        @pointermove.stop="onButtonPointerMove(btn, $event)"
+        @pointerup.stop="onButtonPointerUp(btn, $event)"
+        @pointercancel.stop="onButtonPointerUp(btn, $event)"
+        @lostpointercapture="onButtonLostCapture(btn, $event)"
+        @click.stop="onButtonClick(btn, $event)"
+        @dblclick.stop="onButtonDblClick(btn)"
+      >
+        <span class="cb-btn-label">{{ btn.label }}</span>
+
+        <!-- Runtime mode trigger indicator dots -->
+        <span
+          v-if="!editing && (btn.trigger === 'toggle' || btn.trigger === 'autotap')"
+          class="cb-dot-toggle"
+          :class="{
+            active: toggledIds.has(btn.id) || autoTapTimers.has(btn.id),
+            autotap: btn.trigger === 'autotap',
+          }"
+        ></span>
+
+        <!-- Edit mode badges -->
+        <span v-if="editing && btn.locked" class="cb-badge-lock" :title="$t('play.custom_locked')">
+          <Lock :size="9" />
+        </span>
+
+        <!-- Corner resize handle for single selected unlocked button -->
+        <span
+          v-if="editing && singleSelectedButton?.id === btn.id && !btn.locked"
+          class="cb-resize-handle"
+          :title="$t('play.custom_resize_hint')"
+          @pointerdown.prevent.stop="onResizePointerDown(btn, $event)"
+          @pointermove.stop="onResizePointerMove($event)"
+          @pointerup.prevent.stop="onResizePointerUp($event)"
+          @pointercancel.prevent.stop="onResizePointerUp($event)"
+        ></span>
+      </button>
+    </template>
+
+    <!-- VoidLink-style Draggable Floating Collapse/Edit Ball (Runtime Mode) -->
     <button
-      v-for="btn in activeButtons"
-      :key="btn.id"
+      v-if="!editing && (state.showFloatingBall || state.collapsed)"
       type="button"
-      class="cb-btn"
-      :class="[
-        `cb-shape-${btn.shape}`,
-        `cb-tone-${btn.tone}`,
-        {
-          'cb-btn-pressed': !editing && pressedIds.has(btn.id),
-          'cb-btn-toggled': !editing && toggledIds.has(btn.id),
-          'cb-btn-editing': editing,
-          'cb-btn-selected': editing && selectedId === btn.id,
-          'cb-btn-locked': btn.locked,
-          'cb-btn-dragging': editing && dragState?.btnId === btn.id,
-        },
-      ]"
-      :style="buttonStyle(btn)"
-      @pointerdown.prevent.stop="onButtonPointerDown(btn, $event)"
-      @pointermove.stop="onButtonPointerMove(btn, $event)"
-      @pointerup.prevent.stop="onButtonPointerUp(btn, $event)"
-      @pointercancel.prevent.stop="onButtonPointerUp(btn, $event)"
-      @lostpointercapture="onButtonLostCapture(btn, $event)"
+      class="cb-fab"
+      :class="{ 'cb-fab-collapsed': state.collapsed }"
+      :style="fabStyle"
+      :title="$t('play.custom_fab_hint')"
+      @pointerdown.prevent.stop="onFabPointerDown($event)"
+      @pointermove.stop="onFabPointerMove($event)"
+      @pointerup.prevent.stop="onFabPointerUp($event)"
+      @pointercancel.prevent.stop="onFabPointerCancel($event)"
     >
-      <span class="cb-btn-label">{{ btn.label }}</span>
-
-      <!-- Trigger / Lock indicators -->
-      <span v-if="!editing && btn.trigger === 'toggle'" class="cb-dot-toggle" :class="{ active: toggledIds.has(btn.id) }"></span>
-      <span v-if="editing && btn.locked" class="cb-badge-lock" :title="$t('play.custom_locked')">
-        <Lock :size="9" />
-      </span>
-
-      <!-- Corner resize handle for selected unlocked button in Edit Mode -->
-      <span
-        v-if="editing && selectedId === btn.id && !btn.locked"
-        class="cb-resize-handle"
-        :title="$t('play.custom_resize_hint')"
-        @pointerdown.prevent.stop="onResizePointerDown(btn, $event)"
-        @pointermove.stop="onResizePointerMove($event)"
-        @pointerup.prevent.stop="onResizePointerUp($event)"
-        @pointercancel.prevent.stop="onResizePointerUp($event)"
-      ></span>
+      <Layers v-if="state.collapsed" :size="14" />
+      <EyeOff v-else :size="13" />
+      <span v-if="state.collapsed" class="cb-fab-count">{{ activeButtons.length }}</span>
     </button>
 
     <!-- Edit Mode Top Floating Toolbar -->
@@ -84,7 +116,7 @@
           type="button"
           class="cb-tbtn"
           :class="{ active: profileMenuOpen }"
-          @click="profileMenuOpen = !profileMenuOpen"
+          @click="toggleProfileMenu"
           :title="$t('play.custom_manage_profiles')"
         >
           <FolderCog :size="14" />
@@ -94,9 +126,45 @@
       <span class="cb-bar-sep"></span>
 
       <div class="cb-edit-group">
-        <button type="button" class="cb-tbtn cb-tbtn-accent" @click="addNewButton" :title="$t('play.custom_add_btn')">
+        <button
+          type="button"
+          class="cb-tbtn cb-tbtn-accent"
+          :class="{ active: paletteOpen }"
+          @click="togglePalette"
+          :title="$t('play.custom_add_btn')"
+        >
           <Plus :size="14" />
           <span class="cb-tbtn-text">{{ $t('play.custom_add_btn') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="cb-tbtn"
+          :disabled="undoStack.length === 0"
+          @click="undo"
+          :title="$t('play.custom_undo')"
+        >
+          <Undo2 :size="14" />
+        </button>
+
+        <button
+          type="button"
+          class="cb-tbtn"
+          :disabled="redoStack.length === 0"
+          @click="redo"
+          :title="$t('play.custom_redo')"
+        >
+          <Redo2 :size="14" />
+        </button>
+
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: multiSelectMode }"
+          @click="toggleMultiSelectMode"
+          :title="$t('play.custom_multi_select')"
+        >
+          <CheckSquare :size="14" />
         </button>
 
         <button
@@ -167,6 +235,10 @@
           </button>
         </div>
         <div class="cb-pop-actions">
+          <label class="cb-pop-toggle">
+            <input type="checkbox" v-model="state.showFloatingBall" />
+            <span>{{ $t('play.custom_show_fab') }}</span>
+          </label>
           <button type="button" class="cb-pop-item" @click="createBlankProfile">
             <FilePlus2 :size="13" />
             <span>{{ $t('play.custom_new_profile') }}</span>
@@ -200,333 +272,668 @@
       </div>
     </div>
 
+    <!-- VoidLink-style Quick Widget Palette Drawer -->
+    <div v-if="editing && paletteOpen" class="cb-palette" @pointerdown.stop @click.stop>
+      <div class="cb-ins-header">
+        <span class="cb-ins-title">{{ $t('play.custom_palette_title') }}</span>
+        <div class="cb-ins-header-actions">
+          <button type="button" class="cb-tbtn cb-tbtn-accent" @click="addBlankCustomButton">
+            <Plus :size="12" />
+            <span>{{ $t('play.custom_blank_btn') }}</span>
+          </button>
+          <button type="button" class="cb-tbtn" @click="paletteOpen = false">
+            <X :size="13" />
+          </button>
+        </div>
+      </div>
+
+      <div class="cb-palette-tabs">
+        <button
+          v-for="g in WIDGET_PALETTE_GROUPS"
+          :key="g.id"
+          type="button"
+          class="cb-seg-btn"
+          :class="{ active: activePaletteGroup === g.id }"
+          @click="activePaletteGroup = g.id"
+        >
+          {{ $t(g.labelKey) }}
+        </button>
+      </div>
+
+      <div class="cb-palette-grid">
+        <button
+          v-for="(tpl, idx) in currentPaletteItems"
+          :key="`${activePaletteGroup}_${idx}`"
+          type="button"
+          class="cb-pal-chip"
+          @click="addButtonFromTemplate(tpl)"
+        >
+          <span>{{ tpl.label }}</span>
+          <span v-if="tpl.trigger === 'toggle'" class="cb-pal-tag">锁</span>
+          <span v-else-if="tpl.trigger === 'hold'" class="cb-pal-tag">按</span>
+          <span v-else-if="tpl.type === 'macro'" class="cb-pal-tag">宏</span>
+        </button>
+      </div>
+    </div>
+
     <!-- Empty-selection Edit Hint -->
-    <div v-if="editing && !selectedButton" class="cb-edit-hint" @pointerdown.stop>
+    <div v-if="editing && selectedIds.size === 0 && !paletteOpen" class="cb-edit-hint" @pointerdown.stop>
       {{ $t('play.custom_edit_hint') }}
     </div>
 
-    <!-- Selected Button Inspector Panel (moves opposite selected button horizontally) -->
+    <!-- Single-Button Compact Floating Quick Action Bar (VoidLink-style non-blocking bar) -->
     <div
-      v-if="editing && selectedButton"
+      v-if="editing && singleSelectedButton && !inspectorOpen"
+      class="cb-quick-bar"
+      @pointerdown.stop
+      @click.stop
+    >
+      <span class="cb-qbar-name">{{ singleSelectedButton.label }}</span>
+      <span class="cb-bar-sep"></span>
+
+      <button
+        v-if="supportsTriggerMode(singleSelectedButton.type)"
+        type="button"
+        class="cb-tbtn"
+        :class="{ active: singleSelectedButton.trigger === 'toggle' || singleSelectedButton.trigger === 'autotap' }"
+        @click="cycleTriggerMode(singleSelectedButton)"
+        :title="$t('play.custom_trigger_mode')"
+      >
+        <span>{{ triggerModeLabel(singleSelectedButton.trigger) }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="cb-tbtn"
+        :class="{ active: singleSelectedButton.locked }"
+        @click="toggleSelectedLock"
+        :title="singleSelectedButton.locked ? $t('play.custom_unlock_btn') : $t('play.custom_lock_btn')"
+      >
+        <Lock v-if="singleSelectedButton.locked" :size="13" />
+        <Unlock v-else :size="13" />
+        <span class="cb-tbtn-text">{{ singleSelectedButton.locked ? $t('play.custom_fixed_lock') : $t('play.custom_free_move') }}</span>
+      </button>
+
+      <button type="button" class="cb-tbtn cb-tbtn-accent" @click="openInspector">
+        <SlidersHorizontal :size="13" />
+        <span>{{ $t('play.custom_btn_settings') }}</span>
+      </button>
+
+      <button type="button" class="cb-tbtn" @click="duplicateSelectedButtons" :title="$t('play.custom_duplicate_btn')">
+        <Copy :size="13" />
+      </button>
+
+      <button
+        type="button"
+        class="cb-tbtn cb-tbtn-danger"
+        :disabled="singleSelectedButton.locked"
+        @click="deleteSelectedButtons"
+        :title="$t('play.custom_delete_btn')"
+      >
+        <Trash2 :size="13" />
+      </button>
+    </div>
+
+    <!-- Multi-Select Batch Alignment & Action Bar -->
+    <div
+      v-if="editing && selectedIds.size >= 2"
+      class="cb-quick-bar cb-batch-bar"
+      @pointerdown.stop
+      @click.stop
+    >
+      <span class="cb-qbar-name">{{ $t('play.custom_selected_count', { count: selectedIds.size }) }}</span>
+      <span class="cb-bar-sep"></span>
+
+      <button type="button" class="cb-tbtn" @click="alignSelected('left')" :title="$t('play.custom_align_left')">
+        <AlignStartVertical :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="alignSelected('centerX')" :title="$t('play.custom_align_cx')">
+        <AlignCenterVertical :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="alignSelected('right')" :title="$t('play.custom_align_right')">
+        <AlignEndVertical :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="alignSelected('top')" :title="$t('play.custom_align_top')">
+        <AlignStartHorizontal :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="alignSelected('centerY')" :title="$t('play.custom_align_cy')">
+        <AlignCenterHorizontal :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="alignSelected('bottom')" :title="$t('play.custom_align_bottom')">
+        <AlignEndHorizontal :size="13" />
+      </button>
+
+      <template v-if="selectedIds.size >= 3">
+        <span class="cb-bar-sep"></span>
+        <button type="button" class="cb-tbtn" @click="distributeSelected('x')" :title="$t('play.custom_dist_h')">↔</button>
+        <button type="button" class="cb-tbtn" @click="distributeSelected('y')" :title="$t('play.custom_dist_v')">↕</button>
+      </template>
+
+      <span class="cb-bar-sep"></span>
+      <button type="button" class="cb-tbtn" @click="matchSizeSelected" :title="$t('play.custom_match_size')">
+        <Maximize :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="setBatchLock(true)" :title="$t('play.custom_lock_btn')">
+        <Lock :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="setBatchLock(false)" :title="$t('play.custom_unlock_btn')">
+        <Unlock :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="duplicateSelectedButtons" :title="$t('play.custom_duplicate_btn')">
+        <Copy :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn cb-tbtn-danger" @click="deleteSelectedButtons" :title="$t('play.custom_delete_btn')">
+        <Trash2 :size="13" />
+      </button>
+      <button type="button" class="cb-tbtn" @click="clearSelection">
+        <X :size="13" />
+      </button>
+    </div>
+
+    <!-- Detailed 3-Tab Button Property Inspector -->
+    <div
+      v-if="editing && singleSelectedButton && inspectorOpen"
       class="cb-inspector"
-      :class="selectedButton.xPct > 52 ? 'cb-inspector-left' : 'cb-inspector-right'"
+      :class="singleSelectedButton.xPct > 52 ? 'cb-inspector-left' : 'cb-inspector-right'"
       @pointerdown.stop
       @click.stop
     >
       <div class="cb-ins-header">
         <div class="cb-ins-title">
           <span>{{ $t('play.custom_btn_settings') }}</span>
-          <span class="cb-ins-coords">{{ Math.round(selectedButton.xPct) }}%, {{ Math.round(selectedButton.yPct) }}%</span>
+          <span class="cb-ins-coords">{{ Math.round(singleSelectedButton.xPct) }}%, {{ Math.round(singleSelectedButton.yPct) }}%</span>
         </div>
         <div class="cb-ins-header-actions">
           <button
             type="button"
             class="cb-tbtn"
-            :class="{ active: selectedButton.locked }"
+            :class="{ active: singleSelectedButton.locked }"
             @click="toggleSelectedLock"
-            :title="selectedButton.locked ? $t('play.custom_unlock_btn') : $t('play.custom_lock_btn')"
+            :title="singleSelectedButton.locked ? $t('play.custom_unlock_btn') : $t('play.custom_lock_btn')"
           >
-            <Lock v-if="selectedButton.locked" :size="13" />
+            <Lock v-if="singleSelectedButton.locked" :size="13" />
             <Unlock v-else :size="13" />
           </button>
-          <button type="button" class="cb-tbtn" @click="duplicateSelectedButton" :title="$t('play.custom_duplicate_btn')">
+          <button type="button" class="cb-tbtn" @click="duplicateSelectedButtons" :title="$t('play.custom_duplicate_btn')">
             <Copy :size="13" />
           </button>
           <button
             type="button"
             class="cb-tbtn cb-tbtn-danger"
-            :disabled="selectedButton.locked"
-            @click="deleteSelectedButton"
+            :disabled="singleSelectedButton.locked"
+            @click="deleteSelectedButtons"
             :title="$t('play.custom_delete_btn')"
           >
             <Trash2 :size="13" />
           </button>
-          <button type="button" class="cb-tbtn" @click="selectedId = null">
+          <button type="button" class="cb-tbtn" @click="inspectorOpen = false">
             <X :size="13" />
           </button>
         </div>
       </div>
 
+      <!-- Inspector Tabs -->
+      <div class="cb-ins-tabs">
+        <button
+          type="button"
+          class="cb-ins-tab"
+          :class="{ active: inspectorTab === 'action' }"
+          @click="inspectorTab = 'action'"
+        >
+          {{ $t('play.custom_tab_action') }}
+        </button>
+        <button
+          type="button"
+          class="cb-ins-tab"
+          :class="{ active: inspectorTab === 'style' }"
+          @click="inspectorTab = 'style'"
+        >
+          {{ $t('play.custom_tab_style') }}
+        </button>
+        <button
+          type="button"
+          class="cb-ins-tab"
+          :class="{ active: inspectorTab === 'layout' }"
+          @click="inspectorTab = 'layout'"
+        >
+          {{ $t('play.custom_tab_layout') }}
+        </button>
+      </div>
+
       <div class="cb-ins-body">
-        <!-- Position Mode: Free Move vs Fixed Lock -->
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_position_mode') }}</span>
-          <div class="cb-seg">
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: !selectedButton.locked }"
-              @click="selectedButton.locked = false"
-            >
-              <Move :size="11" />
-              <span>{{ $t('play.custom_free_move') }}</span>
-            </button>
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.locked }"
-              @click="selectedButton.locked = true"
-            >
-              <Lock :size="11" />
-              <span>{{ $t('play.custom_fixed_lock') }}</span>
-            </button>
+        <!-- TAB 1: ACTION -->
+        <template v-if="inspectorTab === 'action'">
+          <div class="cb-ins-section">
+            <div class="cb-ins-label mb-1">{{ $t('play.custom_action_type') }}</div>
+            <div class="cb-seg cb-seg-wrap">
+              <button
+                v-for="t in ACTION_TYPES"
+                :key="t.value"
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.type === t.value }"
+                @click="changeButtonType(singleSelectedButton, t.value)"
+              >
+                {{ $t(t.labelKey) }}
+              </button>
+            </div>
           </div>
-        </div>
 
-        <!-- Label -->
-        <div class="cb-ins-row">
-          <label class="cb-ins-label">{{ $t('play.custom_label') }}</label>
-          <input
-            type="text"
-            class="cb-input"
-            v-model="selectedButton.label"
-            maxlength="24"
-          />
-        </div>
-
-        <!-- Action Type -->
-        <div class="cb-ins-section">
-          <div class="cb-ins-label mb-1">{{ $t('play.custom_action_type') }}</div>
-          <div class="cb-seg cb-seg-wrap">
-            <button
-              v-for="t in ACTION_TYPES"
-              :key="t.value"
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.type === t.value }"
-              @click="changeButtonType(selectedButton, t.value)"
-            >
-              {{ $t(t.labelKey) }}
-            </button>
+          <!-- Key / Combo Physical Key Recorder -->
+          <div v-if="singleSelectedButton.type === 'key' || singleSelectedButton.type === 'combo'" class="cb-ins-section">
+            <div class="cb-ins-label mb-1">{{ $t('play.custom_key_record') }}</div>
+            <input
+              type="text"
+              readonly
+              class="cb-input cb-recorder-input"
+              :class="{ recording: isRecordingKey }"
+              :value="isRecordingKey ? $t('play.custom_key_recording') : currentBindingPreview(singleSelectedButton)"
+              @focus="isRecordingKey = true"
+              @blur="isRecordingKey = false"
+              @keydown.prevent.stop="onRecordKeyDown($event)"
+            />
           </div>
-        </div>
 
-        <!-- Key / Combo Physical Key Recorder -->
-        <div v-if="selectedButton.type === 'key' || selectedButton.type === 'combo'" class="cb-ins-section">
-          <div class="cb-ins-label mb-1">{{ $t('play.custom_key_record') }}</div>
-          <input
-            type="text"
-            readonly
-            class="cb-input cb-recorder-input"
-            :class="{ recording: isRecordingKey }"
-            :value="isRecordingKey ? $t('play.custom_key_recording') : currentBindingPreview(selectedButton)"
-            @focus="isRecordingKey = true"
-            @blur="isRecordingKey = false"
-            @keydown.prevent.stop="onRecordKeyDown($event)"
-          />
-        </div>
-
-        <!-- Modifiers (for combo) -->
-        <div v-if="selectedButton.type === 'combo'" class="cb-ins-section">
-          <div class="cb-ins-label mb-1">{{ $t('play.custom_modifiers') }}</div>
-          <div class="cb-seg">
-            <button
-              v-for="m in MODIFIER_OPTIONS"
-              :key="m.vk"
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.modifiers.includes(m.vk) }"
-              @click="toggleComboModifier(selectedButton, m.vk)"
-            >
-              {{ m.symbol }}
-            </button>
+          <!-- Modifiers (for combo) -->
+          <div v-if="singleSelectedButton.type === 'combo'" class="cb-ins-section">
+            <div class="cb-ins-label mb-1">{{ $t('play.custom_modifiers') }}</div>
+            <div class="cb-seg">
+              <button
+                v-for="m in MODIFIER_OPTIONS"
+                :key="m.vk"
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.modifiers.includes(m.vk) }"
+                @click="toggleComboModifier(singleSelectedButton, m.vk)"
+              >
+                {{ m.symbol }}
+              </button>
+            </div>
           </div>
-        </div>
 
-        <!-- Key Selector (for key & combo) -->
-        <div v-if="selectedButton.type === 'key' || selectedButton.type === 'combo'" class="cb-ins-row">
-          <label class="cb-ins-label">{{ $t('play.custom_key_code') }}</label>
-          <select
-            class="cb-select"
-            :value="selectedButton.vk"
-            @change="onSelectKeyVk(selectedButton, Number($event.target.value))"
-          >
-            <option v-if="selectedButton.type === 'combo'" :value="0">—</option>
-            <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
-              <option v-for="k in g.keys" :key="k.vk" :value="k.vk">
-                {{ k.label }}
-              </option>
-            </optgroup>
-          </select>
-        </div>
-
-        <!-- Mouse Button Selector -->
-        <div v-if="selectedButton.type === 'mouse'" class="cb-ins-row">
-          <label class="cb-ins-label">{{ $t('play.custom_mouse_btn') }}</label>
-          <select
-            class="cb-select"
-            :value="selectedButton.mouseButton"
-            @change="onSelectMouseButton(selectedButton, Number($event.target.value))"
-          >
-            <option v-for="m in MOUSE_BUTTON_OPTIONS" :key="m.value" :value="m.value">
-              {{ m.label }}
-            </option>
-          </select>
-        </div>
-
-        <!-- Scroll Options -->
-        <template v-if="selectedButton.type === 'scroll'">
-          <div class="cb-ins-row">
-            <label class="cb-ins-label">{{ $t('play.custom_scroll_dir') }}</label>
+          <!-- Key Selector (for key & combo) -->
+          <div v-if="singleSelectedButton.type === 'key' || singleSelectedButton.type === 'combo'" class="cb-ins-row">
+            <label class="cb-ins-label">{{ $t('play.custom_key_code') }}</label>
             <select
               class="cb-select"
-              :value="selectedButton.scrollDir"
-              @change="onSelectScrollDir(selectedButton, $event.target.value)"
+              :value="singleSelectedButton.vk"
+              @change="onSelectKeyVk(singleSelectedButton, Number($event.target.value))"
             >
-              <option v-for="s in SCROLL_DIRECTION_OPTIONS" :key="s.value" :value="s.value">
-                {{ s.label }}
+              <option v-if="singleSelectedButton.type === 'combo'" :value="0">—</option>
+              <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
+                <option v-for="k in g.keys" :key="k.vk" :value="k.vk">
+                  {{ k.label }}
+                </option>
+              </optgroup>
+            </select>
+          </div>
+
+          <!-- Mouse Button Selector -->
+          <div v-if="singleSelectedButton.type === 'mouse'" class="cb-ins-row">
+            <label class="cb-ins-label">{{ $t('play.custom_mouse_btn') }}</label>
+            <select
+              class="cb-select"
+              :value="singleSelectedButton.mouseButton"
+              @change="onSelectMouseButton(singleSelectedButton, Number($event.target.value))"
+            >
+              <option v-for="m in MOUSE_BUTTON_OPTIONS" :key="m.value" :value="m.value">
+                {{ m.label }}
               </option>
             </select>
           </div>
-          <div class="cb-ins-row">
-            <span class="cb-ins-label">{{ $t('play.custom_scroll_step') }}: <strong>{{ selectedButton.scrollStep }}</strong></span>
-            <input type="range" class="cb-range" min="1" max="12" step="1" v-model.number="selectedButton.scrollStep" />
+
+          <!-- Scroll Options -->
+          <template v-if="singleSelectedButton.type === 'scroll'">
+            <div class="cb-ins-row">
+              <label class="cb-ins-label">{{ $t('play.custom_scroll_dir') }}</label>
+              <select
+                class="cb-select"
+                :value="singleSelectedButton.scrollDir"
+                @change="onSelectScrollDir(singleSelectedButton, $event.target.value)"
+              >
+                <option v-for="s in SCROLL_DIRECTION_OPTIONS" :key="s.value" :value="s.value">
+                  {{ s.label }}
+                </option>
+              </select>
+            </div>
+            <div class="cb-ins-row">
+              <span class="cb-ins-label">{{ $t('play.custom_scroll_step') }}: <strong>{{ singleSelectedButton.scrollStep }}</strong></span>
+              <input type="range" class="cb-range" min="1" max="12" step="1" v-model.number="singleSelectedButton.scrollStep" />
+            </div>
+          </template>
+
+          <!-- Text Snippet -->
+          <div v-if="singleSelectedButton.type === 'text'" class="cb-ins-section">
+            <label class="cb-ins-label mb-1">{{ $t('play.custom_text_payload') }}</label>
+            <input
+              type="text"
+              class="cb-input"
+              v-model="singleSelectedButton.text"
+              :placeholder="$t('play.custom_text_placeholder')"
+              maxlength="256"
+            />
+          </div>
+
+          <!-- Macro Sequence Builder (VoidLink-style multi-step macro) -->
+          <div v-if="singleSelectedButton.type === 'macro'" class="cb-ins-section">
+            <div class="cb-ins-row mb-1">
+              <span class="cb-ins-label">{{ $t('play.custom_macro_steps') }} ({{ singleSelectedButton.macroSteps.length }})</span>
+              <div class="cb-seg">
+                <button type="button" class="cb-seg-btn" @click="addMacroStep(singleSelectedButton, 'combo')">+键</button>
+                <button type="button" class="cb-seg-btn" @click="addMacroStep(singleSelectedButton, 'text')">+文本</button>
+                <button type="button" class="cb-seg-btn" @click="addMacroStep(singleSelectedButton, 'delay')">+延时</button>
+              </div>
+            </div>
+
+            <div v-if="singleSelectedButton.macroSteps.length === 0" class="cb-macro-empty">
+              {{ $t('play.custom_macro_empty') }}
+            </div>
+
+            <div v-for="(step, sIdx) in singleSelectedButton.macroSteps" :key="sIdx" class="cb-macro-step">
+              <span class="cb-macro-idx">{{ sIdx + 1 }}</span>
+
+              <template v-if="step.kind === 'delay'">
+                <span class="cb-ins-label">ms</span>
+                <input type="number" class="cb-input cb-macro-num" min="10" max="3000" step="10" v-model.number="step.delayMs" />
+              </template>
+
+              <template v-else-if="step.kind === 'text'">
+                <input type="text" class="cb-input cb-macro-grow" v-model="step.text" placeholder="Text..." maxlength="128" />
+              </template>
+
+              <template v-else>
+                <div class="cb-macro-mods">
+                  <button
+                    v-for="m in MODIFIER_OPTIONS"
+                    :key="m.vk"
+                    type="button"
+                    class="cb-mini-mod"
+                    :class="{ active: step.modifiers.includes(m.vk) }"
+                    @click="toggleStepMod(step, m.vk)"
+                  >
+                    {{ m.symbol }}
+                  </button>
+                </div>
+                <select class="cb-select cb-macro-key" :value="step.vk" @change="step.vk = Number($event.target.value)">
+                  <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
+                    <option v-for="k in g.keys" :key="k.vk" :value="k.vk">{{ k.short }}</option>
+                  </optgroup>
+                </select>
+              </template>
+
+              <button type="button" class="cb-tbtn cb-tbtn-danger cb-macro-del" @click="removeMacroStep(singleSelectedButton, sIdx)">
+                <X :size="11" />
+              </button>
+            </div>
+          </div>
+
+          <!-- Client Action Selector -->
+          <div v-if="singleSelectedButton.type === 'action'" class="cb-ins-row">
+            <label class="cb-ins-label">{{ $t('play.custom_client_action') }}</label>
+            <select
+              class="cb-select"
+              :value="singleSelectedButton.action"
+              @change="onSelectClientAction(singleSelectedButton, $event.target.value)"
+            >
+              <option v-for="a in CLIENT_ACTION_OPTIONS" :key="a.value" :value="a.value">
+                {{ $t(a.labelKey) }}
+              </option>
+            </select>
+          </div>
+
+          <!-- Trigger Mode (Tap / Hold / Toggle / Auto-Tap) -->
+          <div v-if="supportsTriggerMode(singleSelectedButton.type)" class="cb-ins-section">
+            <div class="cb-ins-label mb-1">{{ $t('play.custom_trigger_mode') }}</div>
+            <div class="cb-seg cb-seg-wrap">
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.trigger === 'tap' }"
+                @click="setTriggerMode(singleSelectedButton, 'tap')"
+              >
+                {{ $t('play.custom_trigger_tap') }}
+              </button>
+              <button
+                v-if="singleSelectedButton.type !== 'macro'"
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.trigger === 'hold' }"
+                @click="setTriggerMode(singleSelectedButton, 'hold')"
+              >
+                {{ $t('play.custom_trigger_hold') }}
+              </button>
+              <button
+                v-if="singleSelectedButton.type !== 'scroll' && singleSelectedButton.type !== 'macro'"
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.trigger === 'toggle' }"
+                @click="setTriggerMode(singleSelectedButton, 'toggle')"
+              >
+                {{ $t('play.custom_trigger_toggle') }}
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.trigger === 'autotap' }"
+                @click="setTriggerMode(singleSelectedButton, 'autotap')"
+              >
+                {{ $t('play.custom_trigger_autotap') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Auto-Tap Interval -->
+          <div v-if="singleSelectedButton.trigger === 'autotap'" class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_autotap_ms') }}: <strong>{{ singleSelectedButton.autoTapMs }} ms</strong></span>
+            <input type="range" class="cb-range" min="40" max="1000" step="20" v-model.number="singleSelectedButton.autoTapMs" />
           </div>
         </template>
 
-        <!-- Text Snippet -->
-        <div v-if="selectedButton.type === 'text'" class="cb-ins-section">
-          <label class="cb-ins-label mb-1">{{ $t('play.custom_text_payload') }}</label>
-          <input
-            type="text"
-            class="cb-input"
-            v-model="selectedButton.text"
-            :placeholder="$t('play.custom_text_placeholder')"
-            maxlength="256"
-          />
-        </div>
+        <!-- TAB 2: STYLE -->
+        <template v-else-if="inspectorTab === 'style'">
+          <div class="cb-ins-row">
+            <label class="cb-ins-label">{{ $t('play.custom_label') }}</label>
+            <input type="text" class="cb-input" v-model="singleSelectedButton.label" maxlength="24" />
+          </div>
 
-        <!-- Client Action Selector -->
-        <div v-if="selectedButton.type === 'action'" class="cb-ins-row">
-          <label class="cb-ins-label">{{ $t('play.custom_client_action') }}</label>
-          <select
-            class="cb-select"
-            :value="selectedButton.action"
-            @change="onSelectClientAction(selectedButton, $event.target.value)"
-          >
-            <option v-for="a in CLIENT_ACTION_OPTIONS" :key="a.value" :value="a.value">
-              {{ $t(a.labelKey) }}
-            </option>
-          </select>
-        </div>
-
-        <!-- Trigger Mode (Tap / Hold / Toggle) -->
-        <div v-if="supportsTriggerMode(selectedButton.type)" class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_trigger_mode') }}</span>
-          <div class="cb-seg">
+          <!-- macOS Symbol Quick Picks -->
+          <div class="cb-symbol-bar">
             <button
+              v-for="sym in SYMBOL_QUICK_PICKS"
+              :key="sym"
               type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.trigger === 'tap' }"
-              @click="selectedButton.trigger = 'tap'"
+              class="cb-sym-btn"
+              @click="appendSymbol(singleSelectedButton, sym)"
             >
-              {{ $t('play.custom_trigger_tap') }}
-            </button>
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.trigger === 'hold' }"
-              @click="selectedButton.trigger = 'hold'"
-            >
-              {{ $t('play.custom_trigger_hold') }}
-            </button>
-            <button
-              v-if="selectedButton.type !== 'scroll'"
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.trigger === 'toggle' }"
-              @click="selectedButton.trigger = 'toggle'"
-            >
-              {{ $t('play.custom_trigger_toggle') }}
+              {{ sym }}
             </button>
           </div>
-        </div>
 
-        <!-- Appearance: Shape & Tone -->
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_shape') }}</span>
-          <div class="cb-seg">
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.shape === 'rounded' }"
-              @click="selectedButton.shape = 'rounded'"
-            >
-              {{ $t('play.custom_shape_rounded') }}
-            </button>
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.shape === 'pill' }"
-              @click="selectedButton.shape = 'pill'"
-            >
-              {{ $t('play.custom_shape_pill') }}
-            </button>
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: selectedButton.shape === 'circle' }"
-              @click="setCircleShape(selectedButton)"
-            >
-              {{ $t('play.custom_shape_circle') }}
-            </button>
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_shape') }}</span>
+            <div class="cb-seg">
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.shape === 'rounded' }"
+                @click="setShapePreset(singleSelectedButton, 'rounded')"
+              >
+                {{ $t('play.custom_shape_rounded') }}
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.shape === 'pill' }"
+                @click="setShapePreset(singleSelectedButton, 'pill')"
+              >
+                {{ $t('play.custom_shape_pill') }}
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.shape === 'circle' }"
+                @click="setShapePreset(singleSelectedButton, 'circle')"
+              >
+                {{ $t('play.custom_shape_circle') }}
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_tone') }}</span>
-          <div class="cb-tone-dots">
-            <button
-              v-for="tone in TONE_OPTIONS"
-              :key="tone"
-              type="button"
-              class="cb-tone-dot"
-              :class="[`cb-dot-${tone}`, { active: selectedButton.tone === tone }]"
-              @click="selectedButton.tone = tone"
-            ></button>
-          </div>
-        </div>
-
-        <!-- Dimensions -->
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_width') }}: <strong>{{ selectedButton.width }}</strong></span>
-          <input type="range" class="cb-range" min="32" max="160" step="2" v-model.number="selectedButton.width" />
-        </div>
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_height') }}: <strong>{{ selectedButton.height }}</strong></span>
-          <input type="range" class="cb-range" min="28" max="110" step="2" v-model.number="selectedButton.height" />
-        </div>
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_font_size') }}: <strong>{{ selectedButton.fontSize }}</strong></span>
-          <input type="range" class="cb-range" min="10" max="22" step="1" v-model.number="selectedButton.fontSize" />
-        </div>
-        <div class="cb-ins-row">
-          <span class="cb-ins-label">
-            {{ $t('play.custom_btn_opacity') }}:
-            <strong>{{ selectedButton.opacity === null ? $t('play.custom_inherit') : `${Math.round(selectedButton.opacity * 100)}%` }}</strong>
-          </span>
-          <div class="d-flex align-items-center gap-1">
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">
+              {{ $t('play.custom_corner_radius') }}:
+              <strong>{{ singleSelectedButton.borderRadius === null ? $t('play.custom_auto') : `${singleSelectedButton.borderRadius}px` }}</strong>
+            </span>
             <input
               type="range"
               class="cb-range"
-              style="width: 92px"
-              min="0.2"
-              max="1"
-              step="0.05"
-              :value="selectedButton.opacity ?? state.globalOpacity"
-              @input="selectedButton.opacity = Number($event.target.value)"
+              min="0"
+              max="40"
+              step="2"
+              :value="singleSelectedButton.borderRadius ?? (singleSelectedButton.shape === 'rounded' ? 10 : 40)"
+              @input="singleSelectedButton.borderRadius = Number($event.target.value)"
             />
-            <button
-              v-if="selectedButton.opacity !== null"
-              type="button"
-              class="cb-tbtn"
-              @click="selectedButton.opacity = null"
-              :title="$t('play.custom_inherit')"
-            >
-              <RotateCcw :size="11" />
-            </button>
           </div>
-        </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_border_width') }}: <strong>{{ singleSelectedButton.borderWidth }}px</strong></span>
+            <input type="range" class="cb-range" min="0" max="3" step="1" v-model.number="singleSelectedButton.borderWidth" />
+          </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_tone') }}</span>
+            <div class="cb-tone-dots">
+              <button
+                v-for="tone in TONE_OPTIONS"
+                :key="tone"
+                type="button"
+                class="cb-tone-dot"
+                :class="[`cb-dot-${tone}`, { active: singleSelectedButton.tone === tone }]"
+                @click="singleSelectedButton.tone = tone"
+              ></button>
+            </div>
+          </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_width') }}: <strong>{{ singleSelectedButton.width }}</strong></span>
+            <input type="range" class="cb-range" min="32" max="160" step="2" v-model.number="singleSelectedButton.width" />
+          </div>
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_height') }}: <strong>{{ singleSelectedButton.height }}</strong></span>
+            <input type="range" class="cb-range" min="28" max="110" step="2" v-model.number="singleSelectedButton.height" />
+          </div>
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_font_size') }}: <strong>{{ singleSelectedButton.fontSize }}</strong></span>
+            <input type="range" class="cb-range" min="10" max="22" step="1" v-model.number="singleSelectedButton.fontSize" />
+          </div>
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">
+              {{ $t('play.custom_btn_opacity') }}:
+              <strong>{{ singleSelectedButton.opacity === null ? $t('play.custom_inherit') : `${Math.round(singleSelectedButton.opacity * 100)}%` }}</strong>
+            </span>
+            <div class="d-flex align-items-center gap-1">
+              <input
+                type="range"
+                class="cb-range"
+                style="width: 90px"
+                min="0.2"
+                max="1"
+                step="0.05"
+                :value="singleSelectedButton.opacity ?? state.globalOpacity"
+                @input="singleSelectedButton.opacity = Number($event.target.value)"
+              />
+              <button
+                v-if="singleSelectedButton.opacity !== null"
+                type="button"
+                class="cb-tbtn"
+                @click="singleSelectedButton.opacity = null"
+                :title="$t('play.custom_inherit')"
+              >
+                <RotateCcw :size="11" />
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- TAB 3: LAYOUT (Free Move / Fixed Lock / Precision Nudge / Layer Order) -->
+        <template v-else>
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_position_mode') }}</span>
+            <div class="cb-seg">
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: !singleSelectedButton.locked }"
+                @click="singleSelectedButton.locked = false"
+              >
+                <Move :size="11" />
+                <span>{{ $t('play.custom_free_move') }}</span>
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: singleSelectedButton.locked }"
+                @click="singleSelectedButton.locked = true"
+              >
+                <Lock :size="11" />
+                <span>{{ $t('play.custom_fixed_lock') }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Precision Nudge Pad (VoidLink-style micro positioning for touchscreens) -->
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_nudge') }}</span>
+            <div class="cb-nudge-pad">
+              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(-0.5, 0)">←</button>
+              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0, -0.5)">↑</button>
+              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0, 0.5)">↓</button>
+              <button type="button" class="cb-tbtn" :disabled="singleSelectedButton.locked" @click="nudgeSelected(0.5, 0)">→</button>
+            </div>
+          </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">X / Y (%)</span>
+            <div class="cb-seg">
+              <input
+                type="number"
+                class="cb-input cb-coord-num"
+                min="2"
+                max="98"
+                step="0.5"
+                :disabled="singleSelectedButton.locked"
+                v-model.number="singleSelectedButton.xPct"
+              />
+              <input
+                type="number"
+                class="cb-input cb-coord-num"
+                min="6"
+                max="96"
+                step="0.5"
+                :disabled="singleSelectedButton.locked"
+                v-model.number="singleSelectedButton.yPct"
+              />
+            </div>
+          </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_quick_place') }}</span>
+            <div class="cb-seg">
+              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'left')">左</button>
+              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'centerX')">中</button>
+              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'right')">右</button>
+              <button type="button" class="cb-seg-btn" :disabled="singleSelectedButton.locked" @click="quickPlace(singleSelectedButton, 'centerY')">垂中</button>
+            </div>
+          </div>
+
+          <div class="cb-ins-row">
+            <span class="cb-ins-label">{{ $t('play.custom_layer_order') }}</span>
+            <div class="cb-seg">
+              <button type="button" class="cb-seg-btn" @click="moveButtonLayer(singleSelectedButton, 'front')">{{ $t('play.custom_bring_front') }}</button>
+              <button type="button" class="cb-seg-btn" @click="moveButtonLayer(singleSelectedButton, 'back')">{{ $t('play.custom_send_back') }}</button>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -603,18 +1010,31 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignStartHorizontal,
+  AlignStartVertical,
   ArrowDownUp,
   Check,
+  CheckSquare,
   Copy,
   Download,
+  EyeOff,
   FilePlus2,
   FolderCog,
   Grid3x3,
+  Layers,
   Lock,
+  Maximize,
   Move,
   Plus,
+  Redo2,
   RotateCcw,
+  SlidersHorizontal,
   Trash2,
+  Undo2,
   Unlock,
   Upload,
   X,
@@ -634,7 +1054,9 @@ import {
   MODIFIER_OPTIONS,
   MOUSE_BUTTON_OPTIONS,
   SCROLL_DIRECTION_OPTIONS,
+  SYMBOL_QUICK_PICKS,
   TONE_OPTIONS,
+  WIDGET_PALETTE_GROUPS,
   createBuiltinProfiles,
   createButtonId,
   createNewButton,
@@ -644,17 +1066,21 @@ import {
   modifiersToMask,
   parseImportedProfileJson,
   sanitizeButton,
+  sanitizeMacroStep,
   vkToShortLabel,
 } from './custom_buttons.js';
 
 const ACTION_TYPES = [
   { value: 'key', labelKey: 'play.custom_type_key' },
   { value: 'combo', labelKey: 'play.custom_type_combo' },
+  { value: 'macro', labelKey: 'play.custom_type_macro' },
   { value: 'mouse', labelKey: 'play.custom_type_mouse' },
   { value: 'scroll', labelKey: 'play.custom_type_scroll' },
   { value: 'text', labelKey: 'play.custom_type_text' },
   { value: 'action', labelKey: 'play.custom_type_action' },
 ];
+
+const MAX_UNDO_HISTORY = 40;
 
 const props = defineProps({
   session: { type: Object, default: null },
@@ -662,17 +1088,26 @@ const props = defineProps({
   editing: { type: Boolean, default: false },
   visible: { type: Boolean, default: false },
   isStreaming: { type: Boolean, default: false },
+  softKeyboardOpen: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(['update:editing', 'client-action', 'toast']);
 
 const rootRef = ref(null);
-const selectedId = ref(null);
+const selectedIds = reactive(new Set());
+const multiSelectMode = ref(false);
+const inspectorOpen = ref(false);
+const inspectorTab = ref('action');
+const paletteOpen = ref(false);
+const activePaletteGroup = ref(WIDGET_PALETTE_GROUPS[0].id);
 const profileMenuOpen = ref(false);
 const renameBuffer = ref('');
 const isRecordingKey = ref(false);
 const guideX = ref(null);
 const guideY = ref(null);
+
+const undoStack = ref([]);
+const redoStack = ref([]);
 
 const transferModal = reactive({
   open: false,
@@ -684,13 +1119,19 @@ const transferModal = reactive({
 // Runtime active state
 const pressedIds = reactive(new Set());
 const toggledIds = reactive(new Set());
+const autoTapTimers = reactive(new Map()); // btnId -> intervalId
 const activePointers = new Map(); // pointerId -> { btn, repeatTimer }
 const heldVks = new Set();
 const heldMouseButtons = new Set();
+let macroRunToken = 0;
 
 // Edit drag & resize state
 const dragState = ref(null);
 let resizeState = null;
+
+// Floating ball drag / long-press state
+let fabDrag = null;
+let fabLongPressTimer = null;
 
 const activeProfile = computed(() => {
   return (
@@ -702,13 +1143,27 @@ const activeProfile = computed(() => {
 
 const activeButtons = computed(() => activeProfile.value?.buttons || []);
 
-const selectedButton = computed(() => {
-  if (!selectedId.value) return null;
-  return activeButtons.value.find((b) => b.id === selectedId.value) || null;
+const singleSelectedButton = computed(() => {
+  if (selectedIds.size !== 1) return null;
+  const onlyId = selectedIds.values().next().value;
+  return activeButtons.value.find((b) => b.id === onlyId) || null;
+});
+
+const currentPaletteItems = computed(() => {
+  const g = WIDGET_PALETTE_GROUPS.find((item) => item.id === activePaletteGroup.value);
+  return g ? g.items : [];
 });
 
 const allButtonsLocked = computed(() => {
   return activeButtons.value.length > 0 && activeButtons.value.every((b) => b.locked);
+});
+
+const fabStyle = computed(() => {
+  const pos = props.state.fabPos || { xPct: 95, yPct: 32 };
+  return {
+    left: `${pos.xPct}%`,
+    top: `${pos.yPct}%`,
+  };
 });
 
 watch(
@@ -720,15 +1175,33 @@ watch(
 );
 
 watch(
+  () => props.state.activeProfileId,
+  () => {
+    clearSelection();
+    undoStack.value = [];
+    redoStack.value = [];
+  }
+);
+
+watch(
   () => props.editing,
   (isEdit) => {
     if (isEdit) {
       releaseAllVirtualInputs();
+      props.state.collapsed = false;
       profileMenuOpen.value = false;
+      paletteOpen.value = false;
+      inspectorOpen.value = false;
+      multiSelectMode.value = false;
       renameBuffer.value = activeProfile.value?.name || '';
+      undoStack.value = [];
+      redoStack.value = [];
     } else {
-      selectedId.value = null;
+      clearSelection();
       profileMenuOpen.value = false;
+      paletteOpen.value = false;
+      inspectorOpen.value = false;
+      multiSelectMode.value = false;
       transferModal.open = false;
       dragState.value = null;
       resizeState = null;
@@ -748,16 +1221,79 @@ watch(
   }
 );
 
+function snapshotButtons() {
+  return activeButtons.value.map((b) => JSON.parse(JSON.stringify(b)));
+}
+
+function pushUndoSnapshot() {
+  if (!activeProfile.value) return;
+  undoStack.value.push(snapshotButtons());
+  if (undoStack.value.length > MAX_UNDO_HISTORY) {
+    undoStack.value.shift();
+  }
+  redoStack.value = [];
+}
+
+function undo() {
+  if (!activeProfile.value || undoStack.value.length === 0) return;
+  redoStack.value.push(snapshotButtons());
+  const prev = undoStack.value.pop();
+  activeProfile.value.buttons.splice(0, activeProfile.value.buttons.length, ...prev.map(sanitizeButton));
+  pruneSelection();
+}
+
+function redo() {
+  if (!activeProfile.value || redoStack.value.length === 0) return;
+  undoStack.value.push(snapshotButtons());
+  const next = redoStack.value.pop();
+  activeProfile.value.buttons.splice(0, activeProfile.value.buttons.length, ...next.map(sanitizeButton));
+  pruneSelection();
+}
+
+function pruneSelection() {
+  const valid = new Set(activeButtons.value.map((b) => b.id));
+  for (const id of Array.from(selectedIds)) {
+    if (!valid.has(id)) selectedIds.delete(id);
+  }
+  if (selectedIds.size !== 1) inspectorOpen.value = false;
+}
+
+function clearSelection() {
+  selectedIds.clear();
+  inspectorOpen.value = false;
+}
+
+function isButtonActiveVisual(btn) {
+  if (toggledIds.has(btn.id)) return true;
+  if (autoTapTimers.has(btn.id)) return true;
+  if (btn.type === 'action' && btn.action === 'soft_keyboard' && props.softKeyboardOpen) return true;
+  return false;
+}
+
 function buttonStyle(btn) {
   const op = btn.opacity !== null && btn.opacity !== undefined ? btn.opacity : props.state.globalOpacity;
-  return {
+  const style = {
     left: `${btn.xPct}%`,
     top: `${btn.yPct}%`,
     width: `${btn.width}px`,
     height: `${btn.height}px`,
     fontSize: `${btn.fontSize || 13}px`,
-    opacity: props.editing ? Math.max(0.5, op) : op,
+    borderWidth: `${btn.borderWidth ?? 1}px`,
+    opacity: props.editing ? Math.max(0.45, op) : op,
   };
+  if (btn.borderRadius !== null && btn.borderRadius !== undefined) {
+    style.borderRadius = `${btn.borderRadius}px`;
+  }
+  return style;
+}
+
+function onLayerMouseDown(e) {
+  // In runtime mode, prevent default mousedown so tapping custom buttons NEVER steals
+  // focus from the hidden soft-keyboard input (fixing soft keyboard dismissing on tap).
+  if (!props.editing) {
+    e.preventDefault();
+  }
+  e.stopPropagation();
 }
 
 function sendBinary(pkt) {
@@ -822,19 +1358,97 @@ function setMouseDown(mouseButton, down) {
   sendBinary(encodeMouseButtonPacket(mouseButton, Boolean(down)));
 }
 
-function triggerButtonDown(btn, pointerId) {
-  vibrateTap();
+function sendComboPulse(modVks = [], vk = 0, extraMask = 0) {
+  const mask = modifiersToMask(modVks) | extraMask;
+  for (const mvk of modVks) {
+    sendBinary(encodeKeyboardPacket(mvk, true, mask, 0));
+  }
+  if (vk) {
+    sendBinary(encodeKeyboardPacket(vk, true, mask, 0));
+    sendBinary(encodeKeyboardPacket(vk, false, mask, 0));
+  }
+  for (let i = modVks.length - 1; i >= 0; i--) {
+    sendBinary(encodeKeyboardPacket(modVks[i], false, 0, 0));
+  }
+}
 
-  if (btn.type === 'action') {
-    emit('client-action', btn.action);
+async function runMacroSequence(btn) {
+  const token = macroRunToken;
+  const steps = Array.isArray(btn.macroSteps) ? btn.macroSteps : [];
+  for (const step of steps) {
+    if (token !== macroRunToken || !props.isStreaming || props.editing) return;
+    if (step.kind === 'delay') {
+      await new Promise((r) => setTimeout(r, Math.max(10, Number(step.delayMs) || 60)));
+    } else if (step.kind === 'text') {
+      if (step.text) {
+        const packets = encodeUtf8TextPackets(step.text);
+        for (const pkt of packets) sendBinary(pkt);
+      }
+    } else if (step.kind === 'key') {
+      const mask = getActiveToggledModMask();
+      sendBinary(encodeKeyboardPacket(step.vk, true, mask, 0));
+      sendBinary(encodeKeyboardPacket(step.vk, false, 0, 0));
+    } else {
+      sendComboPulse(step.modifiers || [], step.vk || 0, getActiveToggledModMask());
+    }
+  }
+}
+
+function fireSinglePulse(btn) {
+  if (btn.type === 'key') {
+    const mask = getActiveToggledModMask();
+    sendBinary(encodeKeyboardPacket(btn.vk, true, mask, 0));
+    sendBinary(encodeKeyboardPacket(btn.vk, false, 0, 0));
+  } else if (btn.type === 'combo') {
+    sendComboPulse(btn.modifiers, btn.vk, getActiveToggledModMask());
+  } else if (btn.type === 'mouse') {
+    sendBinary(encodeMouseButtonPacket(btn.mouseButton, true));
+    sendBinary(encodeMouseButtonPacket(btn.mouseButton, false));
+  } else if (btn.type === 'scroll') {
+    dispatchScroll(btn);
+  } else if (btn.type === 'macro') {
+    runMacroSequence(btn);
+  }
+}
+
+function toggleAutoTap(btn) {
+  const existing = autoTapTimers.get(btn.id);
+  if (existing) {
+    clearInterval(existing);
+    autoTapTimers.delete(btn.id);
     return;
   }
+  fireSinglePulse(btn);
+  const intervalMs = Math.max(40, Number(btn.autoTapMs) || 120);
+  const id = setInterval(() => {
+    if (!props.isStreaming || props.editing) {
+      clearInterval(id);
+      autoTapTimers.delete(btn.id);
+      return;
+    }
+    fireSinglePulse(btn);
+  }, intervalMs);
+  autoTapTimers.set(btn.id, id);
+}
+
+function triggerButtonDown(btn, pointerId) {
+  vibrateTap();
 
   if (btn.type === 'text') {
     if (btn.text) {
       const packets = encodeUtf8TextPackets(btn.text);
       for (const pkt of packets) sendBinary(pkt);
     }
+    return;
+  }
+
+  if (btn.trigger === 'autotap' && supportsTriggerMode(btn.type)) {
+    toggleAutoTap(btn);
+    return;
+  }
+
+  if (btn.type === 'macro') {
+    runMacroSequence(btn);
     return;
   }
 
@@ -888,16 +1502,7 @@ function triggerButtonDown(btn, pointerId) {
       for (const mvk of btn.modifiers) setKeyDown(mvk, true, mask);
       if (btn.vk) setKeyDown(btn.vk, true, mask);
     } else {
-      for (const mvk of btn.modifiers) {
-        sendBinary(encodeKeyboardPacket(mvk, true, mask, 0));
-      }
-      if (btn.vk) {
-        sendBinary(encodeKeyboardPacket(btn.vk, true, mask, 0));
-        sendBinary(encodeKeyboardPacket(btn.vk, false, mask, 0));
-      }
-      for (let i = btn.modifiers.length - 1; i >= 0; i--) {
-        sendBinary(encodeKeyboardPacket(btn.modifiers[i], false, 0, 0));
-      }
+      sendComboPulse(btn.modifiers, btn.vk, getActiveToggledModMask());
     }
     return;
   }
@@ -945,10 +1550,18 @@ function triggerButtonUp(pointerId) {
 }
 
 function releaseAllVirtualInputs() {
+  macroRunToken += 1;
+
   for (const [, entry] of activePointers.entries()) {
     if (entry.repeatTimer) clearInterval(entry.repeatTimer);
   }
   activePointers.clear();
+
+  for (const [, timerId] of autoTapTimers.entries()) {
+    clearInterval(timerId);
+  }
+  autoTapTimers.clear();
+
   pressedIds.clear();
   toggledIds.clear();
 
@@ -963,30 +1576,64 @@ function releaseAllVirtualInputs() {
   heldMouseButtons.clear();
 }
 
-// Button pointer handlers (split cleanly between Runtime vs Edit Mode)
+// Button pointer & click handlers
 function onButtonPointerDown(btn, e) {
   if (props.editing) {
+    e.preventDefault();
     profileMenuOpen.value = false;
-    selectedId.value = btn.id;
-    if (btn.locked) {
-      emit('toast', '🔒 Locked — unlock to move');
+
+    const addMode = multiSelectMode.value || e.shiftKey;
+    if (addMode) {
+      if (selectedIds.has(btn.id)) {
+        selectedIds.delete(btn.id);
+      } else {
+        selectedIds.add(btn.id);
+      }
+      if (selectedIds.size !== 1) inspectorOpen.value = false;
+    } else if (!selectedIds.has(btn.id)) {
+      selectedIds.clear();
+      selectedIds.add(btn.id);
+    }
+
+    // Collect unlocked buttons in current selection for single or group drag
+    const movable = activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked);
+    if (movable.length === 0) {
+      if (btn.locked) emit('toast', '🔒 Locked — unlock to move');
       return;
     }
+
     try {
       e.currentTarget?.setPointerCapture?.(e.pointerId);
     } catch (_) {}
+
+    const origins = new Map();
+    for (const m of movable) {
+      origins.set(m.id, { xPct: m.xPct, yPct: m.yPct });
+    }
+
     dragState.value = {
-      btnId: btn.id,
+      leadId: btn.id,
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      origXPct: btn.xPct,
-      origYPct: btn.yPct,
+      origins,
+      activeIds: new Set(movable.map((m) => m.id)),
+      moved: false,
+      snapshotPushed: false,
     };
     return;
   }
 
-  // Runtime mode
+  // Runtime mode:
+  // For client actions (soft_keyboard, fullscreen, clipboard, etc.), DO NOT call
+  // preventDefault() on pointerdown; execute inside @click so iOS/mobile Safari
+  // preserves user activation and keeps the native soft keyboard open!
+  if (btn.type === 'action') {
+    pressedIds.add(btn.id);
+    return;
+  }
+
+  e.preventDefault();
   try {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   } catch (_) {}
@@ -996,55 +1643,74 @@ function onButtonPointerDown(btn, e) {
 
 function onButtonPointerMove(btn, e) {
   if (!props.editing || !dragState.value) return;
-  if (dragState.value.btnId !== btn.id || dragState.value.pointerId !== e.pointerId) return;
+  if (dragState.value.pointerId !== e.pointerId) return;
+
+  const dxPx = e.clientX - dragState.value.startClientX;
+  const dyPx = e.clientY - dragState.value.startClientY;
+  if (!dragState.value.moved && Math.hypot(dxPx, dyPx) < 3) return;
+
+  if (!dragState.value.snapshotPushed) {
+    pushUndoSnapshot();
+    dragState.value.snapshotPushed = true;
+  }
+  dragState.value.moved = true;
 
   const vw = window.innerWidth || 1;
   const vh = window.innerHeight || 1;
-  let nextX = dragState.value.origXPct + ((e.clientX - dragState.value.startClientX) / vw) * 100;
-  let nextY = dragState.value.origYPct + ((e.clientY - dragState.value.startClientY) / vh) * 100;
-
-  nextX = Math.max(2, Math.min(98, nextX));
-  nextY = Math.max(6, Math.min(96, nextY));
+  let dXPct = (dxPx / vw) * 100;
+  let dYPct = (dyPx / vh) * 100;
 
   let snappedGuideX = null;
   let snappedGuideY = null;
 
-  if (props.state.snapToGrid) {
-    // Snap to viewport center or sibling button centers first (VoidLink-style alignment guides)
-    const snapTol = 1.4;
-    if (Math.abs(nextX - 50) <= snapTol) {
-      nextX = 50;
-      snappedGuideX = 50;
-    }
-    if (Math.abs(nextY - 50) <= snapTol) {
-      nextY = 50;
-      snappedGuideY = 50;
+  const leadOrig = dragState.value.origins.get(dragState.value.leadId) || dragState.value.origins.values().next().value;
+  if (leadOrig) {
+    let leadNextX = Math.max(2, Math.min(98, leadOrig.xPct + dXPct));
+    let leadNextY = Math.max(6, Math.min(96, leadOrig.yPct + dYPct));
+
+    if (props.state.snapToGrid) {
+      const snapTol = 1.4;
+      if (Math.abs(leadNextX - 50) <= snapTol) {
+        leadNextX = 50;
+        snappedGuideX = 50;
+      }
+      if (Math.abs(leadNextY - 50) <= snapTol) {
+        leadNextY = 50;
+        snappedGuideY = 50;
+      }
+
+      for (const other of activeButtons.value) {
+        if (dragState.value.activeIds.has(other.id)) continue;
+        if (snappedGuideX === null && Math.abs(leadNextX - other.xPct) <= snapTol) {
+          leadNextX = other.xPct;
+          snappedGuideX = other.xPct;
+        }
+        if (snappedGuideY === null && Math.abs(leadNextY - other.yPct) <= snapTol) {
+          leadNextY = other.yPct;
+          snappedGuideY = other.yPct;
+        }
+      }
+
+      if (snappedGuideX === null) leadNextX = Math.round(leadNextX * 2) / 2;
+      if (snappedGuideY === null) leadNextY = Math.round(leadNextY * 2) / 2;
+    } else {
+      leadNextX = Math.round(leadNextX * 10) / 10;
+      leadNextY = Math.round(leadNextY * 10) / 10;
     }
 
-    for (const other of activeButtons.value) {
-      if (other.id === btn.id) continue;
-      if (snappedGuideX === null && Math.abs(nextX - other.xPct) <= snapTol) {
-        nextX = other.xPct;
-        snappedGuideX = other.xPct;
-      }
-      if (snappedGuideY === null && Math.abs(nextY - other.yPct) <= snapTol) {
-        nextY = other.yPct;
-        snappedGuideY = other.yPct;
-      }
-    }
+    dXPct = leadNextX - leadOrig.xPct;
+    dYPct = leadNextY - leadOrig.yPct;
+  }
 
-    // Fallback to clean 1% grid step
-    if (snappedGuideX === null) nextX = Math.round(nextX);
-    if (snappedGuideY === null) nextY = Math.round(nextY);
-  } else {
-    nextX = Math.round(nextX * 10) / 10;
-    nextY = Math.round(nextY * 10) / 10;
+  for (const item of activeButtons.value) {
+    const orig = dragState.value.origins.get(item.id);
+    if (!orig) continue;
+    item.xPct = Math.round(Math.max(2, Math.min(98, orig.xPct + dXPct)) * 10) / 10;
+    item.yPct = Math.round(Math.max(6, Math.min(96, orig.yPct + dYPct)) * 10) / 10;
   }
 
   guideX.value = snappedGuideX;
   guideY.value = snappedGuideY;
-  btn.xPct = nextX;
-  btn.yPct = nextY;
 }
 
 function onButtonPointerUp(btn, e) {
@@ -1058,7 +1724,10 @@ function onButtonPointerUp(btn, e) {
   }
 
   pressedIds.delete(btn.id);
-  triggerButtonUp(e.pointerId);
+  if (btn.type !== 'action') {
+    e.preventDefault();
+    triggerButtonUp(e.pointerId);
+  }
 }
 
 function onButtonLostCapture(btn, e) {
@@ -1072,18 +1741,108 @@ function onButtonLostCapture(btn, e) {
   }
 
   pressedIds.delete(btn.id);
-  triggerButtonUp(e.pointerId);
+  if (btn.type !== 'action') {
+    triggerButtonUp(e.pointerId);
+  }
+}
+
+function onButtonClick(btn) {
+  if (props.editing) return;
+  if (btn.type !== 'action') return;
+  vibrateTap();
+  if (btn.action === 'collapse_buttons') {
+    props.state.collapsed = !props.state.collapsed;
+    return;
+  }
+  emit('client-action', btn.action);
+}
+
+function onButtonDblClick(btn) {
+  if (!props.editing) return;
+  selectedIds.clear();
+  selectedIds.add(btn.id);
+  paletteOpen.value = false;
+  inspectorOpen.value = true;
 }
 
 function onBackdropPointerDown() {
   if (!props.editing) return;
-  selectedId.value = null;
+  clearSelection();
   profileMenuOpen.value = false;
+  paletteOpen.value = false;
+}
+
+// Floating ball interactions (tap = collapse/expand, drag = reposition, long-press = edit mode)
+function clearFabLongPress() {
+  if (fabLongPressTimer) {
+    clearTimeout(fabLongPressTimer);
+    fabLongPressTimer = null;
+  }
+}
+
+function onFabPointerDown(e) {
+  try {
+    e.currentTarget?.setPointerCapture?.(e.pointerId);
+  } catch (_) {}
+  const pos = props.state.fabPos || { xPct: 95, yPct: 32 };
+  fabDrag = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    origX: pos.xPct,
+    origY: pos.yPct,
+    moved: false,
+    longPressed: false,
+  };
+  clearFabLongPress();
+  fabLongPressTimer = setTimeout(() => {
+    fabLongPressTimer = null;
+    if (fabDrag && !fabDrag.moved) {
+      fabDrag.longPressed = true;
+      vibrateTap();
+      emit('update:editing', true);
+    }
+  }, 480);
+}
+
+function onFabPointerMove(e) {
+  if (!fabDrag || fabDrag.pointerId !== e.pointerId) return;
+  const dx = e.clientX - fabDrag.startX;
+  const dy = e.clientY - fabDrag.startY;
+  if (!fabDrag.moved && Math.hypot(dx, dy) >= 6) {
+    fabDrag.moved = true;
+    clearFabLongPress();
+  }
+  if (!fabDrag.moved) return;
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  if (!props.state.fabPos) props.state.fabPos = { xPct: 95, yPct: 32 };
+  props.state.fabPos.xPct = Math.round(Math.max(3, Math.min(97, fabDrag.origX + (dx / vw) * 100)) * 10) / 10;
+  props.state.fabPos.yPct = Math.round(Math.max(8, Math.min(94, fabDrag.origY + (dy / vh) * 100)) * 10) / 10;
+}
+
+function onFabPointerUp(e) {
+  if (!fabDrag || fabDrag.pointerId !== e.pointerId) return;
+  clearFabLongPress();
+  const wasTap = !fabDrag.moved && !fabDrag.longPressed;
+  fabDrag = null;
+  if (wasTap) {
+    vibrateTap();
+    props.state.collapsed = !props.state.collapsed;
+  }
+}
+
+function onFabPointerCancel(e) {
+  if (fabDrag && fabDrag.pointerId === e.pointerId) {
+    clearFabLongPress();
+    fabDrag = null;
+  }
 }
 
 // Corner drag resize
 function onResizePointerDown(btn, e) {
   if (btn.locked) return;
+  pushUndoSnapshot();
   try {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   } catch (_) {}
@@ -1119,32 +1878,78 @@ function onResizePointerUp(e) {
   }
 }
 
-// Edit Mode toolbar & inspector actions
+// Edit toolbar actions
 function finishEditing() {
   emit('update:editing', false);
+}
+
+function toggleProfileMenu() {
+  profileMenuOpen.value = !profileMenuOpen.value;
+  if (profileMenuOpen.value) paletteOpen.value = false;
+}
+
+function togglePalette() {
+  paletteOpen.value = !paletteOpen.value;
+  if (paletteOpen.value) {
+    profileMenuOpen.value = false;
+    inspectorOpen.value = false;
+  }
+}
+
+function toggleMultiSelectMode() {
+  multiSelectMode.value = !multiSelectMode.value;
+  if (!multiSelectMode.value && selectedIds.size > 1) {
+    const first = selectedIds.values().next().value;
+    selectedIds.clear();
+    if (first) selectedIds.add(first);
+  }
+}
+
+function openInspector() {
+  paletteOpen.value = false;
+  inspectorOpen.value = true;
 }
 
 function selectProfile(id) {
   if (props.state.profiles.some((p) => p.id === id)) {
     props.state.activeProfileId = id;
-    selectedId.value = null;
+    clearSelection();
   }
 }
 
-function addNewButton() {
+function addButtonFromTemplate(tpl) {
   if (!activeProfile.value) return;
+  pushUndoSnapshot();
   const count = activeProfile.value.buttons.length;
   const offsetX = ((count % 5) - 2) * 6;
   const offsetY = (Math.floor(count / 5) % 3) * 6 - 4;
   const btn = createNewButton({
+    ...tpl,
     xPct: Math.max(10, Math.min(90, 50 + offsetX)),
-    yPct: Math.max(16, Math.min(86, 46 + offsetY)),
+    yPct: Math.max(18, Math.min(82, 48 + offsetY)),
   });
   activeProfile.value.buttons.push(btn);
-  selectedId.value = btn.id;
+  selectedIds.clear();
+  selectedIds.add(btn.id);
+}
+
+function addBlankCustomButton() {
+  addButtonFromTemplate({
+    label: 'Key',
+    type: 'key',
+    vk: 0x1b,
+    trigger: 'tap',
+    width: 54,
+    height: 42,
+  });
+  paletteOpen.value = false;
+  inspectorOpen.value = true;
+  inspectorTab.value = 'action';
 }
 
 function toggleLockAll() {
+  if (activeButtons.value.length === 0) return;
+  pushUndoSnapshot();
   const next = !allButtonsLocked.value;
   for (const b of activeButtons.value) {
     b.locked = next;
@@ -1152,38 +1957,173 @@ function toggleLockAll() {
 }
 
 function toggleSelectedLock() {
-  if (!selectedButton.value) return;
-  selectedButton.value.locked = !selectedButton.value.locked;
+  if (!singleSelectedButton.value) return;
+  pushUndoSnapshot();
+  singleSelectedButton.value.locked = !singleSelectedButton.value.locked;
 }
 
-function duplicateSelectedButton() {
-  if (!activeProfile.value || !selectedButton.value) return;
-  const src = selectedButton.value;
-  const copy = sanitizeButton({
-    ...src,
-    id: createButtonId(),
-    locked: false,
-    xPct: Math.min(95, src.xPct + 5),
-    yPct: Math.min(92, src.yPct + 5),
-  });
-  activeProfile.value.buttons.push(copy);
-  selectedId.value = copy.id;
-}
-
-function deleteSelectedButton() {
-  if (!activeProfile.value || !selectedButton.value || selectedButton.value.locked) return;
-  const idx = activeProfile.value.buttons.findIndex((b) => b.id === selectedButton.value.id);
-  if (idx >= 0) {
-    activeProfile.value.buttons.splice(idx, 1);
-    selectedId.value = null;
+function setBatchLock(locked) {
+  if (selectedIds.size === 0) return;
+  pushUndoSnapshot();
+  for (const b of activeButtons.value) {
+    if (selectedIds.has(b.id)) b.locked = locked;
   }
 }
 
+function duplicateSelectedButtons() {
+  if (!activeProfile.value || selectedIds.size === 0) return;
+  pushUndoSnapshot();
+  const srcList = activeButtons.value.filter((b) => selectedIds.has(b.id));
+  const newIds = [];
+  for (const src of srcList) {
+    const copy = sanitizeButton({
+      ...JSON.parse(JSON.stringify(src)),
+      id: createButtonId(),
+      locked: false,
+      xPct: Math.min(95, src.xPct + 4),
+      yPct: Math.min(92, src.yPct + 4),
+    });
+    activeProfile.value.buttons.push(copy);
+    newIds.push(copy.id);
+  }
+  selectedIds.clear();
+  for (const id of newIds) selectedIds.add(id);
+}
+
+function deleteSelectedButtons() {
+  if (!activeProfile.value || selectedIds.size === 0) return;
+  const deletable = new Set(
+    activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked).map((b) => b.id)
+  );
+  if (deletable.size === 0) {
+    emit('toast', '🔒 Locked — unlock to delete');
+    return;
+  }
+  pushUndoSnapshot();
+  for (let i = activeProfile.value.buttons.length - 1; i >= 0; i--) {
+    if (deletable.has(activeProfile.value.buttons[i].id)) {
+      activeProfile.value.buttons.splice(i, 1);
+    }
+  }
+  pruneSelection();
+}
+
+// Multi-select Alignment & Distribution (VoidLink-grade layout precision)
+function getSelectedMovable() {
+  return activeButtons.value.filter((b) => selectedIds.has(b.id) && !b.locked);
+}
+
+function alignSelected(mode) {
+  const list = getSelectedMovable();
+  if (list.length < 2) return;
+  pushUndoSnapshot();
+  const xs = list.map((b) => b.xPct);
+  const ys = list.map((b) => b.yPct);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const midX = Math.round(((minX + maxX) / 2) * 10) / 10;
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const midY = Math.round(((minY + maxY) / 2) * 10) / 10;
+
+  for (const b of list) {
+    if (mode === 'left') b.xPct = minX;
+    else if (mode === 'right') b.xPct = maxX;
+    else if (mode === 'centerX') b.xPct = midX;
+    else if (mode === 'top') b.yPct = minY;
+    else if (mode === 'bottom') b.yPct = maxY;
+    else if (mode === 'centerY') b.yPct = midY;
+  }
+}
+
+function distributeSelected(axis) {
+  const list = getSelectedMovable();
+  if (list.length < 3) return;
+  pushUndoSnapshot();
+  const sorted = [...list].sort((a, b) => (axis === 'x' ? a.xPct - b.xPct : a.yPct - b.yPct));
+  const first = axis === 'x' ? sorted[0].xPct : sorted[0].yPct;
+  const last = axis === 'x' ? sorted[sorted.length - 1].xPct : sorted[sorted.length - 1].yPct;
+  const step = (last - first) / (sorted.length - 1);
+  sorted.forEach((b, i) => {
+    const val = Math.round((first + step * i) * 10) / 10;
+    if (axis === 'x') b.xPct = val;
+    else b.yPct = val;
+  });
+}
+
+function matchSizeSelected() {
+  const list = getSelectedMovable();
+  if (list.length < 2) return;
+  pushUndoSnapshot();
+  const refBtn = list[0];
+  for (let i = 1; i < list.length; i++) {
+    list[i].width = refBtn.width;
+    list[i].height = refBtn.height;
+  }
+}
+
+// Precision Nudge & Quick Place & Layer Order
+function nudgeSelected(dx, dy) {
+  const list = getSelectedMovable();
+  if (list.length === 0) return;
+  pushUndoSnapshot();
+  for (const b of list) {
+    b.xPct = Math.round(Math.max(2, Math.min(98, b.xPct + dx)) * 10) / 10;
+    b.yPct = Math.round(Math.max(6, Math.min(96, b.yPct + dy)) * 10) / 10;
+  }
+}
+
+function quickPlace(btn, where) {
+  if (btn.locked) return;
+  pushUndoSnapshot();
+  if (where === 'left') btn.xPct = 5;
+  else if (where === 'centerX') btn.xPct = 50;
+  else if (where === 'right') btn.xPct = 95;
+  else if (where === 'centerY') btn.yPct = 50;
+}
+
+function moveButtonLayer(btn, dir) {
+  if (!activeProfile.value) return;
+  const arr = activeProfile.value.buttons;
+  const idx = arr.findIndex((b) => b.id === btn.id);
+  if (idx < 0) return;
+  pushUndoSnapshot();
+  const [item] = arr.splice(idx, 1);
+  if (dir === 'front') arr.push(item);
+  else arr.unshift(item);
+}
+
+// Trigger & Action editing helpers
 function supportsTriggerMode(type) {
-  return type === 'key' || type === 'combo' || type === 'mouse' || type === 'scroll';
+  return type === 'key' || type === 'combo' || type === 'mouse' || type === 'scroll' || type === 'macro';
+}
+
+function triggerModeLabel(trigger) {
+  if (trigger === 'hold') return '按住';
+  if (trigger === 'toggle') return '切换锁';
+  if (trigger === 'autotap') return '连发';
+  return '轻触';
+}
+
+function cycleTriggerMode(btn) {
+  pushUndoSnapshot();
+  const allowed =
+    btn.type === 'scroll'
+      ? ['tap', 'hold', 'autotap']
+      : btn.type === 'macro'
+        ? ['tap', 'autotap']
+        : ['tap', 'hold', 'toggle', 'autotap'];
+  const idx = allowed.indexOf(btn.trigger);
+  btn.trigger = allowed[(idx + 1) % allowed.length];
+}
+
+function setTriggerMode(btn, mode) {
+  pushUndoSnapshot();
+  btn.trigger = mode;
 }
 
 function changeButtonType(btn, nextType) {
+  pushUndoSnapshot();
   btn.type = nextType;
   if (nextType === 'key') {
     if (!btn.vk) btn.vk = 0x1b;
@@ -1193,11 +2133,21 @@ function changeButtonType(btn, nextType) {
     if (!btn.vk) btn.vk = 0x43;
     btn.trigger = 'tap';
     btn.label = formatComboLabel(btn.modifiers, btn.vk);
+  } else if (nextType === 'macro') {
+    btn.trigger = 'tap';
+    if (!Array.isArray(btn.macroSteps) || btn.macroSteps.length === 0) {
+      btn.macroSteps = [
+        sanitizeMacroStep({ kind: 'combo', modifiers: [0x5b], vk: 0x41 }),
+        sanitizeMacroStep({ kind: 'delay', delayMs: 60 }),
+        sanitizeMacroStep({ kind: 'combo', modifiers: [0x5b], vk: 0x43 }),
+      ];
+    }
+    if (!btn.label || btn.label.length <= 2) btn.label = 'Macro';
   } else if (nextType === 'mouse') {
     btn.trigger = btn.mouseButton === 1 ? 'hold' : 'tap';
     btn.label = MOUSE_BUTTON_OPTIONS.find((m) => m.value === btn.mouseButton)?.shortLabel || 'L';
   } else if (nextType === 'scroll') {
-    btn.trigger = 'tap';
+    btn.trigger = 'hold';
     btn.label = SCROLL_DIRECTION_OPTIONS.find((s) => s.value === btn.scrollDir)?.shortLabel || '↓滚轮';
   } else if (nextType === 'text') {
     btn.trigger = 'tap';
@@ -1209,58 +2159,94 @@ function changeButtonType(btn, nextType) {
 }
 
 function toggleComboModifier(btn, modVk) {
+  pushUndoSnapshot();
   const idx = btn.modifiers.indexOf(modVk);
-  if (idx >= 0) {
-    btn.modifiers.splice(idx, 1);
-  } else {
-    btn.modifiers.push(modVk);
-  }
+  if (idx >= 0) btn.modifiers.splice(idx, 1);
+  else btn.modifiers.push(modVk);
   btn.label = formatComboLabel(btn.modifiers, btn.vk);
 }
 
 function onSelectKeyVk(btn, vk) {
+  pushUndoSnapshot();
   btn.vk = vk;
   btn.label = btn.type === 'combo' ? formatComboLabel(btn.modifiers, btn.vk) : vkToShortLabel(btn.vk);
 }
 
 function onSelectMouseButton(btn, mb) {
+  pushUndoSnapshot();
   btn.mouseButton = mb;
   btn.label = MOUSE_BUTTON_OPTIONS.find((m) => m.value === mb)?.shortLabel || 'L';
 }
 
 function onSelectScrollDir(btn, dir) {
+  pushUndoSnapshot();
   btn.scrollDir = dir;
   btn.label = SCROLL_DIRECTION_OPTIONS.find((s) => s.value === dir)?.shortLabel || '↓滚轮';
 }
 
 function onSelectClientAction(btn, action) {
+  pushUndoSnapshot();
   btn.action = action;
   btn.label = CLIENT_ACTION_OPTIONS.find((a) => a.value === action)?.defaultLabel || 'Act';
 }
 
-function setCircleShape(btn) {
-  btn.shape = 'circle';
-  const size = Math.max(36, Math.min(110, Math.round((btn.width + btn.height) / 2)));
-  btn.width = size;
-  btn.height = size;
+function addMacroStep(btn, kind) {
+  if (!Array.isArray(btn.macroSteps)) btn.macroSteps = [];
+  if (btn.macroSteps.length >= 16) return;
+  pushUndoSnapshot();
+  btn.macroSteps.push(
+    sanitizeMacroStep(
+      kind === 'delay'
+        ? { kind: 'delay', delayMs: 80 }
+        : kind === 'text'
+          ? { kind: 'text', text: '' }
+          : { kind: 'combo', modifiers: [0x5b], vk: 0x43 }
+    )
+  );
+}
+
+function removeMacroStep(btn, idx) {
+  if (!Array.isArray(btn.macroSteps)) return;
+  pushUndoSnapshot();
+  btn.macroSteps.splice(idx, 1);
+}
+
+function toggleStepMod(step, modVk) {
+  const idx = step.modifiers.indexOf(modVk);
+  if (idx >= 0) step.modifiers.splice(idx, 1);
+  else step.modifiers.push(modVk);
+}
+
+function appendSymbol(btn, sym) {
+  const cur = String(btn.label || '');
+  btn.label = (cur.length >= 10 ? sym : cur + sym).slice(0, 24);
+}
+
+function setShapePreset(btn, shape) {
+  pushUndoSnapshot();
+  btn.shape = shape;
+  btn.borderRadius = null;
+  if (shape === 'circle') {
+    const size = Math.max(36, Math.min(110, Math.round((btn.width + btn.height) / 2)));
+    btn.width = size;
+    btn.height = size;
+  }
 }
 
 function currentBindingPreview(btn) {
-  if (btn.type === 'combo') {
-    return formatComboLabel(btn.modifiers, btn.vk);
-  }
+  if (btn.type === 'combo') return formatComboLabel(btn.modifiers, btn.vk);
   return vkToShortLabel(btn.vk);
 }
 
 function onRecordKeyDown(e) {
-  const btn = selectedButton.value;
+  const btn = singleSelectedButton.value;
   if (!btn) return;
   const vk = codeToWindowsVk(e.code);
   if (!vk) return;
 
   const isModKey = [0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5].includes(vk);
-
   if (btn.type === 'key') {
+    pushUndoSnapshot();
     btn.vk = vk;
     btn.label = vkToShortLabel(vk);
     isRecordingKey.value = false;
@@ -1268,7 +2254,6 @@ function onRecordKeyDown(e) {
     return;
   }
 
-  // Combo recording: wait for a non-modifier main key (or record modifiers if user presses them)
   const mods = [];
   if (e.metaKey) mods.push(0x5b);
   if (e.ctrlKey) mods.push(0xa2);
@@ -1276,6 +2261,7 @@ function onRecordKeyDown(e) {
   if (e.shiftKey) mods.push(0xa0);
 
   if (!isModKey) {
+    pushUndoSnapshot();
     btn.modifiers = mods;
     btn.vk = vk;
     btn.label = formatComboLabel(btn.modifiers, btn.vk);
@@ -1306,8 +2292,9 @@ function createBlankProfile() {
   };
   props.state.profiles.push(p);
   props.state.activeProfileId = p.id;
-  selectedId.value = null;
+  clearSelection();
   profileMenuOpen.value = false;
+  paletteOpen.value = true;
 }
 
 function duplicateCurrentProfile() {
@@ -1317,12 +2304,12 @@ function duplicateCurrentProfile() {
     name: `${activeProfile.value.name} (Copy)`.slice(0, 40),
     builtin: false,
     buttons: activeProfile.value.buttons.map((b) =>
-      sanitizeButton({ ...b, id: createButtonId() })
+      sanitizeButton({ ...JSON.parse(JSON.stringify(b)), id: createButtonId() })
     ),
   };
   props.state.profiles.push(copy);
   props.state.activeProfileId = copy.id;
-  selectedId.value = null;
+  clearSelection();
   profileMenuOpen.value = false;
 }
 
@@ -1332,7 +2319,7 @@ function deleteCurrentProfile() {
   if (idx >= 0) {
     props.state.profiles.splice(idx, 1);
     props.state.activeProfileId = props.state.profiles[0].id;
-    selectedId.value = null;
+    clearSelection();
     profileMenuOpen.value = false;
   }
 }
@@ -1344,7 +2331,7 @@ function resetPresets() {
   if (!props.state.profiles.some((p) => p.id === props.state.activeProfileId)) {
     props.state.activeProfileId = builtins[0].id;
   }
-  selectedId.value = null;
+  clearSelection();
   profileMenuOpen.value = false;
   emit('toast', 'Presets restored');
 }
@@ -1352,6 +2339,7 @@ function resetPresets() {
 // JSON Import / Export
 function openTransferModal(mode) {
   profileMenuOpen.value = false;
+  paletteOpen.value = false;
   transferModal.open = true;
   transferModal.mode = mode;
   transferModal.error = '';
@@ -1399,12 +2387,61 @@ function commitImportJson() {
     const imported = parseImportedProfileJson(transferModal.text);
     props.state.profiles.push(imported);
     props.state.activeProfileId = imported.id;
-    selectedId.value = null;
+    clearSelection();
     transferModal.open = false;
     emit('toast', `Imported: ${imported.name}`);
   } catch (err) {
     transferModal.error = err?.message || 'Invalid JSON';
   }
+}
+
+// Edit-mode global keyboard guard & shortcuts (registered before StreamInputHandler attaches)
+function isEditableEl(el) {
+  if (!el || !el.tagName) return false;
+  const tag = el.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+function onEditKeyDown(e) {
+  if (!props.editing) return;
+  if (isEditableEl(e.target)) return;
+
+  e.preventDefault();
+  e.stopImmediatePropagation();
+
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.code === 'KeyZ') {
+    if (e.shiftKey) redo();
+    else undo();
+    return;
+  }
+  if (mod && e.code === 'KeyY') {
+    redo();
+    return;
+  }
+  if (e.code === 'Escape') {
+    if (transferModal.open) transferModal.open = false;
+    else if (paletteOpen.value) paletteOpen.value = false;
+    else if (inspectorOpen.value) inspectorOpen.value = false;
+    else if (selectedIds.size > 0) clearSelection();
+    else finishEditing();
+    return;
+  }
+  if (selectedIds.size > 0) {
+    const step = e.shiftKey ? 2 : 0.5;
+    if (e.code === 'ArrowLeft') nudgeSelected(-step, 0);
+    else if (e.code === 'ArrowRight') nudgeSelected(step, 0);
+    else if (e.code === 'ArrowUp') nudgeSelected(0, -step);
+    else if (e.code === 'ArrowDown') nudgeSelected(0, step);
+    else if (e.code === 'Delete' || e.code === 'Backspace') deleteSelectedButtons();
+  }
+}
+
+function onEditKeyUp(e) {
+  if (!props.editing) return;
+  if (isEditableEl(e.target)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
 }
 
 function handleWindowBlur() {
@@ -1418,11 +2455,16 @@ function handleVisibilityChange() {
 }
 
 onMounted(() => {
+  window.addEventListener('keydown', onEditKeyDown, { capture: true });
+  window.addEventListener('keyup', onEditKeyUp, { capture: true });
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onBeforeUnmount(() => {
+  clearFabLongPress();
+  window.removeEventListener('keydown', onEditKeyDown, { capture: true });
+  window.removeEventListener('keyup', onEditKeyUp, { capture: true });
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   releaseAllVirtualInputs();
@@ -1489,7 +2531,8 @@ defineExpose({
   align-items: center;
   justify-content: center;
   padding: 0 6px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.22);
   background: rgba(15, 23, 42, 0.68);
   color: #f8fafc;
   font-weight: 600;
@@ -1522,6 +2565,14 @@ defineExpose({
 }
 
 /* Color tones */
+.cb-tone-ghost {
+  background: rgba(15, 23, 42, 0.16);
+  border-color: rgba(255, 255, 255, 0.34);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
 .cb-tone-blue {
   background: rgba(30, 58, 138, 0.72);
   border-color: rgba(96, 165, 250, 0.45);
@@ -1542,7 +2593,7 @@ defineExpose({
   border-color: rgba(248, 113, 113, 0.45);
 }
 
-/* Pressed / Toggled runtime feedback */
+/* Pressed / Toggled / Auto-Tap runtime feedback */
 .cb-btn-pressed {
   transform: translate(-50%, -50%) scale(0.93);
   background: rgba(59, 130, 246, 0.85) !important;
@@ -1555,6 +2606,17 @@ defineExpose({
   border-color: rgba(147, 197, 253, 0.95) !important;
   box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.45), 0 4px 16px rgba(37, 99, 235, 0.5);
   color: #ffffff;
+}
+
+.cb-btn-autotap {
+  background: rgba(13, 148, 136, 0.9) !important;
+  border-color: rgba(94, 234, 212, 0.95) !important;
+  animation: cb-pulse 0.85s ease-in-out infinite;
+}
+
+@keyframes cb-pulse {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.4); }
+  50% { box-shadow: 0 0 0 4px rgba(45, 212, 191, 0.7); }
 }
 
 /* Edit Mode button states */
@@ -1598,6 +2660,11 @@ defineExpose({
   box-shadow: 0 0 6px #93c5fd;
 }
 
+.cb-dot-toggle.autotap.active {
+  background: #5eead4;
+  box-shadow: 0 0 6px #5eead4;
+}
+
 .cb-badge-lock {
   position: absolute;
   top: -5px;
@@ -1628,6 +2695,50 @@ defineExpose({
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
 }
 
+/* VoidLink-style Floating Collapse/Edit Ball */
+.cb-fab {
+  position: fixed;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  touch-action: none;
+  z-index: 1061;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.52);
+  color: rgba(248, 250, 252, 0.85);
+  font-size: 11px;
+  font-weight: 700;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  opacity: 0.58;
+  cursor: grab !important;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+.cb-fab:hover,
+.cb-fab:active {
+  opacity: 0.96;
+}
+
+.cb-fab-collapsed {
+  background: rgba(37, 99, 235, 0.72);
+  border-color: rgba(147, 197, 253, 0.55);
+  color: #ffffff;
+  opacity: 0.82;
+}
+
+.cb-fab-count {
+  font-variant-numeric: tabular-nums;
+}
+
 /* Edit Mode Top Floating Toolbar */
 .cb-edit-bar {
   position: fixed;
@@ -1639,11 +2750,11 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
-  padding: 5px 10px;
+  gap: 5px;
+  padding: 5px 9px;
   max-width: calc(100vw - 16px);
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.92);
+  background: rgba(15, 23, 42, 0.94);
   border: 1px solid rgba(56, 189, 248, 0.38);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -1655,7 +2766,7 @@ defineExpose({
 .cb-edit-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .cb-edit-badge {
@@ -1693,7 +2804,7 @@ defineExpose({
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.cb-tbtn:hover {
+.cb-tbtn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.18);
 }
 
@@ -1704,7 +2815,7 @@ defineExpose({
 }
 
 .cb-tbtn:disabled {
-  opacity: 0.4;
+  opacity: 0.36;
   cursor: not-allowed !important;
 }
 
@@ -1732,7 +2843,7 @@ defineExpose({
 .cb-opacity-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   margin: 0;
 }
 
@@ -1761,7 +2872,7 @@ defineExpose({
 }
 
 .cb-profile-select {
-  max-width: 130px;
+  max-width: 124px;
 }
 
 .cb-range {
@@ -1771,7 +2882,7 @@ defineExpose({
 }
 
 .cb-range-sm {
-  width: 68px;
+  width: 62px;
 }
 
 /* Profile Popover */
@@ -1779,7 +2890,7 @@ defineExpose({
   position: absolute;
   top: calc(100% + 8px);
   left: 8px;
-  width: 230px;
+  width: 235px;
   padding: 10px;
   border-radius: 12px;
   background: rgba(15, 23, 42, 0.96);
@@ -1803,6 +2914,18 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.cb-pop-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #e2e8f0;
+  cursor: pointer !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 3px;
 }
 
 .cb-pop-item {
@@ -1832,7 +2955,71 @@ defineExpose({
   background: rgba(220, 38, 38, 0.35);
 }
 
-/* Bottom Edit Hint */
+/* Quick Widget Palette Drawer */
+.cb-palette {
+  position: fixed;
+  top: max(92px, calc(env(safe-area-inset-top) + 88px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 20px));
+  max-height: min(320px, calc(100vh - 150px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  color: #f8fafc;
+  z-index: 1067;
+  overflow: hidden;
+}
+
+.cb-palette-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 7px 10px 4px;
+}
+
+.cb-palette-grid {
+  padding: 8px 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.cb-pal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer !important;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cb-pal-chip:hover {
+  background: rgba(59, 130, 246, 0.35);
+  border-color: rgba(147, 197, 253, 0.7);
+}
+
+.cb-pal-tag {
+  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.25);
+  color: #7dd3fc;
+}
+
+/* Bottom Edit Hint & Floating Quick Action / Batch Bars */
 .cb-edit-hint {
   position: fixed;
   bottom: max(14px, env(safe-area-inset-bottom));
@@ -1841,7 +3028,7 @@ defineExpose({
   z-index: 1065;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.85);
+  background: rgba(15, 23, 42, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #cbd5e1;
   font-size: 11px;
@@ -1851,20 +3038,53 @@ defineExpose({
   text-overflow: ellipsis;
 }
 
+.cb-quick-bar {
+  position: fixed;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1066;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 10px;
+  max-width: calc(100vw - 16px);
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+  color: #f8fafc;
+}
+
+.cb-qbar-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: #7dd3fc;
+  padding: 0 4px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Inspector Panel */
 .cb-inspector {
   position: fixed;
   bottom: max(12px, env(safe-area-inset-bottom));
-  width: min(296px, calc(100vw - 20px));
-  max-height: calc(100vh - 125px);
+  width: min(308px, calc(100vw - 20px));
+  max-height: calc(100vh - 120px);
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.94);
+  background: rgba(15, 23, 42, 0.95);
   border: 1px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
   color: #f8fafc;
   z-index: 1066;
   overflow: hidden;
@@ -1907,6 +3127,30 @@ defineExpose({
   gap: 4px;
 }
 
+.cb-ins-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(2, 6, 23, 0.35);
+}
+
+.cb-ins-tab {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 7px 4px;
+  cursor: pointer !important;
+  border-bottom: 2px solid transparent;
+}
+
+.cb-ins-tab.active {
+  color: #7dd3fc;
+  border-bottom-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+}
+
 .cb-ins-body {
   padding: 10px;
   overflow-y: auto;
@@ -1925,7 +3169,7 @@ defineExpose({
 
 .cb-ins-row .cb-input,
 .cb-ins-row .cb-select {
-  width: 145px;
+  width: 150px;
 }
 
 .cb-ins-section {
@@ -1967,6 +3211,11 @@ defineExpose({
   cursor: pointer !important;
 }
 
+.cb-seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed !important;
+}
+
 .cb-seg-btn.active {
   background: rgba(59, 130, 246, 0.85);
   border-color: rgba(147, 197, 253, 0.75);
@@ -1983,6 +3232,116 @@ defineExpose({
   border-color: #38bdf8;
   background: rgba(14, 165, 233, 0.2);
   color: #7dd3fc;
+}
+
+/* Symbol Quick Picks */
+.cb-symbol-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.cb-sym-btn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f8fafc;
+  font-size: 11px;
+  cursor: pointer !important;
+}
+
+.cb-sym-btn:hover {
+  background: rgba(59, 130, 246, 0.45);
+}
+
+/* Macro Builder */
+.cb-macro-empty {
+  font-size: 11px;
+  color: #94a3b8;
+  padding: 6px;
+  text-align: center;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+}
+
+.cb-macro-step {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  margin-top: 4px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.cb-macro-idx {
+  width: 16px;
+  font-size: 10px;
+  color: #94a3b8;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.cb-macro-mods {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.cb-mini-mod {
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 10px;
+  cursor: pointer !important;
+}
+
+.cb-mini-mod.active {
+  background: rgba(59, 130, 246, 0.85);
+  color: #ffffff;
+}
+
+.cb-macro-key {
+  flex: 1;
+  min-width: 0;
+  height: 23px !important;
+  padding: 0 4px !important;
+}
+
+.cb-macro-num {
+  width: 72px !important;
+  height: 23px !important;
+}
+
+.cb-macro-grow {
+  flex: 1;
+  min-width: 0;
+  height: 23px !important;
+}
+
+.cb-macro-del {
+  width: 22px !important;
+  min-width: 22px !important;
+  height: 22px !important;
+  padding: 0 !important;
+}
+
+/* Nudge & Coords */
+.cb-nudge-pad {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.cb-coord-num {
+  width: 68px !important;
+  text-align: right;
 }
 
 .cb-tone-dots {
@@ -2005,6 +3364,7 @@ defineExpose({
 }
 
 .cb-dot-default { background: #334155; }
+.cb-dot-ghost { background: transparent; border-style: dashed; }
 .cb-dot-blue { background: #2563eb; }
 .cb-dot-green { background: #16a34a; }
 .cb-dot-amber { background: #d97706; }
@@ -2075,7 +3435,7 @@ defineExpose({
     left: 10px !important;
     right: 10px !important;
     width: auto;
-    max-height: 46vh;
+    max-height: 48vh;
   }
 }
 </style>

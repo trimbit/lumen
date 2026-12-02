@@ -990,6 +990,19 @@
         v-model:editing="customButtonsEditing"
         :visible="customButtonsState.enabled || customButtonsEditing"
         :is-streaming="isStreaming"
+        :soft-keyboard-open="softKeyboardOpen"
+        @client-action="handleCustomClientAction"
+        @toast="showHudToast"
+      />
+
+      <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
+      <CustomButtonsOverlay
+        ref="customOverlayRef"
+        :session="activeSession"
+        :state="customButtonsState"
+        v-model:editing="customButtonsEditing"
+        :visible="customButtonsState.enabled || customButtonsEditing"
+        :is-streaming="isStreaming"
         @client-action="handleCustomClientAction"
         @toast="showHudToast"
       />
