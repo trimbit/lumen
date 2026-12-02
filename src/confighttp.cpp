@@ -7,9 +7,12 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <set>
 
 // lib includes
@@ -28,6 +31,7 @@
 #endif
 
 // local includes
+#include "clipboard.h"
 #include "config.h"
 #include "confighttp.h"
 #include "crypto.h"
@@ -42,13 +46,123 @@
 #include "process.h"
 #include "utility.h"
 #include "uuid.h"
+#include "video.h"
+#include "webrtc_transport.h"
 
 using namespace std::literals;
 
 namespace confighttp {
   namespace fs = std::filesystem;
 
-  using https_server_t = SimpleWeb::Server<SimpleWeb::HTTPS>;
+  class ConfigHttpsServer: public SimpleWeb::Server<SimpleWeb::HTTPS> {
+  public:
+    using SimpleWeb::Server<SimpleWeb::HTTPS>::Server;
+
+    SSL_CTX *native_ssl_ctx() noexcept {
+      return context.native_handle();
+    }
+  };
+
+  using https_server_t = ConfigHttpsServer;
+
+  class sni_cert_manager_t {
+  public:
+    void attach(SSL_CTX *base_ctx) {
+      if (!base_ctx) {
+        return;
+      }
+      refresh_if_needed(true);
+      SSL_CTX_set_tlsext_servername_arg(base_ctx, this);
+      SSL_CTX_set_tlsext_servername_callback(base_ctx, &sni_cert_manager_t::sni_callback);
+    }
+
+  private:
+    static int sni_callback(SSL *ssl, [[maybe_unused]] int *ad, void *arg) {
+      auto *self = static_cast<sni_cert_manager_t *>(arg);
+      if (!self || !ssl) {
+        return SSL_TLSEXT_ERR_OK;
+      }
+      auto ctx = self->current_context();
+      if (ctx) {
+        SSL_set_SSL_CTX(ssl, ctx->native_handle());
+      }
+      return SSL_TLSEXT_ERR_OK;
+    }
+
+    std::shared_ptr<boost::asio::ssl::context> current_context() {
+      refresh_if_needed(false);
+      std::lock_guard lg {mutex_};
+      return web_ctx_;
+    }
+
+    void refresh_if_needed(bool force) {
+      const auto now = std::chrono::steady_clock::now();
+      std::string cert_path;
+      std::string pkey_path;
+      {
+        std::lock_guard lg {mutex_};
+        if (!force && last_check_ != std::chrono::steady_clock::time_point {} && (now - last_check_) < 5s) {
+          return;
+        }
+        last_check_ = now;
+        cert_path = config::nvhttp.web_cert;
+        pkey_path = config::nvhttp.web_pkey;
+      }
+
+      if (cert_path.empty() || pkey_path.empty()) {
+        std::lock_guard lg {mutex_};
+        web_ctx_.reset();
+        loaded_cert_path_.clear();
+        loaded_pkey_path_.clear();
+        return;
+      }
+
+      std::error_code ec_cert;
+      std::error_code ec_pkey;
+      const auto cert_mtime = fs::last_write_time(cert_path, ec_cert);
+      const auto pkey_mtime = fs::last_write_time(pkey_path, ec_pkey);
+      if (ec_cert || ec_pkey) {
+        BOOST_LOG(warning) << "Web UI SNI certificate/key not readable: cert="sv << cert_path << ", pkey="sv << pkey_path;
+        return;
+      }
+
+      {
+        std::lock_guard lg {mutex_};
+        if (web_ctx_ &&
+            loaded_cert_path_ == cert_path &&
+            loaded_pkey_path_ == pkey_path &&
+            loaded_cert_mtime_ == cert_mtime &&
+            loaded_pkey_mtime_ == pkey_mtime) {
+          return;
+        }
+      }
+
+      try {
+        auto new_ctx = std::make_shared<boost::asio::ssl::context>(boost::asio::ssl::context::tls_server);
+        new_ctx->set_options(boost::asio::ssl::context::no_tlsv1 | boost::asio::ssl::context::no_tlsv1_1);
+        new_ctx->use_certificate_chain_file(cert_path);
+        new_ctx->use_private_key_file(pkey_path, boost::asio::ssl::context::pem);
+
+        std::lock_guard lg {mutex_};
+        web_ctx_ = std::move(new_ctx);
+        loaded_cert_path_ = cert_path;
+        loaded_pkey_path_ = pkey_path;
+        loaded_cert_mtime_ = cert_mtime;
+        loaded_pkey_mtime_ = pkey_mtime;
+        BOOST_LOG(info) << "Loaded Web UI SNI certificate from ["sv << cert_path << ']';
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Failed to load Web UI SNI certificate ["sv << cert_path << "]: "sv << e.what();
+      }
+    }
+
+    std::mutex mutex_;
+    std::shared_ptr<boost::asio::ssl::context> web_ctx_;
+    std::string loaded_cert_path_;
+    std::string loaded_pkey_path_;
+    fs::file_time_type loaded_cert_mtime_ {};
+    fs::file_time_type loaded_pkey_mtime_ {};
+    std::chrono::steady_clock::time_point last_check_ {};
+  };
 
   using args_t = SimpleWeb::CaseInsensitiveMultimap;
   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
@@ -304,6 +418,250 @@ namespace confighttp {
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
     response->write(content, headers);
+  }
+
+  void getPlayPage(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::string content = file_handler::read_file(WEB_DIR "play.html");
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "text/html; charset=utf-8");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(content, headers);
+  }
+
+  void redirectPlayTrailingSlash(resp_https_t response, req_https_t request) {
+    print_req(request);
+
+    const SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Location", "/play"},
+      {"X-Frame-Options", "DENY"},
+      {"Content-Security-Policy", "frame-ancestors 'none';"}
+    };
+    response->write(SimpleWeb::StatusCode::redirection_temporary_redirect, headers);
+  }
+
+  void getManifest(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::string content = file_handler::read_file(WEB_DIR "manifest.webmanifest");
+    if (content.empty()) {
+      not_found(response, request, "Manifest not found");
+      return;
+    }
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/manifest+json");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(content, headers);
+  }
+
+  bool check_same_origin(resp_https_t response, req_https_t request) {
+    const auto origin_it = request->header.find("origin");
+    if (origin_it != request->header.end()) {
+      const auto host_it = request->header.find("host");
+      const std::string_view host = (host_it != request->header.end()) ? std::string_view(host_it->second) : std::string_view {};
+      if (!webrtc::is_same_origin(origin_it->second, host)) {
+        nlohmann::json err {
+          {"status", false},
+          {"error", "Cross-origin request rejected"},
+        };
+        SimpleWeb::CaseInsensitiveMultimap headers {
+          {"Content-Type", "application/json"},
+          {"X-Frame-Options", "DENY"},
+          {"Content-Security-Policy", "frame-ancestors 'none';"},
+        };
+        response->write(SimpleWeb::StatusCode::client_error_forbidden, err.dump(), headers);
+        return false;
+      }
+    }
+
+    const auto sec_fetch_site = request->header.find("sec-fetch-site");
+    if (sec_fetch_site != request->header.end() &&
+        !boost::iequals(sec_fetch_site->second, "same-origin") &&
+        !boost::iequals(sec_fetch_site->second, "none")) {
+      nlohmann::json err {
+        {"status", false},
+        {"error", "Cross-site request rejected"},
+      };
+      SimpleWeb::CaseInsensitiveMultimap headers {
+        {"Content-Type", "application/json"},
+        {"X-Frame-Options", "DENY"},
+        {"Content-Security-Policy", "frame-ancestors 'none';"},
+      };
+      response->write(SimpleWeb::StatusCode::client_error_forbidden, err.dump(), headers);
+      return false;
+    }
+
+    return true;
+  }
+
+  void getWebRtcConfig(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json apps_json = nlohmann::json::array();
+    const auto &apps = proc::proc.get_apps();
+    for (std::size_t i = 0; i < apps.size(); ++i) {
+      nlohmann::json app_obj {
+        {"name", apps[i].name},
+        {"index", static_cast<int>(i)},
+      };
+      try {
+        app_obj["id"] = std::stoi(apps[i].id);
+      } catch (...) {
+      }
+      apps_json.push_back(std::move(app_obj));
+    }
+
+    nlohmann::json codecs = nlohmann::json::array();
+    if (video::active_hevc_mode != 1) {
+      codecs.push_back("hevc");
+    }
+    codecs.push_back("h264");
+
+    nlohmann::json out {
+      {"apps", std::move(apps_json)},
+      {"codecs", std::move(codecs)},
+      {"micEnabled", config::audio.stream_mic},
+      {"clipboardEnabled", config::input.clipboard_sync && clipboard::available()},
+      {"defaultPacketsize", webrtc::kDefaultPacketsize},
+    };
+    send_response(response, out);
+  }
+
+  void postWebRtcOffer(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json body;
+    try {
+      body = nlohmann::json::parse(request->content.string());
+    } catch (const std::exception &e) {
+      bad_request(response, request, std::string("Invalid JSON body: ") + e.what());
+      return;
+    }
+
+    webrtc::offer_request_t offer_req {};
+    offer_req.sdp = body.value("sdp", std::string {});
+    offer_req.type = body.value("type", std::string("offer"));
+    offer_req.width = body.value("width", 1920);
+    offer_req.height = body.value("height", 1080);
+    offer_req.fps = body.value("fps", 60);
+    offer_req.bitrate_kbps = body.value("bitrateKbps", 20000);
+    offer_req.scale = body.value("scale", 1.0);
+    offer_req.codec = body.value("codec", std::string("auto"));
+    offer_req.appid = body.value("appid", 0);
+    offer_req.enable_mic = body.value("enableMic", false);
+    offer_req.enable_clipboard = body.value("enableClipboard", true);
+    try {
+      offer_req.remote_address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    } catch (...) {
+    }
+    try {
+      offer_req.local_address = net::addr_to_normalized_string(request->local_endpoint().address());
+    } catch (...) {
+    }
+
+    const auto result = webrtc::create_session(offer_req);
+    if (!result.ok) {
+      SimpleWeb::StatusCode status = SimpleWeb::StatusCode::server_error_internal_server_error;
+      if (result.status_code == 400) {
+        status = SimpleWeb::StatusCode::client_error_bad_request;
+      } else if (result.status_code == 403) {
+        status = SimpleWeb::StatusCode::client_error_forbidden;
+      } else if (result.status_code == 404) {
+        status = SimpleWeb::StatusCode::client_error_not_found;
+      } else if (result.status_code == 503) {
+        status = SimpleWeb::StatusCode::server_error_service_unavailable;
+      }
+
+      nlohmann::json err {
+        {"status", false},
+        {"error", result.error},
+      };
+      SimpleWeb::CaseInsensitiveMultimap headers {
+        {"Content-Type", "application/json"},
+        {"X-Frame-Options", "DENY"},
+        {"Content-Security-Policy", "frame-ancestors 'none';"},
+      };
+      response->write(status, err.dump(), headers);
+      return;
+    }
+
+    nlohmann::json out {
+      {"sessionId", result.session_id},
+      {"sdp", result.sdp},
+      {"type", result.type},
+      {"negotiated", {
+                       {"codec", result.negotiated.codec},
+                       {"width", result.negotiated.width},
+                       {"height", result.negotiated.height},
+                       {"fps", result.negotiated.fps},
+                       {"scale", result.negotiated.scale},
+                       {"packetsize", result.negotiated.packetsize},
+                     }},
+    };
+    send_response(response, out);
+  }
+
+  void postWebRtcStop(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::string session_id;
+    try {
+      const auto raw = request->content.string();
+      if (!raw.empty()) {
+        const auto body = nlohmann::json::parse(raw);
+        session_id = body.value("sessionId", std::string {});
+      }
+    } catch (const std::exception &e) {
+      bad_request(response, request, std::string("Invalid JSON body: ") + e.what());
+      return;
+    }
+
+    if (session_id.empty()) {
+      bad_request(response, request, "Missing sessionId");
+      return;
+    }
+
+    webrtc::stop_session(session_id);
+
+    nlohmann::json out {
+      {"status", true},
+    };
+    send_response(response, out);
   }
 
   /**
@@ -824,6 +1182,7 @@ namespace confighttp {
     print_req(request);
 
     proc::proc.terminate();
+    webrtc::terminate_sessions();
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
@@ -998,6 +1357,7 @@ namespace confighttp {
 
     nvhttp::erase_all_clients();
     proc::proc.terminate();
+    webrtc::terminate_sessions();
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
@@ -1549,6 +1909,8 @@ namespace confighttp {
     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
     https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
+    sni_cert_manager_t sni_cert_manager;
+    sni_cert_manager.attach(server.native_ssl_ctx());
     server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {
       bad_request(response, request);
     };
@@ -1565,6 +1927,9 @@ namespace confighttp {
       not_found(response, request);
     };
     server.resource["^/$"]["GET"] = getIndexPage;
+    server.resource["^/play$"]["GET"] = getPlayPage;
+    server.resource["^/play/$"]["GET"] = redirectPlayTrailingSlash;
+    server.resource["^/manifest\\.webmanifest$"]["GET"] = getManifest;
     server.resource["^/pin/?$"]["GET"] = getPinPage;
     server.resource["^/apps/?$"]["GET"] = getAppsPage;
     server.resource["^/clients/?$"]["GET"] = getClientsPage;
@@ -1593,6 +1958,9 @@ namespace confighttp {
     server.resource["^/api/apps/close$"]["POST"] = closeApp;
     server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
     server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
+    server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
+    server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
+    server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
@@ -1624,6 +1992,7 @@ namespace confighttp {
     // Wait for any event
     shutdown_event->view();
 
+    webrtc::terminate_sessions();
     server.stop();
 
     tcp.join();

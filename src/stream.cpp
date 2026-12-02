@@ -41,6 +41,7 @@ extern "C" {
 #include "thread_safe.h"
 #include "utility.h"
 #include "video_fec.h"
+#include "webrtc_transport.h"
 
 #define IDX_START_A 0
 #define IDX_START_B 1
@@ -406,10 +407,19 @@ namespace stream {
           cipher {std::move(cipher)} {}
     };
 
+    struct webrtc_mic_packet_t {
+      std::uint32_t session_id;
+      std::vector<std::uint8_t> opus_data;
+      std::uint16_t sequence_number;
+      std::optional<std::uint32_t> timestamp_ms;
+    };
+
     std::unordered_map<std::uint32_t, std::shared_ptr<mic_session_ctx_t>> mic_sessions;
     std::mutex mic_session_mutex;
     std::atomic<std::uint32_t> mic_session_count {0};
     std::atomic<bool> mic_playout_reset_pending {false};
+    std::mutex webrtc_mic_mutex;
+    std::deque<webrtc_mic_packet_t> webrtc_mic_queue;
   };
 
   struct session_t {
@@ -418,6 +428,7 @@ namespace stream {
     safe::mail_t mail;
 
     std::shared_ptr<input::input_t> input;
+    std::shared_ptr<webrtc::session_sink_t> webrtc;
 
     std::thread audioThread;
     std::thread videoThread;
@@ -545,7 +556,12 @@ namespace stream {
       session.current_video_bitrate_kbps.store(video_kbps, std::memory_order_relaxed);
       session.video.bitrate_events->raise(video_kbps);
 
+      if (session.webrtc) {
+        session.webrtc->on_bitrate_updated(video_kbps);
+      }
+
       if (notify_client &&
+          !session.webrtc &&
           (static_cast<std::uint32_t>(session.config.mlFeatureFlags) & platf::platform_caps::bitrate_callback) != 0) {
         session.control.host_bitrate_notify_events->raise(effective_total);
       }
@@ -735,6 +751,10 @@ namespace stream {
     std::lock_guard<std::mutex> session_lock(ctx.mic_session_mutex);
     ctx.mic_sessions.clear();
     ctx.mic_session_count.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> qlock(ctx.webrtc_mic_mutex);
+      ctx.webrtc_mic_queue.clear();
+    }
 
     std::lock_guard<std::mutex> socket_lock(ctx.mic_socket_mutex);
     const auto was_open = ctx.mic_sock.is_open();
@@ -746,6 +766,13 @@ namespace stream {
     std::lock_guard<std::mutex> session_lock(ctx.mic_session_mutex);
     if (ctx.mic_sessions.erase(session_id) == 0) {
       return false;
+    }
+
+    {
+      std::lock_guard<std::mutex> qlock(ctx.webrtc_mic_mutex);
+      std::erase_if(ctx.webrtc_mic_queue, [session_id](const auto &pkt) {
+        return pkt.session_id == session_id;
+      });
     }
 
     const auto remaining_sessions = static_cast<std::uint32_t>(ctx.mic_sessions.size());
@@ -1654,7 +1681,7 @@ namespace stream {
 
           auto session = *pos;
 
-          if (now > session->pingTimeout) {
+          if (!session->webrtc && now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
             session::stop(*session);
@@ -1680,7 +1707,9 @@ namespace stream {
           // Remember if we have a session that's waiting for a peer to connect to the
           // control stream. This ensures the clients are properly notified even when
           // the app terminates before they finish connecting.
-          if (!session->control.peer) {
+          if (session->webrtc) {
+            // WebRTC sessions manage their own control/input DataChannels.
+          } else if (!session->control.peer) {
             has_session_awaiting_peer = true;
           } else {
             auto &feedback_queue = session->control.feedback_queue;
@@ -1712,8 +1741,14 @@ namespace stream {
         clipboard::bridge_t::instance().drain_outbound(clipboard_messages);
         for (auto &message : clipboard_messages) {
           for (auto *session : *server->_sessions) {
-            if (!session->control.peer ||
-                (message.target != clipboard::broadcast_session && message.target != session->launch_session_id)) {
+            if (message.target != clipboard::broadcast_session && message.target != session->launch_session_id) {
+              continue;
+            }
+            if (session->webrtc) {
+              session->webrtc->send_clipboard(message.bytes);
+              continue;
+            }
+            if (!session->control.peer) {
               continue;
             }
             if (send_clipboard(session, message.bytes)) {
@@ -2217,6 +2252,42 @@ namespace stream {
           }
         }
 
+        // Drain WebRTC microphone packets serially on micRecvThread
+        {
+          std::deque<broadcast_ctx_t::webrtc_mic_packet_t> pending_webrtc;
+          {
+            std::lock_guard<std::mutex> qlock(ctx.webrtc_mic_mutex);
+            pending_webrtc.swap(ctx.webrtc_mic_queue);
+          }
+          for (const auto &pkt : pending_webrtc) {
+            if (!registered_sources.contains(pkt.session_id)) {
+              ++stats.unregistered;
+              continue;
+            }
+            if (!mic_mixer::is_valid_opus_packet(pkt.opus_data.data(), pkt.opus_data.size())) {
+              ++stats.invalid_data;
+              continue;
+            }
+            ++stats.total_packets;
+            if (!mixer_sources.contains(pkt.session_id)) {
+              if (!mixer.add_source(pkt.session_id)) {
+                ++stats.decode_failed;
+                continue;
+              }
+              mixer_sources.insert(pkt.session_id);
+            }
+            if (mixer.push_packet(
+                  pkt.session_id,
+                  pkt.opus_data.data(),
+                  pkt.opus_data.size(),
+                  pkt.sequence_number,
+                  pkt.timestamp_ms
+                )) {
+              ++stats.accepted_packets;
+            }
+          }
+        }
+
         if (auto mixed = mixer.mix_next_frame()) {
           for (const auto sample : *mixed) {
             const int32_t abs_sample = sample == std::numeric_limits<std::int16_t>::min() ?
@@ -2558,6 +2629,16 @@ namespace stream {
           payload_with_replacements = replace(payload, frame_old, frame_new);
           payload = {(char *) payload_with_replacements.data(), payload_with_replacements.size()};
         }
+      }
+
+      if (session->webrtc) {
+        session->webrtc->send_video(
+          reinterpret_cast<const std::uint8_t *>(payload.data()),
+          payload.size(),
+          packet->is_idr(),
+          packet->frame_timestamp
+        );
+        continue;
       }
 
       video_short_frame_header_t frame_header = {};
@@ -2918,6 +2999,15 @@ namespace stream {
       TUPLE_2D_REF(channel_data, packet_data, *packet);
       auto session = (session_t *) channel_data;
 
+      if (session->webrtc) {
+        session->webrtc->send_audio(
+          reinterpret_cast<const std::uint8_t *>(std::begin(packet_data)),
+          packet_data.size(),
+          session->config.audio.packetDuration
+        );
+        continue;
+      }
+
       auto sequenceNumber = session->audio.sequenceNumber;
       auto timestamp = session->audio.timestamp;
 
@@ -3167,14 +3257,16 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
-    auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
-    if (error < 0) {
-      return;
-    }
+    if (!session->webrtc) {
+      auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
+      if (error < 0) {
+        return;
+      }
 
-    // Enable local prioritization and QoS tagging on video traffic if requested by the client
-    auto address = session->video.peer.address();
-    session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+      // Enable local prioritization and QoS tagging on video traffic if requested by the client
+      auto address = session->video.peer.address();
+      session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
+    }
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
     video::capture(session->mail, session->config.monitor, session);
@@ -3189,14 +3281,16 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
-    auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
-    if (error < 0) {
-      return;
-    }
+    if (!session->webrtc) {
+      auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
+      if (error < 0) {
+        return;
+      }
 
-    // Enable local prioritization and QoS tagging on audio traffic if requested by the client
-    auto address = session->audio.peer.address();
-    session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0);
+      // Enable local prioritization and QoS tagging on audio traffic if requested by the client
+      auto address = session->audio.peer.address();
+      session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, config::stream.dscp_tagging && session->config.audioQosType != 0);
+    }
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
     audio::capture(session->mail, session->config.audio, session);
@@ -3218,6 +3312,9 @@ namespace stream {
       }
 
       session.shutdown_event->raise(true);
+      if (session.webrtc) {
+        session.webrtc->close();
+      }
     }
 
     void join(session_t &session) {
@@ -3299,12 +3396,12 @@ namespace stream {
       session.client_key = !session.client_name.empty() ? session.client_name : normalized_addr;
       session.started_at = std::chrono::steady_clock::now();
 
-      if (config::stream.auto_bitrate) {
+      if (config::stream.auto_bitrate || session.webrtc) {
         abr::config_t cfg;
         cfg.enabled = true;
         cfg.min_bitrate_kbps = 2000;
         cfg.max_bitrate_kbps = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
-        cfg.mode = abr::mode_e::balanced;
+        cfg.mode = session.webrtc ? abr::mode_e::low_latency : abr::mode_e::balanced;
         abr::enable(
           session.client_key,
           cfg,
@@ -3553,5 +3650,114 @@ namespace stream {
         }
       }
     }
+
+    void attach_webrtc(session_t &session, std::shared_ptr<webrtc::session_sink_t> sink) {
+      session.webrtc = std::move(sink);
+    }
+
+    std::shared_ptr<input::input_t> get_input(session_t &session) {
+      return session.input;
+    }
+
+    void request_idr(session_t &session) {
+      if (session.video.idr_events) {
+        session.video.idr_events->raise(true);
+      }
+    }
+
+    std::string client_key(const session_t &session) {
+      return session.client_key;
+    }
+
+    int current_total_bitrate_kbps(const session_t &session) {
+      return session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
+    }
+
+    bool enqueue_webrtc_mic_packet(
+      std::uint32_t session_id,
+      std::vector<std::uint8_t> opus_data,
+      std::uint16_t sequence_number,
+      std::optional<std::uint32_t> timestamp_ms
+    ) {
+      auto ref = broadcast.try_ref();
+      if (!ref) {
+        return false;
+      }
+      auto &ctx = *ref.get();
+      if (ctx.mic_session_count.load(std::memory_order_acquire) == 0) {
+        return false;
+      }
+      std::lock_guard<std::mutex> qlock(ctx.webrtc_mic_mutex);
+      constexpr std::size_t max_queued_packets = 128;
+      if (ctx.webrtc_mic_queue.size() >= max_queued_packets) {
+        ctx.webrtc_mic_queue.pop_front();
+      }
+      ctx.webrtc_mic_queue.push_back(broadcast_ctx_t::webrtc_mic_packet_t {
+        session_id,
+        std::move(opus_data),
+        sequence_number,
+        timestamp_ms,
+      });
+      return true;
+    }
   }  // namespace session
+
+  int total_active_session_count() {
+    return combined_session_count(rtsp_stream::session_count(), webrtc::session_count());
+  }
+
+  host_session_prepare_result_t prepare_host_session(
+    std::shared_ptr<rtsp_stream::launch_session_t> launch_session,
+    int appid,
+    bool execute_app
+  ) {
+    static std::mutex g_prepare_mutex;
+    std::lock_guard lg {g_prepare_mutex};
+
+    host_session_prepare_result_t result {};
+    if (!launch_session) {
+      result.status_code = 400;
+      result.status_message = "Missing launch session";
+      return result;
+    }
+
+    const bool no_active_sessions = (total_active_session_count() == 0);
+    bool revert_on_failure = false;
+    auto revert_guard = util::fail_guard([&]() {
+      if (revert_on_failure) {
+        display_device::revert_configuration();
+      }
+    });
+
+    if (no_active_sessions) {
+      revert_on_failure = true;
+      result.configured_display = true;
+
+      // Configure display only when no active sessions exist (before probing encoders).
+      display_device::configure_display(config::video, *launch_session);
+
+      if (video::probe_encoders()) {
+        result.status_code = 503;
+        result.status_message = "Failed to initialize video capture/encoding. Is a display connected and turned on?";
+        return result;
+      }
+
+      // Create virtual display after encoder probing succeeds (macOS).
+      display_device::create_virtual_display(config::video, *launch_session);
+    }
+
+    if (execute_app && appid > 0) {
+      auto err = proc::proc.execute(appid, launch_session);
+      if (err) {
+        result.status_code = err;
+        result.status_message = "Failed to start the specified application";
+        return result;
+      }
+    }
+
+    revert_on_failure = false;
+    result.ok = true;
+    result.status_code = 200;
+    return result;
+  }
 }  // namespace stream

@@ -1,0 +1,2023 @@
+/**
+ * @file src/webrtc_transport.cpp
+ * @brief Native WebRTC media/input/clipboard/mic transport reusing Lumen's Moonlight pipeline.
+ */
+
+// standard includes
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+// lib includes
+#include <boost/asio/ip/address.hpp>
+#include <nlohmann/json.hpp>
+#include <rtc/rtc.hpp>
+
+// local includes
+#include "abr.h"
+#include "audio.h"
+#include "clipboard.h"
+#include "config.h"
+#include "crypto.h"
+#include "display_device.h"
+#include "globals.h"
+#include "input.h"
+#include "logging.h"
+#include "network.h"
+#include "platform/common.h"
+#include "process.h"
+#include "rtsp.h"
+#include "stream.h"
+#include "uuid.h"
+#include "video.h"
+#include "webrtc_transport.h"
+
+using namespace std::literals;
+
+namespace webrtc {
+  namespace {
+    constexpr std::string_view kPlayoutDelayUri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"sv;
+    constexpr std::string_view kAbsSendTimeUri = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"sv;
+    constexpr std::string_view kMidUri = "urn:ietf:params:rtp-hdrext:sdes:mid"sv;
+    constexpr std::string_view kHevcFmtp = "level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST"sv;
+    constexpr std::string_view kOpusFmtp = "stereo=1;sprop-stereo=1;useinbandfec=1;minptime=10;maxaveragebitrate=510000"sv;
+
+    std::string to_lower_ascii(std::string_view s) {
+      std::string out;
+      out.reserve(s.size());
+      for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+      }
+      return out;
+    }
+
+    std::string_view trim_ascii(std::string_view s) {
+      while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+        s.remove_prefix(1);
+      }
+      while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+        s.remove_suffix(1);
+      }
+      return s;
+    }
+
+    bool iequals_ascii(std::string_view a, std::string_view b) {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    bool ends_with_icase(std::string_view text, std::string_view suffix) {
+      if (text.size() < suffix.size()) {
+        return false;
+      }
+      return iequals_ascii(text.substr(text.size() - suffix.size()), suffix);
+    }
+
+    std::uint16_t read_be16(const std::byte *p) noexcept {
+      return static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[0])) << 8) |
+        static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[1]))
+      );
+    }
+
+    void write_be16(std::byte *p, std::uint16_t v) noexcept {
+      p[0] = static_cast<std::byte>((v >> 8) & 0xFF);
+      p[1] = static_cast<std::byte>(v & 0xFF);
+    }
+
+    void write_be32(std::byte *p, std::uint32_t v) noexcept {
+      p[0] = static_cast<std::byte>((v >> 24) & 0xFF);
+      p[1] = static_cast<std::byte>((v >> 16) & 0xFF);
+      p[2] = static_cast<std::byte>((v >> 8) & 0xFF);
+      p[3] = static_cast<std::byte>(v & 0xFF);
+    }
+
+    void write_be64(std::byte *p, std::uint64_t v) noexcept {
+      write_be32(p, static_cast<std::uint32_t>(v >> 32));
+      write_be32(p + 4, static_cast<std::uint32_t>(v & 0xFFFFFFFFULL));
+    }
+
+    std::uint64_t current_ntp_timestamp() {
+      constexpr std::uint64_t kNtpUnixEpochDelta = 2208988800ULL;
+      const auto now = std::chrono::system_clock::now().time_since_epoch();
+      const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now);
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs);
+      const std::uint64_t ntp_secs = static_cast<std::uint64_t>(secs.count()) + kNtpUnixEpochDelta;
+      const std::uint64_t ntp_frac = (static_cast<std::uint64_t>(ns.count()) << 32) / 1000000000ULL;
+      return (ntp_secs << 32) | (ntp_frac & 0xFFFFFFFFULL);
+    }
+
+    std::string base64_encode(const std::uint8_t *data, std::size_t size) {
+      static constexpr char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      std::string out;
+      out.reserve(((size + 2) / 3) * 4);
+      std::size_t i = 0;
+      while (i + 3 <= size) {
+        const std::uint32_t n = (static_cast<std::uint32_t>(data[i]) << 16) |
+                                (static_cast<std::uint32_t>(data[i + 1]) << 8) |
+                                static_cast<std::uint32_t>(data[i + 2]);
+        out.push_back(kTable[(n >> 18) & 0x3F]);
+        out.push_back(kTable[(n >> 12) & 0x3F]);
+        out.push_back(kTable[(n >> 6) & 0x3F]);
+        out.push_back(kTable[n & 0x3F]);
+        i += 3;
+      }
+      if (i < size) {
+        std::uint32_t n = static_cast<std::uint32_t>(data[i]) << 16;
+        if (i + 1 < size) {
+          n |= static_cast<std::uint32_t>(data[i + 1]) << 8;
+        }
+        out.push_back(kTable[(n >> 18) & 0x3F]);
+        out.push_back(kTable[(n >> 12) & 0x3F]);
+        out.push_back(i + 1 < size ? kTable[(n >> 6) & 0x3F] : '=');
+        out.push_back('=');
+      }
+      return out;
+    }
+
+    std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view input) {
+      auto decode_char = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') {
+          return c - 'A';
+        }
+        if (c >= 'a' && c <= 'z') {
+          return c - 'a' + 26;
+        }
+        if (c >= '0' && c <= '9') {
+          return c - '0' + 52;
+        }
+        if (c == '+') {
+          return 62;
+        }
+        if (c == '/') {
+          return 63;
+        }
+        return -1;
+      };
+
+      std::vector<std::uint8_t> out;
+      out.reserve((input.size() * 3) / 4);
+      std::uint32_t val = 0;
+      int valb = -8;
+      for (unsigned char c : input) {
+        if (std::isspace(c)) {
+          continue;
+        }
+        if (c == '=') {
+          break;
+        }
+        const int d = decode_char(c);
+        if (d < 0) {
+          return std::nullopt;
+        }
+        val = (val << 6) | static_cast<std::uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+          out.push_back(static_cast<std::uint8_t>((val >> valb) & 0xFF));
+          valb -= 8;
+        }
+      }
+      return out;
+    }
+
+    std::uint32_t random_u32() {
+      static thread_local std::mt19937 rng {std::random_device {}()};
+      return rng();
+    }
+
+    std::atomic<std::uint32_t> g_next_launch_session_id {0x80000001u};
+
+    struct normalized_authority_t {
+      std::string host;
+      std::string port;
+      bool valid = false;
+    };
+
+    normalized_authority_t parse_authority(std::string_view authority) {
+      normalized_authority_t res;
+      authority = trim_ascii(authority);
+      if (authority.empty()) {
+        return res;
+      }
+      for (unsigned char c : authority) {
+        if (std::isspace(c) || c == '/' || c == '?' || c == '#' || c == '@') {
+          return res;
+        }
+      }
+
+      if (authority.front() == '[') {
+        const auto close_bracket = authority.find(']');
+        if (close_bracket == std::string_view::npos || close_bracket == 1) {
+          return res;
+        }
+        res.host = to_lower_ascii(authority.substr(0, close_bracket + 1));
+        const auto rest = authority.substr(close_bracket + 1);
+        if (!rest.empty()) {
+          if (rest.front() != ':' || rest.size() == 1) {
+            return res;
+          }
+          res.port = std::string(rest.substr(1));
+        }
+      } else {
+        const auto colon = authority.rfind(':');
+        if (colon != std::string_view::npos && authority.find(':') == colon) {
+          if (colon == 0 || colon + 1 >= authority.size()) {
+            return res;
+          }
+          res.host = to_lower_ascii(authority.substr(0, colon));
+          res.port = std::string(authority.substr(colon + 1));
+        } else if (colon != std::string_view::npos) {
+          // Unbracketed IPv6 without explicit port is not valid in URL authority
+          return res;
+        } else {
+          res.host = to_lower_ascii(authority);
+        }
+      }
+
+      if (!res.port.empty()) {
+        for (unsigned char c : res.port) {
+          if (!std::isdigit(c)) {
+            return {};
+          }
+        }
+        if (res.port == "443") {
+          res.port.clear();
+        }
+      }
+
+      res.valid = !res.host.empty();
+      return res;
+    }
+
+    int parse_apt_from_fmtps(const std::vector<std::string> &fmtps) {
+      for (const auto &fmtp : fmtps) {
+        const auto pos = fmtp.find("apt=");
+        if (pos == std::string::npos) {
+          continue;
+        }
+        std::size_t idx = pos + 4;
+        int val = 0;
+        bool has_digit = false;
+        while (idx < fmtp.size() && std::isdigit(static_cast<unsigned char>(fmtp[idx]))) {
+          val = val * 10 + (fmtp[idx] - '0');
+          has_digit = true;
+          ++idx;
+        }
+        if (has_digit) {
+          return val;
+        }
+      }
+      return -1;
+    }
+
+    struct offer_video_info_t {
+      bool present = false;
+      std::string mid = "0";
+      int h265_pt = -1;
+      int h265_rtx_pt = -1;
+      int h264_pt = -1;
+      std::string h264_fmtp;
+      int h264_rtx_pt = -1;
+      std::uint8_t playout_delay_ext_id = 0;
+      std::uint8_t abs_send_time_ext_id = 0;
+      std::uint8_t mid_ext_id = 0;
+    };
+
+    struct offer_audio_info_t {
+      bool present = false;
+      std::string mid = "1";
+      int opus_pt = 111;
+      rtc::Description::Direction direction = rtc::Description::Direction::RecvOnly;
+    };
+
+    void inspect_offer(
+      const rtc::Description &desc,
+      offer_video_info_t &video_info,
+      offer_audio_info_t &audio_info
+    ) {
+      const int count = desc.mediaCount();
+      for (int i = 0; i < count; ++i) {
+        auto var = desc.media(i);
+        if (!std::holds_alternative<const rtc::Description::Media *>(var)) {
+          continue;
+        }
+        const auto *media = std::get<const rtc::Description::Media *>(var);
+        if (!media) {
+          continue;
+        }
+
+        if (media->type() == "video" && !video_info.present) {
+          video_info.present = true;
+          video_info.mid = media->mid();
+
+          std::unordered_map<int, int> apt_to_rtx;
+          int fallback_h264_pt = -1;
+          std::string fallback_h264_fmtp;
+
+          for (int pt : media->payloadTypes()) {
+            const auto *rm = media->rtpMap(pt);
+            if (!rm) {
+              continue;
+            }
+            if (iequals_ascii(rm->format, "rtx")) {
+              const int apt = parse_apt_from_fmtps(rm->fmtps);
+              if (apt >= 0 && !apt_to_rtx.contains(apt)) {
+                apt_to_rtx[apt] = pt;
+              }
+            } else if ((iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) && video_info.h265_pt < 0) {
+              video_info.h265_pt = pt;
+            } else if (iequals_ascii(rm->format, "H264")) {
+              std::string joined_fmtp;
+              for (const auto &f : rm->fmtps) {
+                if (!joined_fmtp.empty()) {
+                  joined_fmtp.push_back(';');
+                }
+                joined_fmtp += f;
+              }
+              const auto lower_fmtp = to_lower_ascii(joined_fmtp);
+              const bool pm1 = lower_fmtp.find("packetization-mode=1") != std::string::npos;
+              if (pm1 && video_info.h264_pt < 0) {
+                video_info.h264_pt = pt;
+                video_info.h264_fmtp = joined_fmtp;
+              } else if (fallback_h264_pt < 0) {
+                fallback_h264_pt = pt;
+                fallback_h264_fmtp = joined_fmtp;
+              }
+            }
+          }
+
+          if (video_info.h264_pt < 0 && fallback_h264_pt >= 0) {
+            video_info.h264_pt = fallback_h264_pt;
+            video_info.h264_fmtp = fallback_h264_fmtp;
+          }
+
+          if (video_info.h265_pt >= 0 && apt_to_rtx.contains(video_info.h265_pt)) {
+            video_info.h265_rtx_pt = apt_to_rtx[video_info.h265_pt];
+          }
+          if (video_info.h264_pt >= 0 && apt_to_rtx.contains(video_info.h264_pt)) {
+            video_info.h264_rtx_pt = apt_to_rtx[video_info.h264_pt];
+          }
+
+          for (int id = 1; id <= 14; ++id) {
+            const auto *ext = media->extMap(id);
+            if (!ext) {
+              continue;
+            }
+            if (ext->uri == kPlayoutDelayUri) {
+              video_info.playout_delay_ext_id = static_cast<std::uint8_t>(id);
+            } else if (ext->uri == kAbsSendTimeUri) {
+              video_info.abs_send_time_ext_id = static_cast<std::uint8_t>(id);
+            } else if (ext->uri == kMidUri) {
+              video_info.mid_ext_id = static_cast<std::uint8_t>(id);
+            }
+          }
+        } else if (media->type() == "audio" && !audio_info.present) {
+          audio_info.present = true;
+          audio_info.mid = media->mid();
+          audio_info.direction = media->direction();
+          for (int pt : media->payloadTypes()) {
+            const auto *rm = media->rtpMap(pt);
+            if (rm && iequals_ascii(rm->format, "opus")) {
+              audio_info.opus_pt = pt;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    int resolve_appid(int requested_appid) {
+      const auto &apps = proc::proc.get_apps();
+      if (apps.empty()) {
+        return 0;
+      }
+
+      if (requested_appid > 0) {
+        const auto target_str = std::to_string(requested_appid);
+        for (const auto &app : apps) {
+          if (app.id == target_str) {
+            return requested_appid;
+          }
+        }
+      }
+
+      if (requested_appid >= 0 && static_cast<std::size_t>(requested_appid) < apps.size()) {
+        try {
+          return std::stoi(apps[static_cast<std::size_t>(requested_appid)].id);
+        } catch (...) {
+        }
+      }
+
+      try {
+        return std::stoi(apps.front().id);
+      } catch (...) {
+        return 0;
+      }
+    }
+
+    class webrtc_session_sink_t;
+
+    struct managed_session_t {
+      std::string session_id;
+      std::string scale_override_key;
+      std::shared_ptr<stream::session_t> stream_session;
+      std::shared_ptr<webrtc_session_sink_t> sink;
+    };
+
+    std::mutex g_sessions_mutex;
+    std::unordered_map<std::string, std::shared_ptr<managed_session_t>> g_sessions;
+
+    void schedule_async_stop(std::string session_id) {
+      std::thread([sid = std::move(session_id)]() {
+        platf::set_thread_name("webrtc::cleanup");
+        stop_session(sid);
+      }).detach();
+    }
+
+    class video_rtcp_handler_t final: public rtc::MediaHandler {
+    public:
+      using nack_callback_t = std::function<void(const std::vector<std::uint16_t> &, const rtc::message_callback &)>;
+      using pli_callback_t = std::function<void()>;
+
+      video_rtcp_handler_t(
+        std::uint32_t media_ssrc,
+        nack_callback_t on_nack,
+        pli_callback_t on_pli
+      ):
+          media_ssrc_ {media_ssrc},
+          on_nack_ {std::move(on_nack)},
+          on_pli_ {std::move(on_pli)} {}
+
+      void outgoing(rtc::message_vector &messages, [[maybe_unused]] const rtc::message_callback &send) override {
+        for (auto &msg : messages) {
+          if (msg && rtc::IsRtcp(*msg)) {
+            msg->type = rtc::Message::Control;
+          }
+        }
+      }
+
+      void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        for (const auto &msg : messages) {
+          if (!msg || !rtc::IsRtcp(*msg)) {
+            continue;
+          }
+
+          std::size_t offset = 0;
+          while (offset + sizeof(rtc::RtcpHeader) <= msg->size()) {
+            const auto *hdr = reinterpret_cast<const rtc::RtcpHeader *>(msg->data() + offset);
+            const std::size_t pkt_len = hdr->lengthInBytes();
+            if (pkt_len < sizeof(rtc::RtcpHeader) || offset + pkt_len > msg->size()) {
+              break;
+            }
+
+            const std::uint8_t pt = hdr->payloadType();
+            const std::uint8_t fmt = hdr->reportCount();
+
+            if (pt == 205 && fmt == 1 && pkt_len >= sizeof(rtc::RtcpFbHeader) + sizeof(rtc::RtcpNackPart)) {
+              // Generic NACK (RFC 4585)
+              const auto *fb = reinterpret_cast<const rtc::RtcpFbHeader *>(msg->data() + offset);
+              if (fb->mediaSourceSSRC() == media_ssrc_) {
+                std::vector<std::uint16_t> seqs;
+                const std::size_t fci_bytes = pkt_len - sizeof(rtc::RtcpFbHeader);
+                const std::size_t fci_count = fci_bytes / sizeof(rtc::RtcpNackPart);
+                const auto *parts = reinterpret_cast<const rtc::RtcpNackPart *>(msg->data() + offset + sizeof(rtc::RtcpFbHeader));
+                for (std::size_t i = 0; i < fci_count; ++i) {
+                  auto part = parts[i];
+                  auto expanded = part.getSequenceNumbers();
+                  seqs.insert(seqs.end(), expanded.begin(), expanded.end());
+                }
+                if (!seqs.empty() && on_nack_) {
+                  on_nack_(seqs, send);
+                }
+              }
+            } else if (pt == 206 && (fmt == 1 || fmt == 4) && pkt_len >= sizeof(rtc::RtcpFbHeader)) {
+              // PLI (fmt=1) or FIR (fmt=4)
+              if (on_pli_) {
+                on_pli_();
+              }
+            }
+
+            offset += pkt_len;
+          }
+        }
+      }
+
+    private:
+      std::uint32_t media_ssrc_;
+      nack_callback_t on_nack_;
+      pli_callback_t on_pli_;
+    };
+
+    class webrtc_session_sink_t final: public session_sink_t, public std::enable_shared_from_this<webrtc_session_sink_t> {
+    public:
+      struct init_t {
+        std::string session_id;
+        std::uint32_t launch_session_id = 0;
+        bool use_hevc = false;
+        bool enable_mic = false;
+        bool enable_clipboard = true;
+        int packetsize = 1120;
+        int initial_video_bitrate_kbps = 15000;
+        std::uint8_t video_pt = 96;
+        std::uint8_t video_rtx_pt = 0;
+        bool rtx_negotiated = false;
+        std::uint32_t video_ssrc = 0;
+        std::uint32_t video_rtx_ssrc = 0;
+        std::uint8_t playout_delay_ext_id = 0;
+        std::uint8_t abs_send_time_ext_id = 0;
+        std::uint8_t mid_ext_id = 0;
+        std::string video_mid;
+        std::uint8_t audio_pt = 111;
+        std::uint32_t audio_ssrc = 0;
+        std::string cname;
+      };
+
+      explicit webrtc_session_sink_t(init_t cfg):
+          cfg_ {std::move(cfg)},
+          target_video_bitrate_kbps_ {std::max(1000, cfg_.initial_video_bitrate_kbps)},
+          video_rtp_config_ {std::make_shared<rtc::RtpPacketizationConfig>(
+            cfg_.video_ssrc,
+            cfg_.cname,
+            cfg_.video_pt,
+            rtc::RtpPacketizer::VideoClockRate
+          )},
+          rtx_cache_ {512, 30ms} {
+        video_rtp_config_->playoutDelayId = cfg_.playout_delay_ext_id;
+        video_rtp_config_->playoutDelayMin = 0;
+        video_rtp_config_->playoutDelayMax = 3;  // 3 * 10ms = 30ms max playout delay
+        if (cfg_.mid_ext_id > 0 && !cfg_.video_mid.empty()) {
+          video_rtp_config_->midId = cfg_.mid_ext_id;
+          video_rtp_config_->mid = cfg_.video_mid;
+        }
+
+        const auto max_frag = static_cast<std::size_t>(std::clamp(cfg_.packetsize, 512, 1200));
+        if (cfg_.use_hevc) {
+          packetizer_ = std::make_shared<rtc::H265RtpPacketizer>(
+            rtc::NalUnit::Separator::StartSequence,
+            video_rtp_config_,
+            max_frag
+          );
+        } else {
+          packetizer_ = std::make_shared<rtc::H264RtpPacketizer>(
+            rtc::NalUnit::Separator::StartSequence,
+            video_rtp_config_,
+            max_frag
+          );
+        }
+      }
+
+      ~webrtc_session_sink_t() override {
+        close();
+      }
+
+      void bind_stream_session(std::weak_ptr<stream::session_t> stream_session) {
+        std::lock_guard lg {session_ref_mutex_};
+        stream_session_ = std::move(stream_session);
+      }
+
+      void bind_peer_and_tracks(
+        std::shared_ptr<rtc::PeerConnection> pc,
+        std::shared_ptr<rtc::Track> video_track,
+        std::shared_ptr<rtc::Track> audio_track
+      ) {
+        pc_ = std::move(pc);
+        video_track_ = std::move(video_track);
+        audio_track_ = std::move(audio_track);
+
+        auto self_weak = weak_from_this();
+
+        if (video_track_) {
+          auto rtcp_handler = std::make_shared<video_rtcp_handler_t>(
+            cfg_.video_ssrc,
+            [self_weak](const std::vector<std::uint16_t> &seqs, const rtc::message_callback &send) {
+              if (auto self = self_weak.lock()) {
+                self->handle_nack(seqs, send);
+              }
+            },
+            [self_weak]() {
+              if (auto self = self_weak.lock()) {
+                self->request_idr_throttled();
+              }
+            }
+          );
+          video_track_->setMediaHandler(rtcp_handler);
+          video_track_->onOpen([self_weak]() {
+            if (auto self = self_weak.lock()) {
+              self->video_open_.store(true, std::memory_order_release);
+              BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: video track open"sv;
+              self->request_idr_now();
+            }
+          });
+          video_track_->onClosed([self_weak]() {
+            if (auto self = self_weak.lock()) {
+              self->video_open_.store(false, std::memory_order_release);
+            }
+          });
+        }
+
+        if (audio_track_) {
+          audio_track_->onOpen([self_weak]() {
+            if (auto self = self_weak.lock()) {
+              self->audio_open_.store(true, std::memory_order_release);
+              BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: audio track open"sv;
+            }
+          });
+          audio_track_->onClosed([self_weak]() {
+            if (auto self = self_weak.lock()) {
+              self->audio_open_.store(false, std::memory_order_release);
+            }
+          });
+          if (cfg_.enable_mic && config::audio.stream_mic) {
+            audio_track_->onMessage(
+              [self_weak](rtc::binary message) {
+                if (auto self = self_weak.lock()) {
+                  self->handle_incoming_mic_rtp(message);
+                }
+              },
+              nullptr
+            );
+          }
+        }
+
+        if (pc_) {
+          pc_->onDataChannel([self_weak](std::shared_ptr<rtc::DataChannel> dc) {
+            if (auto self = self_weak.lock()) {
+              self->attach_datachannel(std::move(dc));
+            }
+          });
+          pc_->onStateChange([self_weak](rtc::PeerConnection::State state) {
+            auto self = self_weak.lock();
+            if (!self) {
+              return;
+            }
+            BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: PeerConnection state="sv << state;
+            if (state == rtc::PeerConnection::State::Disconnected ||
+                state == rtc::PeerConnection::State::Failed ||
+                state == rtc::PeerConnection::State::Closed) {
+              if (!self->closed_.load(std::memory_order_acquire)) {
+                schedule_async_stop(self->cfg_.session_id);
+              }
+            }
+          });
+        }
+
+        pacer_running_.store(true, std::memory_order_release);
+        pacer_thread_ = std::thread([this]() {
+          pacer_loop();
+        });
+      }
+
+      void send_video(
+        const std::uint8_t *data,
+        std::size_t size,
+        bool is_idr,
+        std::optional<std::chrono::steady_clock::time_point> frame_timestamp
+      ) override {
+        if (closed_.load(std::memory_order_acquire) || !video_open_.load(std::memory_order_acquire) || !data || size == 0) {
+          return;
+        }
+
+        const auto now = frame_timestamp.value_or(std::chrono::steady_clock::now());
+
+        // Check pacing queue backlog BEFORE assigning RTP sequence numbers.
+        bool backlog_exceeded = false;
+        {
+          std::lock_guard qlock {pacer_mutex_};
+          const double pacing_bps = effective_pacing_bps();
+          const double queued_ms = pacing_bps > 0.0 ?
+                                     (static_cast<double>(queued_bytes_) * 8000.0 / pacing_bps) :
+                                     0.0;
+          if (queued_ms > 30.0 || pacer_queue_.size() > 120) {
+            backlog_exceeded = true;
+          }
+        }
+
+        frame_gate_decision_t decision {};
+        {
+          std::lock_guard glock {gate_mutex_};
+          decision = frame_gate_.evaluate(is_idr, backlog_exceeded);
+        }
+
+        if (!decision.admit) {
+          if (decision.request_idr) {
+            BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: pacing backlog drop -> requesting IDR"sv;
+            request_idr_throttled();
+          }
+          return;
+        }
+
+        // Convert steady_clock timestamp to 90 kHz RTP clock.
+        if (!video_epoch_set_) {
+          video_epoch_ = now;
+          video_epoch_set_ = true;
+        }
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - video_epoch_).count();
+        const std::uint32_t rtp_ts = video_rtp_config_->startTimestamp +
+                                     static_cast<std::uint32_t>((static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_us)) * 90ULL) / 1000ULL);
+
+        auto frame_msg = rtc::make_message(size);
+        std::memcpy(frame_msg->data(), data, size);
+        frame_msg->frameInfo = std::make_shared<rtc::FrameInfo>(rtp_ts);
+        frame_msg->frameInfo->payloadType = cfg_.video_pt;
+
+        rtc::message_vector packets;
+        packets.push_back(std::move(frame_msg));
+        packetizer_->outgoing(packets, [](rtc::message_ptr) {});
+
+        if (packets.empty()) {
+          return;
+        }
+
+        {
+          std::lock_guard qlock {pacer_mutex_};
+          for (auto &pkt : packets) {
+            if (!pkt || pkt->size() < 12) {
+              continue;
+            }
+            queued_bytes_ += pkt->size();
+            pacer_queue_.push_back(std::move(pkt));
+          }
+        }
+        pacer_cv_.notify_one();
+      }
+
+      void send_audio(
+        const std::uint8_t *data,
+        std::size_t size,
+        int packet_duration_ms
+      ) override {
+        if (closed_.load(std::memory_order_acquire) || !audio_open_.load(std::memory_order_acquire) || !audio_track_ || !data || size == 0) {
+          return;
+        }
+
+        const std::uint16_t seq = audio_seq_++;
+        const std::uint32_t ts = audio_timestamp_;
+        audio_timestamp_ += static_cast<std::uint32_t>(std::max(1, packet_duration_ms) * 48);
+
+        rtc::binary rtp(12 + size);
+        rtp[0] = static_cast<std::byte>(0x80);  // V=2
+        rtp[1] = static_cast<std::byte>(cfg_.audio_pt & 0x7F);
+        write_be16(rtp.data() + 2, seq);
+        write_be32(rtp.data() + 4, ts);
+        write_be32(rtp.data() + 8, cfg_.audio_ssrc);
+        std::memcpy(rtp.data() + 12, data, size);
+
+        try {
+          if (audio_track_->isOpen()) {
+            audio_track_->send(std::move(rtp));
+          }
+        } catch (const std::exception &e) {
+          BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: audio send error: "sv << e.what();
+        }
+      }
+
+      void send_clipboard(const clipboard::payload_t &wire_bytes) override {
+        if (closed_.load(std::memory_order_acquire) || !cfg_.enable_clipboard) {
+          return;
+        }
+        auto dc = get_control_dc();
+        if (!dc || !dc->isOpen()) {
+          return;
+        }
+
+        const auto decoded = clipboard::decode_frame(
+          std::string_view(reinterpret_cast<const char *>(wire_bytes.data()), wire_bytes.size())
+        );
+        if (!decoded) {
+          return;
+        }
+
+        nlohmann::json msg;
+        if (decoded->kind == clipboard::kind_e::text) {
+          msg["type"] = "clipboard_text";
+          msg["text"] = std::string(reinterpret_cast<const char *>(decoded->payload.data()), decoded->payload.size());
+        } else if (decoded->kind == clipboard::kind_e::png) {
+          msg["type"] = "clipboard_png";
+          msg["base64"] = base64_encode(decoded->payload.data(), decoded->payload.size());
+        } else if (decoded->kind == clipboard::kind_e::ref) {
+          try {
+            const auto ref = nlohmann::json::parse(
+              reinterpret_cast<const char *>(decoded->payload.data()),
+              reinterpret_cast<const char *>(decoded->payload.data()) + decoded->payload.size()
+            );
+            const auto id = ref.value("id", std::string {});
+            if (id.empty()) {
+              return;
+            }
+            const auto blob = clipboard::get_blob(id, false);
+            if (!blob.found) {
+              return;
+            }
+            if (blob.mime == "image/png") {
+              msg["type"] = "clipboard_png";
+              msg["base64"] = base64_encode(blob.bytes.data(), blob.bytes.size());
+            } else if (blob.mime == "text/plain") {
+              msg["type"] = "clipboard_text";
+              msg["text"] = std::string(reinterpret_cast<const char *>(blob.bytes.data()), blob.bytes.size());
+            } else {
+              return;
+            }
+          } catch (...) {
+            return;
+          }
+        } else {
+          return;
+        }
+
+        try {
+          dc->send(msg.dump());
+        } catch (const std::exception &e) {
+          BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: clipboard send error: "sv << e.what();
+        }
+      }
+
+      void on_bitrate_updated(int video_bitrate_kbps) override {
+        if (video_bitrate_kbps > 0) {
+          target_video_bitrate_kbps_.store(video_bitrate_kbps, std::memory_order_relaxed);
+        }
+      }
+
+      void mark_stopping_by_manager() noexcept {
+        stopping_by_manager_.store(true, std::memory_order_release);
+      }
+
+      void close() override {
+        if (closed_.exchange(true, std::memory_order_acq_rel)) {
+          return;
+        }
+
+        const bool external_close = !stopping_by_manager_.load(std::memory_order_acquire);
+
+        video_open_.store(false, std::memory_order_release);
+        audio_open_.store(false, std::memory_order_release);
+
+        pacer_running_.store(false, std::memory_order_release);
+        pacer_cv_.notify_all();
+        if (pacer_thread_.joinable() && pacer_thread_.get_id() != std::this_thread::get_id()) {
+          pacer_thread_.join();
+        }
+
+        {
+          std::lock_guard lg {dc_mutex_};
+          if (control_dc_) {
+            try {
+              control_dc_->close();
+            } catch (...) {
+            }
+            control_dc_.reset();
+          }
+          if (motion_dc_) {
+            try {
+              motion_dc_->close();
+            } catch (...) {
+            }
+            motion_dc_.reset();
+          }
+        }
+
+        if (video_track_) {
+          try {
+            video_track_->close();
+          } catch (...) {
+          }
+        }
+        if (audio_track_) {
+          try {
+            audio_track_->close();
+          } catch (...) {
+          }
+        }
+        if (pc_) {
+          try {
+            pc_->resetCallbacks();
+            pc_->close();
+          } catch (...) {
+          }
+        }
+
+        if (external_close) {
+          schedule_async_stop(cfg_.session_id);
+        }
+      }
+
+    private:
+      double effective_pacing_bps() const noexcept {
+        const double target_bps = static_cast<double>(target_video_bitrate_kbps_.load(std::memory_order_relaxed)) * 1000.0;
+        return std::max(5'000'000.0, target_bps * 1.8);
+      }
+
+      std::shared_ptr<stream::session_t> lock_stream_session() {
+        std::lock_guard lg {session_ref_mutex_};
+        return stream_session_.lock();
+      }
+
+      std::shared_ptr<rtc::DataChannel> get_control_dc() {
+        std::lock_guard lg {dc_mutex_};
+        return control_dc_;
+      }
+
+      void request_idr_now() {
+        if (auto ss = lock_stream_session()) {
+          stream::session::request_idr(*ss);
+        }
+      }
+
+      void request_idr_throttled() {
+        const auto now = std::chrono::steady_clock::now();
+        {
+          std::lock_guard lg {idr_mutex_};
+          if (last_idr_request_ != std::chrono::steady_clock::time_point {} &&
+              (now - last_idr_request_) < 100ms) {
+            return;
+          }
+          last_idr_request_ = now;
+        }
+        request_idr_now();
+      }
+
+      void attach_datachannel(std::shared_ptr<rtc::DataChannel> dc) {
+        if (!dc) {
+          return;
+        }
+        const auto label = dc->label();
+        BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: DataChannel opened label="sv << label;
+
+        auto self_weak = weak_from_this();
+        if (label == "control") {
+          {
+            std::lock_guard lg {dc_mutex_};
+            control_dc_ = dc;
+          }
+          dc->onMessage(
+            [self_weak](rtc::binary data) {
+              if (auto self = self_weak.lock()) {
+                self->handle_binary_input(data);
+              }
+            },
+            [self_weak](rtc::string text) {
+              if (auto self = self_weak.lock()) {
+                self->handle_control_json(text);
+              }
+            }
+          );
+        } else if (label == "motion") {
+          {
+            std::lock_guard lg {dc_mutex_};
+            motion_dc_ = dc;
+          }
+          dc->onMessage(
+            [self_weak](rtc::binary data) {
+              if (auto self = self_weak.lock()) {
+                self->handle_binary_input(data);
+              }
+            },
+            nullptr
+          );
+        }
+      }
+
+      void handle_binary_input(const rtc::binary &data) {
+        if (closed_.load(std::memory_order_acquire) || data.empty()) {
+          return;
+        }
+        auto ss = lock_stream_session();
+        if (!ss) {
+          return;
+        }
+        auto inp = stream::session::get_input(*ss);
+        if (!inp) {
+          return;
+        }
+        std::vector<std::uint8_t> bytes(data.size());
+        std::memcpy(bytes.data(), data.data(), data.size());
+        input::passthrough(inp, std::move(bytes));
+      }
+
+      void handle_control_json(const rtc::string &text) {
+        if (closed_.load(std::memory_order_acquire) || text.empty()) {
+          return;
+        }
+        nlohmann::json msg;
+        try {
+          msg = nlohmann::json::parse(text);
+        } catch (...) {
+          return;
+        }
+        if (!msg.is_object()) {
+          return;
+        }
+        const auto type = msg.value("type", std::string {});
+        if (type == "idr") {
+          request_idr_throttled();
+        } else if (type == "stats") {
+          auto ss = lock_stream_session();
+          if (!ss) {
+            return;
+          }
+          const double rtt_ms = msg.value("rttMs", 0.0);
+          const double loss_pct = msg.value("lossPct", 0.0);
+          const double fps = msg.value("fps", 0.0);
+          const auto key = stream::session::client_key(*ss);
+          const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+          const auto action = abr::process_feedback(
+            key,
+            abr::network_feedback_t {
+              .packet_loss = loss_pct,
+              .rtt_ms = rtt_ms,
+              .decode_fps = fps,
+              .dropped_frames = 0,
+              .current_bitrate_kbps = cur_bitrate,
+            }
+          );
+          if (action.new_bitrate_kbps > 0) {
+            BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
+                            << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+            stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
+          }
+        } else if (type == "clipboard_text") {
+          if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
+            return;
+          }
+          const auto content = msg.value("text", std::string {});
+          if (content.size() > clipboard::max_blob_bytes) {
+            return;
+          }
+          clipboard::item_t item;
+          item.text = clipboard::payload_t(content.begin(), content.end());
+          const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+          for (auto &frame : frames) {
+            clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+          }
+        } else if (type == "clipboard_png") {
+          if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
+            return;
+          }
+          const auto b64 = msg.value("base64", std::string {});
+          auto decoded = base64_decode(b64);
+          if (!decoded || decoded->empty() || decoded->size() > clipboard::max_blob_bytes) {
+            return;
+          }
+          clipboard::item_t item;
+          item.png = std::move(*decoded);
+          const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+          for (auto &frame : frames) {
+            clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+          }
+        }
+      }
+
+      void handle_incoming_mic_rtp(const rtc::binary &packet) {
+        if (closed_.load(std::memory_order_acquire) || packet.size() < 12 || rtc::IsRtcp(packet)) {
+          return;
+        }
+        const auto b0 = std::to_integer<std::uint8_t>(packet[0]);
+        if ((b0 >> 6) != 2) {
+          return;
+        }
+        const bool has_padding = (b0 & 0x20) != 0;
+        const bool has_ext = (b0 & 0x10) != 0;
+        const std::size_t cc = b0 & 0x0F;
+
+        std::size_t header_len = 12 + cc * 4;
+        if (packet.size() < header_len) {
+          return;
+        }
+        if (has_ext) {
+          if (packet.size() < header_len + 4) {
+            return;
+          }
+          const std::size_t ext_words = read_be16(packet.data() + header_len + 2);
+          header_len += 4 + ext_words * 4;
+          if (packet.size() < header_len) {
+            return;
+          }
+        }
+
+        std::size_t payload_end = packet.size();
+        if (has_padding) {
+          const std::size_t pad = std::to_integer<std::uint8_t>(packet.back());
+          if (pad == 0 || pad > payload_end - header_len) {
+            return;
+          }
+          payload_end -= pad;
+        }
+        if (payload_end <= header_len) {
+          return;
+        }
+
+        const std::uint16_t seq = read_be16(packet.data() + 2);
+        const std::uint32_t ts = (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[4])) << 24) |
+                                 (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[5])) << 16) |
+                                 (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[6])) << 8) |
+                                 static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[7]));
+
+        std::vector<std::uint8_t> opus(payload_end - header_len);
+        std::memcpy(opus.data(), packet.data() + header_len, opus.size());
+        stream::session::enqueue_webrtc_mic_packet(
+          cfg_.launch_session_id,
+          std::move(opus),
+          seq,
+          ts / 48u
+        );
+      }
+
+      void handle_nack(const std::vector<std::uint16_t> &seqs, const rtc::message_callback &send) {
+        if (closed_.load(std::memory_order_acquire) || !send) {
+          return;
+        }
+        bool any_cache_miss = false;
+        const auto now = std::chrono::steady_clock::now();
+
+        std::vector<std::vector<std::byte>> to_send;
+        to_send.reserve(seqs.size());
+        {
+          std::lock_guard lg {rtx_mutex_};
+          for (const auto seq : seqs) {
+            bool missed = false;
+            auto pkt = rtx_cache_.build_rtx(
+              seq,
+              cfg_.video_rtx_pt,
+              cfg_.video_rtx_ssrc,
+              rtx_seq_,
+              cfg_.rtx_negotiated,
+              missed,
+              now
+            );
+            if (missed) {
+              any_cache_miss = true;
+            }
+            if (pkt) {
+              if (cfg_.abs_send_time_ext_id > 0) {
+                stamp_abs_send_time_extension(*pkt, cfg_.abs_send_time_ext_id, current_abs_send_time_24bit());
+              }
+              to_send.push_back(std::move(*pkt));
+            }
+          }
+        }
+
+        for (auto &pkt : to_send) {
+          auto msg = rtc::make_message(pkt.begin(), pkt.end(), rtc::Message::Binary);
+          try {
+            send(std::move(msg));
+          } catch (...) {
+          }
+        }
+
+        if (any_cache_miss) {
+          request_idr_throttled();
+        }
+      }
+
+      void maybe_send_video_sr(std::uint32_t last_rtp_ts) {
+        const auto now = std::chrono::steady_clock::now();
+        if (last_sr_time_ != std::chrono::steady_clock::time_point {} && (now - last_sr_time_) < 500ms) {
+          return;
+        }
+        if (!video_track_ || !video_track_->isOpen()) {
+          return;
+        }
+        last_sr_time_ = now;
+
+        rtc::binary sr(28);
+        sr[0] = static_cast<std::byte>(0x80);  // V=2, RC=0
+        sr[1] = static_cast<std::byte>(200);  // PT=SR
+        write_be16(sr.data() + 2, 6);  // length in 32-bit words minus 1 (28/4 - 1 = 6)
+        write_be32(sr.data() + 4, cfg_.video_ssrc);
+        write_be64(sr.data() + 8, current_ntp_timestamp());
+        write_be32(sr.data() + 16, last_rtp_ts);
+        write_be32(sr.data() + 20, sr_packet_count_);
+        write_be32(sr.data() + 24, sr_octet_count_);
+
+        try {
+          video_track_->send(std::move(sr));
+        } catch (...) {
+        }
+      }
+
+      void pacer_loop() {
+        platf::set_thread_name("webrtc::pacer");
+        platf::adjust_thread_priority(platf::thread_priority_e::high);
+
+        auto next_send_time = std::chrono::steady_clock::now();
+        while (pacer_running_.load(std::memory_order_acquire)) {
+          rtc::message_ptr pkt;
+          {
+            std::unique_lock lk {pacer_mutex_};
+            pacer_cv_.wait(lk, [this]() {
+              return !pacer_running_.load(std::memory_order_acquire) || !pacer_queue_.empty();
+            });
+            if (!pacer_running_.load(std::memory_order_acquire)) {
+              break;
+            }
+            pkt = std::move(pacer_queue_.front());
+            pacer_queue_.pop_front();
+            queued_bytes_ = (queued_bytes_ >= pkt->size()) ? (queued_bytes_ - pkt->size()) : 0;
+          }
+
+          if (!pkt || pkt->size() < 12) {
+            continue;
+          }
+
+          const auto now = std::chrono::steady_clock::now();
+          if (next_send_time > now) {
+            std::this_thread::sleep_until(next_send_time);
+          } else if (now - next_send_time > 5ms) {
+            next_send_time = now;
+          }
+
+          const std::size_t wire_bytes = pkt->size();
+          if (cfg_.abs_send_time_ext_id > 0) {
+            stamp_abs_send_time_extension(*pkt, cfg_.abs_send_time_ext_id, current_abs_send_time_24bit());
+          }
+
+          const std::uint16_t orig_seq = read_be16(pkt->data() + 2);
+          const std::uint32_t rtp_ts = (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>((*pkt)[4])) << 24) |
+                                       (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>((*pkt)[5])) << 16) |
+                                       (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>((*pkt)[6])) << 8) |
+                                       static_cast<std::uint32_t>(std::to_integer<std::uint8_t>((*pkt)[7]));
+
+          {
+            std::lock_guard lg {rtx_mutex_};
+            rtx_cache_.store(orig_seq, *pkt);
+          }
+
+          try {
+            if (video_track_ && video_track_->isOpen()) {
+              video_track_->send(*pkt);
+              ++sr_packet_count_;
+              sr_octet_count_ += static_cast<std::uint32_t>(wire_bytes > 12 ? wire_bytes - 12 : 0);
+              maybe_send_video_sr(rtp_ts);
+            }
+          } catch (const std::exception &e) {
+            BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: video send error: "sv << e.what();
+          }
+
+          const double pacing_bps = effective_pacing_bps();
+          const auto interval_ns = static_cast<std::int64_t>((static_cast<double>(wire_bytes) * 8.0 * 1e9) / pacing_bps);
+          next_send_time += std::chrono::nanoseconds(std::max<std::int64_t>(interval_ns, 0));
+        }
+      }
+
+      init_t cfg_;
+      std::atomic<bool> closed_ {false};
+      std::atomic<bool> stopping_by_manager_ {false};
+      std::atomic<bool> video_open_ {false};
+      std::atomic<bool> audio_open_ {false};
+      std::atomic<int> target_video_bitrate_kbps_;
+
+      std::mutex session_ref_mutex_;
+      std::weak_ptr<stream::session_t> stream_session_;
+
+      std::shared_ptr<rtc::PeerConnection> pc_;
+      std::shared_ptr<rtc::Track> video_track_;
+      std::shared_ptr<rtc::Track> audio_track_;
+
+      std::mutex dc_mutex_;
+      std::shared_ptr<rtc::DataChannel> control_dc_;
+      std::shared_ptr<rtc::DataChannel> motion_dc_;
+
+      std::shared_ptr<rtc::RtpPacketizationConfig> video_rtp_config_;
+      std::shared_ptr<rtc::RtpPacketizer> packetizer_;
+      bool video_epoch_set_ = false;
+      std::chrono::steady_clock::time_point video_epoch_ {};
+
+      std::mutex gate_mutex_;
+      frame_gate_t frame_gate_;
+
+      std::mutex rtx_mutex_;
+      rtx_cache_t rtx_cache_;
+      std::uint16_t rtx_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
+
+      std::mutex idr_mutex_;
+      std::chrono::steady_clock::time_point last_idr_request_ {};
+
+      std::mutex pacer_mutex_;
+      std::condition_variable pacer_cv_;
+      std::deque<rtc::message_ptr> pacer_queue_;
+      std::size_t queued_bytes_ = 0;
+      std::atomic<bool> pacer_running_ {false};
+      std::thread pacer_thread_;
+
+      std::uint32_t sr_packet_count_ = 0;
+      std::uint32_t sr_octet_count_ = 0;
+      std::chrono::steady_clock::time_point last_sr_time_ {};
+
+      std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
+      std::uint32_t audio_timestamp_ {random_u32()};
+      std::atomic<std::uint32_t> clipboard_token_ {1};
+    };
+  }  // namespace
+
+  std::string strip_mdns_candidates(std::string_view sdp) {
+    std::string out;
+    out.reserve(sdp.size());
+
+    std::size_t pos = 0;
+    while (pos < sdp.size()) {
+      const auto lf = sdp.find('\n', pos);
+      const std::size_t end = (lf == std::string_view::npos) ? sdp.size() : lf + 1;
+      const std::string_view raw_line = sdp.substr(pos, end - pos);
+      std::string_view line = raw_line;
+      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+        line.remove_suffix(1);
+      }
+
+      bool drop = false;
+      if (line.starts_with("a=candidate:"sv)) {
+        std::size_t cur = 0;
+        while (cur < line.size()) {
+          while (cur < line.size() && line[cur] == ' ') {
+            ++cur;
+          }
+          const std::size_t tok_start = cur;
+          while (cur < line.size() && line[cur] != ' ') {
+            ++cur;
+          }
+          const std::string_view tok = line.substr(tok_start, cur - tok_start);
+          if (ends_with_icase(tok, ".local"sv)) {
+            drop = true;
+            break;
+          }
+        }
+      }
+
+      if (!drop) {
+        out.append(raw_line.data(), raw_line.size());
+      }
+      pos = end;
+    }
+
+    return out;
+  }
+
+  bool is_same_origin(std::string_view origin, std::string_view host) {
+    origin = trim_ascii(origin);
+    host = trim_ascii(host);
+    if (origin.empty() || host.empty()) {
+      return false;
+    }
+
+    constexpr std::string_view kHttpsPrefix = "https://"sv;
+    if (origin.size() <= kHttpsPrefix.size() || !iequals_ascii(origin.substr(0, kHttpsPrefix.size()), kHttpsPrefix)) {
+      return false;
+    }
+
+    const auto origin_auth = parse_authority(origin.substr(kHttpsPrefix.size()));
+    const auto host_auth = parse_authority(host);
+    if (!origin_auth.valid || !host_auth.valid) {
+      return false;
+    }
+
+    return origin_auth.host == host_auth.host && origin_auth.port == host_auth.port;
+  }
+
+  frame_gate_decision_t frame_gate_t::evaluate(bool is_idr, bool backlog_exceeded) noexcept {
+    if (is_idr) {
+      dropping_until_idr_ = false;
+      return {true, false};
+    }
+
+    if (dropping_until_idr_) {
+      return {false, false};
+    }
+
+    if (backlog_exceeded) {
+      dropping_until_idr_ = true;
+      return {false, true};
+    }
+
+    return {true, false};
+  }
+
+  std::uint32_t current_abs_send_time_24bit() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs);
+    const std::uint32_t sec_mod64 = static_cast<std::uint32_t>(secs.count()) & 0x3Fu;
+    const std::uint32_t frac18 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(ns.count()) << 18) / 1000000000ULL) & 0x3FFFFu;
+    return (sec_mod64 << 18) | frac18;
+  }
+
+  bool stamp_abs_send_time_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    std::uint32_t abs_send_time_24bit
+  ) {
+    if (ext_id == 0 || ext_id > 14 || rtp_packet.size() < 12) {
+      return false;
+    }
+
+    const auto b0 = std::to_integer<std::uint8_t>(rtp_packet[0]);
+    if ((b0 >> 6) != 2) {
+      return false;
+    }
+    const std::size_t cc = b0 & 0x0Fu;
+    const bool has_ext = (b0 & 0x10u) != 0;
+    const std::size_t fixed_hdr_len = 12 + cc * 4;
+    if (rtp_packet.size() < fixed_hdr_len) {
+      return false;
+    }
+
+    const std::byte ast_hdr = static_cast<std::byte>((ext_id << 4) | 2u);  // len = 3 bytes -> L = 2
+    const std::byte ast_b0 = static_cast<std::byte>((abs_send_time_24bit >> 16) & 0xFFu);
+    const std::byte ast_b1 = static_cast<std::byte>((abs_send_time_24bit >> 8) & 0xFFu);
+    const std::byte ast_b2 = static_cast<std::byte>(abs_send_time_24bit & 0xFFu);
+
+    if (!has_ext) {
+      rtp_packet[0] = static_cast<std::byte>(b0 | 0x10u);
+      const std::array<std::byte, 8> ext_block {
+        static_cast<std::byte>(0xBE),
+        static_cast<std::byte>(0xDE),
+        static_cast<std::byte>(0x00),
+        static_cast<std::byte>(0x01),
+        ast_hdr,
+        ast_b0,
+        ast_b1,
+        ast_b2,
+      };
+      rtp_packet.insert(rtp_packet.begin() + static_cast<std::ptrdiff_t>(fixed_hdr_len), ext_block.begin(), ext_block.end());
+      return true;
+    }
+
+    if (rtp_packet.size() < fixed_hdr_len + 4) {
+      return false;
+    }
+
+    const std::uint16_t profile = read_be16(rtp_packet.data() + fixed_hdr_len);
+    if (profile != 0xBEDEu) {
+      return false;
+    }
+    const std::uint16_t ext_words = read_be16(rtp_packet.data() + fixed_hdr_len + 2);
+    const std::size_t ext_body_start = fixed_hdr_len + 4;
+    const std::size_t ext_body_len = static_cast<std::size_t>(ext_words) * 4;
+    if (rtp_packet.size() < ext_body_start + ext_body_len) {
+      return false;
+    }
+
+    std::size_t cursor = ext_body_start;
+    const std::size_t ext_body_end = ext_body_start + ext_body_len;
+    std::size_t used_end = ext_body_start;
+    while (cursor < ext_body_end) {
+      const auto elem = std::to_integer<std::uint8_t>(rtp_packet[cursor]);
+      if (elem == 0x00) {
+        ++cursor;
+        continue;
+      }
+      const std::uint8_t id = elem >> 4;
+      if (id == 15) {
+        break;
+      }
+      const std::size_t len = static_cast<std::size_t>(elem & 0x0Fu) + 1;
+      if (cursor + 1 + len > ext_body_end) {
+        return false;
+      }
+      if (id == ext_id && len == 3) {
+        rtp_packet[cursor + 1] = ast_b0;
+        rtp_packet[cursor + 2] = ast_b1;
+        rtp_packet[cursor + 3] = ast_b2;
+        return true;
+      }
+      cursor += 1 + len;
+      used_end = cursor;
+    }
+
+    if (ext_body_end - used_end >= 4) {
+      rtp_packet[used_end] = ast_hdr;
+      rtp_packet[used_end + 1] = ast_b0;
+      rtp_packet[used_end + 2] = ast_b1;
+      rtp_packet[used_end + 3] = ast_b2;
+      return true;
+    }
+
+    // Grow extension block by 1 word (4 bytes).
+    write_be16(rtp_packet.data() + fixed_hdr_len + 2, static_cast<std::uint16_t>(ext_words + 1));
+    const std::array<std::byte, 4> zeros {
+      static_cast<std::byte>(0),
+      static_cast<std::byte>(0),
+      static_cast<std::byte>(0),
+      static_cast<std::byte>(0),
+    };
+    rtp_packet.insert(rtp_packet.begin() + static_cast<std::ptrdiff_t>(ext_body_end), zeros.begin(), zeros.end());
+    rtp_packet[used_end] = ast_hdr;
+    rtp_packet[used_end + 1] = ast_b0;
+    rtp_packet[used_end + 2] = ast_b1;
+    rtp_packet[used_end + 3] = ast_b2;
+    return true;
+  }
+
+  rtx_cache_t::rtx_cache_t(std::size_t capacity, std::chrono::milliseconds cooldown):
+      capacity_ {std::max<std::size_t>(1, capacity)},
+      cooldown_ {cooldown},
+      slots_(capacity_) {}
+
+  void rtx_cache_t::store(
+    std::uint16_t orig_seq,
+    std::vector<std::byte> rtp_packet,
+    [[maybe_unused]] std::chrono::steady_clock::time_point now
+  ) {
+    auto &slot = slots_[orig_seq % capacity_];
+    slot.seq = orig_seq;
+    slot.packet = std::move(rtp_packet);
+    slot.last_retransmit = {};
+    slot.valid = true;
+  }
+
+  std::optional<std::vector<std::byte>> rtx_cache_t::encapsulate_rfc4588(
+    const std::vector<std::byte> &orig_rtp,
+    std::uint8_t rtx_payload_type,
+    std::uint32_t rtx_ssrc,
+    std::uint16_t rtx_seq
+  ) {
+    if (orig_rtp.size() < 12) {
+      return std::nullopt;
+    }
+    const auto b0 = std::to_integer<std::uint8_t>(orig_rtp[0]);
+    if ((b0 >> 6) != 2) {
+      return std::nullopt;
+    }
+    const std::size_t cc = b0 & 0x0Fu;
+    const bool has_ext = (b0 & 0x10u) != 0;
+    std::size_t hdr_len = 12 + cc * 4;
+    if (orig_rtp.size() < hdr_len) {
+      return std::nullopt;
+    }
+    if (has_ext) {
+      if (orig_rtp.size() < hdr_len + 4) {
+        return std::nullopt;
+      }
+      const std::size_t ext_words = read_be16(orig_rtp.data() + hdr_len + 2);
+      hdr_len += 4 + ext_words * 4;
+      if (orig_rtp.size() < hdr_len) {
+        return std::nullopt;
+      }
+    }
+
+    const std::uint16_t orig_seq = read_be16(orig_rtp.data() + 2);
+    const std::size_t payload_len = orig_rtp.size() - hdr_len;
+
+    std::vector<std::byte> rtx(orig_rtp.size() + 2);
+    std::memcpy(rtx.data(), orig_rtp.data(), hdr_len);
+
+    // Keep marker bit, replace payload type, sequence number, and SSRC.
+    const auto orig_b1 = std::to_integer<std::uint8_t>(orig_rtp[1]);
+    rtx[1] = static_cast<std::byte>((orig_b1 & 0x80u) | (rtx_payload_type & 0x7Fu));
+    write_be16(rtx.data() + 2, rtx_seq);
+    write_be32(rtx.data() + 8, rtx_ssrc);
+
+    // Insert 2-byte big-endian Original Sequence Number (OSN) per RFC 4588.
+    write_be16(rtx.data() + hdr_len, orig_seq);
+
+    if (payload_len > 0) {
+      std::memcpy(rtx.data() + hdr_len + 2, orig_rtp.data() + hdr_len, payload_len);
+    }
+    return rtx;
+  }
+
+  std::optional<std::vector<std::byte>> rtx_cache_t::build_rtx(
+    std::uint16_t orig_seq,
+    std::uint8_t rtx_payload_type,
+    std::uint32_t rtx_ssrc,
+    std::uint16_t &rtx_seq_io,
+    bool use_rtx_encapsulation,
+    bool &missed_cache,
+    std::chrono::steady_clock::time_point now
+  ) {
+    auto &slot = slots_[orig_seq % capacity_];
+    if (!slot.valid || slot.seq != orig_seq) {
+      missed_cache = true;
+      return std::nullopt;
+    }
+
+    missed_cache = false;
+    if (slot.last_retransmit != std::chrono::steady_clock::time_point {} &&
+        (now - slot.last_retransmit) < cooldown_) {
+      return std::nullopt;
+    }
+
+    slot.last_retransmit = now;
+    if (!use_rtx_encapsulation) {
+      return slot.packet;
+    }
+
+    return encapsulate_rfc4588(slot.packet, rtx_payload_type, rtx_ssrc, rtx_seq_io++);
+  }
+
+  int session_count() {
+    std::lock_guard lg {g_sessions_mutex};
+    return static_cast<int>(g_sessions.size());
+  }
+
+  offer_response_t create_session(const offer_request_t &req) {
+    offer_response_t resp {};
+
+    if (req.sdp.empty()) {
+      resp.status_code = 400;
+      resp.error = "Missing SDP offer";
+      return resp;
+    }
+
+    const std::string cleaned_sdp = strip_mdns_candidates(req.sdp);
+    std::optional<rtc::Description> remote_desc;
+    try {
+      remote_desc.emplace(cleaned_sdp, rtc::Description::Type::Offer);
+    } catch (const std::exception &e) {
+      resp.status_code = 400;
+      resp.error = std::string("Invalid SDP offer: ") + e.what();
+      return resp;
+    }
+
+    offer_video_info_t video_info {};
+    offer_audio_info_t audio_info {};
+    inspect_offer(*remote_desc, video_info, audio_info);
+    if (!video_info.present) {
+      resp.status_code = 400;
+      resp.error = "SDP offer contains no video media section";
+      return resp;
+    }
+
+    const bool hevc_allowed = (video::active_hevc_mode != 1) && (video_info.h265_pt >= 0);
+    const auto req_codec = to_lower_ascii(req.codec);
+    bool use_hevc = false;
+    if (req_codec == "hevc" || req_codec == "h265") {
+      use_hevc = hevc_allowed;
+      if (!use_hevc && video_info.h264_pt < 0) {
+        resp.status_code = 400;
+        resp.error = "Requested HEVC codec is unavailable and browser did not offer H.264";
+        return resp;
+      }
+    } else if (req_codec == "h264") {
+      use_hevc = false;
+      if (video_info.h264_pt < 0) {
+        if (hevc_allowed) {
+          use_hevc = true;
+        } else {
+          resp.status_code = 400;
+          resp.error = "Browser SDP offer did not include H.264";
+          return resp;
+        }
+      }
+    } else {
+      // "auto": prefer HEVC if browser & host support it, else H.264
+      if (hevc_allowed) {
+        use_hevc = true;
+      } else if (video_info.h264_pt >= 0) {
+        use_hevc = false;
+      } else {
+        resp.status_code = 400;
+        resp.error = "No compatible video codec (H.265/H.264) in SDP offer";
+        return resp;
+      }
+    }
+
+    int width = std::clamp(req.width, 320, 7680);
+    int height = std::clamp(req.height, 240, 4320);
+    width &= ~1;
+    height &= ~1;
+    config::cap_stream_resolution(width, height);
+    const int fps = std::clamp(req.fps, 15, 240);
+    const int bitrate_kbps = std::clamp(req.bitrate_kbps, dynamic_param::min_bitrate_kbps, 150000);
+    const double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
+    const int packetsize = kDefaultPacketsize;
+
+    const std::string session_id = uuid_util::uuid_t::generate().string();
+    const std::uint32_t launch_session_id = g_next_launch_session_id.fetch_add(1, std::memory_order_relaxed);
+    const int resolved_appid = resolve_appid(req.appid);
+
+    auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+    launch_session->id = launch_session_id;
+    launch_session->unique_id = "webrtc-" + session_id;
+    launch_session->client_uuid = session_id;
+    launch_session->client_name = "Web-" + session_id.substr(0, std::min<std::size_t>(8, session_id.size()));
+    launch_session->width = width;
+    launch_session->height = height;
+    launch_session->fps = fps;
+    launch_session->gcmap = 0;
+    launch_session->appid = resolved_appid;
+    launch_session->host_audio = false;
+    launch_session->surround_info = (0x3 << 16) | 2;
+    launch_session->continuous_audio = true;
+    launch_session->enable_hdr = false;
+    launch_session->enable_sops = false;
+    launch_session->enable_mic = req.enable_mic && config::audio.stream_mic;
+    const auto raw_key = crypto::rand(16);
+    const auto raw_iv = crypto::rand(16);
+    launch_session->gcm_key.assign(raw_key.begin(), raw_key.end());
+    launch_session->iv.assign(raw_iv.begin(), raw_iv.end());
+    launch_session->av_ping_payload = "WEBRTC";
+    launch_session->control_connect_data = launch_session_id;
+
+    std::string scale_override_key;
+    if (scale > 1.0 && scale <= 2.0) {
+      scale_override_key = config::normalize_virtual_display_client_id(launch_session->unique_id);
+      if (!scale_override_key.empty()) {
+        config::video.virtual_display_scale_overrides[scale_override_key] = scale;
+      }
+    }
+
+    auto cleanup_scale_guard = util::fail_guard([&]() {
+      if (!scale_override_key.empty()) {
+        config::video.virtual_display_scale_overrides.erase(scale_override_key);
+      }
+    });
+
+    const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
+    auto prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app);
+    if (!prep.ok) {
+      resp.status_code = prep.status_code;
+      resp.error = prep.status_message;
+      return resp;
+    }
+
+    // Configure libdatachannel PeerConnection
+    rtc::Configuration rtc_cfg;
+    rtc_cfg.iceServers = {};
+    rtc_cfg.disableAutoNegotiation = true;
+    if (!config::sunshine.bind_address.empty()) {
+      rtc_cfg.bindAddress = config::sunshine.bind_address;
+    } else if (!req.local_address.empty()) {
+      try {
+        auto parsed = boost::asio::ip::make_address(req.local_address);
+        auto norm = net::normalize_address(parsed);
+        if (!norm.is_unspecified()) {
+          rtc_cfg.bindAddress = norm.to_string();
+        }
+      } catch (...) {
+      }
+    }
+
+    auto pc = std::make_shared<rtc::PeerConnection>(rtc_cfg);
+
+    const std::string cname = "lumen-" + session_id.substr(0, std::min<std::size_t>(8, session_id.size()));
+    const std::string msid = "lumen-stream";
+    const std::uint32_t video_ssrc = random_u32() | 1u;
+    const std::uint32_t video_rtx_ssrc = (video_ssrc + 1u) | 1u;
+    const std::uint32_t audio_ssrc = (video_rtx_ssrc + 1u) | 1u;
+
+    const std::uint8_t video_pt = static_cast<std::uint8_t>(use_hevc ? video_info.h265_pt : video_info.h264_pt);
+    const int rtx_pt_raw = use_hevc ? video_info.h265_rtx_pt : video_info.h264_rtx_pt;
+    const bool rtx_negotiated = (rtx_pt_raw >= 0);
+    const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
+
+    rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
+    if (use_hevc) {
+      video_desc.addH265Codec(video_pt, std::string(kHevcFmtp));
+    } else {
+      const std::string fmtp = video_info.h264_fmtp.empty() ?
+                                 rtc::DEFAULT_H264_VIDEO_PROFILE :
+                                 video_info.h264_fmtp;
+      video_desc.addH264Codec(video_pt, fmtp);
+    }
+    if (auto *rm = video_desc.rtpMap(video_pt)) {
+      rm->addFeedback("nack");
+      rm->addFeedback("nack pli");
+      rm->addFeedback("ccm fir");
+    }
+    if (rtx_negotiated) {
+      video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
+    }
+    video_desc.addSSRC(video_ssrc, cname, msid, "lumen-video");
+    if (rtx_negotiated) {
+      video_desc.addSSRC(video_rtx_ssrc, cname, msid, "lumen-video");
+      video_desc.addAttribute("ssrc-group:FID " + std::to_string(video_ssrc) + " " + std::to_string(video_rtx_ssrc));
+    }
+    if (video_info.playout_delay_ext_id > 0) {
+      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
+    }
+    if (video_info.abs_send_time_ext_id > 0) {
+      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.abs_send_time_ext_id, std::string(kAbsSendTimeUri)));
+    }
+    if (video_info.mid_ext_id > 0) {
+      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
+    }
+
+    auto video_track = pc->addTrack(video_desc);
+
+    std::shared_ptr<rtc::Track> audio_track;
+    const bool enable_mic_track = audio_info.present &&
+                                  req.enable_mic &&
+                                  config::audio.stream_mic &&
+                                  (audio_info.direction == rtc::Description::Direction::SendRecv ||
+                                   audio_info.direction == rtc::Description::Direction::SendOnly);
+    if (audio_info.present) {
+      const auto audio_dir = enable_mic_track ?
+                               rtc::Description::Direction::SendRecv :
+                               rtc::Description::Direction::SendOnly;
+      rtc::Description::Audio audio_desc(audio_info.mid, audio_dir);
+      audio_desc.addOpusCodec(audio_info.opus_pt, std::string(kOpusFmtp));
+      audio_desc.addSSRC(audio_ssrc, cname, msid, "lumen-audio");
+      audio_track = pc->addTrack(audio_desc);
+    }
+
+    // Build standard stream::config_t reusing Lumen's Moonlight pipeline
+    stream::config_t stream_cfg {};
+    stream_cfg.audio.channels = 2;
+    stream_cfg.audio.mask = 0x3;
+    stream_cfg.audio.packetDuration = 10;
+    stream_cfg.audio.flags[audio::config_t::HIGH_QUALITY] = true;
+    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
+    stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = false;
+
+    stream_cfg.monitor.width = width;
+    stream_cfg.monitor.height = height;
+    stream_cfg.monitor.framerate = fps;
+    stream_cfg.monitor.framerateX100 = fps * 100;
+    stream_cfg.monitor.bitrate = dynamic_param::compute_video_bitrate_kbps(
+      bitrate_kbps,
+      0,
+      stream_cfg.audio.channels,
+      true,
+      config::video.max_bitrate
+    );
+    stream_cfg.monitor.slicesPerFrame = 1;
+    stream_cfg.monitor.numRefFrames = 1;
+    stream_cfg.monitor.encoderCscMode = 0x2;  // BT.709 limited range
+    stream_cfg.monitor.videoFormat = use_hevc ? 1 : 0;
+    stream_cfg.monitor.dynamicRange = 0;
+    stream_cfg.monitor.chromaSamplingType = 0;
+    stream_cfg.monitor.enableIntraRefresh = 0;
+
+    stream_cfg.packetsize = packetsize;
+    stream_cfg.minRequiredFecPackets = 0;
+    stream_cfg.mlFeatureFlags = 0;
+    stream_cfg.controlProtocolType = 0;
+    stream_cfg.audioQosType = 0;
+    stream_cfg.videoQosType = 0;
+    stream_cfg.encryptionFlagsEnabled = 0;
+    stream_cfg.configuredBitrateKbps = bitrate_kbps;
+
+    webrtc_session_sink_t::init_t sink_cfg {};
+    sink_cfg.session_id = session_id;
+    sink_cfg.launch_session_id = launch_session_id;
+    sink_cfg.use_hevc = use_hevc;
+    sink_cfg.enable_mic = enable_mic_track;
+    sink_cfg.enable_clipboard = req.enable_clipboard;
+    sink_cfg.packetsize = packetsize;
+    sink_cfg.initial_video_bitrate_kbps = stream_cfg.monitor.bitrate;
+    sink_cfg.video_pt = video_pt;
+    sink_cfg.video_rtx_pt = video_rtx_pt;
+    sink_cfg.rtx_negotiated = rtx_negotiated;
+    sink_cfg.video_ssrc = video_ssrc;
+    sink_cfg.video_rtx_ssrc = video_rtx_ssrc;
+    sink_cfg.playout_delay_ext_id = video_info.playout_delay_ext_id;
+    sink_cfg.abs_send_time_ext_id = video_info.abs_send_time_ext_id;
+    sink_cfg.mid_ext_id = video_info.mid_ext_id;
+    sink_cfg.video_mid = video_info.mid;
+    sink_cfg.audio_pt = static_cast<std::uint8_t>(audio_info.opus_pt);
+    sink_cfg.audio_ssrc = audio_ssrc;
+    sink_cfg.cname = cname;
+
+    auto sink = std::make_shared<webrtc_session_sink_t>(std::move(sink_cfg));
+    auto stream_session = stream::session::alloc(stream_cfg, *launch_session);
+    sink->bind_stream_session(stream_session);
+    stream::session::attach_webrtc(*stream_session, sink);
+
+    std::mutex gather_mutex;
+    std::condition_variable gather_cv;
+    bool gathering_done = false;
+    pc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState state) {
+      if (state == rtc::PeerConnection::GatheringState::Complete) {
+        {
+          std::lock_guard lg {gather_mutex};
+          gathering_done = true;
+        }
+        gather_cv.notify_all();
+      }
+    });
+
+    sink->bind_peer_and_tracks(pc, video_track, audio_track);
+
+    try {
+      pc->setRemoteDescription(*remote_desc);
+      pc->setLocalDescription(rtc::Description::Type::Answer);
+    } catch (const std::exception &e) {
+      sink->close();
+      resp.status_code = 500;
+      resp.error = std::string("WebRTC SDP negotiation failed: ") + e.what();
+      return resp;
+    }
+
+    {
+      std::unique_lock lk {gather_mutex};
+      gather_cv.wait_for(lk, 3s, [&]() {
+        return gathering_done;
+      });
+    }
+    pc->onGatheringStateChange(nullptr);
+
+    auto local_desc = pc->localDescription();
+    if (!local_desc) {
+      sink->close();
+      resp.status_code = 500;
+      resp.error = "Failed to generate WebRTC SDP answer";
+      return resp;
+    }
+
+    const std::string remote_addr = !req.remote_address.empty() ? req.remote_address : "127.0.0.1";
+    auto managed = std::make_shared<managed_session_t>();
+    managed->session_id = session_id;
+    managed->scale_override_key = scale_override_key;
+    managed->stream_session = stream_session;
+    managed->sink = sink;
+
+    {
+      std::lock_guard lg {g_sessions_mutex};
+      g_sessions.emplace(session_id, managed);
+    }
+
+    if (stream::session::start(*stream_session, remote_addr) != 0) {
+      {
+        std::lock_guard lg {g_sessions_mutex};
+        g_sessions.erase(session_id);
+      }
+      sink->close();
+      resp.status_code = 500;
+      resp.error = "Failed to start streaming session";
+      return resp;
+    }
+
+    cleanup_scale_guard.disable();
+
+    resp.ok = true;
+    resp.status_code = 200;
+    resp.session_id = session_id;
+    resp.sdp = local_desc->generateSdp();
+    resp.type = "answer";
+    resp.negotiated = negotiated_params_t {
+      .codec = use_hevc ? "hevc" : "h264",
+      .width = width,
+      .height = height,
+      .fps = fps,
+      .scale = scale,
+      .packetsize = packetsize,
+    };
+
+    BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: session started codec="sv << resp.negotiated.codec
+                    << " "sv << width << 'x' << height << '@' << fps
+                    << " bitrate="sv << bitrate_kbps << "Kbps rtx="sv << (rtx_negotiated ? "on"sv : "off"sv)
+                    << " mic="sv << (enable_mic_track ? "on"sv : "off"sv);
+    return resp;
+  }
+
+  bool stop_session(const std::string &session_id) {
+    std::shared_ptr<managed_session_t> managed;
+    {
+      std::lock_guard lg {g_sessions_mutex};
+      auto it = g_sessions.find(session_id);
+      if (it == g_sessions.end()) {
+        return false;
+      }
+      managed = std::move(it->second);
+      g_sessions.erase(it);
+    }
+
+    BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: stopping session"sv;
+
+    if (managed->sink) {
+      managed->sink->mark_stopping_by_manager();
+      managed->sink->close();
+    }
+    if (managed->stream_session) {
+      stream::session::stop(*managed->stream_session);
+      stream::session::join(*managed->stream_session);
+    }
+    if (!managed->scale_override_key.empty()) {
+      config::video.virtual_display_scale_overrides.erase(managed->scale_override_key);
+    }
+    return true;
+  }
+
+  void terminate_sessions() {
+    std::vector<std::string> ids;
+    {
+      std::lock_guard lg {g_sessions_mutex};
+      ids.reserve(g_sessions.size());
+      for (const auto &[id, _] : g_sessions) {
+        ids.push_back(id);
+      }
+    }
+    for (const auto &id : ids) {
+      stop_session(id);
+    }
+  }
+}  // namespace webrtc

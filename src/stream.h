@@ -17,6 +17,10 @@
 #include "crypto.h"
 #include "video.h"
 
+namespace webrtc {
+  class session_sink_t;
+}
+
 namespace stream {
   constexpr auto VIDEO_STREAM_PORT = 9;
   constexpr auto CONTROL_PORT = 10;
@@ -24,6 +28,37 @@ namespace stream {
   constexpr auto MIC_STREAM_PORT = 12;
 
   struct session_t;
+
+  struct host_session_prepare_result_t {
+    bool ok = false;
+    int status_code = 200;
+    std::string status_message;
+    bool configured_display = false;
+  };
+
+  /**
+   * @brief Pure helper computing unified active session count across RTSP (Moonlight) and WebRTC.
+   */
+  inline int combined_session_count(int rtsp_sessions, int webrtc_sessions) noexcept {
+    return (rtsp_sessions > 0 ? rtsp_sessions : 0) + (webrtc_sessions > 0 ? webrtc_sessions : 0);
+  }
+
+  /**
+   * @brief Total active streaming sessions across Moonlight (RTSP) and WebRTC.
+   */
+  int total_active_session_count();
+
+  /**
+   * @brief Prepare host display, probe encoders, create virtual display, and optionally execute app.
+   *
+   * Guarded by unified active session count (`total_active_session_count() == 0`) so Moonlight
+   * and WebRTC sessions share the active display and coexist simultaneously.
+   */
+  host_session_prepare_result_t prepare_host_session(
+    std::shared_ptr<rtsp_stream::launch_session_t> launch_session,
+    int appid,
+    bool execute_app = true
+  );
 
   struct config_t {
     audio::config_t audio;
@@ -76,5 +111,17 @@ namespace stream {
     bool set_session_bitrate(const std::string &client_key, int total_bitrate_kbps, bool notify_client = true);
     bool set_session_fec(const std::string &client_key, int fec_preference);
     void set_session_client_abr_active(const std::string &client_key, bool active);
+
+    void attach_webrtc(session_t &session, std::shared_ptr<webrtc::session_sink_t> sink);
+    std::shared_ptr<input::input_t> get_input(session_t &session);
+    void request_idr(session_t &session);
+    std::string client_key(const session_t &session);
+    int current_total_bitrate_kbps(const session_t &session);
+    bool enqueue_webrtc_mic_packet(
+      std::uint32_t session_id,
+      std::vector<std::uint8_t> opus_data,
+      std::uint16_t sequence_number,
+      std::optional<std::uint32_t> timestamp_ms
+    );
   }  // namespace session
 }  // namespace stream
