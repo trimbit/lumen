@@ -259,6 +259,11 @@
 
               <div class="d-flex flex-wrap gap-4 mb-4">
                 <div class="form-check form-switch">
+                  <input id="play-dynamic-resize" class="form-check-input" type="checkbox" v-model="form.dynamicResize" :disabled="connecting" />
+                  <label class="form-check-label" for="play-dynamic-resize">{{ $t('play.dynamic_resize') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
                   <input id="play-enable-abr" class="form-check-input" type="checkbox" v-model="form.enableAbr" :disabled="connecting" />
                   <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
                 </div>
@@ -330,6 +335,11 @@
                 </div>
 
                 <div class="form-check form-switch">
+                  <input id="play-swap-mouse-buttons" class="form-check-input" type="checkbox" v-model="form.swapMouseButtons" :disabled="connecting" />
+                  <label class="form-check-label" for="play-swap-mouse-buttons">{{ $t('play.swap_mouse_buttons') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
                   <input id="play-reverse-scroll" class="form-check-input" type="checkbox" v-model="form.reverseScroll" :disabled="connecting" />
                   <label class="form-check-label" for="play-reverse-scroll">{{ $t('play.reverse_scroll') }}</label>
                 </div>
@@ -361,7 +371,7 @@
                     <option value="collapsed">{{ $t('play.hud_collapsed') }}</option>
                   </select>
                 </div>
-                <div class="col-md-6 pt-md-4">
+                <div class="col-md-6 pt-md-4 d-flex flex-wrap gap-3">
                   <div class="form-check form-switch">
                     <input
                       id="play-clipboard"
@@ -371,6 +381,16 @@
                       :disabled="connecting || !serverConfig.clipboardEnabled"
                     />
                     <label class="form-check-label" for="play-clipboard">{{ $t('play.enable_clipboard') }}</label>
+                  </div>
+
+                  <div class="form-check form-switch">
+                    <input id="play-mute-focus" class="form-check-input" type="checkbox" v-model="form.muteOnFocusLoss" :disabled="connecting" />
+                    <label class="form-check-label" for="play-mute-focus">{{ $t('play.mute_on_focus_loss') }}</label>
+                  </div>
+
+                  <div class="form-check form-switch">
+                    <input id="play-keep-awake" class="form-check-input" type="checkbox" v-model="form.keepAwake" :disabled="connecting" />
+                    <label class="form-check-label" for="play-keep-awake">{{ $t('play.keep_awake') }}</label>
                   </div>
                 </div>
               </div>
@@ -409,25 +429,33 @@
       :class="{ 'play-hide-cursor': form.hideLocalCursor || isPointerLocked }"
       tabindex="0"
     >
-      <video
-        ref="videoRef"
-        class="play-video"
-        :style="videoStyle"
-        autoplay
-        playsinline
-      ></video>
-      <canvas
-        v-show="webglActive"
-        ref="canvasRef"
-        class="play-canvas"
-      ></canvas>
+      <div
+        class="play-viewport"
+        :class="{ 'play-viewport-smooth': !isPinchingViewport }"
+        :style="viewportStyle"
+      >
+        <video
+          ref="videoRef"
+          class="play-video"
+          :style="videoStyle"
+          autoplay
+          playsinline
+        ></video>
+        <canvas
+          v-show="webglActive"
+          ref="canvasRef"
+          class="play-canvas"
+        ></canvas>
+      </div>
 
       <!-- Collapsible minimal top HUD pill -->
-      <div ref="hudRef" class="play-hud-wrapper">
-        <div v-if="hudCollapsed" class="play-hud-pill play-hud-pill-compact">
+      <div ref="hudRef" class="play-hud-wrapper" @mousedown.prevent>
+        <div v-if="hudCollapsed" key="hud-collapsed" class="play-hud-pill play-hud-pill-compact">
           <span class="play-status-dot" :class="connectionDotClass"></span>
           <span class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
-          <span class="play-hud-stat-mini">{{ stats.bitrateMbps.toFixed(1) }} Mbps</span>
+          <span class="play-hud-stat-mini">
+            {{ stats.bitrateMbps.toFixed(1) }}<span class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
+          </span>
           <span class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
           <button
             type="button"
@@ -439,13 +467,13 @@
           </button>
         </div>
 
-        <div v-else class="play-hud-pill">
+        <div v-else key="hud-expanded" class="play-hud-pill">
           <span class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
 
           <div class="play-hud-stats" :title="negotiatedSummary">
             <span v-if="negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
             <span><strong>{{ Math.round(stats.fps) }}</strong> fps</span>
-            <span><strong>{{ stats.bitrateMbps.toFixed(1) }}</strong> Mbps</span>
+            <span><strong>{{ stats.bitrateMbps.toFixed(1) }}</strong><span class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps</span>
             <span><strong>{{ stats.rttMs.toFixed(1) }}</strong> ms</span>
             <span>dec <strong>{{ stats.decodeMs.toFixed(1) }}</strong> ms</span>
             <span>loss <strong>{{ stats.lossPct.toFixed(1) }}</strong>%</span>
@@ -486,12 +514,53 @@
 
           <button
             type="button"
+            class="play-hud-btn play-hud-btn-text"
+            :class="{ active: form.scaleMode === 'native' || isExactOneToOne }"
+            @click="toggleScaleMode"
+            :title="$t('play.toggle_scale_mode')"
+          >
+            1:1
+          </button>
+
+          <button
+            type="button"
             class="play-hud-btn"
             :class="{ active: webglActive }"
             @click="toggleRenderer"
             :title="$t('play.toggle_renderer')"
           >
             <Sparkles :size="15" />
+          </button>
+
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: form.muteAudio }"
+            @click="toggleAudioMute"
+            :title="$t('play.mute_audio')"
+          >
+            <VolumeX v-if="form.muteAudio" :size="15" />
+            <Volume2 v-else :size="15" />
+          </button>
+
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: showMobileBar && mobileBarExpanded }"
+            @click="toggleMobileBar"
+            :title="$t('play.mobile_toolbar')"
+          >
+            <Keyboard :size="15" />
+          </button>
+
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: drawerOpen }"
+            @click="toggleDrawer"
+            :title="$t('play.quick_settings')"
+          >
+            <SlidersHorizontal :size="15" />
           </button>
 
           <button
@@ -522,7 +591,302 @@
           </button>
         </div>
 
+        <div v-if="connectionState === 'disconnected' && !connectionLost" class="play-hud-warn">
+          {{ $t('play.reconnecting_banner') }}
+        </div>
         <div v-if="hudToast" class="play-hud-toast">{{ hudToast }}</div>
+      </div>
+
+      <!-- Detailed Moonlight-style Performance Overlay (Ctrl+Alt+Shift+S) -->
+      <div v-if="showPerfOverlay" class="play-perf-overlay">
+        <div><strong>{{ (negotiated?.codec || '').toUpperCase() }}</strong> {{ stats.videoWidth || negotiated?.width }}×{{ stats.videoHeight || negotiated?.height }} @ {{ Math.round(stats.fps) }} fps</div>
+        <div>Render: {{ stats.renderWidth }}×{{ stats.renderHeight }} ({{ windowSize.dpr }}× DPR, {{ webglActive ? 'WebGL2' : 'Native' }})</div>
+        <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? '(ABR)' : '' }}</div>
+        <div>Latency: RTT {{ stats.rttMs.toFixed(1) }} ms | Dec {{ stats.decodeMs.toFixed(1) }} ms | JB {{ stats.jitterBufferMs.toFixed(1) }} ms</div>
+        <div>Health: Loss {{ stats.lossPct.toFixed(1) }}% | Drop {{ stats.framesDropped }} | NACK {{ stats.nackCount }} | PLI {{ stats.pliCount }} | Frz {{ stats.freezeCount }}</div>
+      </div>
+
+      <!-- Moonlight V+ Style In-Stream Quick Settings Drawer -->
+      <div v-if="drawerOpen" ref="drawerRef" class="play-drawer" @mousedown="onDrawerMouseDown">
+        <div class="play-drawer-header">
+          <span>{{ $t('play.quick_settings') }}</span>
+          <button type="button" class="play-hud-btn" @click="toggleDrawer">
+            <X :size="15" />
+          </button>
+        </div>
+
+        <div class="play-drawer-body">
+          <!-- Audio & Mic -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-row">
+              <span>{{ $t('play.volume') }}: <strong>{{ form.volume }}%</strong></span>
+              <div class="d-flex gap-1">
+                <button type="button" class="play-chip" :class="{ active: form.muteAudio }" @click="toggleAudioMute">
+                  <VolumeX v-if="form.muteAudio" :size="13" />
+                  <Volume2 v-else :size="13" />
+                </button>
+                <button
+                  v-if="hasActiveMic"
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: micMuted }"
+                  @click="toggleMicMute"
+                  :title="$t('play.mute_mic')"
+                >
+                  <MicOff v-if="micMuted" :size="13" />
+                  <Mic v-else :size="13" />
+                </button>
+              </div>
+            </div>
+            <input type="range" class="form-range" min="0" max="100" step="2" v-model.number="form.volume" @input="onVolumeChange" />
+          </div>
+
+          <!-- Video & Bitrate -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-row">
+              <span>{{ $t('play.bitrate') }}: <strong>{{ liveBitrateMbps }} Mbps</strong></span>
+              <label class="play-toggle-inline">
+                <input type="checkbox" :checked="form.enableAbr" @change="toggleLiveAbr($event.target.checked)" />
+                <span>ABR</span>
+              </label>
+            </div>
+            <input
+              type="range"
+              class="form-range"
+              min="1"
+              max="150"
+              step="1"
+              v-model.number="liveBitrateMbps"
+              @change="commitLiveBitrate"
+            />
+            <div class="play-drawer-chips">
+              <button type="button" class="play-chip" :class="{ active: form.dynamicResize }" @click="form.dynamicResize = !form.dynamicResize">
+                {{ $t('play.dynamic_resize') }}
+              </button>
+              <button type="button" class="play-chip" @click="fitWindowNow">
+                {{ $t('play.fit_window_now') }}
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.scaleMode === 'native' }" @click="toggleScaleMode">
+                1:1
+              </button>
+              <button type="button" class="play-chip" :class="{ active: webglActive }" @click="toggleRenderer">
+                WebGL2
+              </button>
+              <button type="button" class="play-chip" :class="{ active: showPerfOverlay }" @click="showPerfOverlay = !showPerfOverlay">
+                {{ $t('play.perf_overlay') }}
+              </button>
+            </div>
+            <div v-if="webglActive" class="play-drawer-row mt-2">
+              <span>{{ $t('play.sharpness') }}: <strong>{{ Math.round(form.sharpness * 100) }}%</strong></span>
+              <input type="range" class="form-range w-50" min="0" max="0.75" step="0.05" v-model.number="form.sharpness" @input="onSharpnessChange" />
+            </div>
+          </div>
+
+          <!-- Host Display & Cursor -->
+          <div class="play-drawer-section">
+            <div v-if="serverConfig.displays.length > 0" class="mb-2">
+              <div class="play-drawer-label">{{ $t('play.host_display') }}</div>
+              <div class="play-drawer-chips">
+                <button
+                  v-for="d in serverConfig.displays"
+                  :key="d.index"
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: activeDisplayIndex === d.index }"
+                  @click="switchHostDisplay(d.index)"
+                >
+                  <Monitor :size="12" class="me-1" />#{{ d.index + 1 }}
+                </button>
+              </div>
+            </div>
+            <div class="play-drawer-chips">
+              <button type="button" class="play-chip" :class="{ active: hostCursorEnabled }" @click="toggleHostCursor">
+                {{ $t('play.host_cursor') }}
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.hideLocalCursor }" @click="form.hideLocalCursor = !form.hideLocalCursor">
+                {{ $t('play.hide_local_cursor') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Input & Touch -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-chips">
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: form.mouseMode === 'desktop' }"
+                @click="form.mouseMode = 'desktop'"
+              >
+                Desktop
+              </button>
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: form.mouseMode === 'gaming' }"
+                @click="form.mouseMode = 'gaming'"
+              >
+                Gaming
+              </button>
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: form.touchMode === 'trackpad' }"
+                @click="form.touchMode = 'trackpad'"
+              >
+                {{ $t('play.touch_trackpad') }}
+              </button>
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: form.touchMode === 'direct' }"
+                @click="form.touchMode = 'direct'"
+              >
+                {{ $t('play.touch_direct') }}
+              </button>
+            </div>
+            <div v-if="form.touchMode === 'trackpad'" class="play-drawer-row mt-2">
+              <span>{{ $t('play.trackpad_sensitivity') }}: <strong>{{ form.trackpadSensitivity.toFixed(1) }}×</strong></span>
+              <input type="range" class="form-range w-50" min="0.6" max="3.0" step="0.1" v-model.number="form.trackpadSensitivity" />
+            </div>
+            <div class="play-drawer-chips mt-2">
+              <button type="button" class="play-chip" :class="{ active: form.swapCtrlMeta }" @click="form.swapCtrlMeta = !form.swapCtrlMeta">
+                Ctrl ⇄ Cmd
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.swapMouseButtons }" @click="form.swapMouseButtons = !form.swapMouseButtons">
+                {{ $t('play.swap_mouse_buttons') }}
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.reverseScroll }" @click="form.reverseScroll = !form.reverseScroll">
+                {{ $t('play.reverse_scroll') }}
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.keyboardLift }" @click="form.keyboardLift = !form.keyboardLift">
+                {{ $t('play.keyboard_lift') }}
+              </button>
+              <button v-if="viewport.scale > 1.02" type="button" class="play-chip active" @click="resetViewportZoom">
+                {{ $t('play.reset_zoom') }} ({{ viewport.scale.toFixed(1) }}×)
+              </button>
+              <button type="button" class="play-chip" :class="{ active: form.muteOnFocusLoss }" @click="form.muteOnFocusLoss = !form.muteOnFocusLoss">
+                {{ $t('play.mute_on_focus_loss') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- macOS Shortcuts -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-chips">
+              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x20, 0x08)">⌘ Space</button>
+              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
+              <button type="button" class="play-chip" @click="tapKey(0x1b)">Esc</button>
+              <button type="button" class="play-chip" @click="tapKey(0x09)">Tab</button>
+            </div>
+          </div>
+
+          <div class="play-drawer-hint">
+            Ctrl+Alt+Shift + Q(Quit) · S(Stats) · Z(Lock) · X(Full) · M(Mouse) · D(Menu)
+          </div>
+        </div>
+      </div>
+
+      <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
+      <input
+        ref="softKeyboardRef"
+        type="text"
+        class="play-soft-kb-proxy"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        inputmode="text"
+        aria-hidden="true"
+        tabindex="-1"
+        @focus="onSoftKbFocus"
+        @blur="onSoftKbBlur"
+        @compositionstart="onSoftKbCompositionStart"
+        @compositionend="onSoftKbCompositionEnd"
+        @input="onSoftKbInput"
+        @keydown="onSoftKbKeyDown"
+      />
+
+      <!-- Mobile Mouse & Virtual Key Bar (compact corner pill by default; expands only when toggled) -->
+      <div
+        v-if="showMobileBar"
+        ref="mobileBarRef"
+        class="play-mobile-bar-wrap"
+        :class="{ 'play-mobile-bar-corner': !mobileBarExpanded }"
+        :style="mobileBarStyle"
+        @mousedown.prevent
+      >
+        <div v-if="!mobileBarExpanded" class="play-mobile-fab-group">
+          <button v-if="viewport.scale > 1.02" type="button" class="play-mbtn play-mbtn-fab active" @click="resetViewportZoom">
+            {{ viewport.scale.toFixed(1) }}×↺
+          </button>
+          <button
+            type="button"
+            class="play-mbtn play-mbtn-fab"
+            @click="mobileBarExpanded = true"
+            :title="$t('play.mobile_toolbar')"
+          >
+            <Keyboard :size="14" />
+          </button>
+        </div>
+
+        <div v-else class="play-mobile-bar">
+          <button type="button" class="play-mbtn" :class="{ active: form.touchMode === 'trackpad' }" @click="toggleTouchMode" :title="form.touchMode">
+            {{ form.touchMode === 'trackpad' ? '🖱' : '👆' }}
+          </button>
+          <button v-if="viewport.scale > 1.02" type="button" class="play-mbtn active" @click="resetViewportZoom">
+            {{ viewport.scale.toFixed(1) }}×↺
+          </button>
+          <button
+            type="button"
+            class="play-mbtn"
+            @pointerdown.prevent="holdMouse(1, true)"
+            @pointerup.prevent="holdMouse(1, false)"
+            @pointercancel.prevent="holdMouse(1, false)"
+          >
+            L
+          </button>
+          <button
+            type="button"
+            class="play-mbtn"
+            @pointerdown.prevent="holdMouse(3, true)"
+            @pointerup.prevent="holdMouse(3, false)"
+            @pointercancel.prevent="holdMouse(3, false)"
+          >
+            R
+          </button>
+          <span class="play-mbar-sep"></span>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="toggleStickyMod('cmd', 0x5b)">⌘</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="toggleStickyMod('ctrl', 0xa2)">⌃</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="toggleStickyMod('alt', 0xa4)">⌥</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="toggleStickyMod('shift', 0xa0)">⇧</button>
+          <span class="play-mbar-sep"></span>
+          <button type="button" class="play-mbtn" @click="tapKey(0x1b)">Esc</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x09)">Tab</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x08)">⌫</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x0d)">↵</button>
+          <button type="button" class="play-mbtn" :class="{ active: softKeyboardOpen }" @click="toggleSoftKeyboard">⌨</button>
+          <button type="button" class="play-mbtn play-mbtn-fold" @click="collapseMobileBar" :title="$t('play.collapse_hud')">
+            <ChevronDown :size="13" />
+          </button>
+        </div>
+      </div>
+
+      <!-- Reconnect Overlay on Unexpected Disconnect -->
+      <div v-if="connectionLost" ref="reconnectRef" class="play-reconnect-backdrop">
+        <div class="play-reconnect-card">
+          <h5 class="mb-2">{{ $t('play.connection_lost') }}</h5>
+          <p class="small text-secondary mb-3">{{ $t('play.connection_lost_desc') }}</p>
+          <div class="d-flex justify-content-center gap-2">
+            <button type="button" class="btn btn-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="reconnecting" @click="reconnectStream">
+              <RotateCcw :size="14" :class="{ 'spin-icon': reconnecting }" />
+              <span>{{ $t('play.reconnect') }}</span>
+            </button>
+            <button type="button" class="btn btn-outline-light btn-sm" @click="disconnectStream">
+              {{ $t('play.back_to_setup') }}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -534,14 +898,23 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardCopy,
+  Keyboard,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
+  Monitor,
   MonitorPlay,
   MousePointer2,
   PhoneOff,
   Play,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
   Sparkles,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-vue-next';
 import Navbar from '../Navbar.vue';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
@@ -550,9 +923,14 @@ import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const STORAGE_KEY = 'lumen.play.settings.v1';
 
+const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+
 const serverConfig = reactive({
   apps: [],
   codecs: ['hevc', 'h264'],
+  displays: [],
+  hostCursor: true,
+  activeSessions: 0,
   micEnabled: false,
   clipboardEnabled: false,
   defaultPacketsize: 1200,
@@ -570,19 +948,26 @@ const DEFAULT_FORM = {
   codec: 'auto',
   fullRange: true,
   enableAbr: false,
-  rendererMode: 'webgl',
+  dynamicResize: true,
+  rendererMode: 'native',
   sharpness: 0.35,
   scaleMode: 'fit',
   packetsize: 0,
   jitterMode: 'ultra',
   hostAudio: false,
   muteAudio: false,
+  volume: 100,
+  muteOnFocusLoss: false,
+  keepAwake: false,
   enableMic: false,
   mouseMode: 'desktop',
   hideLocalCursor: true,
   captureShortcuts: 'fullscreen',
-  touchMode: 'direct',
+  touchMode: isCoarsePointer ? 'trackpad' : 'direct',
+  trackpadSensitivity: 1.5,
+  keyboardLift: true,
   swapCtrlMeta: false,
+  swapMouseButtons: false,
   reverseScroll: false,
   enableGamepad: true,
   swapGamepadButtons: false,
@@ -596,10 +981,28 @@ const loadingConfig = ref(true);
 const connecting = ref(false);
 const isStreaming = ref(false);
 const connectionState = ref('new');
+const connectionLost = ref(false);
+const reconnecting = ref(false);
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudCollapsed = ref(false);
 const hudToast = ref('');
+const drawerOpen = ref(false);
+const showPerfOverlay = ref(false);
+const showMobileBar = ref(isCoarsePointer);
+const mobileBarExpanded = ref(false);
+const softKeyboardOpen = ref(false);
+const keyboardLiftY = ref(0);
+const keyboardInset = ref(0);
+const isPinchingViewport = ref(false);
+const viewport = reactive({ scale: 1, panX: 0, panY: 0 });
+const liveBitrateMbps = ref(20);
+const abrPulse = ref(false);
+const micMuted = ref(false);
+const hasActiveMic = ref(false);
+const hostCursorEnabled = ref(true);
+const activeDisplayIndex = ref(0);
+const stickyMods = reactive({ cmd: false, ctrl: false, alt: false, shift: false });
 const isFullscreen = ref(false);
 const isPointerLocked = ref(false);
 const webglActive = ref(false);
@@ -618,6 +1021,11 @@ const stats = reactive({
   decodeMs: 0,
   lossPct: 0,
   jitterMs: 0,
+  jitterBufferMs: 0,
+  framesDropped: 0,
+  nackCount: 0,
+  pliCount: 0,
+  freezeCount: 0,
   videoWidth: 0,
   videoHeight: 0,
   renderWidth: 0,
@@ -628,12 +1036,27 @@ const stageRef = ref(null);
 const videoRef = ref(null);
 const canvasRef = ref(null);
 const hudRef = ref(null);
+const drawerRef = ref(null);
+const mobileBarRef = ref(null);
+const reconnectRef = ref(null);
+const softKeyboardRef = ref(null);
+
+let softKbComposing = false;
+let lastTouchAnchorY = typeof window !== 'undefined' ? Math.round(window.innerHeight * 0.5) : 400;
+let keyboardAnchorY = lastTouchAnchorY;
+let baselineViewportHeight = typeof window !== 'undefined' ? window.innerHeight : 1080;
+let pinchResetTimer = null;
+let kbFallbackTimer = null;
+let abrPulseTimer = null;
 
 let session = null;
 let inputHandler = null;
 let webglRenderer = null;
+let wakeLockSentinel = null;
 let toastTimer = null;
+let resizeTimer = null;
 let lastClipboardText = '';
+let userInitiatedDisconnect = false;
 
 const apps = computed(() => serverConfig.apps || []);
 const availableCodecs = computed(() => serverConfig.codecs || ['h264']);
@@ -661,12 +1084,37 @@ const videoStyle = computed(() => {
   };
 });
 
+const viewportStyle = computed(() => {
+  const tx = Math.round(viewport.panX * 10) / 10;
+  const ty = Math.round((viewport.panY + keyboardLiftY.value) * 10) / 10;
+  const sc = Math.round(viewport.scale * 1000) / 1000;
+  if (tx === 0 && ty === 0 && Math.abs(sc - 1) < 0.005) {
+    return {};
+  }
+  return {
+    transform: `translate3d(${tx}px, ${ty}px, 0) scale(${sc})`,
+    transformOrigin: '50% 50%',
+  };
+});
+
+const mobileBarStyle = computed(() => {
+  if (keyboardInset.value <= 0) return {};
+  return {
+    bottom: `${Math.round(keyboardInset.value + 10)}px`,
+  };
+});
+
 const logicalPreview = computed(() => {
   const dim = resolveDimensions();
   const scale = Number(form.scale) || 1.0;
   const lw = Math.max(320, Math.round(dim.width / scale)) & ~1;
   const lh = Math.max(240, Math.round((lw * dim.height) / Math.max(1, dim.width))) & ~1;
   return { width: lw, height: lh };
+});
+
+const isExactOneToOne = computed(() => {
+  if (!stats.videoWidth || !stats.renderWidth) return false;
+  return Math.abs(stats.videoWidth - stats.renderWidth) <= 1 && Math.abs(stats.videoHeight - stats.renderHeight) <= 1;
 });
 
 const negotiatedSummary = computed(() => {
@@ -714,6 +1162,7 @@ function loadSavedSettings() {
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
     if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
+    if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
     if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
     if ([0, 0.35, 0.55, 0.75].includes(saved.sharpness)) form.sharpness = saved.sharpness;
     if (['fit', 'native'].includes(saved.scaleMode)) form.scaleMode = saved.scaleMode;
@@ -721,12 +1170,20 @@ function loadSavedSettings() {
     if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
     if (typeof saved.hostAudio === 'boolean') form.hostAudio = saved.hostAudio;
     if (typeof saved.muteAudio === 'boolean') form.muteAudio = saved.muteAudio;
+    if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 100) form.volume = saved.volume;
+    if (typeof saved.muteOnFocusLoss === 'boolean') form.muteOnFocusLoss = saved.muteOnFocusLoss;
+    if (typeof saved.keepAwake === 'boolean') form.keepAwake = saved.keepAwake;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
     if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
     if (['direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
+    if (typeof saved.trackpadSensitivity === 'number' && saved.trackpadSensitivity >= 0.6 && saved.trackpadSensitivity <= 3.0) {
+      form.trackpadSensitivity = saved.trackpadSensitivity;
+    }
+    if (typeof saved.keyboardLift === 'boolean') form.keyboardLift = saved.keyboardLift;
     if (typeof saved.swapCtrlMeta === 'boolean') form.swapCtrlMeta = saved.swapCtrlMeta;
+    if (typeof saved.swapMouseButtons === 'boolean') form.swapMouseButtons = saved.swapMouseButtons;
     if (typeof saved.reverseScroll === 'boolean') form.reverseScroll = saved.reverseScroll;
     if (typeof saved.enableGamepad === 'boolean') form.enableGamepad = saved.enableGamepad;
     if (typeof saved.swapGamepadButtons === 'boolean') form.swapGamepadButtons = saved.swapGamepadButtons;
@@ -754,6 +1211,31 @@ function resetDefaults() {
 
 watch(form, saveSettings, { deep: true });
 
+watch(
+  () => [
+    form.mouseMode,
+    form.reverseScroll,
+    form.swapCtrlMeta,
+    form.swapMouseButtons,
+    form.touchMode,
+    form.trackpadSensitivity,
+    form.swapGamepadButtons,
+  ],
+  () => {
+    if (inputHandler) {
+      inputHandler.updateOptions({
+        mouseMode: form.mouseMode,
+        reverseScroll: form.reverseScroll,
+        swapCtrlMeta: form.swapCtrlMeta,
+        swapMouseButtons: form.swapMouseButtons,
+        touchMode: form.touchMode,
+        trackpadSensitivity: form.trackpadSensitivity,
+        swapGamepadButtons: form.swapGamepadButtons,
+      });
+    }
+  }
+);
+
 function resolveDimensions() {
   if (form.resolution === 'window') {
     return windowResolution.value;
@@ -774,6 +1256,10 @@ async function loadConfig() {
     const cfg = await fetchWebRtcConfig();
     serverConfig.apps = Array.isArray(cfg.apps) ? cfg.apps : [];
     serverConfig.codecs = Array.isArray(cfg.codecs) && cfg.codecs.length > 0 ? cfg.codecs : ['h264'];
+    serverConfig.displays = Array.isArray(cfg.displays) ? cfg.displays : [];
+    serverConfig.hostCursor = cfg.hostCursor !== false;
+    hostCursorEnabled.value = serverConfig.hostCursor;
+    serverConfig.activeSessions = Number(cfg.activeSessions) || 0;
     serverConfig.micEnabled = Boolean(cfg.micEnabled);
     serverConfig.clipboardEnabled = Boolean(cfg.clipboardEnabled);
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
@@ -798,7 +1284,13 @@ async function loadConfig() {
 }
 
 function isHudElement(el) {
-  return Boolean(hudRef.value && el instanceof Node && hudRef.value.contains(el));
+  if (!(el instanceof Node)) return false;
+  return Boolean(
+    (hudRef.value && hudRef.value.contains(el)) ||
+      (drawerRef.value && drawerRef.value.contains(el)) ||
+      (mobileBarRef.value && mobileBarRef.value.contains(el)) ||
+      (reconnectRef.value && reconnectRef.value.contains(el))
+  );
 }
 
 function blobToBase64(blob) {
@@ -920,12 +1412,45 @@ function onWindowFocus() {
   if (isStreaming.value && form.enableClipboard) {
     syncClipboardToHost(false);
   }
+  if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
+    videoRef.value.muted = Boolean(form.muteAudio);
+  }
+  if (isStreaming.value && form.keepAwake && !wakeLockSentinel) {
+    acquireWakeLock();
+  }
+}
+
+function onWindowBlur() {
+  if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
+    videoRef.value.muted = true;
+  }
+}
+
+async function acquireWakeLock() {
+  if (!form.keepAwake || !navigator.wakeLock?.request) return;
+  try {
+    wakeLockSentinel = await navigator.wakeLock.request('screen');
+    wakeLockSentinel.addEventListener('release', () => {
+      wakeLockSentinel = null;
+    });
+  } catch (_) {}
+}
+
+async function releaseWakeLock() {
+  if (wakeLockSentinel) {
+    try {
+      await wakeLockSentinel.release();
+    } catch (_) {}
+    wakeLockSentinel = null;
+  }
 }
 
 async function startStream() {
   if (connecting.value || isStreaming.value) return;
   errorMsg.value = '';
   warningMsg.value = '';
+  connectionLost.value = false;
+  userInitiatedDisconnect = false;
   connecting.value = true;
   connectionState.value = 'connecting';
 
@@ -934,11 +1459,18 @@ async function startStream() {
   // Unlock video audio directly on user gesture
   if (videoRef.value) {
     videoRef.value.muted = Boolean(form.muteAudio);
+    videoRef.value.volume = Math.max(0, Math.min(1, Number(form.volume) / 100));
   }
 
   const newSession = new WebRtcStreamSession({
     onStateChange: (state) => {
       connectionState.value = state;
+      if (state === 'connected') {
+        connectionLost.value = false;
+      } else if ((state === 'failed' || state === 'closed') && isStreaming.value && !userInitiatedDisconnect) {
+        connectionLost.value = true;
+        inputHandler?.releaseAllInputs();
+      }
     },
     onStats: (s) => {
       stats.fps = s.fps;
@@ -947,6 +1479,11 @@ async function startStream() {
       stats.decodeMs = s.decodeMs;
       stats.lossPct = s.lossPct;
       stats.jitterMs = s.jitterMs;
+      stats.jitterBufferMs = s.jitterBufferMs || 0;
+      stats.framesDropped = s.framesDropped || 0;
+      stats.nackCount = s.nackCount || 0;
+      stats.pliCount = s.pliCount || 0;
+      stats.freezeCount = s.freezeCount || 0;
       stats.videoWidth = s.videoWidth || 0;
       stats.videoHeight = s.videoHeight || 0;
       stats.renderWidth = s.renderWidth || 0;
@@ -955,11 +1492,49 @@ async function startStream() {
     getRenderDimensions: () => (webglActive.value && webglRenderer ? webglRenderer.getRenderDimensions() : null),
     onClipboardText: handleIncomingClipboardText,
     onClipboardPng: handleIncomingClipboardPng,
+    onResized: (msg) => {
+      if (msg?.ok && msg.width > 0 && msg.height > 0 && negotiated.value) {
+        negotiated.value = { ...negotiated.value, width: msg.width, height: msg.height };
+        showHudToast(`Resized: ${msg.width}×${msg.height}`);
+      }
+    },
+    onBitrateChanged: (msg) => {
+      if (msg?.bitrateKbps > 0) {
+        liveBitrateMbps.value = Math.max(1, Math.round(msg.bitrateKbps / 1000));
+        if (msg.reason) {
+          abrPulse.value = true;
+          clearTimeout(abrPulseTimer);
+          abrPulseTimer = setTimeout(() => {
+            abrPulse.value = false;
+          }, 1200);
+        }
+      }
+    },
+    onAbrChanged: (msg) => {
+      if (typeof msg?.enabled === 'boolean') {
+        form.enableAbr = msg.enabled;
+      }
+    },
+    onDisplaySwitched: (msg) => {
+      if (typeof msg?.index === 'number') {
+        activeDisplayIndex.value = msg.index;
+        showHudToast(`Display #${msg.index + 1}`);
+      }
+    },
+    onHostCursorChanged: (msg) => {
+      if (typeof msg?.enabled === 'boolean') {
+        hostCursorEnabled.value = msg.enabled;
+        showHudToast(`Host cursor: ${msg.enabled ? 'ON' : 'OFF'}`);
+      }
+    },
     onWarning: (msg) => {
       warningMsg.value = msg;
     },
     onError: (msg) => {
       if (isStreaming.value) {
+        if (!userInitiatedDisconnect) {
+          connectionLost.value = true;
+        }
         showHudToast(msg);
       } else {
         errorMsg.value = msg;
@@ -970,6 +1545,7 @@ async function startStream() {
 
   try {
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
+    liveBitrateMbps.value = bitrateMbps;
     const result = await newSession.connect(
       {
         width,
@@ -994,7 +1570,13 @@ async function startStream() {
     if (!result) return;
     negotiated.value = result.negotiated;
     isStreaming.value = true;
-    hudCollapsed.value = form.hudMode === 'collapsed';
+    hasActiveMic.value = newSession.hasMic();
+    micMuted.value = false;
+    hudCollapsed.value = isCoarsePointer || form.hudMode === 'collapsed';
+    mobileBarExpanded.value = false;
+    if (form.keepAwake) {
+      acquireWakeLock();
+    }
 
     await nextTick();
     stageRef.value?.focus();
@@ -1011,11 +1593,21 @@ async function startStream() {
       onRequestPointerLock: () => {
         togglePointerLock();
       },
+      onShortcut: handleShortcut,
+      onTouchAnchor: (pt) => {
+        if (pt && Number.isFinite(pt.y)) {
+          lastTouchAnchorY = pt.y;
+        }
+      },
+      onViewportGesture: handleViewportGesture,
+      getViewportScale: () => viewport.scale,
       options: {
         mouseMode: form.mouseMode,
         reverseScroll: form.reverseScroll,
         swapCtrlMeta: form.swapCtrlMeta,
+        swapMouseButtons: form.swapMouseButtons,
         touchMode: form.touchMode,
+        trackpadSensitivity: form.trackpadSensitivity,
         enableGamepad: form.enableGamepad,
         swapGamepadButtons: form.swapGamepadButtons,
       },
@@ -1064,6 +1656,17 @@ function startRendererIfNeeded() {
   }
 }
 
+function toggleScaleMode() {
+  form.scaleMode = form.scaleMode === 'native' ? 'fit' : 'native';
+  showHudToast(form.scaleMode === 'native' ? '1:1 Native Pixels' : 'Fit Window');
+  nextTick(() => {
+    if (webglRenderer) {
+      webglRenderer.syncSize();
+      webglRenderer.renderOnce();
+    }
+  });
+}
+
 function toggleRenderer() {
   form.rendererMode = form.rendererMode === 'webgl' ? 'native' : 'webgl';
   if (form.rendererMode === 'webgl') {
@@ -1075,7 +1678,357 @@ function toggleRenderer() {
   }
 }
 
+function toggleAudioMute() {
+  form.muteAudio = !form.muteAudio;
+  if (videoRef.value) {
+    videoRef.value.muted = form.muteAudio;
+  }
+  showHudToast(form.muteAudio ? 'Audio Muted' : 'Audio Unmuted');
+}
+
+function onVolumeChange() {
+  if (videoRef.value) {
+    videoRef.value.volume = Math.max(0, Math.min(1, Number(form.volume) / 100));
+    if (form.volume > 0 && form.muteAudio) {
+      form.muteAudio = false;
+      videoRef.value.muted = false;
+    }
+  }
+}
+
+function toggleMicMute() {
+  if (!session) return;
+  micMuted.value = !micMuted.value;
+  session.setMicMuted(micMuted.value);
+  showHudToast(micMuted.value ? 'Mic Muted' : 'Mic Live');
+}
+
+function onDrawerMouseDown(e) {
+  if (e.target instanceof Element && e.target.closest('button')) {
+    e.preventDefault();
+  }
+}
+
+function toggleDrawer() {
+  drawerOpen.value = !drawerOpen.value;
+  inputHandler?.releaseAllInputs();
+  if (!drawerOpen.value) {
+    stageRef.value?.focus();
+  }
+}
+
+function commitLiveBitrate() {
+  const mbps = Math.max(1, Math.min(150, Math.round(Number(liveBitrateMbps.value) || 20)));
+  liveBitrateMbps.value = mbps;
+  form.bitrateMbps = mbps;
+  if (session?.setBitrate(mbps * 1000)) {
+    showHudToast(`Bitrate: ${mbps} Mbps`);
+  }
+}
+
+function toggleLiveAbr(enabled) {
+  form.enableAbr = Boolean(enabled);
+  if (session?.setAbr(form.enableAbr)) {
+    showHudToast(`ABR: ${form.enableAbr ? 'ON' : 'OFF'}`);
+  }
+}
+
+function fitWindowNow() {
+  if (!session) return;
+  const target = windowResolution.value;
+  if (session.requestResize(target.width, target.height)) {
+    showHudToast(`Resizing to ${target.width}×${target.height}...`);
+  }
+}
+
+function onSharpnessChange() {
+  if (webglRenderer) {
+    webglRenderer.setSharpness(form.sharpness);
+  }
+}
+
+function switchHostDisplay(idx) {
+  if (session?.switchDisplay(idx)) {
+    activeDisplayIndex.value = idx;
+    showHudToast(`Switching to Display #${idx + 1}...`);
+  }
+}
+
+function toggleHostCursor() {
+  const next = !hostCursorEnabled.value;
+  hostCursorEnabled.value = next;
+  session?.setHostCursor(next);
+}
+
+function toggleTouchMode() {
+  form.touchMode = form.touchMode === 'trackpad' ? 'direct' : 'trackpad';
+  showHudToast(form.touchMode === 'trackpad' ? 'Mouse / Trackpad Mode' : 'Direct Touch Mode');
+}
+
+function toggleMobileBar() {
+  if (!showMobileBar.value) {
+    showMobileBar.value = true;
+    mobileBarExpanded.value = true;
+  } else {
+    mobileBarExpanded.value = !mobileBarExpanded.value;
+    if (!mobileBarExpanded.value && !isCoarsePointer) {
+      showMobileBar.value = false;
+    }
+  }
+}
+
+function collapseMobileBar() {
+  mobileBarExpanded.value = false;
+  if (softKeyboardOpen.value) {
+    softKeyboardRef.value?.blur();
+  }
+  if (!isCoarsePointer) {
+    showMobileBar.value = false;
+  }
+}
+
+function holdMouse(btn, down) {
+  inputHandler?.setMouseButton(btn, down);
+}
+
+function toggleStickyMod(name, vk) {
+  stickyMods[name] = !stickyMods[name];
+  inputHandler?.setVirtualModifier(vk, stickyMods[name]);
+}
+
+function tapKey(vk) {
+  inputHandler?.sendKeyTap(vk, 0);
+}
+
+function sendMacCombo(modVks, keyVk, mask) {
+  inputHandler?.sendKeyCombo(modVks, keyVk, mask);
+}
+
+function clampViewportPan(scale, panX, panY) {
+  const w = window.innerWidth || 1;
+  const h = baselineViewportHeight || window.innerHeight || 1;
+  const maxX = Math.max(0, (w * (scale - 1)) / 2);
+  const maxY = Math.max(0, (h * (scale - 1)) / 2);
+  return {
+    panX: Math.max(-maxX, Math.min(maxX, panX)),
+    panY: Math.max(-maxY, Math.min(maxY, panY)),
+  };
+}
+
+function handleViewportGesture({ scaleFactor = 1, panDx = 0, panDy = 0, cx = 0, cy = 0 }) {
+  isPinchingViewport.value = true;
+  clearTimeout(pinchResetTimer);
+  pinchResetTimer = setTimeout(() => {
+    isPinchingViewport.value = false;
+  }, 160);
+
+  const prevScale = viewport.scale;
+  const nextScale = Math.max(1.0, Math.min(4.0, prevScale * scaleFactor));
+  if (nextScale <= 1.02) {
+    viewport.scale = 1;
+    viewport.panX = 0;
+    viewport.panY = 0;
+    return;
+  }
+
+  const centerX = (window.innerWidth || 1) / 2;
+  const centerY = (baselineViewportHeight || window.innerHeight || 1) / 2;
+  const ratio = nextScale / prevScale;
+  const relX = cx - centerX;
+  const relY = cy - centerY;
+  const rawPanX = relX - (relX - viewport.panX) * ratio + panDx;
+  const rawPanY = relY - (relY - viewport.panY) * ratio + panDy;
+  const clamped = clampViewportPan(nextScale, rawPanX, rawPanY);
+  viewport.scale = nextScale;
+  viewport.panX = clamped.panX;
+  viewport.panY = clamped.panY;
+}
+
+function resetViewportZoom() {
+  viewport.scale = 1;
+  viewport.panX = 0;
+  viewport.panY = 0;
+  showHudToast('Zoom: 1.0×');
+}
+
+function updateKeyboardLift(allowFallback = false) {
+  clearTimeout(kbFallbackTimer);
+  if (!softKeyboardOpen.value || !isStreaming.value) {
+    keyboardInset.value = 0;
+    keyboardLiftY.value = 0;
+    return;
+  }
+
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  const vvH = vv ? vv.height : window.innerHeight;
+  const vvTop = vv ? vv.offsetTop : 0;
+  const fullH = Math.max(baselineViewportHeight, window.innerHeight, vvH);
+  const measuredKb = Math.max(0, fullH - vvH - vvTop);
+
+  // Distinguish iOS Safari (window.innerHeight stays full, visualViewport shrinks)
+  // vs Android Chrome (layout viewport shrinks directly with keyboard).
+  const layoutShrunk = fullH - window.innerHeight >= 80;
+  keyboardInset.value = !layoutShrunk && measuredKb >= 80 ? measuredKb : 0;
+
+  if (!form.keyboardLift) {
+    keyboardLiftY.value = 0;
+    return;
+  }
+
+  let effectiveKbH = measuredKb;
+  if (effectiveKbH < 80) {
+    if (!allowFallback) {
+      kbFallbackTimer = setTimeout(() => updateKeyboardLift(true), 260);
+      return;
+    }
+    effectiveKbH = Math.round(fullH * 0.4);
+  }
+
+  const barH = showMobileBar.value && mobileBarExpanded.value ? 38 : 8;
+  const safeBottom = Math.max(110, fullH - effectiveKbH - barH - 24);
+  const anchorY = Number.isFinite(keyboardAnchorY) ? keyboardAnchorY : Math.round(fullH * 0.65);
+
+  if (anchorY > safeBottom) {
+    const needed = anchorY - safeBottom;
+    const maxLift = Math.max(effectiveKbH + barH, fullH - 110);
+    keyboardLiftY.value = -Math.min(needed, maxLift);
+  } else {
+    keyboardLiftY.value = 0;
+  }
+}
+
+function onVisualViewportChange() {
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  if (!softKeyboardOpen.value && vv && vv.height > 0) {
+    baselineViewportHeight = Math.max(window.innerHeight, Math.round(vv.height));
+  }
+  updateKeyboardLift(false);
+}
+
+function resetSoftKbSentinel() {
+  const el = softKeyboardRef.value;
+  if (!el) return;
+  el.value = ' ';
+  try {
+    el.setSelectionRange(1, 1);
+  } catch (_) {}
+}
+
+function toggleSoftKeyboard(anchor = null) {
+  const el = softKeyboardRef.value;
+  if (!el) return;
+  if (document.activeElement === el) {
+    el.blur();
+    stageRef.value?.focus();
+    return;
+  }
+  const vvH = window.visualViewport?.height || window.innerHeight;
+  if (!softKeyboardOpen.value) {
+    baselineViewportHeight = Math.max(window.innerHeight, Math.round(vvH));
+  }
+  keyboardAnchorY = anchor && Number.isFinite(anchor.y) ? anchor.y : lastTouchAnchorY;
+  resetSoftKbSentinel();
+  el.focus({ preventScroll: true });
+}
+
+function onSoftKbFocus() {
+  softKeyboardOpen.value = true;
+  softKbComposing = false;
+  resetSoftKbSentinel();
+  updateKeyboardLift(false);
+}
+
+function onSoftKbBlur() {
+  softKeyboardOpen.value = false;
+  softKbComposing = false;
+  clearTimeout(kbFallbackTimer);
+  keyboardInset.value = 0;
+  keyboardLiftY.value = 0;
+}
+
+function onSoftKbCompositionStart() {
+  softKbComposing = true;
+}
+
+function onSoftKbCompositionEnd(e) {
+  softKbComposing = false;
+  if (e.data && inputHandler) {
+    inputHandler.sendText(e.data);
+  }
+  resetSoftKbSentinel();
+}
+
+function onSoftKbInput(e) {
+  if (softKbComposing || e.isComposing || !inputHandler) return;
+  const el = softKeyboardRef.value;
+  const val = el ? el.value : '';
+  if (e.inputType === 'deleteContentBackward' || val.length === 0) {
+    inputHandler.sendKeyTap(0x08, 0);
+    resetSoftKbSentinel();
+    return;
+  }
+  if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
+    inputHandler.sendKeyTap(0x0d, 0);
+    resetSoftKbSentinel();
+    return;
+  }
+  const inserted = val.startsWith(' ') ? val.slice(1) : (e.data || val);
+  if (inserted) {
+    inputHandler.sendText(inserted);
+  }
+  resetSoftKbSentinel();
+}
+
+function onSoftKbKeyDown(e) {
+  if (softKbComposing || e.isComposing || !inputHandler) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    inputHandler.sendKeyTap(0x0d, 0);
+  } else if (e.key === 'Tab') {
+    e.preventDefault();
+    inputHandler.sendKeyTap(0x09, 0);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    inputHandler.sendKeyTap(0x1b, 0);
+    softKeyboardRef.value?.blur();
+  }
+}
+
+function handleShortcut(action, payload = null) {
+  if (action === 'quit') {
+    disconnectStream();
+  } else if (action === 'stats') {
+    showPerfOverlay.value = !showPerfOverlay.value;
+    showHudToast(showPerfOverlay.value ? 'Perf Overlay: ON' : 'Perf Overlay: OFF');
+  } else if (action === 'pointer_lock') {
+    togglePointerLock();
+  } else if (action === 'fullscreen') {
+    toggleFullscreen();
+  } else if (action === 'mouse_mode') {
+    form.mouseMode = form.mouseMode === 'gaming' ? 'desktop' : 'gaming';
+    showHudToast(`Mouse: ${form.mouseMode === 'gaming' ? 'Gaming' : 'Desktop'}`);
+  } else if (action === 'drawer') {
+    toggleDrawer();
+  } else if (action === 'soft_keyboard') {
+    toggleSoftKeyboard(payload);
+  }
+}
+
+async function reconnectStream() {
+  if (reconnecting.value) return;
+  reconnecting.value = true;
+  try {
+    await cleanupLocalSession({ beacon: false, notifyServer: false });
+    await startStream();
+  } finally {
+    reconnecting.value = false;
+  }
+}
+
 async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
+  clearTimeout(resizeTimer);
+  resizeTimer = null;
+  releaseWakeLock();
   stopRenderer();
   if (inputHandler) {
     inputHandler.detach();
@@ -1097,6 +2050,23 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
     } catch (_) {}
   }
   isStreaming.value = false;
+  connectionLost.value = false;
+  drawerOpen.value = false;
+  softKeyboardOpen.value = false;
+  softKeyboardRef.value?.blur();
+  clearTimeout(kbFallbackTimer);
+  clearTimeout(pinchResetTimer);
+  keyboardLiftY.value = 0;
+  keyboardInset.value = 0;
+  viewport.scale = 1;
+  viewport.panX = 0;
+  viewport.panY = 0;
+  stickyMods.cmd = false;
+  stickyMods.ctrl = false;
+  stickyMods.alt = false;
+  stickyMods.shift = false;
+  hasActiveMic.value = false;
+  micMuted.value = false;
   isPointerLocked.value = false;
   isFullscreen.value = false;
   negotiated.value = null;
@@ -1107,6 +2077,11 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   stats.decodeMs = 0;
   stats.lossPct = 0;
   stats.jitterMs = 0;
+  stats.jitterBufferMs = 0;
+  stats.framesDropped = 0;
+  stats.nackCount = 0;
+  stats.pliCount = 0;
+  stats.freezeCount = 0;
   stats.videoWidth = 0;
   stats.videoHeight = 0;
   stats.renderWidth = 0;
@@ -1114,6 +2089,7 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
 }
 
 async function disconnectStream() {
+  userInitiatedDisconnect = true;
   await cleanupLocalSession({ beacon: false, notifyServer: true });
 }
 
@@ -1164,24 +2140,45 @@ function requestIdr() {
 
 function onFullscreenChange() {
   isFullscreen.value = Boolean(document.fullscreenElement);
-  if (!isFullscreen.value && navigator.keyboard?.unlock) {
-    try {
-      navigator.keyboard.unlock();
-    } catch (_) {}
+  if (!isFullscreen.value) {
+    inputHandler?.releaseAllInputs();
+    if (navigator.keyboard?.unlock) {
+      try {
+        navigator.keyboard.unlock();
+      } catch (_) {}
+    }
   }
 }
 
 function onResize() {
+  if (softKeyboardOpen.value) {
+    updateKeyboardLift(false);
+    return;
+  }
   windowSize.width = window.innerWidth;
   windowSize.height = window.innerHeight;
   windowSize.dpr = window.devicePixelRatio || 1;
+  baselineViewportHeight = window.innerHeight;
   if (webglRenderer) {
     webglRenderer.syncSize();
     webglRenderer.renderOnce();
   }
+  if (isStreaming.value && form.dynamicResize && session) {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!isStreaming.value || !session || !form.dynamicResize || softKeyboardOpen.value) return;
+      const target = windowResolution.value;
+      const curW = negotiated.value?.width || stats.videoWidth || 0;
+      const curH = negotiated.value?.height || stats.videoHeight || 0;
+      if (Math.abs(target.width - curW) >= 4 || Math.abs(target.height - curH) >= 4) {
+        session.requestResize(target.width, target.height);
+      }
+    }, 650);
+  }
 }
 
 function onPageUnload() {
+  releaseWakeLock();
   stopRenderer();
   if (session) {
     inputHandler?.detach();
@@ -1195,19 +2192,29 @@ onMounted(() => {
   loadSavedSettings();
   loadConfig();
   window.addEventListener('resize', onResize);
+  window.visualViewport?.addEventListener('resize', onVisualViewportChange);
+  window.visualViewport?.addEventListener('scroll', onVisualViewportChange);
   window.addEventListener('beforeunload', onPageUnload);
   window.addEventListener('pagehide', onPageUnload);
   window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('blur', onWindowBlur);
   window.addEventListener('paste', onWindowPaste);
   document.addEventListener('fullscreenchange', onFullscreenChange);
 });
 
 onBeforeUnmount(() => {
   clearTimeout(toastTimer);
+  clearTimeout(resizeTimer);
+  clearTimeout(kbFallbackTimer);
+  clearTimeout(pinchResetTimer);
+  clearTimeout(abrPulseTimer);
   window.removeEventListener('resize', onResize);
+  window.visualViewport?.removeEventListener('resize', onVisualViewportChange);
+  window.visualViewport?.removeEventListener('scroll', onVisualViewportChange);
   window.removeEventListener('beforeunload', onPageUnload);
   window.removeEventListener('pagehide', onPageUnload);
   window.removeEventListener('focus', onWindowFocus);
+  window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('paste', onWindowPaste);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
   onPageUnload();
@@ -1253,6 +2260,20 @@ onBeforeUnmount(() => {
 .play-stage.play-hide-cursor .play-video,
 .play-stage.play-hide-cursor .play-canvas {
   cursor: none !important;
+}
+
+.play-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.play-viewport-smooth {
+  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .play-video {
@@ -1316,6 +2337,8 @@ onBeforeUnmount(() => {
 
 .play-hud-pill-compact {
   opacity: 0.65;
+  flex-wrap: nowrap !important;
+  white-space: nowrap;
   transition: opacity 150ms ease;
 }
 
@@ -1334,6 +2357,16 @@ onBeforeUnmount(() => {
 .play-hud-stat-mini {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.play-hud-target {
+  color: rgba(248, 250, 252, 0.48);
+  font-weight: 400;
+  transition: color 300ms ease;
+}
+
+.play-hud-target-pulse {
+  color: #fbbf24;
 }
 
 .play-hud-sep {
@@ -1385,6 +2418,14 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
+.play-hud-btn-text {
+  width: auto;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
 .play-hud-btn-danger {
   background: rgba(220, 38, 38, 0.85);
   color: #ffffff;
@@ -1402,6 +2443,300 @@ onBeforeUnmount(() => {
   color: #f8fafc;
   font-size: 12px;
   border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.play-hud-warn {
+  pointer-events: none;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.92);
+  color: #fffbeb;
+  font-size: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+}
+
+.play-perf-overlay {
+  position: fixed;
+  top: 56px;
+  left: 12px;
+  z-index: 1058;
+  pointer-events: none;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.play-drawer {
+  position: fixed;
+  top: 56px;
+  right: 12px;
+  bottom: 12px;
+  width: min(330px, calc(100vw - 24px));
+  z-index: 1065;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.9);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+  cursor: default !important;
+  overflow: hidden;
+}
+
+.play-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.play-drawer-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.play-drawer-section {
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.play-drawer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.play-drawer-label {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-bottom: 6px;
+}
+
+.play-drawer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.play-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+  font-size: 11px;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.play-chip:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.play-chip.active {
+  background: rgba(59, 130, 246, 0.85);
+  border-color: rgba(147, 197, 253, 0.7);
+  color: #ffffff;
+}
+
+.play-toggle-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer !important;
+  font-size: 11px;
+}
+
+.play-soft-kb-proxy {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  font-size: 16px;
+  pointer-events: none;
+}
+
+.play-drawer-hint {
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+.play-mobile-bar-wrap {
+  position: fixed;
+  left: 50%;
+  bottom: max(6px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 1062;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: calc(100vw - 12px);
+  cursor: default !important;
+}
+
+.play-mobile-bar-corner {
+  left: auto;
+  right: max(8px, env(safe-area-inset-right));
+  transform: none;
+}
+
+.play-mobile-fab-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.play-mbtn-fab {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px !important;
+  border-radius: 999px !important;
+  background: rgba(15, 23, 42, 0.5) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  opacity: 0.55;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.play-mbtn-fab:active,
+.play-mbtn-fab:hover {
+  opacity: 0.95;
+}
+
+.play-mobile-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 5px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: calc(100vw - 12px);
+}
+
+.play-mobile-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.play-mbar-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+  margin: 0 1px;
+}
+
+.play-mbtn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 25px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer !important;
+}
+
+.play-mbtn.active {
+  background: rgba(59, 130, 246, 0.85);
+  border-color: rgba(147, 197, 253, 0.7);
+  color: #ffffff;
+}
+
+.play-mbtn-fold {
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(248, 250, 252, 0.7);
+}
+
+.play-reconnect-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1070;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default !important;
+}
+
+.play-reconnect-card {
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  text-align: center;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+@media (max-width: 768px) {
+  .play-hud-wrapper {
+    top: max(4px, env(safe-area-inset-top));
+    width: max-content;
+    max-width: calc(100vw - 10px);
+  }
+  .play-hud-pill {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px;
+    padding: 3px 7px;
+    max-width: calc(100vw - 10px);
+    border-radius: 14px;
+    font-size: 11px;
+  }
+  .play-hud-pill-compact {
+    flex-wrap: nowrap;
+    gap: 5px;
+    padding: 2px 7px;
+  }
+  .play-hud-btn {
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .play-hud-stats {
+    gap: 6px;
+  }
 }
 
 .spin-icon {

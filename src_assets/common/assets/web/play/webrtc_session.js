@@ -151,14 +151,16 @@ export class WebRtcStreamSession {
       if (!this.remoteStream) return;
       if (event.track?.kind === 'video' && event.receiver) {
         const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
-        try {
-          if ('jitterBufferTarget' in event.receiver) {
+        if ('jitterBufferTarget' in event.receiver) {
+          try {
             event.receiver.jitterBufferTarget = initTarget;
-          }
-          if ('playoutDelayHint' in event.receiver) {
+          } catch (_) {}
+        }
+        if ('playoutDelayHint' in event.receiver) {
+          try {
             event.receiver.playoutDelayHint = initTarget / 1000;
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
       }
       const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
       if (!existing) {
@@ -320,6 +322,22 @@ export class WebRtcStreamSession {
       this.callbacks.onClipboardText?.(msg.text);
     } else if (msg.type === 'clipboard_png' && typeof msg.base64 === 'string') {
       this.callbacks.onClipboardPng?.(msg.base64);
+    } else if (msg.type === 'resized') {
+      if (msg.ok && msg.width > 0 && msg.height > 0 && this.negotiated) {
+        this.negotiated = { ...this.negotiated, width: msg.width, height: msg.height };
+      }
+      this.callbacks.onResized?.(msg);
+    } else if (msg.type === 'bitrate') {
+      if (msg.bitrateKbps > 0 && this.negotiated) {
+        this.negotiated = { ...this.negotiated, bitrateKbps: msg.bitrateKbps };
+      }
+      this.callbacks.onBitrateChanged?.(msg);
+    } else if (msg.type === 'abr') {
+      this.callbacks.onAbrChanged?.(msg);
+    } else if (msg.type === 'display_switched') {
+      this.callbacks.onDisplaySwitched?.(msg);
+    } else if (msg.type === 'host_cursor') {
+      this.callbacks.onHostCursorChanged?.(msg);
     }
   }
 
@@ -356,6 +374,38 @@ export class WebRtcStreamSession {
 
   requestIdr() {
     return this.sendControlJson({ type: 'idr' });
+  }
+
+  requestResize(width, height) {
+    return this.sendControlJson({ type: 'resize', width, height });
+  }
+
+  setBitrate(bitrateKbps) {
+    return this.sendControlJson({ type: 'set_bitrate', bitrateKbps: Math.round(bitrateKbps) });
+  }
+
+  setAbr(enabled) {
+    return this.sendControlJson({ type: 'set_abr', enabled: Boolean(enabled) });
+  }
+
+  switchDisplay(index) {
+    return this.sendControlJson({ type: 'switch_display', index: Number(index) });
+  }
+
+  setHostCursor(enabled) {
+    return this.sendControlJson({ type: 'set_host_cursor', enabled: Boolean(enabled) });
+  }
+
+  hasMic() {
+    return Boolean(this.micStream?.getAudioTracks().length);
+  }
+
+  setMicMuted(muted) {
+    const tracks = this.micStream?.getAudioTracks() || [];
+    for (const track of tracks) {
+      track.enabled = !muted;
+    }
+    return tracks.length > 0;
   }
 
   sendClipboardText(text) {
@@ -414,12 +464,23 @@ export class WebRtcStreamSession {
     let lossPct = 0;
     let jitterMs = 0;
     let decodeMs = 0;
+    let jitterBufferMs = 0;
+    let framesDropped = 0;
+    let nackCount = 0;
+    let pliCount = 0;
+    let freezeCount = 0;
 
     if (videoInbound) {
       jitterMs = (videoInbound.jitter || 0) * 1000;
+      framesDropped = videoInbound.framesDropped || 0;
+      nackCount = videoInbound.nackCount || 0;
+      pliCount = videoInbound.pliCount || 0;
+      freezeCount = videoInbound.freezeCount || 0;
       const prev = this.prevVideoStats;
       const framesDecoded = videoInbound.framesDecoded || 0;
       const totalDecodeTime = videoInbound.totalDecodeTime || 0;
+      const jbDelay = videoInbound.jitterBufferDelay || 0;
+      const jbEmitted = videoInbound.jitterBufferEmittedCount || 0;
       const packetsReceived = videoInbound.packetsReceived || 0;
       const packetsLost = videoInbound.packetsLost || 0;
       const bytesReceived = videoInbound.bytesReceived || 0;
@@ -428,6 +489,8 @@ export class WebRtcStreamSession {
         const dtSec = Math.max((videoInbound.timestamp - prev.timestamp) / 1000, 0.001);
         const dFrames = Math.max(0, framesDecoded - prev.framesDecoded);
         const dDecode = Math.max(0, totalDecodeTime - prev.totalDecodeTime);
+        const dJbDelay = Math.max(0, jbDelay - (prev.jbDelay || 0));
+        const dJbEmitted = Math.max(0, jbEmitted - (prev.jbEmitted || 0));
         const dRecv = Math.max(0, packetsReceived - prev.packetsReceived);
         const dLost = Math.max(0, packetsLost - prev.packetsLost);
         const dBytes = Math.max(0, bytesReceived - (prev.bytesReceived || 0));
@@ -435,6 +498,7 @@ export class WebRtcStreamSession {
         fps = videoInbound.framesPerSecond != null ? videoInbound.framesPerSecond : dFrames / dtSec;
         bitrateMbps = (dBytes * 8) / (dtSec * 1_000_000);
         decodeMs = dFrames > 0 ? (dDecode / dFrames) * 1000 : 0;
+        jitterBufferMs = dJbEmitted > 0 ? (dJbDelay / dJbEmitted) * 1000 : 0;
         const totalPkts = dRecv + dLost;
         lossPct = totalPkts > 0 ? (dLost / totalPkts) * 100 : 0;
       } else if (videoInbound.framesPerSecond != null) {
@@ -445,6 +509,8 @@ export class WebRtcStreamSession {
         timestamp: videoInbound.timestamp,
         framesDecoded,
         totalDecodeTime,
+        jbDelay,
+        jbEmitted,
         packetsReceived,
         packetsLost,
         bytesReceived,
@@ -481,6 +547,11 @@ export class WebRtcStreamSession {
       lossPct: round1(lossPct),
       jitterMs: round1(jitterMs),
       decodeMs: round1(decodeMs),
+      jitterBufferMs: round1(jitterBufferMs),
+      framesDropped,
+      nackCount,
+      pliCount,
+      freezeCount,
       fps: round1(fps),
       bitrateMbps: round1(bitrateMbps),
       videoWidth,
@@ -498,7 +569,10 @@ export class WebRtcStreamSession {
     const pc = this.pc;
     if (!pc) return;
     const videoReceiver = pc.getReceivers().find((r) => r.track?.kind === 'video');
-    if (!videoReceiver || !('jitterBufferTarget' in videoReceiver)) return;
+    if (!videoReceiver) return;
+    const hasJbTarget = 'jitterBufferTarget' in videoReceiver;
+    const hasPlayoutHint = 'playoutDelayHint' in videoReceiver;
+    if (!hasJbTarget && !hasPlayoutHint) return;
 
     let targetMs = null;
     if (this.jitterMode === 'balanced') {
@@ -516,13 +590,19 @@ export class WebRtcStreamSession {
     }
 
     if (targetMs !== null) {
-      try {
-        videoReceiver.jitterBufferTarget = targetMs;
-        if ('playoutDelayHint' in videoReceiver) {
-          videoReceiver.playoutDelayHint = targetMs / 1000;
+      if (hasJbTarget) {
+        try {
+          videoReceiver.jitterBufferTarget = targetMs;
+        } catch (_) {
+          // Ignore browser-specific jitterBufferTarget validation errors
         }
-      } catch (_) {
-        // Ignore browser-specific jitterBufferTarget validation errors
+      }
+      if (hasPlayoutHint) {
+        try {
+          videoReceiver.playoutDelayHint = targetMs / 1000;
+        } catch (_) {
+          // Ignore browser-specific playoutDelayHint validation errors
+        }
       }
     }
   }

@@ -63,18 +63,18 @@ vec3 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize) {
   return clamp(result / max(weightSum, 1e-5), 0.0, 1.0);
 }
 
-vec3 sampleBase(vec2 uv) {
+void main() {
   vec2 diff = abs(uOutSize - uTexSize);
   if (diff.x <= 1.0 && diff.y <= 1.0) {
-    return texture(uTex, uv).rgb;
+    // Strict 1:1 physical pixel match: bypass resampling and CAS to keep 1px text untouched
+    outColor = vec4(texture(uTex, vUv).rgb, 1.0);
+    return;
   }
-  return sampleCatmullRom(uTex, uv, uTexSize);
-}
 
-void main() {
-  vec3 e = sampleBase(vUv);
-
+  vec3 e;
   if (uSharpness > 0.001) {
+    // Use bilinear base + CAS (never stack Catmull-Rom negative lobes with CAS)
+    e = texture(uTex, vUv).rgb;
     vec2 stepUv = 1.0 / max(uTexSize, vec2(1.0));
     vec3 b = texture(uTex, vUv + vec2(0.0, -stepUv.y)).rgb;
     vec3 d = texture(uTex, vUv + vec2(-stepUv.x, 0.0)).rgb;
@@ -90,6 +90,8 @@ void main() {
     float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
     vec3 w = amp * peak;
     e = clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+  } else {
+    e = sampleCatmullRom(uTex, vUv, uTexSize);
   }
 
   outColor = vec4(e, 1.0);
