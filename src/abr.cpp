@@ -298,7 +298,7 @@ namespace abr {
       state.stable_ticks = 0;
       target = std::clamp(static_cast<int>(current * policy.emergency_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
       reason = "fallback: emergency_drop";
-    } else if (rtt_emergency) {
+    } else if (rtt_emergency && state.rtt_inflated_ticks >= 2) {
       state.stable_ticks = 0;
       target = std::clamp(static_cast<int>(current * policy.emergency_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
       reason = "fallback: rtt_emergency_drop";

@@ -21,7 +21,6 @@ function round1(v) {
 }
 
 function preferVideoCodec(transceiver, requestedCodec) {
-  if (!requestedCodec || requestedCodec === 'auto') return;
   if (
     typeof RTCRtpReceiver === 'undefined' ||
     typeof RTCRtpReceiver.getCapabilities !== 'function' ||
@@ -33,22 +32,25 @@ function preferVideoCodec(transceiver, requestedCodec) {
   const caps = RTCRtpReceiver.getCapabilities('video');
   if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
 
+  const codecKey = requestedCodec || 'auto';
   const targetMime =
-    requestedCodec === 'hevc'
+    codecKey === 'hevc'
       ? ['video/h265', 'video/hevc']
-      : requestedCodec === 'h264'
+      : codecKey === 'h264'
         ? ['video/h264']
-        : [];
-  if (targetMime.length === 0) return;
+        : ['video/h265', 'video/hevc', 'video/h264'];
 
-  const preferred = [];
+  const hevcCodecs = [];
+  const h264Codecs = [];
   const rtx = [];
   const rest = [];
 
   for (const codec of caps.codecs) {
     const mime = (codec.mimeType || '').toLowerCase();
-    if (targetMime.includes(mime)) {
-      preferred.push(codec);
+    if (mime === 'video/h265' || mime === 'video/hevc') {
+      hevcCodecs.push(codec);
+    } else if (mime === 'video/h264') {
+      h264Codecs.push(codec);
     } else if (mime === 'video/rtx') {
       rtx.push(codec);
     } else {
@@ -56,7 +58,17 @@ function preferVideoCodec(transceiver, requestedCodec) {
     }
   }
 
-  if (preferred.length === 0) return;
+  let preferred = [];
+  if (codecKey === 'hevc') {
+    preferred = [...hevcCodecs, ...h264Codecs];
+  } else if (codecKey === 'h264') {
+    preferred = [...h264Codecs, ...hevcCodecs];
+  } else {
+    // Auto: prefer HEVC first when browser supports it, then H.264
+    preferred = [...hevcCodecs, ...h264Codecs];
+  }
+
+  if (preferred.length === 0 || targetMime.length === 0) return;
 
   try {
     transceiver.setCodecPreferences([...preferred, ...rtx, ...rest]);
@@ -137,6 +149,17 @@ export class WebRtcStreamSession {
 
     pc.ontrack = (event) => {
       if (!this.remoteStream) return;
+      if (event.track?.kind === 'video' && event.receiver) {
+        const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
+        try {
+          if ('jitterBufferTarget' in event.receiver) {
+            event.receiver.jitterBufferTarget = initTarget;
+          }
+          if ('playoutDelayHint' in event.receiver) {
+            event.receiver.playoutDelayHint = initTarget / 1000;
+          }
+        } catch (_) {}
+      }
       const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
       if (!existing) {
         this.remoteStream.addTrack(event.track);
@@ -460,6 +483,9 @@ export class WebRtcStreamSession {
     if (targetMs !== null) {
       try {
         videoReceiver.jitterBufferTarget = targetMs;
+        if ('playoutDelayHint' in videoReceiver) {
+          videoReceiver.playoutDelayHint = targetMs / 1000;
+        }
       } catch (_) {
         // Ignore browser-specific jitterBufferTarget validation errors
       }

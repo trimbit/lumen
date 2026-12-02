@@ -1961,7 +1961,13 @@ namespace confighttp {
           ec == boost::asio::ssl::error::stream_truncated) {
         return;
       }
-      BOOST_LOG(warning) << "Web UI HTTPS error on ["sv << (request ? request->path : std::string {}) << "]: "sv << ec.message();
+      const auto msg = ec.message();
+      if (msg.find("certificate unknown") != std::string::npos ||
+          msg.find("tlsv1 alert") != std::string::npos) {
+        BOOST_LOG(debug) << "Web UI HTTPS client TLS alert on ["sv << (request ? request->path : std::string {}) << "]: "sv << msg;
+        return;
+      }
+      BOOST_LOG(warning) << "Web UI HTTPS error on ["sv << (request ? request->path : std::string {}) << "]: "sv << msg;
     };
     sni_cert_manager_t sni_cert_manager;
     sni_cert_manager.attach(server.native_ssl_ctx());
