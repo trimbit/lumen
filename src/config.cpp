@@ -523,7 +523,7 @@ namespace config {
     true,  // show_cursor
 
     0,  // max_bitrate
-    0  // minimum_fps_target (0 = staged ramp-down to 1fps)
+    0  // minimum_fps_target (0 = staged ramp-down to 0.25fps)
   };
 
   audio_t audio {

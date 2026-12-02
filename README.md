@@ -211,7 +211,7 @@ max_bitrate = 80000
 auto_bitrate = disabled
 auto_fec = disabled
 
-# Deep-idle minimum framerate (0 = staged ramp-down: half FPS after 2s -> 1 FPS after 10s)
+# Deep-idle minimum framerate (0 = staged ramp-down: 5 FPS after 2s -> 0.25 FPS after 10s)
 minimum_fps_target = 0
 
 # Bidirectional Foundation clipboard sync (text & PNG)
@@ -585,7 +585,7 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 
 ### Idle Bandwidth & Power Optimizations
 
-- **Staged Idle FPS Ramp-Down & SCK Idle Filtering (`src/video.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from the active framerate to half FPS after 2 seconds and to 1 FPS after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content.
+- **Staged Idle FPS Ramp-Down & SCK Idle Filtering (`src/video.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from active keep-alive to 5 FPS after 2 seconds and to 0.25 FPS (1 frame every 4 seconds) after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content.
 - **FEC-Aligned Audio Silence Gate (`src/audio.{h,cpp}`):** Unless the client requests `CONTINUOUS_AUDIO`, `silence_gate_t` in `encodeThread` holds a `1000 ms` initial warmup window (clearing the client's 500 ms initial audio sync drop window) and a `500 ms` trailing hangover (`1e-4f` / ~`-80 dBFS` threshold), then stops Opus encoding and UDP/4:2 RS FEC transmission cleanly on a 4-packet `RTPA_DATA_SHARDS` boundary and wakes immediately with zero delay on non-silent audio.
 
 ### Client Microphone Streaming & Mixer

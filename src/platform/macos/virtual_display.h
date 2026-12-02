@@ -30,6 +30,15 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                 uint32_t product_id, bool enable_hdr);
 
 /**
+ * @brief Resize the active virtual display in-place when possible, falling back to recreation.
+ * @return The CGDirectDisplayID of the resized display, or 0 on failure.
+ */
+uint32_t virtual_display_resize(int stream_width, int stream_height, int fps,
+                                int logical_width, int logical_height,
+                                int backing_width, int backing_height,
+                                uint32_t product_id, bool enable_hdr);
+
+/**
  * @brief Destroy the currently active virtual display.
  */
 void virtual_display_destroy(void);

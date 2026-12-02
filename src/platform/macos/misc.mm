@@ -380,6 +380,16 @@ namespace platf {
                                     backing_width, backing_height, product_id, enable_hdr);
   }
 
+  std::uint32_t virtual_display_resize(int stream_width, int stream_height, int fps,
+                                       int logical_width, int logical_height,
+                                       int backing_width, int backing_height,
+                                       std::uint32_t product_id,
+                                       bool enable_hdr) {
+    return ::virtual_display_resize(stream_width, stream_height, fps,
+                                    logical_width, logical_height,
+                                    backing_width, backing_height, product_id, enable_hdr);
+  }
+
   void virtual_display_destroy() {
     ::virtual_display_destroy();
   }

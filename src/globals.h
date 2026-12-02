@@ -54,10 +54,12 @@ namespace mail {
   MAIL(audio_packets);
   MAIL(switch_display);
   MAIL(switch_cursor);
+  MAIL(reinit_capture);
 
   // Local mail
   MAIL(touch_port);
   MAIL(idr);
+  MAIL(video_resize);
   MAIL(invalidate_ref_frames);
   MAIL(bitrate);
   MAIL(host_bitrate_notify);

@@ -521,21 +521,21 @@ TEST_F(EncoderProbeResultsTest, SubsequentProbeReplacesPriorResults) {
   }
 }
 
-TEST(MinFpsPacingTest, DefaultZeroUsesStagedRampDownToOneFps) {
+TEST(MinFpsPacingTest, DefaultZeroUsesStagedRampDownToDeepIdle) {
   const auto pacing = video::compute_min_fps_pacing(0.0, 60);
   EXPECT_DOUBLE_EQ(pacing.target_fps, 60.0);
   EXPECT_NEAR(pacing.active_min_fps, 40.0, 1e-6);
   EXPECT_NEAR(pacing.active_timeout.count(), 25.0, 1e-6);
-  EXPECT_NEAR(pacing.half_min_fps, 30.0, 1e-6);
-  EXPECT_NEAR(pacing.half_timeout.count(), 1000.0 / 30.0, 1e-6);
-  EXPECT_NEAR(pacing.deep_idle_min_fps, 1.0, 1e-6);
-  EXPECT_NEAR(pacing.deep_idle_timeout.count(), 1000.0, 1e-6);
+  EXPECT_NEAR(pacing.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(pacing.half_timeout.count(), 200.0, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_min_fps, 0.25, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_timeout.count(), 4000.0, 1e-6);
 }
 
 TEST(MinFpsPacingTest, RespectsExplicitDeepIdleMinimumFps) {
   const auto pacing = video::compute_min_fps_pacing(10.0, 60);
   EXPECT_NEAR(pacing.active_min_fps, 40.0, 1e-6);
-  EXPECT_NEAR(pacing.half_min_fps, 30.0, 1e-6);
+  EXPECT_NEAR(pacing.half_min_fps, 10.0, 1e-6);
   EXPECT_NEAR(pacing.deep_idle_min_fps, 10.0, 1e-6);
   EXPECT_NEAR(pacing.deep_idle_timeout.count(), 100.0, 1e-6);
 }
@@ -554,13 +554,13 @@ TEST(MinFpsPacingTest, ClampsEqualOrHigherMinimumFpsWithJitterMargin) {
 TEST(MinFpsPacingTest, SupportsFractionalFramerateX100AndZeroFallback) {
   const auto ntsc = video::compute_min_fps_pacing(0.0, 60, 5994);
   EXPECT_NEAR(ntsc.target_fps, 59.94, 1e-6);
-  EXPECT_NEAR(ntsc.half_min_fps, 29.97, 1e-6);
-  EXPECT_NEAR(ntsc.deep_idle_min_fps, 1.0, 1e-6);
+  EXPECT_NEAR(ntsc.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(ntsc.deep_idle_min_fps, 0.25, 1e-6);
 
   const auto fallback = video::compute_min_fps_pacing(0.0, 0, 0);
   EXPECT_DOUBLE_EQ(fallback.target_fps, 60.0);
-  EXPECT_NEAR(fallback.half_min_fps, 30.0, 1e-6);
-  EXPECT_NEAR(fallback.deep_idle_min_fps, 1.0, 1e-6);
+  EXPECT_NEAR(fallback.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(fallback.deep_idle_min_fps, 0.25, 1e-6);
 }
 
 TEST(DuplicateFramePacerTest, RealSixtyHzWithJitterNeverTriggersDuplicate) {
@@ -626,15 +626,15 @@ TEST(DuplicateFramePacerTest, StagedIdleRampsDownAndWakesImmediatelyOnRealFrame)
   // Stage 1 (0-2s idle): stays responsive at ~40fps (25ms timeout)
   EXPECT_NEAR(pacer.next_wait_timeout(t0).count(), 25.0, 0.2);
 
-  // Simulate duplicate at 2.1s idle -> Stage 2 (half = 30fps, 33.33ms)
+  // Simulate duplicate at 2.1s idle -> Stage 2 (5fps, 200ms)
   const auto t_stage2 = t0 + milliseconds(2100);
   pacer.on_frame_encoded(t_stage2, false);
-  EXPECT_NEAR(pacer.next_wait_timeout(t_stage2).count(), 1000.0 / 30.0, 0.2);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_stage2).count(), 200.0, 0.2);
 
-  // Simulate duplicate at 10.1s idle -> Stage 3 (deep idle = 1fps, 1000ms)
+  // Simulate duplicate at 10.1s idle -> Stage 3 (deep idle = 0.25fps, 4000ms)
   const auto t_stage3 = t0 + milliseconds(10100);
   pacer.on_frame_encoded(t_stage3, false);
-  EXPECT_NEAR(pacer.next_wait_timeout(t_stage3).count(), 1000.0, 0.5);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_stage3).count(), 4000.0, 0.5);
 
   // Real frame arrives at 10.5s -> wakes immediately back to Stage 1 (25ms)
   const auto t_wake = t0 + milliseconds(10500);

@@ -100,14 +100,14 @@ namespace video {
     const double active_timeout_ms = target_frametime_ms * 1.5;
     const double active_min_fps = 1000.0 / active_timeout_ms;
 
-    // Default (0) ramps down to 1 FPS in deep idle; explicit > 0 sets the deep-idle floor.
+    // Default (0) ramps down to 0.25 FPS (1 frame / 4s) in deep idle; explicit > 0 sets the deep-idle floor.
     const double requested_deep_fps = (configured_min_fps > 0.0) ?
                                         std::clamp(configured_min_fps, 0.1, target_fps) :
-                                        std::min(1.0, target_fps);
+                                        std::min(0.25, target_fps);
     const double deep_idle_timeout_ms = std::max(1000.0 / requested_deep_fps, active_timeout_ms);
     const double deep_idle_min_fps = 1000.0 / deep_idle_timeout_ms;
 
-    const double requested_half_fps = std::max(target_fps / 2.0, deep_idle_min_fps);
+    const double requested_half_fps = std::max(std::min(5.0, target_fps / 2.0), deep_idle_min_fps);
     const double half_timeout_ms = std::max(1000.0 / requested_half_fps, active_timeout_ms);
     const double half_min_fps = 1000.0 / half_timeout_ms;
 
@@ -1291,6 +1291,7 @@ namespace video {
 
     auto switch_display_event = mail::man->event<int>(mail::switch_display);
     auto switch_cursor_event = mail::man->event<bool>(mail::switch_cursor);
+    auto reinit_capture_event = mail::man->event<resize_t>(mail::reinit_capture);
 
     // Wait for the initial capture context or a request to stop the queue
     auto initial_capture_ctx = capture_ctx_queue->pop();
@@ -1363,8 +1364,14 @@ namespace video {
       }
     };
 
+    bool artificial_reinit = false;
+
     auto pull_free_image_callback = [&](std::shared_ptr<platf::img_t> &img_out) -> bool {
       img_out.reset();
+      if (reinit_capture_event->peek()) {
+        artificial_reinit = true;
+        return false;
+      }
       while (capture_ctx_queue->running()) {
         // pick first allocated but unused
         for (auto it = imgs.begin(); it != imgs.end(); it++) {
@@ -1412,7 +1419,7 @@ namespace video {
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
     while (capture_ctx_queue->running()) {
-      bool artificial_reinit = false;
+      artificial_reinit = false;
 
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
@@ -1445,6 +1452,11 @@ namespace video {
         if (switch_cursor_event->peek()) {
           // Consume the event and trigger reinit to restart capture with new cursor setting
           switch_cursor_event->pop();
+          artificial_reinit = true;
+          return false;
+        }
+
+        if (reinit_capture_event->peek()) {
           artificial_reinit = true;
           return false;
         }
@@ -1505,6 +1517,16 @@ namespace video {
               // Process any pending display switch with the new list of displays
               if (switch_display_event->peek()) {
                 display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+              }
+
+              // Drain any pending dynamic resize requests before recreating display capture
+              while (reinit_capture_event->peek()) {
+                if (auto req = reinit_capture_event->pop(0ms); req && req->width > 0 && req->height > 0) {
+                  for (auto &c : capture_ctxs) {
+                    c.config.width = req->width;
+                    c.config.height = req->height;
+                  }
+                }
               }
 
               // reset_display() will sleep between retries
@@ -2597,6 +2619,7 @@ namespace video {
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+    auto resize_event = mail->event<resize_t>(mail::video_resize);
 
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
@@ -2606,6 +2629,13 @@ namespace video {
       if (ref->reinit_event.peek()) {
         std::this_thread::sleep_for(20ms);
         continue;
+      }
+
+      while (resize_event->peek()) {
+        if (auto req = resize_event->pop(0ms); req && req->width > 0 && req->height > 0) {
+          config.width = req->width;
+          config.height = req->height;
+        }
       }
       // Wait for the display to be ready
       std::shared_ptr<platf::display_t> display;

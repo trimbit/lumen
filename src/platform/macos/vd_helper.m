@@ -70,8 +70,14 @@ extern CGError SLSCompleteDisplayConfiguration(CGDisplayConfigRef, CGConfigureOp
 // Static storage to keep objects alive (ARC retains static references)
 static CGVirtualDisplay *keepAlive = nil;
 static CGVirtualDisplayDescriptor *keepDesc = nil;
+static BOOL currentHidpi = NO;
+static BOOL currentHDR = NO;
 
 static volatile sig_atomic_t shouldExit = 0;
+
+static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
+                                int backingWidth, int backingHeight,
+                                int fps, BOOL hidpi, BOOL hdr);
 
 // Stable display identity for ColorSync / WindowServer persistence.
 // Full contract lives in virtual_display_identity.h — read it before touching
@@ -181,15 +187,40 @@ static void setupShutdownHandlers(void) {
     dispatch_resume(sighup_src);
   }
 
-  // Monitor stdin EOF (when parent Sunshine closes pipe or exits)
+  // Monitor stdin commands and EOF (when parent Sunshine closes pipe or exits)
   static dispatch_source_t stdin_src;
-  stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, queue);
+  static dispatch_queue_t ctrl_queue;
+  ctrl_queue = dispatch_queue_create("com.lumen.vd_helper.ctrl", DISPATCH_QUEUE_SERIAL);
+  static char cmd_buf[512];
+  static size_t cmd_len = 0;
+  stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, ctrl_queue);
   if (stdin_src) {
     dispatch_source_set_event_handler(stdin_src, ^{
-      char dummy[16];
-      ssize_t n = read(STDIN_FILENO, dummy, sizeof(dummy));
+      char chunk[256];
+      ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
       if (n <= 0) {
         handleShutdown("stdin EOF / parent closed pipe");
+        return;
+      }
+      for (ssize_t i = 0; i < n; ++i) {
+        char ch = chunk[i];
+        if (ch == '\n') {
+          cmd_buf[cmd_len] = '\0';
+          int logW = 0, logH = 0, backW = 0, backH = 0, reqFps = 0, reqHidpi = 0, reqHdr = 0;
+          if (sscanf(cmd_buf, "RESIZE %d %d %d %d %d %d %d",
+                     &logW, &logH, &backW, &backH, &reqFps, &reqHidpi, &reqHdr) == 7) {
+            BOOL resized = handleInPlaceResize(logW, logH, backW, backH, reqFps, reqHidpi != 0, reqHdr != 0);
+            if (resized && keepAlive && keepAlive.displayID != 0) {
+              fprintf(stdout, "OK %u\n", keepAlive.displayID);
+            } else {
+              fprintf(stdout, "ERR\n");
+            }
+            fflush(stdout);
+          }
+          cmd_len = 0;
+        } else if (ch != '\r' && cmd_len + 1 < sizeof(cmd_buf)) {
+          cmd_buf[cmd_len++] = ch;
+        }
       }
     });
     dispatch_resume(stdin_src);
@@ -515,8 +546,11 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
                                          int backingWidth, int backingHeight,
                                          uint32_t productID, BOOL hidpi, BOOL hdr,
                                          uint32_t *outDisplayID, double *outPotentialEDR) {
-  const int maxPixelsWidth = backingWidth;
-  const int maxPixelsHeight = backingHeight;
+  // For native 1x displays, reserve up to 4K descriptor headroom so in-place applySettings:
+  // can dynamically resize up or down without destroying the display. Keep HiDPI descriptors
+  // strictly sized to backingWidth x backingHeight so macOS 26 HiDPI mode synthesis stays exact.
+  const int maxPixelsWidth = hidpi ? backingWidth : (backingWidth > 3840 ? backingWidth : 3840);
+  const int maxPixelsHeight = hidpi ? backingHeight : (backingHeight > 2160 ? backingHeight : 2160);
   CGVirtualDisplayDescriptor *desc = makeDescriptor(maxPixelsWidth, maxPixelsHeight, productID, hdr);
   CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight, backingWidth, backingHeight,
                                                     maxPixelsWidth, maxPixelsHeight, fps, hidpi, hdr);
@@ -588,6 +622,8 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
   }
 
   if (valid) {
+    currentHidpi = hidpi;
+    currentHDR = hdr;
     uint32_t count = 0;
     BOOL found = checkDisplayInList(resultID, &count);
     fprintf(stderr, "[vd_helper] Display %u - %s in active list (%u total)\n", resultID, found ? "FOUND" : "NOT found", count);
@@ -602,6 +638,63 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
   keepAlive = nil;
   keepDesc = nil;
   return NO;
+}
+
+static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
+                                int backingWidth, int backingHeight,
+                                int fps, BOOL hidpi, BOOL hdr) {
+  if (!keepAlive || !keepDesc || keepAlive.displayID == 0) {
+    return NO;
+  }
+  if (hidpi || currentHidpi || hdr != currentHDR) {
+    fprintf(stderr, "[vd_helper] In-place resize skipped (hidpi/hdr change requires recreate)\n");
+    return NO;
+  }
+  if (backingWidth <= 0 || backingHeight <= 0 || fps <= 0 ||
+      (unsigned int)backingWidth > keepDesc.maxPixelsWide ||
+      (unsigned int)backingHeight > keepDesc.maxPixelsHigh) {
+    fprintf(stderr, "[vd_helper] In-place resize %dx%d exceeds descriptor max %ux%u\n",
+            backingWidth, backingHeight, keepDesc.maxPixelsWide, keepDesc.maxPixelsHigh);
+    return NO;
+  }
+
+  CGVirtualDisplaySettings *settings = makeSettings(logicalWidth, logicalHeight,
+                                                    backingWidth, backingHeight,
+                                                    (int)keepDesc.maxPixelsWide, (int)keepDesc.maxPixelsHigh,
+                                                    fps, NO, hdr);
+  if (![keepAlive applySettings:settings]) {
+    fprintf(stderr, "[vd_helper] In-place applySettings failed for %dx%d@%d\n", backingWidth, backingHeight, fps);
+    return NO;
+  }
+
+  const CGDirectDisplayID displayID = keepAlive.displayID;
+  usleep(250000);
+  BOOL valid = validateDisplay(displayID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+  if (!valid) {
+    NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)opts);
+    if (allModes) {
+      for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+        if (CGDisplayModeGetWidth(mode) == (size_t)logicalWidth &&
+            CGDisplayModeGetHeight(mode) == (size_t)logicalHeight &&
+            CGDisplayModeGetPixelWidth(mode) == (size_t)backingWidth &&
+            CGDisplayModeGetPixelHeight(mode) == (size_t)backingHeight) {
+          CGDisplaySetDisplayMode(displayID, mode, NULL);
+          break;
+        }
+      }
+      CFRelease(allModes);
+    }
+    usleep(250000);
+    valid = validateDisplay(displayID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+  }
+
+  if (valid) {
+    fprintf(stderr, "[vd_helper] In-place resize succeeded: display=%u %dx%d@%d\n",
+            displayID, backingWidth, backingHeight, fps);
+  }
+  return valid;
 }
 
 int main(int argc, const char *argv[]) {

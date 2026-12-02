@@ -107,6 +107,18 @@ namespace display_device {
   void create_virtual_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session);
 
   /**
+   * @brief Dynamically resize the active macOS virtual display without disconnecting the stream.
+   */
+  bool resize_virtual_display(
+    const config::video_t &video_config,
+    int width,
+    int height,
+    int fps,
+    double requested_scale,
+    bool enable_hdr = false
+  );
+
+  /**
    * @brief Reset the persistence and currently held initial display state.
    *
    * This is normally used to get out of the "broken" state where the algorithm wants

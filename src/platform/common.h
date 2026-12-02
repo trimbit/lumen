@@ -935,6 +935,12 @@ namespace platf {
                                         std::uint32_t product_id,
                                         bool enable_hdr = false);
 
+  std::uint32_t virtual_display_resize(int stream_width, int stream_height, int fps,
+                                        int logical_width, int logical_height,
+                                        int backing_width, int backing_height,
+                                        std::uint32_t product_id,
+                                        bool enable_hdr = false);
+
   /**
    * @brief Destroy the currently active virtual display.
    */

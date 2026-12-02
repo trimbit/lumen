@@ -3667,6 +3667,48 @@ namespace stream {
       }
     }
 
+    bool resize_session(session_t &session, int &width_io, int &height_io, double scale) {
+      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        return false;
+      }
+      // Coexistence safety: never alter the shared virtual display while other clients are active.
+      if (stream::total_active_session_count() > 1) {
+        BOOST_LOG(info) << "Skipping dynamic virtual display resize while multiple sessions are active"sv;
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        return false;
+      }
+
+      int width = std::clamp(width_io, 640, 7680) & ~1;
+      int height = std::clamp(height_io, 360, 4320) & ~1;
+      config::cap_stream_resolution(width, height);
+      width_io = width;
+      height_io = height;
+
+      if (width == session.config.monitor.width && height == session.config.monitor.height) {
+        return true;
+      }
+
+      const double effective_scale = (scale >= 1.0 && scale <= 2.0) ? scale : 1.0;
+      const bool vd_ok = display_device::resize_virtual_display(
+        config::video,
+        width,
+        height,
+        session.config.monitor.framerate,
+        effective_scale,
+        session.config.monitor.dynamicRange > 0
+      );
+      if (!vd_ok) {
+        return false;
+      }
+
+      session.config.monitor.width = width;
+      session.config.monitor.height = height;
+      session.mail->event<video::resize_t>(mail::video_resize)->raise(video::resize_t {width, height});
+      mail::man->event<video::resize_t>(mail::reinit_capture)->raise(video::resize_t {width, height});
+      return true;
+    }
+
     std::string client_key(const session_t &session) {
       return session.client_key;
     }

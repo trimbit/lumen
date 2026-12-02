@@ -842,6 +842,61 @@ namespace display_device {
 #endif
   }
 
+  bool resize_virtual_display(
+    const config::video_t &video_config,
+    int width,
+    int height,
+    int fps,
+    double requested_scale,
+    bool enable_hdr
+  ) {
+#ifdef __APPLE__
+    if (video_config.virtual_display != "enabled" || width <= 0 || height <= 0 || fps <= 0) {
+      return false;
+    }
+    if (platf::virtual_display_get_id() == 0) {
+      return false;
+    }
+    auto geometry = virtual_display::calculate(width, height, fps, requested_scale);
+    if (!geometry) {
+      geometry = virtual_display::calculate(width, height, fps, 1.0);
+      if (!geometry) {
+        return false;
+      }
+    }
+    const auto vd_identity = virtual_display::identity_for_geometry(*geometry, LUMEN_VD_PRIMARY_SLOT);
+    platf::wake_display();
+    const auto prev_id = platf::virtual_display_get_id();
+    const auto vd_id = platf::virtual_display_resize(
+      geometry->stream_width, geometry->stream_height, geometry->refresh_rate,
+      geometry->logical_width, geometry->logical_height,
+      geometry->backing_width, geometry->backing_height,
+      vd_identity.product_id,
+      enable_hdr
+    );
+    if (vd_id == 0) {
+      BOOST_LOG(warning) << "Failed to resize virtual display to " << width << "x" << height << "@" << fps;
+      return false;
+    }
+    const bool recreated = (vd_id != prev_id);
+    BOOST_LOG(info) << "Resized virtual display " << vd_id << " (" << width << "x" << height << "@" << fps
+                    << "Hz, scale=" << geometry->effective_scale
+                    << ", mode=" << (recreated ? "recreated" : "in-place") << ")";
+    if (recreated) {
+      std::this_thread::sleep_for(1500ms);
+    }
+    return true;
+#else
+    (void) video_config;
+    (void) width;
+    (void) height;
+    (void) fps;
+    (void) requested_scale;
+    (void) enable_hdr;
+    return false;
+#endif
+  }
+
   void configure_display(const SingleDisplayConfiguration &config) {
     std::lock_guard lock {DD_DATA.mutex};
     if (!DD_DATA.sm_instance) {

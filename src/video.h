@@ -42,6 +42,11 @@ namespace video {
   }
 
   /* Encoding configuration requested by remote client */
+  struct resize_t {
+    int width {0};
+    int height {0};
+  };
+
   struct config_t {
     int width;  // Video width in pixels
     int height;  // Video height in pixels
@@ -531,8 +536,9 @@ namespace video {
    * @brief Compute staged minimum-FPS pacing parameters for an encode session.
    *
    * Keeps duplicate keep-alive responsive during active use (jitter-safe >=1.5x target period),
-   * steps down to half of target_fps after stage1_hold of idle time, and down to the deep-idle
-   * floor (1 FPS when configured_min_fps == 0, or configured_min_fps when > 0) after stage2_hold.
+   * steps down to a low transition rate (up to 5 FPS) after stage1_hold (2s) of idle time, and
+   * down to the deep-idle floor (0.25 FPS when configured_min_fps == 0, or configured_min_fps
+   * when > 0) after stage2_hold (10s).
    */
   min_fps_pacing_t compute_min_fps_pacing(double configured_min_fps, int framerate, int framerateX100 = 0);
 

@@ -27,6 +27,7 @@ static pid_t vd_helper_pid = 0;
 static uint32_t vd_display_id = 0;
 static double vd_edr_headroom = 1.0;
 static int vd_ctrl_pipe_write = -1;
+static int vd_ctrl_pipe_read = -1;
 
 // Get the path to the vd_helper binary (same directory as sunshine)
 static NSString *helperPath(void) {
@@ -79,10 +80,14 @@ static void terminate_helper_process(pid_t pid, uint32_t display_id) {
 
   NSLog(@"[Sunshine] Destroying virtual display %u (terminating vd_helper pid=%d)", display_id, pid);
 
-  // Close stdin control pipe to signal EOF to vd_helper
+  // Close stdin/stdout control pipes to signal EOF to vd_helper
   if (vd_ctrl_pipe_write != -1) {
     close(vd_ctrl_pipe_write);
     vd_ctrl_pipe_write = -1;
+  }
+  if (vd_ctrl_pipe_read != -1) {
+    close(vd_ctrl_pipe_read);
+    vd_ctrl_pipe_read = -1;
   }
 
   kill(pid, SIGTERM);
@@ -226,6 +231,7 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   }
 
   vd_ctrl_pipe_write = inpipe[1];
+  vd_ctrl_pipe_read = outpipe[0];
   NSLog(@"[Sunshine] vd_helper spawned (pid=%d)", pid);
 
   // Read displayID from child's stdout (with timeout)
@@ -236,13 +242,12 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
   tv.tv_sec = 10;
   tv.tv_usec = 0;
   FD_ZERO(&readfds);
-  FD_SET(outpipe[0], &readfds);
+  FD_SET(vd_ctrl_pipe_read, &readfds);
 
-  int sel = select(outpipe[0] + 1, &readfds, NULL, NULL, &tv);
+  int sel = select(vd_ctrl_pipe_read + 1, &readfds, NULL, NULL, &tv);
   if (sel > 0) {
-    n = read(outpipe[0], buf, sizeof(buf) - 1);
+    n = read(vd_ctrl_pipe_read, buf, sizeof(buf) - 1);
   }
-  close(outpipe[0]);
 
   if (n <= 0) {
     NSLog(@"[Sunshine] vd_helper produced no output, killing");
@@ -292,6 +297,52 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
 
   pthread_mutex_unlock(&vd_mutex);
   return displayID;
+}
+
+uint32_t virtual_display_resize(int stream_width, int stream_height, int fps,
+                                int logical_width, int logical_height,
+                                int backing_width, int backing_height,
+                                uint32_t product_id, bool enable_hdr) {
+  pthread_mutex_lock(&vd_mutex);
+  const bool hidpi = (logical_width != stream_width || logical_height != stream_height) ||
+                     (backing_width != logical_width || backing_height != logical_height);
+
+  if (vd_helper_pid > 0 && vd_ctrl_pipe_write != -1 && vd_ctrl_pipe_read != -1 && !hidpi) {
+    char cmd[128];
+    int len = snprintf(cmd, sizeof(cmd), "RESIZE %d %d %d %d %d %d %d\n",
+                       logical_width, logical_height, backing_width, backing_height,
+                       fps, hidpi ? 1 : 0, enable_hdr ? 1 : 0);
+    if (len > 0 && write(vd_ctrl_pipe_write, cmd, (size_t)len) == len) {
+      char resp[64] = {0};
+      fd_set readfds;
+      struct timeval tv;
+      tv.tv_sec = 3;
+      tv.tv_usec = 0;
+      FD_ZERO(&readfds);
+      FD_SET(vd_ctrl_pipe_read, &readfds);
+      int sel = select(vd_ctrl_pipe_read + 1, &readfds, NULL, NULL, &tv);
+      if (sel > 0) {
+        ssize_t n = read(vd_ctrl_pipe_read, resp, sizeof(resp) - 1);
+        if (n > 0 && strncmp(resp, "OK ", 3) == 0) {
+          uint32_t newID = (uint32_t)strtoul(resp + 3, NULL, 10);
+          if (newID != 0) {
+            vd_display_id = newID;
+            NSLog(@"[Sunshine] Resized virtual display %u in-place to %dx%d@%d",
+                  newID, backing_width, backing_height, fps);
+            pthread_mutex_unlock(&vd_mutex);
+            return newID;
+          }
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&vd_mutex);
+
+  // Fallback: recreate virtual display (e.g. HiDPI, >4K, or first-time create)
+  return virtual_display_create(stream_width, stream_height, fps,
+                                logical_width, logical_height,
+                                backing_width, backing_height,
+                                product_id, enable_hdr);
 }
 
 void virtual_display_destroy(void) {
