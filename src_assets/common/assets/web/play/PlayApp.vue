@@ -562,6 +562,27 @@
 
           <button
             type="button"
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: customButtonsState.enabled }"
+            @click="toggleCustomButtons"
+            :title="$t('play.custom_buttons_toggle')"
+          >
+            <LayoutGrid :size="15" />
+          </button>
+
+          <button
+            v-if="customButtonsState.enabled || customButtonsEditing"
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: customButtonsEditing }"
+            @click="toggleCustomButtonsEdit"
+            :title="$t('play.custom_buttons_edit')"
+          >
+            <Pencil :size="14" />
+          </button>
+
             class="play-hud-btn"
             @click="requestIdr"
             :title="$t('play.request_idr')"
@@ -812,6 +833,54 @@
       <input
         ref="softKeyboardRef"
         type="text"
+          <!-- Custom On-Screen Buttons -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-row">
+              <span>{{ $t('play.custom_buttons') }}</span>
+              <div class="d-flex gap-1">
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: customButtonsState.enabled }"
+                  @click="toggleCustomButtons"
+                >
+                  {{ customButtonsState.enabled ? $t('play.custom_enabled') : $t('play.custom_disabled') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: customButtonsEditing }"
+                  @click="openCustomButtonsEditFromDrawer"
+                >
+                  {{ $t('play.custom_edit_layout') }}
+                </button>
+              </div>
+            </div>
+            <div class="play-drawer-chips mt-1">
+              <button
+                v-for="p in customButtonsState.profiles"
+                :key="p.id"
+                type="button"
+                class="play-chip"
+                :class="{ active: customButtonsState.activeProfileId === p.id }"
+                @click="selectCustomProfile(p.id)"
+              >
+                {{ p.name }}
+              </button>
+            </div>
+            <div v-if="customButtonsState.enabled" class="play-drawer-row mt-2">
+              <span>{{ $t('play.custom_global_opacity') }}: <strong>{{ Math.round(customButtonsState.globalOpacity * 100) }}%</strong></span>
+              <input
+                type="range"
+                class="form-range w-50"
+                min="0.25"
+                max="1"
+                step="0.05"
+                v-model.number="customButtonsState.globalOpacity"
+              />
+            </div>
+          </div>
+
         class="play-soft-kb-proxy"
         autocomplete="off"
         autocorrect="off"
@@ -913,8 +982,20 @@
   </div>
 </template>
 
+      <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
+      <CustomButtonsOverlay
+        ref="customOverlayRef"
+        :session="activeSession"
+        :state="customButtonsState"
+        v-model:editing="customButtonsEditing"
+        :visible="customButtonsState.enabled || customButtonsEditing"
+        :is-streaming="isStreaming"
+        @client-action="handleCustomClientAction"
+        @toast="showHudToast"
+      />
+
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import {
   ChevronDown,
   ChevronUp,
@@ -940,6 +1021,7 @@ import {
 import Navbar from '../Navbar.vue';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
 import { StreamInputHandler } from './input_handler.js';
+  LayoutGrid,
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const STORAGE_KEY = 'lumen.play.settings.v1';
@@ -947,6 +1029,7 @@ const STORAGE_KEY = 'lumen.play.settings.v1';
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
 const serverConfig = reactive({
+  Pencil,
   apps: [],
   codecs: ['hevc', 'h264'],
   displays: [],
@@ -958,6 +1041,8 @@ const serverConfig = reactive({
 });
 
 const HIDPI_SCALE_OPTIONS = [
+import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
+import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
   { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
   { value: 1.25, label: '1.25×', preLabel: '1.25×' },
   { value: 1.333333, label: '1.33×', preLabel: '1.33× (4:3 Retina)' },
@@ -1117,7 +1202,11 @@ const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
     return {};
   }
+const customOverlayRef = ref(null);
   const vw = stats.videoWidth || negotiated.value?.width || 0;
+const customButtonsState = reactive(loadCustomButtonsState());
+const customButtonsEditing = ref(false);
+const activeSession = shallowRef(null);
   const vh = stats.videoHeight || negotiated.value?.height || 0;
   if (!vw || !vh) return {};
   const dpr = Number(windowSize.dpr) || 1;
@@ -1380,6 +1469,7 @@ async function handleIncomingClipboardText(text) {
     } catch (_) {
       // Browser may block async clipboard write when document lacks focus
     }
+      (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
   }
 }
 
@@ -1670,6 +1760,7 @@ async function startStream() {
     hudCollapsed.value = isCoarsePointer || form.hudMode === 'collapsed';
     mobileBarExpanded.value = false;
     if (form.keepAwake) {
+  activeSession.value = newSession;
       acquireWakeLock();
     }
 
@@ -1962,6 +2053,73 @@ function resetViewportZoom() {
   viewport.scale = 1;
   viewport.panX = 0;
   viewport.panY = 0;
+watch(
+  customButtonsState,
+  () => {
+    saveCustomButtonsState(customButtonsState);
+  },
+  { deep: true }
+);
+
+function toggleCustomButtons() {
+  customButtonsState.enabled = !customButtonsState.enabled;
+  if (!customButtonsState.enabled) {
+    customButtonsEditing.value = false;
+    customOverlayRef.value?.releaseAllVirtualInputs();
+  }
+}
+
+function toggleCustomButtonsEdit() {
+  if (!customButtonsEditing.value) {
+    customButtonsState.enabled = true;
+    drawerOpen.value = false;
+    customButtonsEditing.value = true;
+  } else {
+    customButtonsEditing.value = false;
+  }
+}
+
+function openCustomButtonsEditFromDrawer() {
+  customButtonsState.enabled = true;
+  drawerOpen.value = false;
+  customButtonsEditing.value = true;
+}
+
+function selectCustomProfile(profileId) {
+  customButtonsState.activeProfileId = profileId;
+  if (!customButtonsState.enabled) {
+    customButtonsState.enabled = true;
+  }
+}
+
+function handleCustomClientAction(action) {
+  switch (action) {
+    case 'soft_keyboard':
+      toggleSoftKeyboard();
+      break;
+    case 'touch_mode':
+      toggleTouchMode();
+      break;
+    case 'clipboard_sync':
+      syncClipboardToHost(true);
+      break;
+    case 'reset_zoom':
+      resetViewportZoom();
+      break;
+    case 'fullscreen':
+      toggleFullscreen();
+      break;
+    case 'quick_settings':
+      toggleDrawer();
+      break;
+    case 'pointer_lock':
+      togglePointerLock();
+      break;
+    default:
+      break;
+  }
+}
+
   showHudToast('Zoom: 1.0×');
 }
 
@@ -2195,9 +2353,12 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   stats.lossPct = 0;
   stats.jitterMs = 0;
   stats.jitterBufferMs = 0;
+  customButtonsEditing.value = false;
+  customOverlayRef.value?.releaseAllVirtualInputs();
   stats.framesDropped = 0;
   stats.nackCount = 0;
   stats.pliCount = 0;
+    activeSession.value = null;
   stats.freezeCount = 0;
   stats.videoWidth = 0;
   stats.videoHeight = 0;
@@ -2342,10 +2503,12 @@ onBeforeUnmount(() => {
 <style scoped>
 .play-setup-container {
   max-width: 860px;
+    customOverlayRef.value?.releaseAllVirtualInputs();
 }
 
 .play-section-title {
   font-size: 0.78rem;
+    activeSession.value = null;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;

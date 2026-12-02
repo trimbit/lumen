@@ -1,0 +1,445 @@
+/**
+ * Custom on-screen button layout schema, macOS office presets, key catalog,
+ * localStorage persistence, and JSON import/export helpers.
+ *
+ * Inspired by VoidLink's On-Screen Controls (OSC) architecture, tailored for
+ * remote macOS productivity (keyboard shortcuts, modifiers, mouse, scroll,
+ * text snippets, and client actions).
+ */
+
+import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
+
+export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
+
+export const MODIFIER_OPTIONS = Object.freeze([
+  { vk: 0x5b, mask: MODIFIER.META, symbol: '⌘', name: 'Cmd / Win' },
+  { vk: 0xa2, mask: MODIFIER.CTRL, symbol: '⌃', name: 'Ctrl' },
+  { vk: 0xa4, mask: MODIFIER.ALT, symbol: '⌥', name: 'Option / Alt' },
+  { vk: 0xa0, mask: MODIFIER.SHIFT, symbol: '⇧', name: 'Shift' },
+]);
+
+export const MOUSE_BUTTON_OPTIONS = Object.freeze([
+  { value: MOUSE_BUTTON.LEFT, label: 'Left Click', shortLabel: 'L' },
+  { value: MOUSE_BUTTON.RIGHT, label: 'Right Click', shortLabel: 'R' },
+  { value: MOUSE_BUTTON.MIDDLE, label: 'Middle Click', shortLabel: 'M' },
+  { value: MOUSE_BUTTON.X1, label: 'Back (X1)', shortLabel: 'X1' },
+  { value: MOUSE_BUTTON.X2, label: 'Forward (X2)', shortLabel: 'X2' },
+]);
+
+export const SCROLL_DIRECTION_OPTIONS = Object.freeze([
+  { value: 'up', label: 'Scroll Up', shortLabel: '↑滚轮' },
+  { value: 'down', label: 'Scroll Down', shortLabel: '↓滚轮' },
+  { value: 'left', label: 'Scroll Left', shortLabel: '←滚轮' },
+  { value: 'right', label: 'Scroll Right', shortLabel: '→滚轮' },
+]);
+
+export const CLIENT_ACTION_OPTIONS = Object.freeze([
+  { value: 'soft_keyboard', labelKey: 'play.custom_act_soft_keyboard', defaultLabel: '⌨' },
+  { value: 'touch_mode', labelKey: 'play.custom_act_touch_mode', defaultLabel: '🖱/👆' },
+  { value: 'clipboard_sync', labelKey: 'play.custom_act_clipboard', defaultLabel: '📋' },
+  { value: 'reset_zoom', labelKey: 'play.custom_act_reset_zoom', defaultLabel: '1×' },
+  { value: 'fullscreen', labelKey: 'play.custom_act_fullscreen', defaultLabel: '⛶' },
+  { value: 'quick_settings', labelKey: 'play.custom_act_settings', defaultLabel: '⚙' },
+  { value: 'pointer_lock', labelKey: 'play.custom_act_pointer_lock', defaultLabel: '◎' },
+]);
+
+export const SHAPE_OPTIONS = Object.freeze(['rounded', 'pill', 'circle']);
+export const TONE_OPTIONS = Object.freeze(['default', 'blue', 'green', 'amber', 'red']);
+export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle']);
+
+export const KEY_GROUPS = Object.freeze([
+  {
+    group: 'Modifiers',
+    keys: [
+      { vk: 0x5b, label: '⌘ Cmd (Left)', short: '⌘' },
+      { vk: 0x5c, label: '⌘ Cmd (Right)', short: '⌘R' },
+      { vk: 0xa2, label: '⌃ Ctrl (Left)', short: '⌃' },
+      { vk: 0xa3, label: '⌃ Ctrl (Right)', short: '⌃R' },
+      { vk: 0xa4, label: '⌥ Option / Alt (Left)', short: '⌥' },
+      { vk: 0xa5, label: '⌥ Option / Alt (Right)', short: '⌥R' },
+      { vk: 0xa0, label: '⇧ Shift (Left)', short: '⇧' },
+      { vk: 0xa1, label: '⇧ Shift (Right)', short: '⇧R' },
+    ],
+  },
+  {
+    group: 'Navigation & Editing',
+    keys: [
+      { vk: 0x1b, label: 'Esc', short: 'Esc' },
+      { vk: 0x09, label: 'Tab', short: 'Tab' },
+      { vk: 0x0d, label: 'Return / Enter', short: '↵' },
+      { vk: 0x08, label: 'Backspace / Delete', short: '⌫' },
+      { vk: 0x2e, label: 'Forward Delete (Del)', short: 'Del' },
+      { vk: 0x20, label: 'Space', short: 'Space' },
+      { vk: 0x26, label: 'Arrow Up', short: '↑' },
+      { vk: 0x28, label: 'Arrow Down', short: '↓' },
+      { vk: 0x25, label: 'Arrow Left', short: '←' },
+      { vk: 0x27, label: 'Arrow Right', short: '→' },
+      { vk: 0x24, label: 'Home', short: 'Home' },
+      { vk: 0x23, label: 'End', short: 'End' },
+      { vk: 0x21, label: 'Page Up', short: 'PgUp' },
+      { vk: 0x22, label: 'Page Down', short: 'PgDn' },
+      { vk: 0x14, label: 'Caps Lock', short: 'Caps' },
+      { vk: 0x2d, label: 'Insert', short: 'Ins' },
+    ],
+  },
+  {
+    group: 'Letters (A-Z)',
+    keys: Array.from({ length: 26 }, (_, i) => {
+      const ch = String.fromCharCode(65 + i);
+      return { vk: 0x41 + i, label: ch, short: ch };
+    }),
+  },
+  {
+    group: 'Digits (0-9)',
+    keys: Array.from({ length: 10 }, (_, i) => ({
+      vk: 0x30 + i,
+      label: String(i),
+      short: String(i),
+    })),
+  },
+  {
+    group: 'Function (F1-F12)',
+    keys: Array.from({ length: 12 }, (_, i) => ({
+      vk: 0x70 + i,
+      label: `F${i + 1}`,
+      short: `F${i + 1}`,
+    })),
+  },
+  {
+    group: 'Symbols & Media',
+    keys: [
+      { vk: 0xbd, label: '- (Minus)', short: '-' },
+      { vk: 0xbb, label: '= (Equal)', short: '=' },
+      { vk: 0xdb, label: '[ (Bracket Left)', short: '[' },
+      { vk: 0xdd, label: '] (Bracket Right)', short: ']' },
+      { vk: 0xdc, label: '\\ (Backslash)', short: '\\' },
+      { vk: 0xba, label: '; (Semicolon)', short: ';' },
+      { vk: 0xde, label: "' (Quote)", short: "'" },
+      { vk: 0xbc, label: ', (Comma)', short: ',' },
+      { vk: 0xbe, label: '. (Period)', short: '.' },
+      { vk: 0xbf, label: '/ (Slash)', short: '/' },
+      { vk: 0xc0, label: '` (Backquote)', short: '`' },
+      { vk: 0xad, label: 'Volume Mute', short: '🔇' },
+      { vk: 0xae, label: 'Volume Down', short: '🔉' },
+      { vk: 0xaf, label: 'Volume Up', short: '🔊' },
+      { vk: 0xb3, label: 'Play / Pause', short: '⏯' },
+    ],
+  },
+]);
+
+const VK_SHORT_MAP = (() => {
+  const m = new Map();
+  for (const g of KEY_GROUPS) {
+    for (const k of g.keys) {
+      if (!m.has(k.vk)) m.set(k.vk, k.short);
+    }
+  }
+  return m;
+})();
+
+export function vkToShortLabel(vk) {
+  return VK_SHORT_MAP.get(Number(vk)) || (vk ? `0x${Number(vk).toString(16).toUpperCase()}` : '?');
+}
+
+export function modifiersToMask(modVks = []) {
+  let mask = 0;
+  for (const vk of modVks) {
+    if (vk === 0x5b || vk === 0x5c) mask |= MODIFIER.META;
+    else if (vk === 0xa2 || vk === 0xa3) mask |= MODIFIER.CTRL;
+    else if (vk === 0xa4 || vk === 0xa5) mask |= MODIFIER.ALT;
+    else if (vk === 0xa0 || vk === 0xa1) mask |= MODIFIER.SHIFT;
+  }
+  return mask;
+}
+
+export function formatComboLabel(modVks = [], vk = 0) {
+  const modPart = MODIFIER_OPTIONS.filter((m) => modVks.includes(m.vk))
+    .map((m) => m.symbol)
+    .join('');
+  const keyPart = vk ? vkToShortLabel(vk) : '';
+  return `${modPart}${keyPart}` || 'Key';
+}
+
+export function createButtonId() {
+  return `btn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function createProfileId() {
+  return `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function clamp(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function sanitizeButton(raw = {}) {
+  const validTypes = ['key', 'combo', 'mouse', 'scroll', 'text', 'action'];
+  const type = validTypes.includes(raw.type) ? raw.type : 'key';
+  const trigger = TRIGGER_OPTIONS.includes(raw.trigger)
+    ? raw.trigger
+    : type === 'text' || type === 'action' || type === 'scroll'
+      ? 'tap'
+      : 'tap';
+  const shape = SHAPE_OPTIONS.includes(raw.shape) ? raw.shape : 'rounded';
+  const tone = TONE_OPTIONS.includes(raw.tone) ? raw.tone : 'default';
+
+  const modifiers = Array.isArray(raw.modifiers)
+    ? Array.from(
+        new Set(
+          raw.modifiers
+            .map((m) => Number(m))
+            .filter((m) => MODIFIER_OPTIONS.some((o) => o.vk === m))
+        )
+      )
+    : [];
+
+  const vk = clamp(raw.vk, 0, 0xff, type === 'key' ? 0x1b : 0);
+  const mouseButton = clamp(raw.mouseButton, 1, 5, MOUSE_BUTTON.LEFT);
+  const scrollDir = ['up', 'down', 'left', 'right'].includes(raw.scrollDir) ? raw.scrollDir : 'down';
+  const scrollStep = clamp(raw.scrollStep, 1, 12, 3);
+  const text = typeof raw.text === 'string' ? raw.text.slice(0, 256) : '';
+  const action = CLIENT_ACTION_OPTIONS.some((a) => a.value === raw.action)
+    ? raw.action
+    : 'soft_keyboard';
+
+  const label =
+    typeof raw.label === 'string' && raw.label.trim().length > 0
+      ? raw.label.trim().slice(0, 24)
+      : type === 'combo'
+        ? formatComboLabel(modifiers, vk)
+        : type === 'key'
+          ? vkToShortLabel(vk)
+          : type === 'mouse'
+            ? MOUSE_BUTTON_OPTIONS.find((m) => m.value === mouseButton)?.shortLabel || 'L'
+            : type === 'scroll'
+              ? SCROLL_DIRECTION_OPTIONS.find((s) => s.value === scrollDir)?.shortLabel || '↓'
+              : type === 'text'
+                ? 'Txt'
+                : CLIENT_ACTION_OPTIONS.find((a) => a.value === action)?.defaultLabel || 'Act';
+
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : createButtonId(),
+    label,
+    type,
+    trigger,
+    vk,
+    modifiers,
+    mouseButton,
+    scrollDir,
+    scrollStep,
+    text,
+    action,
+    xPct: Math.round(clamp(raw.xPct, 2, 98, 50) * 10) / 10,
+    yPct: Math.round(clamp(raw.yPct, 6, 96, 50) * 10) / 10,
+    width: Math.round(clamp(raw.width, 32, 180, 54)),
+    height: Math.round(clamp(raw.height, 28, 120, 42)),
+    shape,
+    tone,
+    opacity: raw.opacity === null || raw.opacity === undefined || raw.opacity === ''
+      ? null
+      : Math.round(clamp(raw.opacity, 0.2, 1.0, 0.85) * 100) / 100,
+    fontSize: Math.round(clamp(raw.fontSize, 10, 22, 13)),
+    locked: Boolean(raw.locked),
+  };
+}
+
+export function createBuiltinProfiles() {
+  return [
+    {
+      id: 'macos-office',
+      name: 'macOS 效率办公',
+      builtin: true,
+      buttons: [
+        // Left thumb column: modifiers + Esc/Tab
+        { id: 'mo-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 5, yPct: 56, width: 52, height: 42, shape: 'rounded', tone: 'blue', fontSize: 15, locked: false },
+        { id: 'mo-ctrl', label: '⌃', type: 'key', vk: 0xa2, trigger: 'toggle', xPct: 5, yPct: 67, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'mo-opt', label: '⌥', type: 'key', vk: 0xa4, trigger: 'toggle', xPct: 5, yPct: 77, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'mo-shift', label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle', xPct: 5, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'mo-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 14, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'mo-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 23, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+
+        // Right zone: mouse L/R, macOS shortcuts, editing keys & soft keyboard
+        { id: 'mo-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 95, yPct: 44, width: 46, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        { id: 'mo-undo', label: '⌘Z', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', xPct: 86, yPct: 55, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'mo-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95, yPct: 55, width: 52, height: 36, shape: 'rounded', tone: 'green', fontSize: 12, locked: false },
+        { id: 'mo-copy', label: '⌘C', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', xPct: 86, yPct: 66, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'mo-paste', label: '⌘V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', xPct: 95, yPct: 66, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'mo-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 86, yPct: 77, width: 54, height: 42, shape: 'rounded', tone: 'blue', fontSize: 14, locked: false },
+        { id: 'mo-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 95, yPct: 77, width: 52, height: 42, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'mo-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 76, yPct: 88, width: 60, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'mo-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 86, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'mo-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 95, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: false },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'minimal-office',
+      name: '极简高频键',
+      builtin: true,
+      buttons: [
+        { id: 'min-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 5, yPct: 76, width: 52, height: 44, shape: 'circle', tone: 'blue', fontSize: 16, locked: false },
+        { id: 'min-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 5, yPct: 89, width: 52, height: 40, shape: 'pill', tone: 'default', fontSize: 12, locked: false },
+        { id: 'min-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 85, yPct: 89, width: 62, height: 40, shape: 'pill', tone: 'default', fontSize: 12, locked: false },
+        { id: 'min-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 86, yPct: 76, width: 54, height: 44, shape: 'circle', tone: 'blue', fontSize: 14, locked: false },
+        { id: 'min-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 95, yPct: 76, width: 50, height: 44, shape: 'circle', tone: 'default', fontSize: 14, locked: false },
+        { id: 'min-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 95, yPct: 89, width: 48, height: 40, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'terminal-doc',
+      name: '终端与文档',
+      builtin: true,
+      buttons: [
+        // Left: arrows + Esc/Tab/Ctrl+C
+        { id: 'td-ctrlc', label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', xPct: 5, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'red', fontSize: 12, locked: false },
+        { id: 'td-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 14, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'td-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 23, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: false },
+        { id: 'td-up', label: '↑', type: 'key', vk: 0x26, trigger: 'hold', xPct: 14, yPct: 74, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
+        { id: 'td-left', label: '←', type: 'key', vk: 0x25, trigger: 'hold', xPct: 5, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
+        { id: 'td-down', label: '↓', type: 'key', vk: 0x28, trigger: 'hold', xPct: 14, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
+        { id: 'td-right', label: '→', type: 'key', vk: 0x27, trigger: 'hold', xPct: 23, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: false },
+
+        // Right: Scroll, Save, Find, Editing
+        { id: 'td-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'tap', xPct: 95, yPct: 52, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
+        { id: 'td-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'tap', xPct: 95, yPct: 64, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: false },
+        { id: 'td-save', label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', xPct: 85, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'green', fontSize: 12, locked: false },
+        { id: 'td-find', label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', xPct: 95, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'blue', fontSize: 12, locked: false },
+        { id: 'td-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 75, yPct: 88, width: 48, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        { id: 'td-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 85, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: false },
+        { id: 'td-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 95, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: false },
+      ].map(sanitizeButton),
+    },
+  ];
+}
+
+export function createDefaultCustomButtonsState() {
+  const profiles = createBuiltinProfiles();
+  return {
+    version: 1,
+    enabled: false,
+    globalOpacity: 0.85,
+    snapToGrid: true,
+    activeProfileId: profiles[0].id,
+    profiles,
+  };
+}
+
+export function sanitizeProfile(raw = {}) {
+  const buttons = Array.isArray(raw.buttons) ? raw.buttons.map(sanitizeButton) : [];
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : createProfileId(),
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 40) : 'Custom Layout',
+    builtin: Boolean(raw.builtin),
+    buttons,
+  };
+}
+
+export function loadCustomButtonsState() {
+  const fallback = createDefaultCustomButtonsState();
+  try {
+    const raw = localStorage.getItem(CUSTOM_BUTTONS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return fallback;
+
+    const profiles = Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+      ? parsed.profiles.map(sanitizeProfile)
+      : fallback.profiles;
+
+    const activeProfileId = profiles.some((p) => p.id === parsed.activeProfileId)
+      ? parsed.activeProfileId
+      : profiles[0].id;
+
+    return {
+      version: 1,
+      enabled: Boolean(parsed.enabled),
+      globalOpacity: Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100,
+      snapToGrid: parsed.snapToGrid !== false,
+      activeProfileId,
+      profiles,
+    };
+  } catch (_) {
+    return fallback;
+  }
+}
+
+export function saveCustomButtonsState(state) {
+  try {
+    const payload = {
+      version: 1,
+      enabled: Boolean(state.enabled),
+      globalOpacity: state.globalOpacity,
+      snapToGrid: Boolean(state.snapToGrid),
+      activeProfileId: state.activeProfileId,
+      profiles: state.profiles.map(sanitizeProfile),
+    };
+    localStorage.setItem(CUSTOM_BUTTONS_STORAGE_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+export function exportProfileJson(profile) {
+  const clean = sanitizeProfile(profile);
+  return JSON.stringify(
+    {
+      schema: 'lumen.customButtons.profile.v1',
+      profile: {
+        name: clean.name,
+        buttons: clean.buttons,
+      },
+    },
+    null,
+    2
+  );
+}
+
+export function parseImportedProfileJson(jsonText) {
+  const parsed = JSON.parse(String(jsonText || '').trim());
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid JSON format');
+  }
+
+  let candidate = null;
+  if (parsed.profile && Array.isArray(parsed.profile.buttons)) {
+    candidate = parsed.profile;
+  } else if (Array.isArray(parsed.buttons)) {
+    candidate = parsed;
+  } else if (Array.isArray(parsed.profiles) && parsed.profiles[0]?.buttons) {
+    candidate = parsed.profiles[0];
+  }
+
+  if (!candidate) {
+    throw new Error('No button layout found in JSON');
+  }
+
+  return sanitizeProfile({
+    id: createProfileId(),
+    name: candidate.name || 'Imported Layout',
+    builtin: false,
+    buttons: candidate.buttons.map((b) => ({
+      ...b,
+      id: createButtonId(),
+    })),
+  });
+}
+
+export function createNewButton(overrides = {}) {
+  return sanitizeButton({
+    id: createButtonId(),
+    label: '⌘C',
+    type: 'combo',
+    modifiers: [0x5b],
+    vk: 0x43,
+    trigger: 'tap',
+    xPct: 50,
+    yPct: 50,
+    width: 56,
+    height: 42,
+    shape: 'rounded',
+    tone: 'default',
+    opacity: null,
+    fontSize: 13,
+    locked: false,
+    ...overrides,
+  });
+}
