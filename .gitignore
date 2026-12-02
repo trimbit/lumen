@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build-deploy/
 node_modules/
 
 # macOS

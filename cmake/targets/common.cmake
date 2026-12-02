@@ -84,6 +84,15 @@ else()
     set(TEST_DIR "${CMAKE_SOURCE_DIR}/tests")
 endif()
 
+# Scope git-derived version macros to the only translation units that use them
+if (DEFINED SUNSHINE_VERSION_DEFINITIONS)
+    set_source_files_properties(
+            "${CMAKE_SOURCE_DIR}/src/main.cpp"
+            "${CMAKE_SOURCE_DIR}/src/confighttp.cpp"
+            DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+            PROPERTIES COMPILE_DEFINITIONS "${SUNSHINE_VERSION_DEFINITIONS}")
+endif()
+
 # src/upnp
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/upnp.cpp"
         DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"

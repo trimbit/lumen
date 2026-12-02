@@ -8,10 +8,13 @@ LUMEN_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="${LUMEN_INSTALL_DIR:-$HOME/.local/share/lumen}"
 BIN_DIR="${LUMEN_BIN_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${LUMEN_CONFIG_DIR:-$HOME/.config/sunshine}"
-BUILD_DIR="${LUMEN_BUILD_DIR:-$LUMEN_DIR/build}"
+BUILD_DIR="${LUMEN_BUILD_DIR:-$LUMEN_DIR/build-deploy}"
 SIGNING_IDENTITY="${LUMEN_SIGNING_IDENTITY:-Lumen Local Development}"
 RESET_CONFIG=false
 DEPLOY=false
+WEB_ONLY=false
+NO_WEB=false
+RECONFIGURE=false
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -26,12 +29,18 @@ error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh --deploy [--reset-config]
+Usage: ./install.sh --deploy [options]
 
 Build and explicitly deploy Lumen. Existing configuration, credentials, and
-paired-client state are preserved by default. --reset-config replaces only
-sunshine.conf and apps.json after creating timestamped backups; it never
-deletes sunshine_state.json.
+paired-client state are preserved by default.
+
+Options:
+  --deploy        Required flag to authorize deployment
+  --web-only      Hot-deploy only the Web UI (~3s, no C++ build, no codesign, no restart)
+  --no-web        Skip Web UI rebuild (incremental C++ deploy only, reuses installed assets)
+  --reconfigure   Force re-running CMake configure in build-deploy/
+  --reset-config  Replace only sunshine.conf and apps.json after timestamped backups
+                  (never deletes sunshine_state.json)
 
 For compilation and tests, use ./scripts/build.sh instead.
 EOF
@@ -40,6 +49,9 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --deploy) DEPLOY=true ;;
+        --web-only) WEB_ONLY=true ;;
+        --no-web) NO_WEB=true ;;
+        --reconfigure) RECONFIGURE=true ;;
         --reset-config) RESET_CONFIG=true ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; error "Unknown option: $1" ;;
@@ -48,6 +60,34 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$DEPLOY" = true ] || error "Deployment requires the explicit --deploy flag. Use ./scripts/build.sh for compilation."
+if [ "$WEB_ONLY" = true ] && [ "$NO_WEB" = true ]; then
+    error "--web-only and --no-web cannot be combined."
+fi
+
+if [ "$WEB_ONLY" = true ]; then
+    [ -d "$INSTALL_DIR/assets" ] || error "Existing installation not found at $INSTALL_DIR/assets; run ./install.sh --deploy first."
+    command -v node >/dev/null || error "node is required."
+    command -v npm >/dev/null || error "npm is required."
+
+    info "Hot-deploying Web UI to $INSTALL_DIR/assets/web..."
+    LUMEN_BUILD_DIR="$BUILD_DIR" "$LUMEN_DIR/scripts/build.sh" --web-only
+    [ -d "$BUILD_DIR/assets/web" ] || error "Expected Web UI assets are missing: $BUILD_DIR/assets/web"
+
+    DEPLOY_ROOT="$(mktemp -d "$INSTALL_DIR/.deploy-web.XXXXXX")"
+    trap 'rm -rf "$DEPLOY_ROOT"' EXIT
+    STAGED_WEB="$DEPLOY_ROOT/web"
+    mkdir -p "$STAGED_WEB"
+    cp -Rf "$BUILD_DIR/assets/web/." "$STAGED_WEB/"
+
+    WEB_BACKUP="$INSTALL_DIR/assets.web.backup-$(date +%Y%m%d%H%M%S)"
+    if [ -d "$INSTALL_DIR/assets/web" ]; then
+        mv "$INSTALL_DIR/assets/web" "$WEB_BACKUP"
+    fi
+    mv "$STAGED_WEB" "$INSTALL_DIR/assets/web"
+    ok "Web UI hot-deployed (backup: $WEB_BACKUP)"
+    echo "Refresh your browser (Ctrl+F5 / Cmd+Shift+R) — no service restart required."
+    exit 0
+fi
 
 echo ""
 echo "  ╦   ╦ ╦╔╦╗╔═╗╔╗╔"
@@ -64,25 +104,45 @@ command -v brew >/dev/null || error "Homebrew is required. Install it before dep
 command -v cmake >/dev/null || error "cmake is required."
 command -v node >/dev/null || error "node is required."
 
+INSTALLED_FORMULAE="$(brew list --formula -1 2>/dev/null || true)"
 DEPS=(cmake boost pkg-config openssl@3 opus llvm doxygen graphviz node icu4c@78 miniupnpc)
+MISSING_DEPS=()
 for dep in "${DEPS[@]}"; do
-    if brew list "$dep" &>/dev/null; then
-        ok "$dep"
-    else
-        info "Installing missing dependency: $dep"
-        brew install "$dep"
+    if printf '%s\n' "$INSTALLED_FORMULAE" | grep -qx "$dep"; then
+        continue
     fi
+    MISSING_DEPS+=("$dep")
 done
+if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
+    info "Installing missing dependencies: ${MISSING_DEPS[*]}"
+    brew install "${MISSING_DEPS[@]}"
+fi
+ok "All Homebrew dependencies present"
 
-info "Building deployable artifacts..."
+BUILD_ARGS=()
+if [ "$RECONFIGURE" = true ]; then
+    BUILD_ARGS+=(--reconfigure)
+fi
+if [ "$NO_WEB" = true ]; then
+    if [ ! -d "$INSTALL_DIR/assets/web" ]; then
+        warn "Existing Web UI not found in $INSTALL_DIR/assets/web; building Web UI anyway."
+        NO_WEB=false
+    else
+        BUILD_ARGS+=(--no-web)
+    fi
+fi
+
+info "Building deployable artifacts in $BUILD_DIR..."
 LUMEN_BUILD_DIR="$BUILD_DIR" \
 LUMEN_RUNTIME_ASSETS_DIR="$INSTALL_DIR/assets" \
 LUMEN_BUILD_TESTS=OFF \
-  "$LUMEN_DIR/scripts/build.sh"
+  "$LUMEN_DIR/scripts/build.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 
 [ -x "$BUILD_DIR/lumen" ] || error "Expected build output is missing: $BUILD_DIR/lumen"
 [ -x "$BUILD_DIR/vd_helper" ] || error "Expected helper is missing: $BUILD_DIR/vd_helper"
-[ -d "$BUILD_DIR/assets/web" ] || error "Expected Web UI assets are missing: $BUILD_DIR/assets/web"
+if [ "$NO_WEB" = false ]; then
+    [ -d "$BUILD_DIR/assets/web" ] || error "Expected Web UI assets are missing: $BUILD_DIR/assets/web"
+fi
 
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$CONFIG_DIR/scripts"
 
@@ -92,20 +152,22 @@ DEPLOY_ROOT="$(mktemp -d "$INSTALL_DIR/.deploy.XXXXXX")"
 trap 'rm -rf "$DEPLOY_ROOT"' EXIT
 STAGED_APP="$DEPLOY_ROOT/Lumen.app"
 STAGED_ASSETS="$DEPLOY_ROOT/assets"
-mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_ASSETS"
+mkdir -p "$STAGED_APP/Contents/MacOS"
 cp -f "$LUMEN_DIR/src_assets/macos/assets/Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp -f "$BUILD_DIR/lumen" "$STAGED_APP/Contents/MacOS/sunshine"
 cp -f "$BUILD_DIR/vd_helper" "$STAGED_APP/Contents/MacOS/vd_helper"
 if [ -f "$BUILD_DIR/get_display_origin" ]; then
     cp -f "$BUILD_DIR/get_display_origin" "$STAGED_APP/Contents/MacOS/get_display_origin"
 fi
-cp -Rf "$BUILD_DIR/assets/." "$STAGED_ASSETS/"
-
-# Vite can omit public files in some Homebrew configurations.
-WEB_PUBLIC="$LUMEN_DIR/src_assets/common/assets/web/public"
-if [ -d "$WEB_PUBLIC" ]; then
-    mkdir -p "$STAGED_ASSETS/web"
-    cp -Rf "$WEB_PUBLIC/." "$STAGED_ASSETS/web/"
+if [ "$NO_WEB" = false ]; then
+    mkdir -p "$STAGED_ASSETS"
+    cp -Rf "$BUILD_DIR/assets/." "$STAGED_ASSETS/"
+    # Vite can omit public files in some Homebrew configurations.
+    WEB_PUBLIC="$LUMEN_DIR/src_assets/common/assets/web/public"
+    if [ -d "$WEB_PUBLIC" ]; then
+        mkdir -p "$STAGED_ASSETS/web"
+        cp -Rf "$WEB_PUBLIC/." "$STAGED_ASSETS/web/"
+    fi
 fi
 
 STAGED_ENTITLEMENTS="$DEPLOY_ROOT/hid_entitlements.plist"
@@ -146,8 +208,10 @@ DEPLOY_TIMESTAMP="$(date +%Y%m%d%H%M%S)"
 if [ -d "$INSTALL_DIR/Lumen.app" ]; then
     mv "$INSTALL_DIR/Lumen.app" "$INSTALL_DIR/Lumen.app.backup-$DEPLOY_TIMESTAMP"
 fi
-if [ -d "$INSTALL_DIR/assets" ]; then
-    mv "$INSTALL_DIR/assets" "$INSTALL_DIR/assets.backup-$DEPLOY_TIMESTAMP"
+if [ "$NO_WEB" = false ]; then
+    if [ -d "$INSTALL_DIR/assets" ]; then
+        mv "$INSTALL_DIR/assets" "$INSTALL_DIR/assets.backup-$DEPLOY_TIMESTAMP"
+    fi
 fi
 for legacy_binary in sunshine vd_helper get_display_origin; do
     if [ -e "$INSTALL_DIR/$legacy_binary" ]; then
@@ -155,7 +219,9 @@ for legacy_binary in sunshine vd_helper get_display_origin; do
     fi
 done
 mv "$STAGED_APP" "$INSTALL_DIR/Lumen.app"
-mv "$STAGED_ASSETS" "$INSTALL_DIR/assets"
+if [ "$NO_WEB" = false ]; then
+    mv "$STAGED_ASSETS" "$INSTALL_DIR/assets"
+fi
 cp -f "$STAGED_ENTITLEMENTS" "$INSTALL_DIR/hid_entitlements.plist"
 ok "Installed and verified Lumen.app"
 
