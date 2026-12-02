@@ -44,6 +44,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "stream.h"
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
@@ -535,9 +536,21 @@ namespace confighttp {
     }
     codecs.push_back("h264");
 
+    nlohmann::json displays = nlohmann::json::array();
+    const auto disp_names = platf::display_names(platf::mem_type_e::unknown);
+    for (std::size_t i = 0; i < disp_names.size(); ++i) {
+      displays.push_back({
+        {"index", static_cast<int>(i)},
+        {"name", disp_names[i]},
+      });
+    }
+
     nlohmann::json out {
       {"apps", std::move(apps_json)},
       {"codecs", std::move(codecs)},
+      {"displays", std::move(displays)},
+      {"hostCursor", display_cursor},
+      {"activeSessions", stream::total_active_session_count()},
       {"micEnabled", config::audio.stream_mic},
       {"clipboardEnabled", config::input.clipboard_sync && clipboard::available()},
       {"defaultPacketsize", webrtc::kDefaultPacketsize},

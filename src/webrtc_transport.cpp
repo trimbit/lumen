@@ -597,6 +597,7 @@ namespace webrtc {
         bool enable_mic = false;
         bool enable_clipboard = true;
         bool enable_abr = false;
+        double scale = 1.0;
         int packetsize = 1120;
         int initial_video_bitrate_kbps = 15000;
         std::uint8_t video_pt = 96;
@@ -622,10 +623,11 @@ namespace webrtc {
             cfg_.video_pt,
             rtc::RtpPacketizer::VideoClockRate
           )},
-          rtx_cache_ {512, 30ms} {
+          rtx_cache_ {512, 30ms},
+          enable_abr_ {cfg_.enable_abr} {
         video_rtp_config_->playoutDelayId = cfg_.playout_delay_ext_id;
         video_rtp_config_->playoutDelayMin = 0;
-        video_rtp_config_->playoutDelayMax = 2;  // 2 * 10ms = 20ms max playout delay
+        video_rtp_config_->playoutDelayMax = 0;  // min=0/max=0 enables Chromium zero-latency render path
         if (cfg_.mid_ext_id > 0 && !cfg_.video_mid.empty()) {
           video_rtp_config_->midId = cfg_.mid_ext_id;
           video_rtp_config_->mid = cfg_.video_mid;
@@ -732,9 +734,35 @@ namespace webrtc {
               return;
             }
             BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: PeerConnection state="sv << state;
-            if (state == rtc::PeerConnection::State::Disconnected ||
-                state == rtc::PeerConnection::State::Failed ||
-                state == rtc::PeerConnection::State::Closed) {
+            if (state == rtc::PeerConnection::State::Connected) {
+              const auto prev = self->disconnect_gen_.fetch_add(1, std::memory_order_acq_rel);
+              if (prev > 0 && !self->closed_.load(std::memory_order_acquire)) {
+                BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: ICE recovered within grace period, requesting IDR"sv;
+                self->request_idr_now();
+              }
+            } else if (state == rtc::PeerConnection::State::Disconnected) {
+              if (!self->closed_.load(std::memory_order_acquire)) {
+                const auto gen = self->disconnect_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                std::thread([self_weak, gen]() {
+                  for (int i = 0; i < 20; ++i) {
+                    std::this_thread::sleep_for(250ms);
+                    auto s = self_weak.lock();
+                    if (!s || s->closed_.load(std::memory_order_acquire) ||
+                        s->disconnect_gen_.load(std::memory_order_acquire) != gen) {
+                      return;
+                    }
+                  }
+                  if (auto s = self_weak.lock()) {
+                    if (!s->closed_.load(std::memory_order_acquire) &&
+                        s->disconnect_gen_.load(std::memory_order_acquire) == gen) {
+                      BOOST_LOG(warning) << "WebRTC ["sv << s->cfg_.session_id << "]: ICE still disconnected after 5s grace period, stopping session"sv;
+                      schedule_async_stop(s->cfg_.session_id);
+                    }
+                  }
+                }).detach();
+              }
+            } else if (state == rtc::PeerConnection::State::Failed ||
+                       state == rtc::PeerConnection::State::Closed) {
               if (!self->closed_.load(std::memory_order_acquire)) {
                 schedule_async_stop(self->cfg_.session_id);
               }
@@ -848,6 +876,9 @@ namespace webrtc {
         try {
           if (audio_track_->isOpen()) {
             audio_track_->send(std::move(rtp));
+            ++audio_sr_packet_count_;
+            audio_sr_octet_count_ += static_cast<std::uint32_t>(size);
+            maybe_send_audio_rtcp_sr(ts);
           }
         } catch (const std::exception &e) {
           BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: audio send error: "sv << e.what();
@@ -921,7 +952,7 @@ namespace webrtc {
       }
 
       [[nodiscard]] bool abr_enabled() const noexcept override {
-        return cfg_.enable_abr;
+        return enable_abr_.load(std::memory_order_relaxed);
       }
 
       void mark_stopping_by_manager() noexcept {
@@ -1098,6 +1129,55 @@ namespace webrtc {
         const auto type = msg.value("type", std::string {});
         if (type == "idr") {
           request_idr_throttled();
+        } else if (type == "resize") {
+          const int req_w = msg.value("width", 0);
+          const int req_h = msg.value("height", 0);
+          if (req_w >= 640 && req_h >= 360) {
+            schedule_resize(req_w, req_h);
+          }
+        } else if (type == "set_bitrate") {
+          const int req_kbps = std::clamp(msg.value("bitrateKbps", 0), 1000, 150000);
+          if (auto ss = lock_stream_session()) {
+            const auto key = stream::session::client_key(*ss);
+            const bool ok = stream::session::set_session_bitrate(key, req_kbps, false);
+            const int actual = stream::session::current_total_bitrate_kbps(*ss);
+            if (ok) {
+              BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live bitrate set to "sv << actual << " Kbps"sv;
+            }
+            send_control_json({
+              {"type", "bitrate"},
+              {"ok", ok},
+              {"bitrateKbps", actual},
+            });
+          }
+        } else if (type == "set_abr") {
+          const bool enabled = msg.value("enabled", false);
+          enable_abr_.store(enabled, std::memory_order_release);
+          BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live ABR="sv << (enabled ? "on"sv : "off"sv);
+          send_control_json({
+            {"type", "abr"},
+            {"enabled", enabled},
+          });
+        } else if (type == "switch_display") {
+          const int idx = msg.value("index", -1);
+          if (idx >= 0) {
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: switching display to index="sv << idx;
+            mail::man->event<int>(mail::switch_display)->raise(idx);
+            send_control_json({
+              {"type", "display_switched"},
+              {"index", idx},
+            });
+          }
+        } else if (type == "set_host_cursor") {
+          const bool show = msg.contains("enabled") ? msg.value("enabled", true) : !display_cursor;
+          display_cursor = show;
+          config::save_show_cursor(display_cursor);
+          mail::man->event<bool>(mail::switch_cursor)->raise(display_cursor);
+          BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host cursor="sv << (display_cursor ? "on"sv : "off"sv);
+          send_control_json({
+            {"type", "host_cursor"},
+            {"enabled", display_cursor},
+          });
         } else if (type == "stats") {
           auto ss = lock_stream_session();
           if (!ss) {
@@ -1107,6 +1187,9 @@ namespace webrtc {
           const double loss_pct = msg.value("lossPct", 0.0);
           const double jitter_ms = msg.value("jitterMs", 0.0);
           const double decode_ms = msg.value("decodeMs", 0.0);
+          const double jb_ms = msg.value("jitterBufferMs", 0.0);
+          const int dropped = msg.value("framesDropped", 0);
+          const int freezes = msg.value("freezeCount", 0);
           const double fps = msg.value("fps", 0.0);
           const double rx_mbps = msg.value("bitrateMbps", 0.0);
           const int video_w = msg.value("videoWidth", 0);
@@ -1121,12 +1204,13 @@ namespace webrtc {
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << fps
                               << " rx="sv << rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
                               << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
-                              << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%'
+                              << "ms jb="sv << jb_ms << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%'
+                              << " drop="sv << dropped << " frz="sv << freezes
                               << " vid="sv << video_w << 'x' << video_h
                               << " ren="sv << render_w << 'x' << render_h << '@' << dpr << 'x';
             }
           }
-          if (cfg_.enable_abr || config::stream.auto_bitrate) {
+          if (enable_abr_.load(std::memory_order_relaxed) || config::stream.auto_bitrate) {
             const auto key = stream::session::client_key(*ss);
             const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
             const auto action = abr::process_feedback(
@@ -1143,6 +1227,12 @@ namespace webrtc {
               BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
                               << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
               stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
+              send_control_json({
+                {"type", "bitrate"},
+                {"ok", true},
+                {"bitrateKbps", action.new_bitrate_kbps},
+                {"reason", action.reason},
+              });
             }
           }
         } else if (type == "clipboard_text") {
@@ -1305,6 +1395,43 @@ namespace webrtc {
         }
       }
 
+      void maybe_send_audio_rtcp_sr(std::uint32_t last_rtp_ts) {
+        const auto now = std::chrono::steady_clock::now();
+        if (last_audio_sr_time_ != std::chrono::steady_clock::time_point {} && (now - last_audio_sr_time_) < 500ms) {
+          return;
+        }
+        if (!audio_track_ || !audio_track_->isOpen()) {
+          return;
+        }
+        last_audio_sr_time_ = now;
+
+        rtc::binary sr(28);
+        sr[0] = static_cast<std::byte>(0x80);  // V=2, RC=0
+        sr[1] = static_cast<std::byte>(200);  // PT=SR
+        write_be16(sr.data() + 2, 6);
+        write_be32(sr.data() + 4, cfg_.audio_ssrc);
+        write_be64(sr.data() + 8, current_ntp_timestamp());
+        write_be32(sr.data() + 16, last_rtp_ts);
+        write_be32(sr.data() + 20, audio_sr_packet_count_);
+        write_be32(sr.data() + 24, audio_sr_octet_count_);
+
+        try {
+          audio_track_->send(std::move(sr));
+        } catch (...) {
+        }
+      }
+
+      void send_control_json(const nlohmann::json &obj) {
+        auto dc = get_control_dc();
+        if (!dc || !dc->isOpen()) {
+          return;
+        }
+        try {
+          dc->send(obj.dump());
+        } catch (...) {
+        }
+      }
+
       void pacer_loop() {
         platf::set_thread_name("webrtc::pacer");
         platf::adjust_thread_priority(platf::thread_priority_e::high);
@@ -1421,8 +1548,71 @@ namespace webrtc {
       bool video_epoch_set_ = false;
       std::chrono::steady_clock::time_point video_epoch_ {};
 
+      void schedule_resize(int width, int height) {
+        bool spawn = false;
+        {
+          std::lock_guard lg {resize_mutex_};
+          pending_resize_w_ = width;
+          pending_resize_h_ = height;
+          has_pending_resize_ = true;
+          if (!resize_worker_running_) {
+            resize_worker_running_ = true;
+            spawn = true;
+          }
+        }
+        if (!spawn) {
+          return;
+        }
+        auto self = shared_from_this();
+        std::thread([self = std::move(self)]() {
+          platf::set_thread_name("webrtc::resize");
+          while (!self->closed_.load(std::memory_order_acquire)) {
+            int w = 0;
+            int h = 0;
+            {
+              std::lock_guard lg {self->resize_mutex_};
+              if (!self->has_pending_resize_) {
+                self->resize_worker_running_ = false;
+                return;
+              }
+              w = self->pending_resize_w_;
+              h = self->pending_resize_h_;
+              self->has_pending_resize_ = false;
+            }
+            auto ss = self->lock_stream_session();
+            if (!ss) {
+              std::lock_guard lg {self->resize_mutex_};
+              self->resize_worker_running_ = false;
+              return;
+            }
+            const bool ok = stream::session::resize_session(*ss, w, h, self->cfg_.scale);
+            auto dc = self->get_control_dc();
+            if (dc && dc->isOpen()) {
+              nlohmann::json reply {
+                {"type", "resized"},
+                {"ok", ok},
+                {"width", w},
+                {"height", h},
+              };
+              try {
+                dc->send(reply.dump());
+              } catch (...) {
+              }
+            }
+          }
+          std::lock_guard lg {self->resize_mutex_};
+          self->resize_worker_running_ = false;
+        }).detach();
+      }
+
       std::mutex gate_mutex_;
       frame_gate_t frame_gate_;
+
+      std::mutex resize_mutex_;
+      int pending_resize_w_ {0};
+      int pending_resize_h_ {0};
+      bool has_pending_resize_ {false};
+      bool resize_worker_running_ {false};
 
       std::mutex rtx_mutex_;
       rtx_cache_t rtx_cache_;
@@ -1441,7 +1631,13 @@ namespace webrtc {
       std::uint32_t sr_packet_count_ = 0;
       std::uint32_t sr_octet_count_ = 0;
       std::chrono::steady_clock::time_point last_sr_time_ {};
+      std::uint32_t audio_sr_packet_count_ = 0;
+      std::uint32_t audio_sr_octet_count_ = 0;
+      std::chrono::steady_clock::time_point last_audio_sr_time_ {};
       std::chrono::steady_clock::time_point last_stats_log_ {};
+
+      std::atomic<bool> enable_abr_ {false};
+      std::atomic<std::uint64_t> disconnect_gen_ {0};
 
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
       std::uint32_t audio_timestamp_ {random_u32()};
@@ -1914,8 +2110,13 @@ namespace webrtc {
     std::shared_ptr<rtc::Track> video_track;
     std::shared_ptr<rtc::Track> audio_track;
 
-    const std::string cname = "lumen-" + session_id.substr(0, std::min<std::size_t>(8, session_id.size()));
-    const std::string msid = "lumen-stream";
+    // Use separate CNAME/MSID for video and audio so WebRTC RtpStreamsSynchronizer
+    // does not force video jitter buffer to match high-latency OS audio sinks (e.g. Linux/UOS PulseAudio).
+    const std::string cname_base = "lumen-" + session_id.substr(0, std::min<std::size_t>(8, session_id.size()));
+    const std::string video_cname = cname_base + "-v";
+    const std::string audio_cname = cname_base + "-a";
+    const std::string video_msid = "lumen-video-stream";
+    const std::string audio_msid = "lumen-audio-stream";
     const std::uint32_t video_ssrc = random_u32() | 1u;
     const std::uint32_t video_rtx_ssrc = (video_ssrc + 1u) | 1u;
     const std::uint32_t audio_ssrc = (video_rtx_ssrc + 1u) | 1u;
@@ -1953,9 +2154,9 @@ namespace webrtc {
       if (rtx_negotiated) {
         video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
       }
-      video_desc.addSSRC(video_ssrc, cname, msid, "lumen-video");
+      video_desc.addSSRC(video_ssrc, video_cname, video_msid, "lumen-video");
       if (rtx_negotiated) {
-        video_desc.addSSRC(video_rtx_ssrc, cname, msid, "lumen-video");
+        video_desc.addSSRC(video_rtx_ssrc, video_cname, video_msid, "lumen-video");
         video_desc.addAttribute("ssrc-group:FID " + std::to_string(video_ssrc) + " " + std::to_string(video_rtx_ssrc));
       }
       if (video_info.playout_delay_ext_id > 0) {
@@ -1976,7 +2177,7 @@ namespace webrtc {
                                  rtc::Description::Direction::SendOnly;
         rtc::Description::Audio audio_desc(audio_info.mid, audio_dir);
         audio_desc.addOpusCodec(audio_info.opus_pt, std::string(kOpusFmtp));
-        audio_desc.addSSRC(audio_ssrc, cname, msid, "lumen-audio");
+        audio_desc.addSSRC(audio_ssrc, audio_cname, audio_msid, "lumen-audio");
         audio_track = pc->addTrack(audio_desc);
       }
     } catch (const std::exception &e) {
@@ -2030,6 +2231,7 @@ namespace webrtc {
     sink_cfg.enable_mic = enable_mic_track;
     sink_cfg.enable_clipboard = req.enable_clipboard;
     sink_cfg.enable_abr = req.enable_abr;
+    sink_cfg.scale = scale;
     sink_cfg.packetsize = packetsize;
     sink_cfg.initial_video_bitrate_kbps = stream_cfg.monitor.bitrate;
     sink_cfg.video_pt = video_pt;
@@ -2043,7 +2245,7 @@ namespace webrtc {
     sink_cfg.video_mid = video_info.mid;
     sink_cfg.audio_pt = static_cast<std::uint8_t>(audio_info.opus_pt);
     sink_cfg.audio_ssrc = audio_ssrc;
-    sink_cfg.cname = cname;
+    sink_cfg.cname = video_cname;
 
     auto sink = std::make_shared<webrtc_session_sink_t>(std::move(sink_cfg));
     auto stream_session = stream::session::alloc(stream_cfg, *launch_session);
