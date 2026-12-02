@@ -259,6 +259,7 @@ export class WebRtcStreamSession {
       enableClipboard: Boolean(options.enableClipboard),
       hostAudio: Boolean(options.hostAudio),
       fullRange: Boolean(options.fullRange),
+      enableAbr: Boolean(options.enableAbr),
       packetsize: Number(options.packetsize) || 0,
     };
 
@@ -409,6 +410,7 @@ export class WebRtcStreamSession {
       : 0;
 
     let fps = 0;
+    let bitrateMbps = 0;
     let lossPct = 0;
     let jitterMs = 0;
     let decodeMs = 0;
@@ -420,6 +422,7 @@ export class WebRtcStreamSession {
       const totalDecodeTime = videoInbound.totalDecodeTime || 0;
       const packetsReceived = videoInbound.packetsReceived || 0;
       const packetsLost = videoInbound.packetsLost || 0;
+      const bytesReceived = videoInbound.bytesReceived || 0;
 
       if (prev) {
         const dtSec = Math.max((videoInbound.timestamp - prev.timestamp) / 1000, 0.001);
@@ -427,8 +430,10 @@ export class WebRtcStreamSession {
         const dDecode = Math.max(0, totalDecodeTime - prev.totalDecodeTime);
         const dRecv = Math.max(0, packetsReceived - prev.packetsReceived);
         const dLost = Math.max(0, packetsLost - prev.packetsLost);
+        const dBytes = Math.max(0, bytesReceived - (prev.bytesReceived || 0));
 
         fps = videoInbound.framesPerSecond != null ? videoInbound.framesPerSecond : dFrames / dtSec;
+        bitrateMbps = (dBytes * 8) / (dtSec * 1_000_000);
         decodeMs = dFrames > 0 ? (dDecode / dFrames) * 1000 : 0;
         const totalPkts = dRecv + dLost;
         lossPct = totalPkts > 0 ? (dLost / totalPkts) * 100 : 0;
@@ -442,6 +447,7 @@ export class WebRtcStreamSession {
         totalDecodeTime,
         packetsReceived,
         packetsLost,
+        bytesReceived,
       };
     }
 
@@ -453,6 +459,7 @@ export class WebRtcStreamSession {
       jitterMs: round1(jitterMs),
       decodeMs: round1(decodeMs),
       fps: round1(fps),
+      bitrateMbps: round1(bitrateMbps),
     };
 
     this.callbacks.onStats?.(summary);

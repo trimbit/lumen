@@ -581,6 +581,7 @@ namespace confighttp {
       offer_req.enable_clipboard = body.value("enableClipboard", true);
       offer_req.host_audio = body.value("hostAudio", false);
       offer_req.full_range = body.value("fullRange", false);
+      offer_req.enable_abr = body.value("enableAbr", false);
       offer_req.packetsize = body.value("packetsize", 0);
     } catch (const std::exception &e) {
       bad_request(response, request, std::string("Invalid WebRTC offer field: ") + e.what());

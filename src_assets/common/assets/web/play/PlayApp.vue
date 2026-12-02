@@ -221,6 +221,13 @@
                 </div>
               </div>
 
+              <div class="d-flex flex-wrap gap-4 mb-4">
+                <div class="form-check form-switch">
+                  <input id="play-enable-abr" class="form-check-input" type="checkbox" v-model="form.enableAbr" :disabled="connecting" />
+                  <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
+                </div>
+              </div>
+
               <!-- Section 2: Audio Settings -->
               <div class="play-section-title">{{ $t('play.section_audio') }}</div>
               <div class="d-flex flex-wrap gap-4 mb-4">
@@ -276,6 +283,11 @@
               </div>
 
               <div class="d-flex flex-wrap gap-4 mb-4">
+                <div class="form-check form-switch">
+                  <input id="play-hide-local-cursor" class="form-check-input" type="checkbox" v-model="form.hideLocalCursor" :disabled="connecting" />
+                  <label class="form-check-label" for="play-hide-local-cursor">{{ $t('play.hide_local_cursor') }}</label>
+                </div>
+
                 <div class="form-check form-switch">
                   <input id="play-swap-ctrl-meta" class="form-check-input" type="checkbox" v-model="form.swapCtrlMeta" :disabled="connecting" />
                   <label class="form-check-label" for="play-swap-ctrl-meta">{{ $t('play.swap_ctrl_meta') }}</label>
@@ -358,6 +370,7 @@
       v-show="isStreaming"
       ref="stageRef"
       class="play-stage"
+      :class="{ 'play-hide-cursor': form.hideLocalCursor || isPointerLocked }"
       tabindex="0"
     >
       <video
@@ -372,6 +385,7 @@
         <div v-if="hudCollapsed" class="play-hud-pill play-hud-pill-compact">
           <span class="play-status-dot" :class="connectionDotClass"></span>
           <span class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
+          <span class="play-hud-stat-mini">{{ stats.bitrateMbps.toFixed(1) }} Mbps</span>
           <span class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
           <button
             type="button"
@@ -387,7 +401,9 @@
           <span class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
 
           <div class="play-hud-stats" :title="negotiatedSummary">
+            <span v-if="negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
             <span><strong>{{ Math.round(stats.fps) }}</strong> fps</span>
+            <span><strong>{{ stats.bitrateMbps.toFixed(1) }}</strong> Mbps</span>
             <span><strong>{{ stats.rttMs.toFixed(1) }}</strong> ms</span>
             <span>dec <strong>{{ stats.decodeMs.toFixed(1) }}</strong> ms</span>
             <span>loss <strong>{{ stats.lossPct.toFixed(1) }}</strong>%</span>
@@ -498,13 +514,15 @@ const DEFAULT_FORM = {
   bitrateMbps: 20,
   scale: 1.0,
   codec: 'auto',
-  fullRange: false,
+  fullRange: true,
+  enableAbr: false,
   packetsize: 0,
   jitterMode: 'ultra',
   hostAudio: false,
   muteAudio: false,
   enableMic: false,
   mouseMode: 'desktop',
+  hideLocalCursor: true,
   captureShortcuts: 'fullscreen',
   touchMode: 'direct',
   swapCtrlMeta: false,
@@ -536,6 +554,7 @@ const windowSize = reactive({
 
 const stats = reactive({
   fps: 0,
+  bitrateMbps: 0,
   rttMs: 0,
   decodeMs: 0,
   lossPct: 0,
@@ -611,12 +630,14 @@ function loadSavedSettings() {
     }
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
+    if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
     if ([0, 1024, 1150, 1200, 1392].includes(saved.packetsize)) form.packetsize = saved.packetsize;
     if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
     if (typeof saved.hostAudio === 'boolean') form.hostAudio = saved.hostAudio;
     if (typeof saved.muteAudio === 'boolean') form.muteAudio = saved.muteAudio;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
+    if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
     if (['direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
     if (typeof saved.swapCtrlMeta === 'boolean') form.swapCtrlMeta = saved.swapCtrlMeta;
@@ -835,6 +856,7 @@ async function startStream() {
     },
     onStats: (s) => {
       stats.fps = s.fps;
+      stats.bitrateMbps = s.bitrateMbps || 0;
       stats.rttMs = s.rttMs;
       stats.decodeMs = s.decodeMs;
       stats.lossPct = s.lossPct;
@@ -871,6 +893,7 @@ async function startStream() {
         hostAudio: form.hostAudio,
         muteAudio: form.muteAudio,
         fullRange: form.fullRange,
+        enableAbr: form.enableAbr,
         packetsize: form.packetsize,
         jitterMode: form.jitterMode,
       },
@@ -945,6 +968,12 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   isFullscreen.value = false;
   negotiated.value = null;
   connectionState.value = 'new';
+  stats.fps = 0;
+  stats.bitrateMbps = 0;
+  stats.rttMs = 0;
+  stats.decodeMs = 0;
+  stats.lossPct = 0;
+  stats.jitterMs = 0;
 }
 
 async function disconnectStream() {
@@ -1074,6 +1103,11 @@ onBeforeUnmount(() => {
   touch-action: none;
 }
 
+.play-stage.play-hide-cursor,
+.play-stage.play-hide-cursor .play-video {
+  cursor: none !important;
+}
+
 .play-video {
   width: 100%;
   height: 100%;
@@ -1097,6 +1131,7 @@ onBeforeUnmount(() => {
 
 .play-hud-pill {
   pointer-events: auto;
+  cursor: default !important;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1109,6 +1144,17 @@ onBeforeUnmount(() => {
   color: #f8fafc;
   font-size: 12px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.play-hud-codec {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.28);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  color: #dbeafe;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .play-hud-pill-compact {
@@ -1169,7 +1215,7 @@ onBeforeUnmount(() => {
   border: none;
   background: rgba(255, 255, 255, 0.08);
   color: #f8fafc;
-  cursor: pointer;
+  cursor: pointer !important;
   transition: background-color 140ms ease, color 140ms ease;
 }
 

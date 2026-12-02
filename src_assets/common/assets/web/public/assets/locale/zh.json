@@ -610,6 +610,8 @@
     "hud_mode": "性能监控浮层",
     "hud_expanded": "默认展开",
     "hud_collapsed": "默认收起",
+    "enable_abr": "动态码率自适应 (ABR)",
+    "hide_local_cursor": "隐藏本地光标（仅显示远程鼠标）",
     "reset_defaults": "恢复默认"
   },
   "welcome": {

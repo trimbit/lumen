@@ -299,10 +299,29 @@ namespace webrtc {
       int h264_pt = -1;
       std::string h264_fmtp;
       int h264_rtx_pt = -1;
+      std::string offered_codecs;
       std::uint8_t playout_delay_ext_id = 0;
       std::uint8_t abs_send_time_ext_id = 0;
       std::uint8_t mid_ext_id = 0;
     };
+
+    int h264_profile_rank(const std::string &lower_fmtp) {
+      const auto pos = lower_fmtp.find("profile-level-id=");
+      if (pos == std::string::npos || pos + 19 > lower_fmtp.size()) {
+        return 1;
+      }
+      const auto profile_idc = lower_fmtp.substr(pos + 17, 2);
+      if (profile_idc == "64") {
+        return 4;  // High Profile (CABAC + 8x8dct)
+      }
+      if (profile_idc == "4d") {
+        return 3;  // Main Profile
+      }
+      if (profile_idc == "42") {
+        return 2;  // Baseline / Constrained Baseline
+      }
+      return 1;
+    }
 
     struct offer_audio_info_t {
       bool present = false;
@@ -332,6 +351,7 @@ namespace webrtc {
           video_info.mid = media->mid();
 
           std::unordered_map<int, int> apt_to_rtx;
+          int best_h264_rank = -1;
           int fallback_h264_pt = -1;
           std::string fallback_h264_fmtp;
 
@@ -347,6 +367,18 @@ namespace webrtc {
             }
             if (!rm) {
               continue;
+            }
+            if (!iequals_ascii(rm->format, "rtx") &&
+                !iequals_ascii(rm->format, "red") &&
+                !iequals_ascii(rm->format, "ulpfec") &&
+                !iequals_ascii(rm->format, "flexfec-03")) {
+              if (!video_info.offered_codecs.empty()) {
+                video_info.offered_codecs += ',';
+              }
+              video_info.offered_codecs += rm->format;
+              video_info.offered_codecs += '(';
+              video_info.offered_codecs += std::to_string(pt);
+              video_info.offered_codecs += ')';
             }
             if (iequals_ascii(rm->format, "rtx")) {
               const int apt = parse_apt_from_fmtps(rm->fmtps);
@@ -365,9 +397,13 @@ namespace webrtc {
               }
               const auto lower_fmtp = to_lower_ascii(joined_fmtp);
               const bool pm1 = lower_fmtp.find("packetization-mode=1") != std::string::npos;
-              if (pm1 && video_info.h264_pt < 0) {
-                video_info.h264_pt = pt;
-                video_info.h264_fmtp = joined_fmtp;
+              if (pm1) {
+                const int rank = h264_profile_rank(lower_fmtp);
+                if (rank > best_h264_rank) {
+                  best_h264_rank = rank;
+                  video_info.h264_pt = pt;
+                  video_info.h264_fmtp = joined_fmtp;
+                }
               } else if (fallback_h264_pt < 0) {
                 fallback_h264_pt = pt;
                 fallback_h264_fmtp = joined_fmtp;
@@ -560,6 +596,7 @@ namespace webrtc {
         bool use_hevc = false;
         bool enable_mic = false;
         bool enable_clipboard = true;
+        bool enable_abr = false;
         int packetsize = 1120;
         int initial_video_bitrate_kbps = 15000;
         std::uint8_t video_pt = 96;
@@ -883,6 +920,10 @@ namespace webrtc {
         }
       }
 
+      [[nodiscard]] bool abr_enabled() const noexcept override {
+        return cfg_.enable_abr;
+      }
+
       void mark_stopping_by_manager() noexcept {
         stopping_by_manager_.store(true, std::memory_order_release);
       }
@@ -1067,32 +1108,35 @@ namespace webrtc {
           const double jitter_ms = msg.value("jitterMs", 0.0);
           const double decode_ms = msg.value("decodeMs", 0.0);
           const double fps = msg.value("fps", 0.0);
+          const double rx_mbps = msg.value("bitrateMbps", 0.0);
           {
             const auto now = std::chrono::steady_clock::now();
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
               last_stats_log_ = now;
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << fps
-                              << " rtt="sv << rtt_ms << "ms dec="sv << decode_ms
-                              << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct
-                              << "% bitrate="sv << stream::session::current_total_bitrate_kbps(*ss) << "Kbps"sv;
+                              << " rx="sv << rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
+                              << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
+                              << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%';
             }
           }
-          const auto key = stream::session::client_key(*ss);
-          const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
-          const auto action = abr::process_feedback(
-            key,
-            abr::network_feedback_t {
-              .packet_loss = loss_pct,
-              .rtt_ms = rtt_ms,
-              .decode_fps = fps,
-              .dropped_frames = 0,
-              .current_bitrate_kbps = cur_bitrate,
+          if (cfg_.enable_abr || config::stream.auto_bitrate) {
+            const auto key = stream::session::client_key(*ss);
+            const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+            const auto action = abr::process_feedback(
+              key,
+              abr::network_feedback_t {
+                .packet_loss = loss_pct,
+                .rtt_ms = rtt_ms,
+                .decode_fps = fps,
+                .dropped_frames = 0,
+                .current_bitrate_kbps = cur_bitrate,
+              }
+            );
+            if (action.new_bitrate_kbps > 0) {
+              BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
+                              << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+              stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
             }
-          );
-          if (action.new_bitrate_kbps > 0) {
-            BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
-                            << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-            stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
           }
         } else if (type == "clipboard_text") {
           if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
@@ -1978,6 +2022,7 @@ namespace webrtc {
     sink_cfg.use_hevc = use_hevc;
     sink_cfg.enable_mic = enable_mic_track;
     sink_cfg.enable_clipboard = req.enable_clipboard;
+    sink_cfg.enable_abr = req.enable_abr;
     sink_cfg.packetsize = packetsize;
     sink_cfg.initial_video_bitrate_kbps = stream_cfg.monitor.bitrate;
     sink_cfg.video_pt = video_pt;
@@ -2088,8 +2133,13 @@ namespace webrtc {
     };
 
     BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: session started codec="sv << resp.negotiated.codec
+                    << " (pt="sv << static_cast<int>(video_pt)
+                    << ", offered=["sv << video_info.offered_codecs << "], hevc_mode="sv << video::active_hevc_mode << ")"sv
                     << " "sv << width << 'x' << height << '@' << fps
-                    << " bitrate="sv << bitrate_kbps << "Kbps rtx="sv << (rtx_negotiated ? "on"sv : "off"sv)
+                    << " bitrate="sv << bitrate_kbps << "Kbps (video="sv << stream_cfg.monitor.bitrate << "Kbps)"sv
+                    << " range="sv << (req.full_range ? "full"sv : "limited"sv)
+                    << " abr="sv << (req.enable_abr ? "on"sv : "off"sv)
+                    << " rtx="sv << (rtx_negotiated ? "on"sv : "off"sv)
                     << " mic="sv << (enable_mic_track ? "on"sv : "off"sv);
     return resp;
   }

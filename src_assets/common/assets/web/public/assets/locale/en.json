@@ -616,6 +616,8 @@
     "hud_mode": "Stats Overlay",
     "hud_expanded": "Expanded",
     "hud_collapsed": "Collapsed",
+    "enable_abr": "Adaptive Bitrate (ABR)",
+    "hide_local_cursor": "Hide local cursor (remote cursor only)",
     "reset_defaults": "Reset Defaults"
   },
   "welcome": {

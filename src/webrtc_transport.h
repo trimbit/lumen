@@ -34,6 +34,7 @@ namespace webrtc {
     bool enable_clipboard = true;
     bool host_audio = false;
     bool full_range = false;
+    bool enable_abr = false;
     int packetsize = 0;  // 0 = default (kDefaultPacketsize)
     std::string remote_address;
     std::string local_address;
@@ -184,6 +185,10 @@ namespace webrtc {
     virtual void send_clipboard(const clipboard::payload_t &wire_bytes) = 0;
 
     virtual void on_bitrate_updated(int video_bitrate_kbps) = 0;
+
+    [[nodiscard]] virtual bool abr_enabled() const noexcept {
+      return false;
+    }
 
     virtual void close() = 0;
   };

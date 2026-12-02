@@ -543,7 +543,8 @@ namespace stream {
                                dynamic_param::min_bitrate_kbps;
       effective_total = std::max(effective_total, floor_kbps);
 
-      const int budget_fec = static_cast<int>(session.fec_controller.percentage(100, 0, steady_now_ms()));
+      // WebRTC does not use Moonlight RS-FEC; do not subtract a phantom FEC overhead from its video budget.
+      const int budget_fec = session.webrtc ? 0 : static_cast<int>(session.fec_controller.percentage(100, 0, steady_now_ms()));
       const int video_kbps = dynamic_param::compute_video_bitrate_kbps(
         effective_total,
         budget_fec,
@@ -3397,7 +3398,7 @@ namespace stream {
       session.client_key = !session.client_name.empty() ? session.client_name : normalized_addr;
       session.started_at = std::chrono::steady_clock::now();
 
-      if (config::stream.auto_bitrate || session.webrtc) {
+      if (config::stream.auto_bitrate || (session.webrtc && session.webrtc->abr_enabled())) {
         abr::config_t cfg;
         cfg.enabled = true;
         cfg.min_bitrate_kbps = 2000;
