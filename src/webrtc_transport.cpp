@@ -1109,6 +1109,11 @@ namespace webrtc {
           const double decode_ms = msg.value("decodeMs", 0.0);
           const double fps = msg.value("fps", 0.0);
           const double rx_mbps = msg.value("bitrateMbps", 0.0);
+          const int video_w = msg.value("videoWidth", 0);
+          const int video_h = msg.value("videoHeight", 0);
+          const int render_w = msg.value("renderWidth", 0);
+          const int render_h = msg.value("renderHeight", 0);
+          const double dpr = msg.value("dpr", 1.0);
           {
             const auto now = std::chrono::steady_clock::now();
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
@@ -1116,7 +1121,9 @@ namespace webrtc {
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << fps
                               << " rx="sv << rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
                               << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
-                              << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%';
+                              << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%'
+                              << " vid="sv << video_w << 'x' << video_h
+                              << " ren="sv << render_w << 'x' << render_h << '@' << dpr << 'x';
             }
           }
           if (cfg_.enable_abr || config::stream.auto_bitrate) {

@@ -221,6 +221,42 @@
                 </div>
               </div>
 
+              <div class="row g-3 mb-3">
+                <!-- Video Renderer -->
+                <div class="col-md-4">
+                  <label for="play-renderer" class="form-label">{{ $t('play.renderer_mode') }}</label>
+                  <select id="play-renderer" class="form-select" v-model="form.rendererMode" :disabled="connecting">
+                    <option value="webgl">{{ $t('play.renderer_webgl') }}</option>
+                    <option value="native">{{ $t('play.renderer_native') }}</option>
+                  </select>
+                </div>
+
+                <!-- CAS Sharpening -->
+                <div class="col-md-4">
+                  <label for="play-sharpness" class="form-label">{{ $t('play.sharpness') }}</label>
+                  <select
+                    id="play-sharpness"
+                    class="form-select"
+                    v-model.number="form.sharpness"
+                    :disabled="connecting || form.rendererMode !== 'webgl'"
+                  >
+                    <option :value="0">{{ $t('play.sharpness_off') }}</option>
+                    <option :value="0.35">{{ $t('play.sharpness_light') }}</option>
+                    <option :value="0.55">{{ $t('play.sharpness_medium') }}</option>
+                    <option :value="0.75">{{ $t('play.sharpness_strong') }}</option>
+                  </select>
+                </div>
+
+                <!-- Scaling Mode -->
+                <div class="col-md-4">
+                  <label for="play-scale-mode" class="form-label">{{ $t('play.scale_mode') }}</label>
+                  <select id="play-scale-mode" class="form-select" v-model="form.scaleMode" :disabled="connecting">
+                    <option value="fit">{{ $t('play.scale_fit') }}</option>
+                    <option value="native">{{ $t('play.scale_native') }}</option>
+                  </select>
+                </div>
+              </div>
+
               <div class="d-flex flex-wrap gap-4 mb-4">
                 <div class="form-check form-switch">
                   <input id="play-enable-abr" class="form-check-input" type="checkbox" v-model="form.enableAbr" :disabled="connecting" />
@@ -376,9 +412,15 @@
       <video
         ref="videoRef"
         class="play-video"
+        :style="videoStyle"
         autoplay
         playsinline
       ></video>
+      <canvas
+        v-show="webglActive"
+        ref="canvasRef"
+        class="play-canvas"
+      ></canvas>
 
       <!-- Collapsible minimal top HUD pill -->
       <div ref="hudRef" class="play-hud-wrapper">
@@ -445,6 +487,16 @@
           <button
             type="button"
             class="play-hud-btn"
+            :class="{ active: webglActive }"
+            @click="toggleRenderer"
+            :title="$t('play.toggle_renderer')"
+          >
+            <Sparkles :size="15" />
+          </button>
+
+          <button
+            type="button"
+            class="play-hud-btn"
             @click="requestIdr"
             :title="$t('play.request_idr')"
           >
@@ -489,10 +541,12 @@ import {
   PhoneOff,
   Play,
   RefreshCw,
+  Sparkles,
 } from 'lucide-vue-next';
 import Navbar from '../Navbar.vue';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
 import { StreamInputHandler } from './input_handler.js';
+import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const STORAGE_KEY = 'lumen.play.settings.v1';
 
@@ -516,6 +570,9 @@ const DEFAULT_FORM = {
   codec: 'auto',
   fullRange: true,
   enableAbr: false,
+  rendererMode: 'webgl',
+  sharpness: 0.35,
+  scaleMode: 'fit',
   packetsize: 0,
   jitterMode: 'ultra',
   hostAudio: false,
@@ -545,11 +602,13 @@ const hudCollapsed = ref(false);
 const hudToast = ref('');
 const isFullscreen = ref(false);
 const isPointerLocked = ref(false);
+const webglActive = ref(false);
 const negotiated = ref(null);
 
 const windowSize = reactive({
   width: typeof window !== 'undefined' ? window.innerWidth : 1920,
   height: typeof window !== 'undefined' ? window.innerHeight : 1080,
+  dpr: typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1,
 });
 
 const stats = reactive({
@@ -559,14 +618,20 @@ const stats = reactive({
   decodeMs: 0,
   lossPct: 0,
   jitterMs: 0,
+  videoWidth: 0,
+  videoHeight: 0,
+  renderWidth: 0,
+  renderHeight: 0,
 });
 
 const stageRef = ref(null);
 const videoRef = ref(null);
+const canvasRef = ref(null);
 const hudRef = ref(null);
 
 let session = null;
 let inputHandler = null;
+let webglRenderer = null;
 let toastTimer = null;
 let lastClipboardText = '';
 
@@ -574,10 +639,26 @@ const apps = computed(() => serverConfig.apps || []);
 const availableCodecs = computed(() => serverConfig.codecs || ['h264']);
 
 const windowResolution = computed(() => {
-  const scale = Number(form.scale) || 1.0;
-  const w = Math.max(640, Math.round(windowSize.width * scale)) & ~1;
-  const h = Math.max(360, Math.round(windowSize.height * scale)) & ~1;
+  const dpr = Number(windowSize.dpr) || 1.0;
+  const w = Math.max(640, Math.round(windowSize.width * dpr)) & ~1;
+  const h = Math.max(360, Math.round(windowSize.height * dpr)) & ~1;
   return { width: w, height: h };
+});
+
+const videoStyle = computed(() => {
+  if (form.scaleMode !== 'native') {
+    return {};
+  }
+  const vw = stats.videoWidth || negotiated.value?.width || 0;
+  const vh = stats.videoHeight || negotiated.value?.height || 0;
+  if (!vw || !vh) return {};
+  const dpr = Number(windowSize.dpr) || 1;
+  return {
+    width: `${vw / dpr}px`,
+    height: `${vh / dpr}px`,
+    maxWidth: '100%',
+    maxHeight: '100%',
+  };
 });
 
 const logicalPreview = computed(() => {
@@ -591,7 +672,9 @@ const logicalPreview = computed(() => {
 const negotiatedSummary = computed(() => {
   if (!negotiated.value) return '';
   const n = negotiated.value;
-  return `${(n.codec || '').toUpperCase()} ${n.width}×${n.height} @ ${n.fps}fps (${n.scale}×)`;
+  const ren = stats.renderWidth > 0 ? ` | render ${stats.renderWidth}×${stats.renderHeight} (${windowSize.dpr}× DPR)` : '';
+  const mode = webglActive.value ? 'WebGL2' : 'Native';
+  return `${(n.codec || '').toUpperCase()} ${stats.videoWidth || n.width}×${stats.videoHeight || n.height} @ ${n.fps}fps (${mode}${ren})`;
 });
 
 const connectionDotClass = computed(() => {
@@ -631,6 +714,9 @@ function loadSavedSettings() {
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
     if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
+    if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
+    if ([0, 0.35, 0.55, 0.75].includes(saved.sharpness)) form.sharpness = saved.sharpness;
+    if (['fit', 'native'].includes(saved.scaleMode)) form.scaleMode = saved.scaleMode;
     if ([0, 1024, 1150, 1200, 1392].includes(saved.packetsize)) form.packetsize = saved.packetsize;
     if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
     if (typeof saved.hostAudio === 'boolean') form.hostAudio = saved.hostAudio;
@@ -861,7 +947,12 @@ async function startStream() {
       stats.decodeMs = s.decodeMs;
       stats.lossPct = s.lossPct;
       stats.jitterMs = s.jitterMs;
+      stats.videoWidth = s.videoWidth || 0;
+      stats.videoHeight = s.videoHeight || 0;
+      stats.renderWidth = s.renderWidth || 0;
+      stats.renderHeight = s.renderHeight || 0;
     },
+    getRenderDimensions: () => (webglActive.value && webglRenderer ? webglRenderer.getRenderDimensions() : null),
     onClipboardText: handleIncomingClipboardText,
     onClipboardPng: handleIncomingClipboardPng,
     onWarning: (msg) => {
@@ -907,6 +998,7 @@ async function startStream() {
 
     await nextTick();
     stageRef.value?.focus();
+    startRendererIfNeeded();
 
     inputHandler = new StreamInputHandler({
       targetEl: stageRef.value,
@@ -943,7 +1035,48 @@ async function startStream() {
   }
 }
 
+function stopRenderer() {
+  if (webglRenderer) {
+    webglRenderer.stop();
+    webglRenderer = null;
+  }
+  webglActive.value = false;
+}
+
+function startRendererIfNeeded() {
+  stopRenderer();
+  if (form.rendererMode !== 'webgl' || !videoRef.value || !canvasRef.value) {
+    return;
+  }
+  const renderer = new WebGlVideoRenderer({
+    videoEl: videoRef.value,
+    canvasEl: canvasRef.value,
+    sharpness: form.sharpness,
+    onFallback: (reason) => {
+      webglActive.value = false;
+      webglRenderer = null;
+      showHudToast(`Fallback to Native <video>: ${reason}`);
+    },
+  });
+  if (renderer.start()) {
+    webglRenderer = renderer;
+    webglActive.value = true;
+  }
+}
+
+function toggleRenderer() {
+  form.rendererMode = form.rendererMode === 'webgl' ? 'native' : 'webgl';
+  if (form.rendererMode === 'webgl') {
+    startRendererIfNeeded();
+    showHudToast(webglActive.value ? 'Renderer: WebGL2 Crisp' : 'WebGL2 unavailable');
+  } else {
+    stopRenderer();
+    showHudToast('Renderer: Native <video>');
+  }
+}
+
 async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
+  stopRenderer();
   if (inputHandler) {
     inputHandler.detach();
     inputHandler = null;
@@ -974,6 +1107,10 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   stats.decodeMs = 0;
   stats.lossPct = 0;
   stats.jitterMs = 0;
+  stats.videoWidth = 0;
+  stats.videoHeight = 0;
+  stats.renderWidth = 0;
+  stats.renderHeight = 0;
 }
 
 async function disconnectStream() {
@@ -1037,9 +1174,15 @@ function onFullscreenChange() {
 function onResize() {
   windowSize.width = window.innerWidth;
   windowSize.height = window.innerHeight;
+  windowSize.dpr = window.devicePixelRatio || 1;
+  if (webglRenderer) {
+    webglRenderer.syncSize();
+    webglRenderer.renderOnce();
+  }
 }
 
 function onPageUnload() {
+  stopRenderer();
   if (session) {
     inputHandler?.detach();
     inputHandler = null;
@@ -1096,6 +1239,9 @@ onBeforeUnmount(() => {
   inset: 0;
   background: #000;
   z-index: 1050;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   outline: none;
   overflow: hidden;
   user-select: none;
@@ -1104,15 +1250,26 @@ onBeforeUnmount(() => {
 }
 
 .play-stage.play-hide-cursor,
-.play-stage.play-hide-cursor .play-video {
+.play-stage.play-hide-cursor .play-video,
+.play-stage.play-hide-cursor .play-canvas {
   cursor: none !important;
 }
 
 .play-video {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
+  background: #000;
+}
+
+.play-canvas {
+  position: absolute;
+  z-index: 2;
+  display: block;
+  pointer-events: none;
   background: #000;
 }
 

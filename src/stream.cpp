@@ -3559,7 +3559,7 @@ namespace stream {
     std::optional<active_session_info_t> find_running_session_by_address(const std::string &normalized_address) {
       std::lock_guard lg {g_active_sessions_mutex};
       for (auto *session : g_active_sessions) {
-        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        if (!session || session->webrtc || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
           continue;
         }
         if (session->client_address == normalized_address) {
@@ -3604,7 +3604,7 @@ namespace stream {
       }
 
       for (auto *session : g_active_sessions) {
-        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        if (!session || session->webrtc || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
           continue;
         }
         if (session->client_address == normalized_address) {

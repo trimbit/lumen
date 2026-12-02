@@ -612,6 +612,18 @@
     "hud_collapsed": "默认收起",
     "enable_abr": "动态码率自适应 (ABR)",
     "hide_local_cursor": "隐藏本地光标（仅显示远程鼠标）",
+    "renderer_mode": "视频渲染器",
+    "renderer_webgl": "WebGL2 清晰渲染（物理像素 1:1 + Bicubic）",
+    "renderer_native": "浏览器原生 <video>",
+    "sharpness": "画面锐化 (CAS)",
+    "sharpness_off": "关闭",
+    "sharpness_light": "轻度 (35%)",
+    "sharpness_medium": "中度 (55%)",
+    "sharpness_strong": "强力 (75%)",
+    "scale_mode": "画面缩放模式",
+    "scale_fit": "自适应填充窗口",
+    "scale_native": "1:1 原始物理像素",
+    "toggle_renderer": "实时切换渲染器（WebGL2 清晰 / 原生）",
     "reset_defaults": "恢复默认"
   },
   "welcome": {

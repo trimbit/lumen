@@ -453,6 +453,29 @@ export class WebRtcStreamSession {
 
     this._updateJitterBufferTarget(lossPct, rttMs, now);
 
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+    const videoWidth = this.videoEl?.videoWidth || videoInbound?.frameWidth || 0;
+    const videoHeight = this.videoEl?.videoHeight || videoInbound?.frameHeight || 0;
+    let renderWidth = 0;
+    let renderHeight = 0;
+    const customRender = this.callbacks.getRenderDimensions?.();
+    if (customRender && customRender.width > 0 && customRender.height > 0) {
+      renderWidth = Math.round(customRender.width);
+      renderHeight = Math.round(customRender.height);
+    } else if (this.videoEl) {
+      const rect = this.videoEl.getBoundingClientRect();
+      let cw = rect.width;
+      let ch = rect.height;
+      if (videoWidth > 0 && videoHeight > 0 && cw > 0 && ch > 0) {
+        const va = videoWidth / videoHeight;
+        const ea = cw / ch;
+        if (ea > va) cw = ch * va;
+        else if (ea < va) ch = cw / va;
+      }
+      renderWidth = Math.round(cw * dpr);
+      renderHeight = Math.round(ch * dpr);
+    }
+
     const summary = {
       rttMs: round1(rttMs),
       lossPct: round1(lossPct),
@@ -460,6 +483,11 @@ export class WebRtcStreamSession {
       decodeMs: round1(decodeMs),
       fps: round1(fps),
       bitrateMbps: round1(bitrateMbps),
+      videoWidth,
+      videoHeight,
+      renderWidth,
+      renderHeight,
+      dpr: Math.round(dpr * 100) / 100,
     };
 
     this.callbacks.onStats?.(summary);

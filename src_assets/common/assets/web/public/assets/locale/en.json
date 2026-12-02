@@ -618,6 +618,18 @@
     "hud_collapsed": "Collapsed",
     "enable_abr": "Adaptive Bitrate (ABR)",
     "hide_local_cursor": "Hide local cursor (remote cursor only)",
+    "renderer_mode": "Video Renderer",
+    "renderer_webgl": "WebGL2 Crisp (1:1 DPR + Bicubic)",
+    "renderer_native": "Native <video>",
+    "sharpness": "Sharpening (CAS)",
+    "sharpness_off": "Off",
+    "sharpness_light": "Light (35%)",
+    "sharpness_medium": "Medium (55%)",
+    "sharpness_strong": "Strong (75%)",
+    "scale_mode": "Scaling Mode",
+    "scale_fit": "Fit Window",
+    "scale_native": "1:1 Native Pixels",
+    "toggle_renderer": "Switch Renderer (WebGL2 Crisp / Native)",
     "reset_defaults": "Reset Defaults"
   },
   "welcome": {
