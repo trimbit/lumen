@@ -336,7 +336,15 @@ namespace webrtc {
           std::string fallback_h264_fmtp;
 
           for (int pt : media->payloadTypes()) {
-            const auto *rm = media->rtpMap(pt);
+            if (!media->hasPayloadType(pt)) {
+              continue;
+            }
+            const rtc::Description::Media::RtpMap *rm = nullptr;
+            try {
+              rm = media->rtpMap(pt);
+            } catch (...) {
+              continue;
+            }
             if (!rm) {
               continue;
             }
@@ -380,7 +388,12 @@ namespace webrtc {
           }
 
           for (int id = 1; id <= 14; ++id) {
-            const auto *ext = media->extMap(id);
+            const rtc::Description::Entry::ExtMap *ext = nullptr;
+            try {
+              ext = media->extMap(id);
+            } catch (...) {
+              continue;
+            }
             if (!ext) {
               continue;
             }
@@ -397,7 +410,15 @@ namespace webrtc {
           audio_info.mid = media->mid();
           audio_info.direction = media->direction();
           for (int pt : media->payloadTypes()) {
-            const auto *rm = media->rtpMap(pt);
+            if (!media->hasPayloadType(pt)) {
+              continue;
+            }
+            const rtc::Description::Media::RtpMap *rm = nullptr;
+            try {
+              rm = media->rtpMap(pt);
+            } catch (...) {
+              continue;
+            }
             if (rm && iequals_ascii(rm->format, "opus")) {
               audio_info.opus_pt = pt;
               break;
@@ -1700,7 +1721,7 @@ namespace webrtc {
     const int fps = std::clamp(req.fps, 15, 240);
     const int bitrate_kbps = std::clamp(req.bitrate_kbps, dynamic_param::min_bitrate_kbps, 150000);
     const double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
-    const int packetsize = kDefaultPacketsize;
+    const int packetsize = (req.packetsize >= 512 && req.packetsize <= 1392) ? req.packetsize : kDefaultPacketsize;
 
     const std::string session_id = uuid_util::uuid_t::generate().string();
     const std::uint32_t launch_session_id = g_next_launch_session_id.fetch_add(1, std::memory_order_relaxed);
@@ -1716,7 +1737,7 @@ namespace webrtc {
     launch_session->fps = fps;
     launch_session->gcmap = 0;
     launch_session->appid = resolved_appid;
-    launch_session->host_audio = false;
+    launch_session->host_audio = req.host_audio;
     launch_session->surround_info = (0x3 << 16) | 2;
     launch_session->continuous_audio = true;
     launch_session->enable_hdr = false;
@@ -1792,7 +1813,9 @@ namespace webrtc {
       }
     }
 
-    auto pc = std::make_shared<rtc::PeerConnection>(rtc_cfg);
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<rtc::Track> video_track;
+    std::shared_ptr<rtc::Track> audio_track;
 
     const std::string cname = "lumen-" + session_id.substr(0, std::min<std::size_t>(8, session_id.size()));
     const std::string msid = "lumen-stream";
@@ -1805,54 +1828,65 @@ namespace webrtc {
     const bool rtx_negotiated = (rtx_pt_raw >= 0);
     const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
 
-    rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
-    if (use_hevc) {
-      video_desc.addH265Codec(video_pt, std::string(kHevcFmtp));
-    } else {
-      const std::string fmtp = video_info.h264_fmtp.empty() ?
-                                 rtc::DEFAULT_H264_VIDEO_PROFILE :
-                                 video_info.h264_fmtp;
-      video_desc.addH264Codec(video_pt, fmtp);
-    }
-    if (auto *rm = video_desc.rtpMap(video_pt)) {
-      rm->addFeedback("nack");
-      rm->addFeedback("nack pli");
-      rm->addFeedback("ccm fir");
-    }
-    if (rtx_negotiated) {
-      video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
-    }
-    video_desc.addSSRC(video_ssrc, cname, msid, "lumen-video");
-    if (rtx_negotiated) {
-      video_desc.addSSRC(video_rtx_ssrc, cname, msid, "lumen-video");
-      video_desc.addAttribute("ssrc-group:FID " + std::to_string(video_ssrc) + " " + std::to_string(video_rtx_ssrc));
-    }
-    if (video_info.playout_delay_ext_id > 0) {
-      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
-    }
-    if (video_info.abs_send_time_ext_id > 0) {
-      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.abs_send_time_ext_id, std::string(kAbsSendTimeUri)));
-    }
-    if (video_info.mid_ext_id > 0) {
-      video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
-    }
-
-    auto video_track = pc->addTrack(video_desc);
-
-    std::shared_ptr<rtc::Track> audio_track;
     const bool enable_mic_track = audio_info.present &&
                                   req.enable_mic &&
                                   config::audio.stream_mic &&
                                   (audio_info.direction == rtc::Description::Direction::SendRecv ||
                                    audio_info.direction == rtc::Description::Direction::SendOnly);
-    if (audio_info.present) {
-      const auto audio_dir = enable_mic_track ?
-                               rtc::Description::Direction::SendRecv :
-                               rtc::Description::Direction::SendOnly;
-      rtc::Description::Audio audio_desc(audio_info.mid, audio_dir);
-      audio_desc.addOpusCodec(audio_info.opus_pt, std::string(kOpusFmtp));
-      audio_desc.addSSRC(audio_ssrc, cname, msid, "lumen-audio");
-      audio_track = pc->addTrack(audio_desc);
+
+    try {
+      pc = std::make_shared<rtc::PeerConnection>(rtc_cfg);
+
+      rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
+      if (use_hevc) {
+        video_desc.addH265Codec(video_pt, std::string(kHevcFmtp));
+      } else {
+        const std::string fmtp = video_info.h264_fmtp.empty() ?
+                                   rtc::DEFAULT_H264_VIDEO_PROFILE :
+                                   video_info.h264_fmtp;
+        video_desc.addH264Codec(video_pt, fmtp);
+      }
+      if (video_desc.hasPayloadType(video_pt)) {
+        if (auto *rm = video_desc.rtpMap(video_pt)) {
+          rm->addFeedback("nack");
+          rm->addFeedback("nack pli");
+          rm->addFeedback("ccm fir");
+        }
+      }
+      if (rtx_negotiated) {
+        video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
+      }
+      video_desc.addSSRC(video_ssrc, cname, msid, "lumen-video");
+      if (rtx_negotiated) {
+        video_desc.addSSRC(video_rtx_ssrc, cname, msid, "lumen-video");
+        video_desc.addAttribute("ssrc-group:FID " + std::to_string(video_ssrc) + " " + std::to_string(video_rtx_ssrc));
+      }
+      if (video_info.playout_delay_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
+      }
+      if (video_info.abs_send_time_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.abs_send_time_ext_id, std::string(kAbsSendTimeUri)));
+      }
+      if (video_info.mid_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
+      }
+
+      video_track = pc->addTrack(video_desc);
+
+      if (audio_info.present) {
+        const auto audio_dir = enable_mic_track ?
+                                 rtc::Description::Direction::SendRecv :
+                                 rtc::Description::Direction::SendOnly;
+        rtc::Description::Audio audio_desc(audio_info.mid, audio_dir);
+        audio_desc.addOpusCodec(audio_info.opus_pt, std::string(kOpusFmtp));
+        audio_desc.addSSRC(audio_ssrc, cname, msid, "lumen-audio");
+        audio_track = pc->addTrack(audio_desc);
+      }
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "WebRTC ["sv << session_id << "]: PeerConnection setup failed: "sv << e.what();
+      resp.status_code = 500;
+      resp.error = std::string("WebRTC PeerConnection setup failed: ") + e.what();
+      return resp;
     }
 
     // Build standard stream::config_t reusing Lumen's Moonlight pipeline
@@ -1862,7 +1896,7 @@ namespace webrtc {
     stream_cfg.audio.packetDuration = 10;
     stream_cfg.audio.flags[audio::config_t::HIGH_QUALITY] = true;
     stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
-    stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = false;
+    stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = req.host_audio;
 
     stream_cfg.monitor.width = width;
     stream_cfg.monitor.height = height;
@@ -1877,7 +1911,7 @@ namespace webrtc {
     );
     stream_cfg.monitor.slicesPerFrame = 1;
     stream_cfg.monitor.numRefFrames = 1;
-    stream_cfg.monitor.encoderCscMode = 0x2;  // BT.709 limited range
+    stream_cfg.monitor.encoderCscMode = req.full_range ? 0x3 : 0x2;  // BT.709 full vs limited range
     stream_cfg.monitor.videoFormat = use_hevc ? 1 : 0;
     stream_cfg.monitor.dynamicRange = 0;
     stream_cfg.monitor.chromaSamplingType = 0;

@@ -122,6 +122,7 @@ export class WebRtcStreamSession {
     this.videoEl = videoEl;
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
+    this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
 
     const pc = new RTCPeerConnection({ iceServers: [] });
     this.pc = pc;
@@ -131,7 +132,7 @@ export class WebRtcStreamSession {
       videoEl.srcObject = this.remoteStream;
       videoEl.autoplay = true;
       videoEl.playsInline = true;
-      videoEl.muted = false;
+      videoEl.muted = Boolean(options.muteAudio);
     }
 
     pc.ontrack = (event) => {
@@ -233,6 +234,9 @@ export class WebRtcStreamSession {
       appid: options.appid,
       enableMic: micActive,
       enableClipboard: Boolean(options.enableClipboard),
+      hostAudio: Boolean(options.hostAudio),
+      fullRange: Boolean(options.fullRange),
+      packetsize: Number(options.packetsize) || 0,
     };
 
     const res = await fetch('/api/webrtc/offer', {
@@ -439,7 +443,9 @@ export class WebRtcStreamSession {
     if (!videoReceiver || !('jitterBufferTarget' in videoReceiver)) return;
 
     let targetMs = null;
-    if (lossPct > 0) {
+    if (this.jitterMode === 'balanced') {
+      targetMs = lossPct > 0 ? Math.round(clamp(1.5 * rttMs + 15, 25, 60)) : 20;
+    } else if (lossPct > 0) {
       this.cleanSinceMs = null;
       targetMs = Math.round(clamp(1.5 * rttMs, 12, 40));
     } else {

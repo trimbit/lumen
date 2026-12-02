@@ -32,6 +32,9 @@ namespace webrtc {
     int appid = 0;
     bool enable_mic = false;
     bool enable_clipboard = true;
+    bool host_audio = false;
+    bool full_range = false;
+    int packetsize = 0;  // 0 = default (kDefaultPacketsize)
     std::string remote_address;
     std::string local_address;
   };

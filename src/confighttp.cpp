@@ -567,17 +567,25 @@ namespace confighttp {
     }
 
     webrtc::offer_request_t offer_req {};
-    offer_req.sdp = body.value("sdp", std::string {});
-    offer_req.type = body.value("type", std::string("offer"));
-    offer_req.width = body.value("width", 1920);
-    offer_req.height = body.value("height", 1080);
-    offer_req.fps = body.value("fps", 60);
-    offer_req.bitrate_kbps = body.value("bitrateKbps", 20000);
-    offer_req.scale = body.value("scale", 1.0);
-    offer_req.codec = body.value("codec", std::string("auto"));
-    offer_req.appid = body.value("appid", 0);
-    offer_req.enable_mic = body.value("enableMic", false);
-    offer_req.enable_clipboard = body.value("enableClipboard", true);
+    try {
+      offer_req.sdp = body.value("sdp", std::string {});
+      offer_req.type = body.value("type", std::string("offer"));
+      offer_req.width = body.value("width", 1920);
+      offer_req.height = body.value("height", 1080);
+      offer_req.fps = body.value("fps", 60);
+      offer_req.bitrate_kbps = body.value("bitrateKbps", 20000);
+      offer_req.scale = body.value("scale", 1.0);
+      offer_req.codec = body.value("codec", std::string("auto"));
+      offer_req.appid = body.value("appid", 0);
+      offer_req.enable_mic = body.value("enableMic", false);
+      offer_req.enable_clipboard = body.value("enableClipboard", true);
+      offer_req.host_audio = body.value("hostAudio", false);
+      offer_req.full_range = body.value("fullRange", false);
+      offer_req.packetsize = body.value("packetsize", 0);
+    } catch (const std::exception &e) {
+      bad_request(response, request, std::string("Invalid WebRTC offer field: ") + e.what());
+      return;
+    }
     try {
       offer_req.remote_address = net::addr_to_normalized_string(request->remote_endpoint().address());
     } catch (...) {
@@ -587,7 +595,15 @@ namespace confighttp {
     } catch (...) {
     }
 
-    const auto result = webrtc::create_session(offer_req);
+    webrtc::offer_response_t result {};
+    try {
+      result = webrtc::create_session(offer_req);
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "WebRTC offer handler exception: "sv << e.what();
+      result.ok = false;
+      result.status_code = 500;
+      result.error = std::string("WebRTC internal error: ") + e.what();
+    }
     if (!result.ok) {
       SimpleWeb::StatusCode status = SimpleWeb::StatusCode::server_error_internal_server_error;
       if (result.status_code == 400) {
@@ -1939,6 +1955,14 @@ namespace confighttp {
     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
     https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
+    server.on_error = [](req_https_t request, const SimpleWeb::error_code &ec) {
+      if (ec == boost::asio::error::eof ||
+          ec == boost::asio::error::operation_aborted ||
+          ec == boost::asio::ssl::error::stream_truncated) {
+        return;
+      }
+      BOOST_LOG(warning) << "Web UI HTTPS error on ["sv << (request ? request->path : std::string {}) << "]: "sv << ec.message();
+    };
     sni_cert_manager_t sni_cert_manager;
     sni_cert_manager.attach(server.native_ssl_ctx());
     server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {

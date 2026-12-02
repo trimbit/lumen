@@ -243,6 +243,27 @@ TEST(WebRtcTransportTest, AbrRttInflationTriggersBitrateReduction) {
   abr::cleanup(client);
 }
 
+TEST(WebRtcTransportTest, CreateSessionHandlesSparseExtmapOfferWithoutThrowing) {
+  webrtc::offer_request_t req {};
+  req.sdp =
+    "v=0\r\n"
+    "o=- 987654 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 120\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:0\r\n"
+    "a=recvonly\r\n"
+    "a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n"
+    "a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+    "a=rtpmap:120 VP8/90000\r\n";
+  // Must NOT throw std::invalid_argument("extmap not found"); must return clean 400.
+  const auto resp = webrtc::create_session(req);
+  EXPECT_FALSE(resp.ok);
+  EXPECT_EQ(resp.status_code, 400);
+  EXPECT_NE(resp.error.find("No compatible video codec"), std::string::npos);
+}
+
 TEST(WebRtcTransportTest, SameOriginValidation) {
   EXPECT_TRUE(webrtc::is_same_origin("https://localhost:47990", "localhost:47990"));
   EXPECT_TRUE(webrtc::is_same_origin("HTTPS://MyHost.Example:47990", "myhost.example:47990"));

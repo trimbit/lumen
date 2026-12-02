@@ -66,12 +66,29 @@ function detectControllerType(id = '') {
 }
 
 export class StreamInputHandler {
-  constructor({ targetEl, videoEl, session, isHudElement, onPointerLockChange }) {
+  constructor({
+    targetEl,
+    videoEl,
+    session,
+    isHudElement,
+    onPointerLockChange,
+    onRequestPointerLock,
+    options = {},
+  }) {
     this.targetEl = targetEl;
     this.videoEl = videoEl;
     this.session = session;
     this.isHudElement = isHudElement || (() => false);
     this.onPointerLockChange = onPointerLockChange || (() => {});
+    this.onRequestPointerLock = onRequestPointerLock || null;
+    this.options = {
+      mouseMode: options.mouseMode || 'desktop', // 'desktop' | 'gaming'
+      reverseScroll: Boolean(options.reverseScroll),
+      swapCtrlMeta: Boolean(options.swapCtrlMeta),
+      touchMode: options.touchMode || 'direct', // 'direct' | 'trackpad'
+      enableGamepad: options.enableGamepad !== false,
+      swapGamepadButtons: Boolean(options.swapGamepadButtons),
+    };
 
     this.attached = false;
     this.pointerLocked = false;
@@ -85,12 +102,31 @@ export class StreamInputHandler {
     // Touch gesture state
     this.activeTouchMode = null;
     this.lastTwoFingerCenter = null;
+    this.lastSingleTouch = null;
+    this.singleTouchMoved = false;
 
     // Gamepad tracking: browser index -> { slot, lastSig }
     this.gamepadSlots = new Map();
     this.gamepadRafId = null;
 
     this._bindHandlers();
+  }
+
+  _mapVkAndModifiers(e) {
+    let vk = codeToWindowsVk(e.code);
+    if (!vk) return { vk: 0, modifiers: 0 };
+    let modifiers = eventModifiers(e);
+    if (this.options.swapCtrlMeta) {
+      if (vk === 0xa2) vk = 0x5b; // LCtrl -> LWin/LCmd
+      else if (vk === 0x5b) vk = 0xa2; // LWin/LCmd -> LCtrl
+      else if (vk === 0xa3) vk = 0x5c; // RCtrl -> RWin/RCmd
+      else if (vk === 0x5c) vk = 0xa3; // RWin/RCmd -> RCtrl
+
+      const hasCtrl = (modifiers & 0x02) !== 0;
+      const hasMeta = (modifiers & 0x08) !== 0;
+      modifiers = (modifiers & ~0x0a) | (hasCtrl ? 0x08 : 0) | (hasMeta ? 0x02 : 0);
+    }
+    return { vk, modifiers };
   }
 
   _bindHandlers() {
@@ -135,10 +171,11 @@ export class StreamInputHandler {
     this.targetEl.addEventListener('touchend', this._onTouchEnd, { passive: false });
     this.targetEl.addEventListener('touchcancel', this._onTouchEnd, { passive: false });
 
-    window.addEventListener('gamepadconnected', this._onGamepadConnected);
-    window.addEventListener('gamepaddisconnected', this._onGamepadDisconnected);
-
-    this._scanExistingGamepads();
+    if (this.options.enableGamepad) {
+      window.addEventListener('gamepadconnected', this._onGamepadConnected);
+      window.addEventListener('gamepaddisconnected', this._onGamepadDisconnected);
+      this._scanExistingGamepads();
+    }
   }
 
   detach() {
@@ -199,7 +236,7 @@ export class StreamInputHandler {
     if (this.isHudElement(e.target)) return;
     if (e.isComposing || e.keyCode === 229) return;
 
-    const vk = codeToWindowsVk(e.code);
+    const { vk, modifiers } = this._mapVkAndModifiers(e);
     if (!vk) return;
 
     e.preventDefault();
@@ -209,20 +246,20 @@ export class StreamInputHandler {
     if (e.repeat && this.pressedVks.has(vk)) return;
 
     this.pressedVks.add(vk);
-    this.session.sendControlBinary(encodeKeyboardPacket(vk, true, eventModifiers(e), 0));
+    this.session.sendControlBinary(encodeKeyboardPacket(vk, true, modifiers, 0));
   }
 
   _handleKeyUp(e) {
     if (this.isHudElement(e.target) && !this.pressedVks.size) return;
 
-    const vk = codeToWindowsVk(e.code);
+    const { vk, modifiers } = this._mapVkAndModifiers(e);
     if (!vk) return;
 
     e.preventDefault();
     e.stopPropagation();
 
     this.pressedVks.delete(vk);
-    this.session.sendControlBinary(encodeKeyboardPacket(vk, false, eventModifiers(e), 0));
+    this.session.sendControlBinary(encodeKeyboardPacket(vk, false, modifiers, 0));
   }
 
   _handleCompositionEnd(e) {
@@ -263,6 +300,9 @@ export class StreamInputHandler {
 
   _handleMouseDown(e) {
     if (this.isHudElement(e.target)) return;
+    if (this.options.mouseMode === 'gaming' && !this.pointerLocked && this.onRequestPointerLock) {
+      this.onRequestPointerLock();
+    }
     const btn = browserButtonToMoonlight(e.button);
     if (!btn) return;
 
@@ -299,9 +339,10 @@ export class StreamInputHandler {
       scale = WHEEL_DELTA * 3; // DOM_DELTA_PAGE
     }
 
+    const scrollSign = this.options.reverseScroll ? -1 : 1;
     if (e.deltaY) {
       // Browser deltaY > 0 scrolls down; Moonlight positive scrolls up
-      this.vScrollRemainder += -e.deltaY * scale;
+      this.vScrollRemainder += -e.deltaY * scale * scrollSign;
       const vSend = Math.trunc(this.vScrollRemainder);
       if (vSend !== 0) {
         this.vScrollRemainder -= vSend;
@@ -311,7 +352,7 @@ export class StreamInputHandler {
 
     if (e.deltaX) {
       // Positive horizontal scroll = right
-      this.hScrollRemainder += e.deltaX * scale;
+      this.hScrollRemainder += e.deltaX * scale * scrollSign;
       const hSend = Math.trunc(this.hScrollRemainder);
       if (hSend !== 0) {
         this.hScrollRemainder -= hSend;
@@ -325,17 +366,24 @@ export class StreamInputHandler {
     e.preventDefault();
 
     if (e.touches.length === 1) {
-      this.activeTouchMode = 'pointer';
       const t = e.touches[0];
-      this._sendAbsolutePointer(t.clientX, t.clientY);
-      this.pressedMouseButtons.add(MOUSE_BUTTON.LEFT);
-      this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
+      if (this.options.touchMode === 'trackpad') {
+        this.activeTouchMode = 'trackpad';
+        this.lastSingleTouch = { x: t.clientX, y: t.clientY };
+        this.singleTouchMoved = false;
+      } else {
+        this.activeTouchMode = 'pointer';
+        this._sendAbsolutePointer(t.clientX, t.clientY);
+        this.pressedMouseButtons.add(MOUSE_BUTTON.LEFT);
+        this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
+      }
     } else if (e.touches.length === 2) {
       if (this.pressedMouseButtons.has(MOUSE_BUTTON.LEFT)) {
         this.pressedMouseButtons.delete(MOUSE_BUTTON.LEFT);
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, false));
       }
       this.activeTouchMode = 'scroll';
+      this.lastSingleTouch = null;
       this.lastTwoFingerCenter = {
         x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
         y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
@@ -347,7 +395,16 @@ export class StreamInputHandler {
     if (this.isHudElement(e.target)) return;
     e.preventDefault();
 
-    if (this.activeTouchMode === 'pointer' && e.touches.length === 1) {
+    if (this.activeTouchMode === 'trackpad' && e.touches.length === 1 && this.lastSingleTouch) {
+      const t = e.touches[0];
+      const dx = Math.round((t.clientX - this.lastSingleTouch.x) * 1.5);
+      const dy = Math.round((t.clientY - this.lastSingleTouch.y) * 1.5);
+      if (dx !== 0 || dy !== 0) {
+        this.singleTouchMoved = true;
+        this.lastSingleTouch = { x: t.clientX, y: t.clientY };
+        this.session.sendMotionBinary(encodeRelMouseMovePacket(dx, dy));
+      }
+    } else if (this.activeTouchMode === 'pointer' && e.touches.length === 1) {
       const t = e.touches[0];
       this._sendAbsolutePointer(t.clientX, t.clientY);
     } else if (this.activeTouchMode === 'scroll' && e.touches.length === 2 && this.lastTwoFingerCenter) {
@@ -357,8 +414,9 @@ export class StreamInputHandler {
       const dx = cx - this.lastTwoFingerCenter.x;
       this.lastTwoFingerCenter = { x: cx, y: cy };
 
-      const vAmt = Math.round(dy * (WHEEL_DELTA / 40));
-      const hAmt = Math.round(-dx * (WHEEL_DELTA / 40));
+      const scrollSign = this.options.reverseScroll ? -1 : 1;
+      const vAmt = Math.round(dy * (WHEEL_DELTA / 40) * scrollSign);
+      const hAmt = Math.round(-dx * (WHEEL_DELTA / 40) * scrollSign);
       if (vAmt !== 0) {
         this.session.sendControlBinary(encodeScrollPacket(vAmt));
       }
@@ -373,12 +431,18 @@ export class StreamInputHandler {
     e.preventDefault();
 
     if (e.touches.length === 0) {
+      if (this.activeTouchMode === 'trackpad' && !this.singleTouchMoved) {
+        this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
+        this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, false));
+      }
       if (this.pressedMouseButtons.has(MOUSE_BUTTON.LEFT)) {
         this.pressedMouseButtons.delete(MOUSE_BUTTON.LEFT);
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, false));
       }
       this.activeTouchMode = null;
       this.lastTwoFingerCenter = null;
+      this.lastSingleTouch = null;
+      this.singleTouchMoved = false;
     }
   }
 
@@ -472,6 +536,15 @@ export class StreamInputHandler {
         const gp = pads[index];
         if (!gp || !gp.connected) continue;
         const state = mapBrowserGamepadState(gp, info.slot, mask);
+        if (this.options.swapGamepadButtons) {
+          const orig = state.buttonFlags;
+          const a = (orig & 0x1000) !== 0;
+          const b = (orig & 0x2000) !== 0;
+          const x = (orig & 0x4000) !== 0;
+          const y = (orig & 0x8000) !== 0;
+          state.buttonFlags =
+            (orig & ~0xf000) | (a ? 0x2000 : 0) | (b ? 0x1000 : 0) | (x ? 0x8000 : 0) | (y ? 0x4000 : 0);
+        }
         const sig = `${state.buttonFlags}|${state.leftTrigger}|${state.rightTrigger}|${state.leftStickX}|${state.leftStickY}|${state.rightStickX}|${state.rightStickY}`;
         if (sig !== info.lastSig) {
           info.lastSig = sig;

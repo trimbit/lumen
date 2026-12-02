@@ -32,36 +32,54 @@
             </div>
 
             <form @submit.prevent="startStream">
-              <!-- Application selector -->
-              <div class="mb-3">
-                <label for="play-app" class="form-label">{{ $t('play.app') }}</label>
-                <select
-                  id="play-app"
-                  class="form-select"
-                  v-model.number="form.appid"
-                  :disabled="loadingConfig || connecting || apps.length === 0"
-                  required
-                >
-                  <option v-if="apps.length === 0" :value="0" disabled>
-                    {{ loadingConfig ? $t('play.loading_apps') : $t('play.no_apps') }}
-                  </option>
-                  <option v-for="app in apps" :key="app.index" :value="app.index">
-                    {{ app.name }}
-                  </option>
-                </select>
+              <!-- Section 1: Application & Video -->
+              <div class="play-section-title">{{ $t('play.section_video') }}</div>
+
+              <div class="row g-3 mb-3">
+                <!-- Application -->
+                <div class="col-md-6">
+                  <label for="play-app" class="form-label">{{ $t('play.app') }}</label>
+                  <select
+                    id="play-app"
+                    class="form-select"
+                    v-model.number="form.appid"
+                    :disabled="loadingConfig || connecting || apps.length === 0"
+                    required
+                  >
+                    <option v-if="apps.length === 0" :value="0" disabled>
+                      {{ loadingConfig ? $t('play.loading_apps') : $t('play.no_apps') }}
+                    </option>
+                    <option v-for="app in apps" :key="app.index" :value="app.index">
+                      {{ app.name }}
+                    </option>
+                  </select>
+                </div>
+
+                <!-- Display Mode -->
+                <div class="col-md-6">
+                  <label for="play-display-mode" class="form-label">{{ $t('play.display_mode') }}</label>
+                  <select id="play-display-mode" class="form-select" v-model="form.displayMode" :disabled="connecting">
+                    <option value="windowed">{{ $t('play.display_windowed') }}</option>
+                    <option value="fullscreen">{{ $t('play.display_fullscreen') }}</option>
+                  </select>
+                </div>
               </div>
 
               <div class="row g-3 mb-3">
                 <!-- Resolution -->
-                <div class="col-md-6">
+                <div class="col-md-5">
                   <label for="play-resolution" class="form-label">{{ $t('play.resolution') }}</label>
                   <select id="play-resolution" class="form-select" v-model="form.resolution" :disabled="connecting">
                     <option value="window">
                       {{ $t('play.match_window') }} ({{ windowResolution.width }}×{{ windowResolution.height }})
                     </option>
+                    <option value="1280x720">1280×720 (720p)</option>
                     <option value="1920x1080">1920×1080 (1080p)</option>
+                    <option value="2560x1080">2560×1080 (21:9)</option>
                     <option value="2560x1440">2560×1440 (1440p)</option>
+                    <option value="3440x1440">3440×1440 (21:9)</option>
                     <option value="3840x2160">3840×2160 (4K)</option>
+                    <option value="custom">{{ $t('play.resolution_custom') }}</option>
                   </select>
                 </div>
 
@@ -71,44 +89,92 @@
                   <select id="play-fps" class="form-select" v-model.number="form.fps" :disabled="connecting">
                     <option :value="30">30 FPS</option>
                     <option :value="60">60 FPS</option>
+                    <option :value="90">90 FPS</option>
                     <option :value="120">120 FPS</option>
+                    <option :value="144">144 FPS</option>
                   </select>
                 </div>
 
                 <!-- HiDPI Scale -->
-                <div class="col-md-3">
+                <div class="col-md-4">
                   <label for="play-scale" class="form-label">{{ $t('play.scale') }}</label>
                   <select id="play-scale" class="form-select" v-model.number="form.scale" :disabled="connecting">
-                    <option :value="1.0">1.0×</option>
+                    <option :value="1.0">1.0× (Native)</option>
                     <option :value="1.25">1.25×</option>
-                    <option :value="1.33">1.33×</option>
+                    <option :value="1.333333">1.33× (4:3 Retina)</option>
                     <option :value="1.5">1.5×</option>
-                    <option :value="2.0">2.0×</option>
+                    <option :value="1.75">1.75×</option>
+                    <option :value="2.0">2.0× (2× Retina)</option>
                   </select>
+                  <div v-if="form.scale > 1.0" class="form-text">
+                    {{ $t('play.logical_preview') }}: {{ logicalPreview.width }}×{{ logicalPreview.height }}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Custom Resolution Inputs -->
+              <div v-if="form.resolution === 'custom'" class="row g-3 mb-3">
+                <div class="col-6">
+                  <label for="play-custom-w" class="form-label">{{ $t('play.custom_width') }}</label>
+                  <input
+                    id="play-custom-w"
+                    type="number"
+                    class="form-control"
+                    min="640"
+                    max="7680"
+                    step="2"
+                    v-model.number="form.customWidth"
+                    :disabled="connecting"
+                  />
+                </div>
+                <div class="col-6">
+                  <label for="play-custom-h" class="form-label">{{ $t('play.custom_height') }}</label>
+                  <input
+                    id="play-custom-h"
+                    type="number"
+                    class="form-control"
+                    min="360"
+                    max="4320"
+                    step="2"
+                    v-model.number="form.customHeight"
+                    :disabled="connecting"
+                  />
                 </div>
               </div>
 
               <div class="row g-3 mb-3 align-items-end">
                 <!-- Bitrate -->
                 <div class="col-md-8">
-                  <div class="d-flex justify-content-between align-items-center">
-                    <label for="play-bitrate" class="form-label mb-1">{{ $t('play.bitrate') }}</label>
-                    <span class="badge text-bg-secondary">{{ form.bitrateMbps }} Mbps</span>
+                  <div class="d-flex justify-content-between align-items-center mb-1">
+                    <label for="play-bitrate" class="form-label mb-0">{{ $t('play.bitrate') }}</label>
+                    <div class="input-group input-group-sm" style="width: 118px;">
+                      <input
+                        type="number"
+                        class="form-control text-end"
+                        min="1"
+                        max="150"
+                        step="1"
+                        v-model.number="form.bitrateMbps"
+                        :disabled="connecting"
+                      />
+                      <span class="input-group-text">Mbps</span>
+                    </div>
                   </div>
                   <input
                     id="play-bitrate"
                     type="range"
                     class="form-range"
-                    min="5"
-                    max="80"
+                    min="1"
+                    max="150"
                     step="1"
                     v-model.number="form.bitrateMbps"
                     :disabled="connecting"
                   />
                   <div class="d-flex justify-content-between small text-muted">
-                    <span>5 Mbps</span>
-                    <span>40 Mbps</span>
-                    <span>80 Mbps</span>
+                    <span>1 Mbps</span>
+                    <span>50 Mbps</span>
+                    <span>100 Mbps</span>
+                    <span>150 Mbps</span>
                   </div>
                 </div>
 
@@ -123,8 +189,51 @@
                 </div>
               </div>
 
-              <!-- Toggles -->
-              <div class="d-flex flex-wrap gap-4 mb-4 pt-1">
+              <div class="row g-3 mb-4">
+                <!-- Color Range -->
+                <div class="col-md-4">
+                  <label for="play-color-range" class="form-label">{{ $t('play.color_range') }}</label>
+                  <select id="play-color-range" class="form-select" v-model="form.fullRange" :disabled="connecting">
+                    <option :value="false">{{ $t('play.color_limited') }}</option>
+                    <option :value="true">{{ $t('play.color_full') }}</option>
+                  </select>
+                </div>
+
+                <!-- Packet Size / MTU -->
+                <div class="col-md-4">
+                  <label for="play-packetsize" class="form-label">{{ $t('play.packetsize') }}</label>
+                  <select id="play-packetsize" class="form-select" v-model.number="form.packetsize" :disabled="connecting">
+                    <option :value="0">{{ $t('play.packetsize_auto') }} ({{ serverConfig.defaultPacketsize }} B)</option>
+                    <option :value="1024">1024 B (Conservative VPN)</option>
+                    <option :value="1150">1150 B (WireGuard / MTU 1280)</option>
+                    <option :value="1200">1200 B (Standard)</option>
+                    <option :value="1392">1392 B (LAN)</option>
+                  </select>
+                </div>
+
+                <!-- Jitter Buffer Mode -->
+                <div class="col-md-4">
+                  <label for="play-jitter-mode" class="form-label">{{ $t('play.jitter_mode') }}</label>
+                  <select id="play-jitter-mode" class="form-select" v-model="form.jitterMode" :disabled="connecting">
+                    <option value="ultra">{{ $t('play.jitter_ultra') }}</option>
+                    <option value="balanced">{{ $t('play.jitter_balanced') }}</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Section 2: Audio Settings -->
+              <div class="play-section-title">{{ $t('play.section_audio') }}</div>
+              <div class="d-flex flex-wrap gap-4 mb-4">
+                <div class="form-check form-switch">
+                  <input id="play-host-audio" class="form-check-input" type="checkbox" v-model="form.hostAudio" :disabled="connecting" />
+                  <label class="form-check-label" for="play-host-audio">{{ $t('play.host_audio') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
+                  <input id="play-mute-audio" class="form-check-input" type="checkbox" v-model="form.muteAudio" :disabled="connecting" />
+                  <label class="form-check-label" for="play-mute-audio">{{ $t('play.mute_audio') }}</label>
+                </div>
+
                 <div class="form-check form-switch">
                   <input
                     id="play-mic"
@@ -133,34 +242,109 @@
                     v-model="form.enableMic"
                     :disabled="connecting || !serverConfig.micEnabled"
                   />
-                  <label class="form-check-label" for="play-mic">
-                    {{ $t('play.enable_mic') }}
-                  </label>
+                  <label class="form-check-label" for="play-mic">{{ $t('play.enable_mic') }}</label>
+                </div>
+              </div>
+
+              <!-- Section 3: Input Settings -->
+              <div class="play-section-title">{{ $t('play.section_input') }}</div>
+              <div class="row g-3 mb-3">
+                <div class="col-md-4">
+                  <label for="play-mouse-mode" class="form-label">{{ $t('play.mouse_mode') }}</label>
+                  <select id="play-mouse-mode" class="form-select" v-model="form.mouseMode" :disabled="connecting">
+                    <option value="desktop">{{ $t('play.mouse_desktop') }}</option>
+                    <option value="gaming">{{ $t('play.mouse_gaming') }}</option>
+                  </select>
+                </div>
+
+                <div class="col-md-4">
+                  <label for="play-shortcuts" class="form-label">{{ $t('play.capture_shortcuts') }}</label>
+                  <select id="play-shortcuts" class="form-select" v-model="form.captureShortcuts" :disabled="connecting">
+                    <option value="fullscreen">{{ $t('play.shortcuts_fullscreen') }}</option>
+                    <option value="always">{{ $t('play.shortcuts_always') }}</option>
+                    <option value="never">{{ $t('play.shortcuts_never') }}</option>
+                  </select>
+                </div>
+
+                <div class="col-md-4">
+                  <label for="play-touch-mode" class="form-label">{{ $t('play.touch_mode') }}</label>
+                  <select id="play-touch-mode" class="form-select" v-model="form.touchMode" :disabled="connecting">
+                    <option value="direct">{{ $t('play.touch_direct') }}</option>
+                    <option value="trackpad">{{ $t('play.touch_trackpad') }}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="d-flex flex-wrap gap-4 mb-4">
+                <div class="form-check form-switch">
+                  <input id="play-swap-ctrl-meta" class="form-check-input" type="checkbox" v-model="form.swapCtrlMeta" :disabled="connecting" />
+                  <label class="form-check-label" for="play-swap-ctrl-meta">{{ $t('play.swap_ctrl_meta') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
+                  <input id="play-reverse-scroll" class="form-check-input" type="checkbox" v-model="form.reverseScroll" :disabled="connecting" />
+                  <label class="form-check-label" for="play-reverse-scroll">{{ $t('play.reverse_scroll') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
+                  <input id="play-enable-gamepad" class="form-check-input" type="checkbox" v-model="form.enableGamepad" :disabled="connecting" />
+                  <label class="form-check-label" for="play-enable-gamepad">{{ $t('play.enable_gamepad') }}</label>
                 </div>
 
                 <div class="form-check form-switch">
                   <input
-                    id="play-clipboard"
+                    id="play-swap-gamepad"
                     class="form-check-input"
                     type="checkbox"
-                    v-model="form.enableClipboard"
-                    :disabled="connecting || !serverConfig.clipboardEnabled"
+                    v-model="form.swapGamepadButtons"
+                    :disabled="connecting || !form.enableGamepad"
                   />
-                  <label class="form-check-label" for="play-clipboard">
-                    {{ $t('play.enable_clipboard') }}
-                  </label>
+                  <label class="form-check-label" for="play-swap-gamepad">{{ $t('play.swap_gamepad_buttons') }}</label>
                 </div>
               </div>
 
-              <div class="d-grid">
+              <!-- Section 4: Host & Overlay -->
+              <div class="play-section-title">{{ $t('play.section_host') }}</div>
+              <div class="row g-3 mb-4 align-items-center">
+                <div class="col-md-6">
+                  <label for="play-hud-mode" class="form-label">{{ $t('play.hud_mode') }}</label>
+                  <select id="play-hud-mode" class="form-select" v-model="form.hudMode" :disabled="connecting">
+                    <option value="expanded">{{ $t('play.hud_expanded') }}</option>
+                    <option value="collapsed">{{ $t('play.hud_collapsed') }}</option>
+                  </select>
+                </div>
+                <div class="col-md-6 pt-md-4">
+                  <div class="form-check form-switch">
+                    <input
+                      id="play-clipboard"
+                      class="form-check-input"
+                      type="checkbox"
+                      v-model="form.enableClipboard"
+                      :disabled="connecting || !serverConfig.clipboardEnabled"
+                    />
+                    <label class="form-check-label" for="play-clipboard">{{ $t('play.enable_clipboard') }}</label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="d-flex gap-2">
                 <button
                   type="submit"
-                  class="btn btn-primary btn-lg d-flex align-items-center justify-content-center gap-2"
+                  class="btn btn-primary btn-lg flex-grow-1 d-flex align-items-center justify-content-center gap-2"
                   :disabled="connecting || loadingConfig || apps.length === 0"
                 >
                   <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
                   <Play v-else :size="18" />
                   <span>{{ connecting ? $t('play.connecting') : $t('play.connect') }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-lg"
+                  :disabled="connecting"
+                  @click="resetDefaults"
+                  :title="$t('play.reset_defaults')"
+                >
+                  {{ $t('play.reset_defaults') }}
                 </button>
               </div>
             </form>
@@ -304,16 +488,34 @@ const serverConfig = reactive({
   defaultPacketsize: 1200,
 });
 
-const form = reactive({
+const DEFAULT_FORM = {
   appid: 0,
-  resolution: 'window',
+  displayMode: 'windowed',
+  resolution: '1920x1080',
+  customWidth: 1920,
+  customHeight: 1080,
   fps: 60,
   bitrateMbps: 20,
   scale: 1.0,
   codec: 'auto',
+  fullRange: false,
+  packetsize: 0,
+  jitterMode: 'ultra',
+  hostAudio: false,
+  muteAudio: false,
   enableMic: false,
+  mouseMode: 'desktop',
+  captureShortcuts: 'fullscreen',
+  touchMode: 'direct',
+  swapCtrlMeta: false,
+  reverseScroll: false,
+  enableGamepad: true,
+  swapGamepadButtons: false,
   enableClipboard: true,
-});
+  hudMode: 'expanded',
+};
+
+const form = reactive({ ...DEFAULT_FORM });
 
 const loadingConfig = ref(true);
 const connecting = ref(false);
@@ -359,6 +561,14 @@ const windowResolution = computed(() => {
   return { width: w, height: h };
 });
 
+const logicalPreview = computed(() => {
+  const dim = resolveDimensions();
+  const scale = Number(form.scale) || 1.0;
+  const lw = Math.max(320, Math.round(dim.width / scale)) & ~1;
+  const lh = Math.max(240, Math.round((lw * dim.height) / Math.max(1, dim.width))) & ~1;
+  return { width: lw, height: lh };
+});
+
 const negotiatedSummary = computed(() => {
   if (!negotiated.value) return '';
   const n = negotiated.value;
@@ -384,15 +594,37 @@ function loadSavedSettings() {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return;
     const saved = JSON.parse(raw);
+    if (['windowed', 'fullscreen'].includes(saved.displayMode)) form.displayMode = saved.displayMode;
     if (typeof saved.resolution === 'string') form.resolution = saved.resolution;
-    if ([30, 60, 120].includes(saved.fps)) form.fps = saved.fps;
-    if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= 5 && saved.bitrateMbps <= 80) {
+    if (typeof saved.customWidth === 'number' && saved.customWidth >= 640 && saved.customWidth <= 7680) {
+      form.customWidth = saved.customWidth;
+    }
+    if (typeof saved.customHeight === 'number' && saved.customHeight >= 360 && saved.customHeight <= 4320) {
+      form.customHeight = saved.customHeight;
+    }
+    if ([30, 60, 90, 120, 144].includes(saved.fps)) form.fps = saved.fps;
+    if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= 1 && saved.bitrateMbps <= 150) {
       form.bitrateMbps = saved.bitrateMbps;
     }
-    if ([1, 1.25, 1.33, 1.5, 2].includes(saved.scale)) form.scale = saved.scale;
+    if (typeof saved.scale === 'number' && saved.scale >= 1.0 && saved.scale <= 2.0) {
+      form.scale = saved.scale;
+    }
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
+    if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
+    if ([0, 1024, 1150, 1200, 1392].includes(saved.packetsize)) form.packetsize = saved.packetsize;
+    if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
+    if (typeof saved.hostAudio === 'boolean') form.hostAudio = saved.hostAudio;
+    if (typeof saved.muteAudio === 'boolean') form.muteAudio = saved.muteAudio;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
+    if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
+    if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
+    if (['direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
+    if (typeof saved.swapCtrlMeta === 'boolean') form.swapCtrlMeta = saved.swapCtrlMeta;
+    if (typeof saved.reverseScroll === 'boolean') form.reverseScroll = saved.reverseScroll;
+    if (typeof saved.enableGamepad === 'boolean') form.enableGamepad = saved.enableGamepad;
+    if (typeof saved.swapGamepadButtons === 'boolean') form.swapGamepadButtons = saved.swapGamepadButtons;
     if (typeof saved.enableClipboard === 'boolean') form.enableClipboard = saved.enableClipboard;
+    if (['expanded', 'collapsed'].includes(saved.hudMode)) form.hudMode = saved.hudMode;
     if (typeof saved.appid === 'number') form.appid = saved.appid;
   } catch (_) {
     // Ignore corrupt localStorage entries
@@ -401,20 +633,16 @@ function loadSavedSettings() {
 
 function saveSettings() {
   try {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        appid: form.appid,
-        resolution: form.resolution,
-        fps: form.fps,
-        bitrateMbps: form.bitrateMbps,
-        scale: form.scale,
-        codec: form.codec,
-        enableMic: form.enableMic,
-        enableClipboard: form.enableClipboard,
-      })
-    );
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...form }));
   } catch (_) {}
+}
+
+function resetDefaults() {
+  const currentAppId = form.appid;
+  Object.assign(form, DEFAULT_FORM);
+  form.appid = currentAppId;
+  if (!serverConfig.micEnabled) form.enableMic = false;
+  if (!serverConfig.clipboardEnabled) form.enableClipboard = false;
 }
 
 watch(form, saveSettings, { deep: true });
@@ -422,6 +650,11 @@ watch(form, saveSettings, { deep: true });
 function resolveDimensions() {
   if (form.resolution === 'window') {
     return windowResolution.value;
+  }
+  if (form.resolution === 'custom') {
+    const cw = Math.max(640, Math.min(7680, Math.round(Number(form.customWidth) || 1920))) & ~1;
+    const ch = Math.max(360, Math.min(4320, Math.round(Number(form.customHeight) || 1080))) & ~1;
+    return { width: cw, height: ch };
   }
   const [w, h] = form.resolution.split('x').map((n) => parseInt(n, 10));
   return { width: w || 1920, height: h || 1080 };
@@ -593,7 +826,7 @@ async function startStream() {
 
   // Unlock video audio directly on user gesture
   if (videoRef.value) {
-    videoRef.value.muted = false;
+    videoRef.value.muted = Boolean(form.muteAudio);
   }
 
   const newSession = new WebRtcStreamSession({
@@ -623,17 +856,23 @@ async function startStream() {
   session = newSession;
 
   try {
+    const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
     const result = await newSession.connect(
       {
         width,
         height,
         fps: form.fps,
-        bitrateKbps: form.bitrateMbps * 1000,
+        bitrateKbps: bitrateMbps * 1000,
         scale: form.scale,
         codec: form.codec,
         appid: form.appid,
         enableMic: form.enableMic && serverConfig.micEnabled,
         enableClipboard: form.enableClipboard && serverConfig.clipboardEnabled,
+        hostAudio: form.hostAudio,
+        muteAudio: form.muteAudio,
+        fullRange: form.fullRange,
+        packetsize: form.packetsize,
+        jitterMode: form.jitterMode,
       },
       videoRef.value
     );
@@ -641,7 +880,7 @@ async function startStream() {
     if (!result) return;
     negotiated.value = result.negotiated;
     isStreaming.value = true;
-    hudCollapsed.value = false;
+    hudCollapsed.value = form.hudMode === 'collapsed';
 
     await nextTick();
     stageRef.value?.focus();
@@ -654,8 +893,25 @@ async function startStream() {
       onPointerLockChange: (locked) => {
         isPointerLocked.value = locked;
       },
+      onRequestPointerLock: () => {
+        togglePointerLock();
+      },
+      options: {
+        mouseMode: form.mouseMode,
+        reverseScroll: form.reverseScroll,
+        swapCtrlMeta: form.swapCtrlMeta,
+        touchMode: form.touchMode,
+        enableGamepad: form.enableGamepad,
+        swapGamepadButtons: form.swapGamepadButtons,
+      },
     });
     inputHandler.attach();
+
+    if (form.displayMode === 'fullscreen' && !document.fullscreenElement) {
+      toggleFullscreen();
+    } else if (form.captureShortcuts === 'always' && navigator.keyboard?.lock) {
+      navigator.keyboard.lock().catch(() => {});
+    }
   } catch (err) {
     errorMsg.value = err?.message || 'Failed to establish WebRTC session';
     await cleanupLocalSession({ notifyServer: false });
@@ -700,12 +956,12 @@ async function toggleFullscreen() {
   try {
     if (!document.fullscreenElement) {
       await stageRef.value.requestFullscreen();
-      if (navigator.keyboard?.lock) {
+      if (form.captureShortcuts !== 'never' && navigator.keyboard?.lock) {
         navigator.keyboard.lock().catch(() => {});
       }
     } else {
       await document.exitFullscreen();
-      if (navigator.keyboard?.unlock) {
+      if (form.captureShortcuts !== 'always' && navigator.keyboard?.unlock) {
         navigator.keyboard.unlock();
       }
     }
@@ -788,7 +1044,18 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .play-setup-container {
-  max-width: 760px;
+  max-width: 860px;
+}
+
+.play-section-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--bs-secondary-color);
+  border-bottom: 1px solid var(--bs-border-color);
+  padding-bottom: 0.35rem;
+  margin-bottom: 0.85rem;
 }
 
 .play-setup-card {
