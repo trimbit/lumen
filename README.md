@@ -45,6 +45,8 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Low latency** — Native async `VTCompressionSession` pipeline with bounded 2-frame in-flight backpressure, zero B-frame reordering, and monotonic wall-clock PTS for consistent latency across 120Hz/60Hz/idle transitions.
 
+- **Built-in WebRTC browser client (`/play`)** — Stream directly to any modern web browser via `https://<host>:47990/play` with hardware-decoded H.265/H.264 video, stereo Opus audio, Moonlight-compatible binary input (`input::passthrough`), clipboard sync, microphone passthrough, and PWA fullscreen support. Reuses Lumen's multi-session capture/encode pipeline so Moonlight clients and web browsers can connect simultaneously and coexist on the same virtual display.
+
 ---
 
 ## Requirements
@@ -241,6 +243,11 @@ capture_dynamic_range_macos = auto
 # hdr_min_luminance_macos = -1
 # hdr_max_cll_macos = -1
 # hdr_max_fall_macos = -1
+
+# Optional trusted TLS cert/key for the Web UI & /play WebRTC signaling (SNI-switched on :47990;
+# leaves Moonlight pairing cert/pkey untouched so existing paired clients stay valid)
+# web_cert = /path/to/fullchain.pem
+# web_pkey = /path/to/privkey.pem
 ```
 
 ### Adding Apps (apps.json)

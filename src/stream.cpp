@@ -845,8 +845,9 @@ namespace stream {
     for (auto pos = std::begin(*_sessions); pos != std::end(*_sessions); ++pos) {
       auto session_p = *pos;
 
-      // Skip sessions that are already established
-      if (session_p->control.peer) {
+      // Skip WebRTC sessions (they do not use ENet control peers) and sessions
+      // that are already established.
+      if (session_p->webrtc || session_p->control.peer) {
         continue;
       }
 

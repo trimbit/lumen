@@ -445,8 +445,10 @@ namespace webrtc {
       std::shared_ptr<webrtc_session_sink_t> sink;
     };
 
+    std::mutex g_prepare_mutex;
     std::mutex g_sessions_mutex;
     std::unordered_map<std::string, std::shared_ptr<managed_session_t>> g_sessions;
+    int g_pending_sessions {0};
 
     void schedule_async_stop(std::string session_id) {
       std::thread([sid = std::move(session_id)]() {
@@ -1246,10 +1248,10 @@ namespace webrtc {
             next_send_time = now;
           }
 
-          const std::size_t wire_bytes = pkt->size();
           if (cfg_.abs_send_time_ext_id > 0) {
             stamp_abs_send_time_extension(*pkt, cfg_.abs_send_time_ext_id, current_abs_send_time_24bit());
           }
+          const std::size_t wire_bytes = pkt->size();
 
           const std::uint16_t orig_seq = read_be16(pkt->data() + 2);
           const std::uint32_t rtp_ts = (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>((*pkt)[4])) << 24) |
@@ -1625,7 +1627,7 @@ namespace webrtc {
 
   int session_count() {
     std::lock_guard lg {g_sessions_mutex};
-    return static_cast<int>(g_sessions.size());
+    return static_cast<int>(g_sessions.size()) + g_pending_sessions;
   }
 
   offer_response_t create_session(const offer_request_t &req) {
@@ -1728,26 +1730,50 @@ namespace webrtc {
     launch_session->control_connect_data = launch_session_id;
 
     std::string scale_override_key;
-    if (scale > 1.0 && scale <= 2.0) {
+    if (scale >= 1.0 && scale <= 2.0) {
       scale_override_key = config::normalize_virtual_display_client_id(launch_session->unique_id);
       if (!scale_override_key.empty()) {
+        std::lock_guard lg {g_sessions_mutex};
         config::video.virtual_display_scale_overrides[scale_override_key] = scale;
       }
     }
 
     auto cleanup_scale_guard = util::fail_guard([&]() {
       if (!scale_override_key.empty()) {
+        std::lock_guard lg {g_sessions_mutex};
         config::video.virtual_display_scale_overrides.erase(scale_override_key);
       }
     });
 
-    const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
-    auto prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app);
-    if (!prep.ok) {
-      resp.status_code = prep.status_code;
-      resp.error = prep.status_message;
-      return resp;
+    stream::host_session_prepare_result_t prep {};
+    bool pending_reserved = false;
+    {
+      std::lock_guard prep_lg {g_prepare_mutex};
+      const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
+      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app);
+      if (!prep.ok) {
+        resp.status_code = prep.status_code;
+        resp.error = prep.status_message;
+        return resp;
+      }
+      {
+        std::lock_guard lg {g_sessions_mutex};
+        ++g_pending_sessions;
+        pending_reserved = true;
+      }
     }
+
+    auto cleanup_host_guard = util::fail_guard([&]() {
+      if (pending_reserved) {
+        std::lock_guard lg {g_sessions_mutex};
+        --g_pending_sessions;
+        pending_reserved = false;
+      }
+      if (prep.configured_display && stream::total_active_session_count() == 0) {
+        display_device::revert_configuration();
+        platf::virtual_display_destroy();
+      }
+    });
 
     // Configure libdatachannel PeerConnection
     rtc::Configuration rtc_cfg;
@@ -1892,16 +1918,19 @@ namespace webrtc {
     sink->bind_stream_session(stream_session);
     stream::session::attach_webrtc(*stream_session, sink);
 
-    std::mutex gather_mutex;
-    std::condition_variable gather_cv;
-    bool gathering_done = false;
-    pc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState state) {
+    struct gather_state_t {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done {false};
+    };
+    auto gather_state = std::make_shared<gather_state_t>();
+    pc->onGatheringStateChange([gather_state](rtc::PeerConnection::GatheringState state) {
       if (state == rtc::PeerConnection::GatheringState::Complete) {
         {
-          std::lock_guard lg {gather_mutex};
-          gathering_done = true;
+          std::lock_guard lg {gather_state->mutex};
+          gather_state->done = true;
         }
-        gather_cv.notify_all();
+        gather_state->cv.notify_all();
       }
     });
 
@@ -1911,6 +1940,7 @@ namespace webrtc {
       pc->setRemoteDescription(*remote_desc);
       pc->setLocalDescription(rtc::Description::Type::Answer);
     } catch (const std::exception &e) {
+      pc->onGatheringStateChange(nullptr);
       sink->close();
       resp.status_code = 500;
       resp.error = std::string("WebRTC SDP negotiation failed: ") + e.what();
@@ -1918,9 +1948,9 @@ namespace webrtc {
     }
 
     {
-      std::unique_lock lk {gather_mutex};
-      gather_cv.wait_for(lk, 3s, [&]() {
-        return gathering_done;
+      std::unique_lock lk {gather_state->mutex};
+      gather_state->cv.wait_for(lk, 3s, [&]() {
+        return gather_state->done;
       });
     }
     pc->onGatheringStateChange(nullptr);
@@ -1943,6 +1973,10 @@ namespace webrtc {
     {
       std::lock_guard lg {g_sessions_mutex};
       g_sessions.emplace(session_id, managed);
+      if (pending_reserved) {
+        --g_pending_sessions;
+        pending_reserved = false;
+      }
     }
 
     if (stream::session::start(*stream_session, remote_addr) != 0) {
@@ -1956,6 +1990,7 @@ namespace webrtc {
       return resp;
     }
 
+    cleanup_host_guard.disable();
     cleanup_scale_guard.disable();
 
     resp.ok = true;
@@ -2002,6 +2037,7 @@ namespace webrtc {
       stream::session::join(*managed->stream_session);
     }
     if (!managed->scale_override_key.empty()) {
+      std::lock_guard lg {g_sessions_mutex};
       config::video.virtual_display_scale_overrides.erase(managed->scale_override_key);
     }
     return true;

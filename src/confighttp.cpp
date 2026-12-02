@@ -860,6 +860,36 @@ namespace confighttp {
     response->write(SimpleWeb::StatusCode::success_ok, in, headers);
   }
 
+  void getSunshinePlayingSvg(resp_https_t response, req_https_t request) {
+    print_req(request);
+
+    std::ifstream in(WEB_DIR "images/sunshine-playing.svg", std::ios::binary);
+    if (!in) {
+      not_found(response, request);
+      return;
+    }
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "image/svg+xml");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+  }
+
+  void getSunshinePlayingPng(resp_https_t response, req_https_t request) {
+    print_req(request);
+
+    std::ifstream in(WEB_DIR "images/sunshine-playing.png", std::ios::binary);
+    if (!in) {
+      not_found(response, request);
+      return;
+    }
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "image/png");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+  }
+
   /**
    * @brief Check if a path is a child of another path.
    * @param base The base path.
@@ -1963,6 +1993,8 @@ namespace confighttp {
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
+    server.resource["^/images/sunshine-playing.svg$"]["GET"] = getSunshinePlayingSvg;
+    server.resource["^/images/sunshine-playing.png$"]["GET"] = getSunshinePlayingPng;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
     const auto bind_address = net::get_bind_address(address_family);
