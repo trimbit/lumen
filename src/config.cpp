@@ -1376,6 +1376,8 @@ namespace config {
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
+    path_f(vars, "web_pkey", nvhttp.web_pkey);
+    path_f(vars, "web_cert", nvhttp.web_cert);
     string_f(vars, "sunshine_name", nvhttp.sunshine_name);
     path_f(vars, "log_path", config::sunshine.log_file);
     path_f(vars, "file_state", nvhttp.file_state);

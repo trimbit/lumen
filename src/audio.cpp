@@ -156,6 +156,8 @@ namespace audio {
 
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_INBAND_FEC(1));
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_PACKET_LOSS_PERC(5));
 
     BOOST_LOG(info) << "Opus initialized: "sv << stream.sampleRate / 1000 << " kHz, "sv
                     << stream.channelCount << " channels, "sv

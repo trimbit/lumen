@@ -44,6 +44,7 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
+#include "webrtc_transport.h"
 
 using namespace std::literals;
 
@@ -1160,33 +1161,6 @@ namespace nvhttp {
       }
     }
 
-    if (rtsp_stream::session_count() == 0) {
-      // The display should be restored in case something fails as there are no other sessions.
-      revert_display_configuration = true;
-
-      // We want to prepare display only if there are no active sessions at
-      // the moment. This should be done before probing encoders as it could
-      // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
-
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors).
-      if (video::probe_encoders()) {
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
-        tree.put("root.gamesession", 0);
-
-        return;
-      }
-
-      // Create virtual display after encoder probing succeeds (macOS).
-      // Must happen after probe_encoders() because the virtual display
-      // can't be captured during the encoder test phase.
-      display_device::create_virtual_display(config::video, *launch_session);
-    }
-
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
@@ -1198,16 +1172,14 @@ namespace nvhttp {
       return;
     }
 
-    if (appid > 0) {
-      auto err = proc::proc.execute((int) appid, launch_session);
-      if (err) {
-        tree.put("root.<xmlattr>.status_code", err);
-        tree.put("root.<xmlattr>.status_message", "Failed to start the specified application");
-        tree.put("root.gamesession", 0);
-
-        return;
-      }
+    auto prep = stream::prepare_host_session(launch_session, static_cast<int>(appid), appid > 0);
+    if (!prep.ok) {
+      tree.put("root.<xmlattr>.status_code", prep.status_code);
+      tree.put("root.<xmlattr>.status_message", prep.status_message);
+      tree.put("root.gamesession", 0);
+      return;
     }
+    revert_display_configuration = prep.configured_display;
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
@@ -1267,33 +1239,11 @@ namespace nvhttp {
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
-    const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    const bool no_active_sessions {stream::total_active_session_count() == 0};
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args);
-
-    if (no_active_sessions) {
-      // We want to prepare display only if there are no active sessions at
-      // the moment. This should be done before probing encoders as it could
-      // change the active displays.
-      display_device::configure_display(config::video, *launch_session);
-
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors).
-      if (video::probe_encoders()) {
-        tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
-
-        return;
-      }
-
-      // Create virtual display after encoder probing succeeds (macOS)
-      display_device::create_virtual_display(config::video, *launch_session);
-    }
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1303,6 +1253,14 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
       tree.put("root.gamesession", 0);
 
+      return;
+    }
+
+    auto prep = stream::prepare_host_session(launch_session, 0, false);
+    if (!prep.ok) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", prep.status_code);
+      tree.put("root.<xmlattr>.status_message", prep.status_message);
       return;
     }
 
@@ -1337,6 +1295,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
 
     rtsp_stream::terminate_sessions();
+    webrtc::terminate_sessions();
 
     if (proc::proc.running() > 0) {
       proc::proc.terminate();

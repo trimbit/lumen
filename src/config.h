@@ -227,6 +227,9 @@ namespace config {
     std::string file_state;
 
     std::string external_ip;
+
+    std::string web_pkey;
+    std::string web_cert;
   };
 
   struct input_t {
