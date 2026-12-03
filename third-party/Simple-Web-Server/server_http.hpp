@@ -158,6 +158,12 @@ namespace SimpleWeb {
         std::ostream::write(ptr, n);
       }
 
+      /// Refresh the connection timeout (e.g., after sending each chunk of a streamed response).
+      void reset_timeout(long seconds = -1) noexcept {
+        if(session && session->connection)
+          session->connection->set_timeout(seconds < 0 ? timeout_content : seconds);
+      }
+
       /// Convenience function for writing status line, potential header fields, and empty content.
       void write(StatusCode status_code = StatusCode::success_ok, const CaseInsensitiveMultimap &header = CaseInsensitiveMultimap()) {
         *this << "HTTP/1.1 " << SimpleWeb::status_code(status_code) << "\r\n";

@@ -285,7 +285,7 @@ namespace clipboard_file_pull {
     return frame;
   }
 
-  void request_chunk(
+  std::string request_chunk(
     std::uint64_t sid,
     std::string_view offer_id,
     std::uint32_t index,
@@ -294,15 +294,15 @@ namespace clipboard_file_pull {
     chunk_callback_t on_complete
   ) {
     if (!on_complete) {
-      return;
+      return {};
     }
     if (!config::input.clipboard_sync) {
       on_complete({false, 403, "clipboard_sync_disabled", {}});
-      return;
+      return {};
     }
     if (!clipboard_file_offer::is_valid_id(offer_id) || length == 0 || length > kMaxChunk) {
       on_complete({false, 400, "bad_request", {}});
-      return;
+      return {};
     }
 
     hooks_t hooks;
@@ -313,21 +313,26 @@ namespace clipboard_file_pull {
     const auto client = hooks.session_client(sid);
     if (!client) {
       on_complete({false, 410, "no_session", {}});
-      return;
+      return {};
     }
 
     std::string ticket;
+    bool busy = false;
     {
       std::lock_guard lk(g_mu);
       if (g_pending.size() >= kMaxPending) {
-        on_complete({false, 503, "busy", {}});
-        return;
+        busy = true;
+      } else {
+        ticket = make_ticket();
+        const auto timeout = hooks.chunk_timeout.count() > 0 ?
+                               chunk_deadline(length, hooks.chunk_timeout) :
+                               chunk_deadline(length);
+        g_pending.emplace(ticket, pending_t {on_complete, sid, *client, length, clock_t::now() + timeout});
       }
-      ticket = make_ticket();
-      const auto timeout = hooks.chunk_timeout.count() > 0 ?
-                             chunk_deadline(length, hooks.chunk_timeout) :
-                             chunk_deadline(length);
-      g_pending.emplace(ticket, pending_t {on_complete, sid, *client, length, clock_t::now() + timeout});
+    }
+    if (busy) {
+      on_complete({false, 503, "busy", {}});
+      return {};
     }
     ensure_reaper();
 
@@ -343,10 +348,19 @@ namespace clipboard_file_pull {
       if (cancelled) {
         cancelled({false, 410, "no_session", {}});
       }
-      return;
+      return {};
     }
 
     hooks.send(sid, make_pull_frame(ticket, offer_id, index, offset, length));
+    return ticket;
+  }
+
+  bool cancel_ticket(std::string_view ticket) {
+    if (ticket.empty()) {
+      return false;
+    }
+    std::lock_guard lk(g_mu);
+    return g_pending.erase(std::string(ticket)) > 0;
   }
 
   chunk_result_t pull_chunk_sync(
@@ -365,7 +379,7 @@ namespace clipboard_file_pull {
     };
     auto waiter = std::make_shared<wait_state_t>();
 
-    request_chunk(sid, offer_id, index, offset, length, [waiter](chunk_result_t res) {
+    const std::string ticket = request_chunk(sid, offer_id, index, offset, length, [waiter](chunk_result_t res) {
       {
         std::lock_guard lk(waiter->mu);
         waiter->result = std::move(res);
@@ -377,6 +391,8 @@ namespace clipboard_file_pull {
     std::unique_lock lk(waiter->mu);
     while (!waiter->done) {
       if (cancel && cancel->load(std::memory_order_acquire)) {
+        lk.unlock();
+        cancel_ticket(ticket);
         return {false, 503, "cancelled", {}};
       }
       waiter->cv.wait_for(lk, 100ms);

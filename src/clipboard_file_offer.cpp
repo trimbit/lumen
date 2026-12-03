@@ -846,6 +846,12 @@ namespace clipboard_file_offer {
     }
     frame_out = encode_offer_frame(*res.offer);
     if (frame_out.empty()) {
+      {
+        std::lock_guard lk(g_mu);
+        g_offers.erase(res.offer->id);
+        std::erase(g_order, res.offer->id);
+      }
+      res.offer.reset();
       res.error = "offer_too_large";
     }
     return res;

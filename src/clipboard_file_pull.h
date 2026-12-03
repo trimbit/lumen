@@ -71,7 +71,8 @@ namespace clipboard_file_pull {
   );
 
   /// Request a chunk asynchronously; `on_complete` fires when the chunk arrives, errors, times out, or cancels.
-  void request_chunk(
+  /// Returns the generated 32-hex ticket when queued, or empty string if rejected synchronously.
+  std::string request_chunk(
     std::uint64_t sid,
     std::string_view offer_id,
     std::uint32_t index,
@@ -79,6 +80,9 @@ namespace clipboard_file_pull {
     std::uint64_t length,
     chunk_callback_t on_complete
   );
+
+  /// Remove a pending ticket from the in-flight table without invoking its callback.
+  bool cancel_ticket(std::string_view ticket);
 
   /// Synchronous wrapper around `request_chunk` that honors an optional cancellation flag.
   chunk_result_t pull_chunk_sync(
@@ -150,6 +154,11 @@ namespace clipboard_file_pull {
     if (const auto err_it = request->header.find("X-File-Transfer-Error"); err_it != request->header.end()) {
       err_storage = err_it->second;
       err_view = *err_storage;
+    }
+
+    if (request->content.size() > kMaxChunk) {
+      reply_http({413, "413 Payload Too Large", "{\"error\":\"too_long\"}", true});
+      return;
     }
 
     const auto reply = handle_chunk_request(

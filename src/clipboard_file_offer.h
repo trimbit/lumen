@@ -192,6 +192,9 @@ namespace clipboard_file_offer {
         if (state->remaining == 0) {
           return;
         }
+        if constexpr (requires(resp_element_t &r) { r.reset_timeout(); }) {
+          resp->reset_timeout();
+        }
 
         const auto to_read = static_cast<std::size_t>(
           std::min<std::uint64_t>(state->remaining, state->buffer.size())

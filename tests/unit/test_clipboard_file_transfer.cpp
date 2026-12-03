@@ -276,6 +276,63 @@ TEST_F(ClipboardFileOfferTest, ServesFullAndRangeDownloadsOverHttpListener) {
   EXPECT_TRUE(disabled_resp.starts_with("HTTP/1.1 403")) << disabled_resp.substr(0, 200);
 }
 
+TEST_F(ClipboardFileOfferTest, OversizedOfferFrameRollsBackRegisteredOffer) {
+  const auto big_dir = root / "many_files";
+  fs::create_directories(big_dir);
+  // Create enough files with ~90-char names so the offer JSON exceeds 65490 bytes.
+  const std::string prefix(70, 'f');
+  for (int i = 0; i < 650; ++i) {
+    write_file(big_dir / (prefix + "_" + std::to_string(i) + ".txt"), "x");
+  }
+
+  std::vector<std::uint8_t> frame;
+  const auto res = clipboard_file_offer::build_clipboard_offer_frame({utf8(big_dir)}, frame, "clipboard");
+  EXPECT_EQ(res.error, "offer_too_large");
+  EXPECT_FALSE(res.offer.has_value());
+  EXPECT_TRUE(frame.empty());
+}
+
+TEST_F(ClipboardFileOfferTest, DownloadChunkSenderRefreshesConnectionTimeoutPerChunk) {
+  std::string content(clipboard_file_offer::kDownloadChunkBytes * 2 + 17, 'Z');
+  write_file(root / "streamed.bin", content);
+  const auto offer = clipboard_file_offer::register_paths({utf8(root / "streamed.bin")}, "clipboard").offer;
+  ASSERT_TRUE(offer);
+  auto prep = clipboard_file_offer::prepare_http_download(offer->id, "0", std::nullopt);
+  ASSERT_TRUE(prep.ready);
+
+  struct fake_response_t {
+    int timeout_resets = 0;
+    bool close_connection_after_response = false;
+    std::string written;
+
+    void reset_timeout() {
+      ++timeout_resets;
+    }
+    void write(const char *data, std::streamsize n) {
+      written.append(data, static_cast<std::size_t>(n));
+    }
+    void send(std::function<void(int)> cb) {
+      cb(0);
+    }
+  };
+
+  auto fake_resp = std::make_shared<fake_response_t>();
+  auto state = std::make_shared<clipboard_file_offer::detail::download_stream_state_t>();
+  state->file = std::move(prep.file);
+  state->buffer.resize(clipboard_file_offer::kDownloadChunkBytes);
+  state->offset = 0;
+  state->remaining = prep.remaining;
+
+  auto sender = std::make_shared<clipboard_file_offer::detail::download_chunk_sender_t<std::shared_ptr<fake_response_t>>>();
+  sender->weak_response = fake_resp;
+  sender->state = std::move(state);
+  sender->on_sent(0);
+
+  EXPECT_EQ(fake_resp->written, content);
+  EXPECT_EQ(fake_resp->timeout_resets, 3);
+  EXPECT_FALSE(fake_resp->close_connection_after_response);
+}
+
 #ifdef __APPLE__
 TEST_F(ClipboardFileOfferTest, ExtractsMacOsPasteboardFileUrlsIncludingFileReferenceUrls) {
   const auto p1 = utf8(root / "a.txt");
@@ -484,4 +541,85 @@ TEST_F(ClipboardFilePullTest, EnforcesClientIdentityErrorsAndSessionStopCancella
   EXPECT_FALSE(res2.ok);
   EXPECT_EQ(res2.status, 502);
   EXPECT_EQ(res2.error, "changed");
+}
+
+TEST_F(ClipboardFilePullTest, CancelRemovesPendingTicketAndBusyCallbackDoesNotDeadlock) {
+  const std::string id = "0b5e3a8c1d2f4a6b8c9d0e1f2a3b4c5d0b5e3a8c1d2f4a6b8c9d0e1f2a3b4c5d";
+
+  // Cancelling pull_chunk_sync removes the ticket from g_pending immediately.
+  std::atomic_bool cancel {false};
+  auto fut = std::async(std::launch::async, [&]() {
+    return clipboard_file_pull::pull_chunk_sync(7, id, 0, 0, 16, &cancel);
+  });
+  (void) next_pull_frame();
+  EXPECT_EQ(clipboard_file_pull::pending_count(), 1U);
+  cancel.store(true, std::memory_order_release);
+  const auto cancelled = fut.get();
+  EXPECT_FALSE(cancelled.ok);
+  EXPECT_EQ(cancelled.status, 503);
+  EXPECT_EQ(cancelled.error, "cancelled");
+  EXPECT_EQ(clipboard_file_pull::pending_count(), 0U);
+
+  // Fill kMaxPending tickets, then verify 503 busy callback can safely re-enter pending_count() without deadlocking.
+  for (std::size_t i = 0; i < clipboard_file_pull::kMaxPending; ++i) {
+    const auto ticket = clipboard_file_pull::request_chunk(7, id, 0, 0, 16, [](clipboard_file_pull::chunk_result_t) {});
+    ASSERT_FALSE(ticket.empty());
+  }
+  EXPECT_EQ(clipboard_file_pull::pending_count(), clipboard_file_pull::kMaxPending);
+
+  bool busy_called = false;
+  std::size_t observed_pending = 0;
+  int observed_status = 0;
+  const auto rejected_ticket = clipboard_file_pull::request_chunk(
+    7,
+    id,
+    0,
+    0,
+    16,
+    [&](clipboard_file_pull::chunk_result_t res) {
+      busy_called = true;
+      observed_status = res.status;
+      observed_pending = clipboard_file_pull::pending_count();
+    }
+  );
+  EXPECT_TRUE(rejected_ticket.empty());
+  EXPECT_TRUE(busy_called);
+  EXPECT_EQ(observed_status, 503);
+  EXPECT_EQ(observed_pending, clipboard_file_pull::kMaxPending);
+}
+
+TEST_F(ClipboardFilePullTest, RejectsOversizedChunkedBodyBeforeCopyingContent) {
+  const std::string ticket = "0123456789abcdef0123456789abcdef";
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::socket socket(io);
+  socket.connect({boost::asio::ip::make_address("127.0.0.1"), port});
+
+  // Send a Transfer-Encoding: chunked body exceeding kMaxChunk (4 MiB + 16 bytes) without Content-Length.
+  const std::string header =
+    "POST /api/v1/file-transfer/chunk/" + ticket + " HTTP/1.1\r\n"
+    "Host: localhost\r\n"
+    "Connection: close\r\n"
+    "Transfer-Encoding: chunked\r\n\r\n";
+  boost::asio::write(socket, boost::asio::buffer(header));
+
+  const std::size_t chunk_sz = 1024 * 1024;
+  const std::string chunk_hdr = "100000\r\n";
+  const std::string chunk_data(chunk_sz, 'A');
+  for (int i = 0; i < 4; ++i) {
+    boost::asio::write(socket, boost::asio::buffer(chunk_hdr));
+    boost::asio::write(socket, boost::asio::buffer(chunk_data));
+    boost::asio::write(socket, boost::asio::buffer("\r\n", 2));
+  }
+  const std::string tail = "10\r\n0123456789abcdef\r\n0\r\n\r\n";
+  boost::asio::write(socket, boost::asio::buffer(tail));
+
+  std::string response;
+  std::array<char, 4096> buffer {};
+  boost::system::error_code error;
+  do {
+    const auto n = socket.read_some(boost::asio::buffer(buffer), error);
+    response.append(buffer.data(), n);
+  } while (!error);
+
+  EXPECT_TRUE(response.starts_with("HTTP/1.1 413")) << response.substr(0, 200);
 }

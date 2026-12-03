@@ -547,6 +547,7 @@ namespace clipboard {
     if (state.stager.joinable()) {
       state.stager.join();
     }
+    clipboard_file_pull::clear();
     compounds.clear();
     file_echoes.clear();
     clipboard_file_offer::clear();

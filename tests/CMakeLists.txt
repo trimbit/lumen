@@ -100,6 +100,13 @@ set(SUNSHINE_SOURCES
 # remove main.cpp from the list of sources
 list(REMOVE_ITEM SUNSHINE_SOURCES ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
+if(APPLE)
+    set_source_files_properties(
+            "${CMAKE_SOURCE_DIR}/src/platform/macos/virtual_display.m"
+            "${CMAKE_SOURCE_DIR}/src/platform/macos/clipboard.mm"
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+endif()
+
 add_executable(${PROJECT_NAME}
         ${TEST_SOURCES}
         ${SUNSHINE_SOURCES})
