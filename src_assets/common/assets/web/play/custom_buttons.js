@@ -10,9 +10,26 @@
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
+export const BUILTIN_PRESETS_VERSION = 2;
 export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
 export const MAX_PROFILES_COUNT = 30;
 export const MAX_BUTTONS_PER_PROFILE = 80;
+export const PROFILE_DEVICE_OPTIONS = Object.freeze(['desktop', 'mobile']);
+
+const LEGACY_BUILTIN_BUTTON_IDS = Object.freeze({
+  'macos-office': [
+    'mo-cmd', 'mo-ctrl', 'mo-opt', 'mo-shift', 'mo-esc', 'mo-tab',
+    'mo-kb', 'mo-undo', 'mo-spot', 'mo-copy', 'mo-paste',
+    'mo-lmb', 'mo-rmb', 'mo-sw', 'mo-bs', 'mo-ret',
+  ],
+  'minimal-office': [
+    'min-cmd', 'min-esc', 'min-sw', 'min-lmb', 'min-rmb', 'min-kb',
+  ],
+  'terminal-doc': [
+    'td-ctrlc', 'td-esc', 'td-tab', 'td-up', 'td-left', 'td-down', 'td-right',
+    'td-scrup', 'td-scrdn', 'td-save', 'td-find', 'td-kb', 'td-bs', 'td-ret',
+  ],
+});
 
 export const MODIFIER_OPTIONS = Object.freeze([
   { vk: 0x5b, mask: MODIFIER.META, symbol: '⌘', name: 'Cmd / Win' },
@@ -152,14 +169,19 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: '⌘A', type: 'combo', modifiers: [0x5b], vk: 0x41, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', tone: 'green', width: 52, height: 38 },
       { label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', tone: 'blue', width: 52, height: 38 },
-      { label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', tone: 'amber', width: 52, height: 38 },
       { label: '⌘T', type: 'combo', modifiers: [0x5b], vk: 0x54, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘N', type: 'combo', modifiers: [0x5b], vk: 0x4e, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘R', type: 'combo', modifiers: [0x5b], vk: 0x52, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘H', type: 'combo', modifiers: [0x5b], vk: 0x48, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
       { label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
-      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', width: 62, height: 38 },
+      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 62, height: 38 },
+      { label: '⌘⇧3', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x33, trigger: 'tap', width: 58, height: 38 },
       { label: '⌘⇧4', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌘⌥⎋', type: 'combo', modifiers: [0x5b, 0xa4], vk: 0x1b, trigger: 'tap', tone: 'red', width: 62, height: 38 },
       { label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃↓', type: 'combo', modifiers: [0xa2], vk: 0x28, trigger: 'tap', width: 52, height: 38 },
       { label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', width: 52, height: 38 },
       { label: '⌃→', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', width: 52, height: 38 },
       { label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', tone: 'red', width: 52, height: 38 },
@@ -402,80 +424,138 @@ export function sanitizeButton(raw = {}) {
 export function createBuiltinProfiles() {
   return [
     {
-      id: 'macos-office',
-      name: 'macOS 效率办公',
+      id: 'desktop-shortcuts',
+      name: '桌面 · 防拦截快捷键',
+      device: 'desktop',
       builtin: true,
       buttons: [
-        // Left thumb column: fixed modifiers + Esc/Tab
-        { id: 'mo-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 5, yPct: 56, width: 52, height: 42, shape: 'rounded', tone: 'blue', fontSize: 15, locked: true },
-        { id: 'mo-ctrl', label: '⌃', type: 'key', vk: 0xa2, trigger: 'toggle', xPct: 5, yPct: 67, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'mo-opt', label: '⌥', type: 'key', vk: 0xa4, trigger: 'toggle', xPct: 5, yPct: 77, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'mo-shift', label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle', xPct: 5, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'mo-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 14, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'mo-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 23, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-
-        // Right zone: freely movable floating soft keyboard + fixed shortcuts & mouse keys
-        { id: 'mo-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 95, yPct: 44, width: 46, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
-        { id: 'mo-undo', label: '⌘Z', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', xPct: 86, yPct: 55, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'mo-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95, yPct: 55, width: 52, height: 36, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
-        { id: 'mo-copy', label: '⌘C', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', xPct: 86, yPct: 66, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'mo-paste', label: '⌘V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', xPct: 95, yPct: 66, width: 52, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'mo-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 86, yPct: 77, width: 54, height: 42, shape: 'rounded', tone: 'blue', fontSize: 14, locked: true },
-        { id: 'mo-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 95, yPct: 77, width: 52, height: 42, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'mo-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 76, yPct: 88, width: 60, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'mo-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 86, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'mo-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 95, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
+        // Right-edge compact rail (below default FAB at yPct=32, clear of top HUD & bottom Dock):
+        // focuses strictly on macOS system/browser-intercepted shortcuts that physical keyboards lose in web tabs.
+        { id: 'ds-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 12, locked: true },
+        { id: 'ds-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95.5, yPct: 49.5, width: 58, height: 34, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
+        { id: 'ds-mc', label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', xPct: 95.5, yPct: 56, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'ds-sp-l', label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', xPct: 95.5, yPct: 62.5, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'ds-sp-r', label: '⌃→', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'ds-close', label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 75.5, width: 58, height: 34, shape: 'rounded', tone: 'amber', fontSize: 12, locked: true },
+        { id: 'ds-quit', label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', xPct: 95.5, yPct: 82, width: 58, height: 34, shape: 'rounded', tone: 'red', fontSize: 12, locked: true },
+        { id: 'ds-shot', label: '⌘⇧4', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', xPct: 95.5, yPct: 88.5, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
       ].map(sanitizeButton),
     },
     {
-      id: 'minimal-office',
-      name: '极简高频键',
+      id: 'desktop-minimal',
+      name: '桌面 · 极简角标',
+      device: 'desktop',
       builtin: true,
       buttons: [
-        { id: 'min-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 5, yPct: 76, width: 52, height: 44, shape: 'circle', tone: 'blue', fontSize: 16, locked: true },
-        { id: 'min-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 5, yPct: 89, width: 52, height: 40, shape: 'pill', tone: 'default', fontSize: 12, locked: true },
-        { id: 'min-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 85, yPct: 89, width: 62, height: 40, shape: 'pill', tone: 'default', fontSize: 12, locked: true },
-        { id: 'min-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 86, yPct: 76, width: 54, height: 44, shape: 'circle', tone: 'blue', fontSize: 14, locked: true },
-        { id: 'min-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 95, yPct: 76, width: 50, height: 44, shape: 'circle', tone: 'default', fontSize: 14, locked: true },
-        { id: 'min-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 95, yPct: 89, width: 48, height: 40, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        // Ultra-low-profile ghost corner badges for desktop users who mostly rely on physical keyboard pass-through.
+        { id: 'dm-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 62, width: 58, height: 34, shape: 'pill', tone: 'blue', fontSize: 12, locked: true },
+        { id: 'dm-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'pill', tone: 'green', fontSize: 12, locked: true },
+        { id: 'dm-mc', label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', xPct: 95.5, yPct: 76, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 12, locked: true },
+        { id: 'dm-close', label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 83, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 12, locked: true },
+        { id: 'dm-clip', label: '📋', type: 'action', action: 'clipboard_sync', trigger: 'tap', xPct: 95.5, yPct: 90, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 14, locked: true },
       ].map(sanitizeButton),
     },
     {
-      id: 'terminal-doc',
-      name: '终端与文档',
+      id: 'mobile-onehand',
+      name: '移动 · 极简单手',
+      device: 'mobile',
       builtin: true,
       buttons: [
-        { id: 'td-ctrlc', label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', xPct: 5, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'red', fontSize: 12, locked: true },
-        { id: 'td-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 14, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'td-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 23, yPct: 58, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
-        { id: 'td-up', label: '↑', type: 'key', vk: 0x26, trigger: 'hold', xPct: 14, yPct: 74, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
-        { id: 'td-left', label: '←', type: 'key', vk: 0x25, trigger: 'hold', xPct: 5, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
-        { id: 'td-down', label: '↓', type: 'key', vk: 0x28, trigger: 'hold', xPct: 14, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
-        { id: 'td-right', label: '→', type: 'key', vk: 0x27, trigger: 'hold', xPct: 23, yPct: 87, width: 46, height: 42, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
+        // Portrait & landscape phone-safe layout: zero overlap even on 390x844 portrait and 844x390 landscape.
+        { id: 'm1-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 9, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'blue', fontSize: 16, locked: true },
+        { id: 'm1-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 9, yPct: 89, width: 50, height: 38, shape: 'pill', tone: 'default', fontSize: 12, locked: true },
 
-        { id: 'td-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'hold', xPct: 95, yPct: 52, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
-        { id: 'td-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'hold', xPct: 95, yPct: 64, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
-        { id: 'td-save', label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', xPct: 85, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
-        { id: 'td-find', label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', xPct: 95, yPct: 76, width: 52, height: 38, shape: 'rounded', tone: 'blue', fontSize: 12, locked: true },
-        { id: 'td-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 75, yPct: 88, width: 48, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
-        { id: 'td-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 85, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
-        { id: 'td-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 95, yPct: 88, width: 52, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
+        { id: 'm1-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 91, yPct: 50, width: 48, height: 38, shape: 'pill', tone: 'green', fontSize: 15, locked: false },
+        { id: 'm1-touch', label: '🖱/👆', type: 'action', action: 'touch_mode', trigger: 'tap', xPct: 91, yPct: 63, width: 54, height: 36, shape: 'pill', tone: 'default', fontSize: 12, locked: true },
+        { id: 'm1-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 75, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'blue', fontSize: 14, locked: true },
+        { id: 'm1-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 91, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'default', fontSize: 14, locked: true },
+        { id: 'm1-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 75, yPct: 89, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'm1-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 91, yPct: 89, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'mobile-office',
+      name: '移动 · 办公全键',
+      device: 'mobile',
+      builtin: true,
+      buttons: [
+        // Two-thumb landscape phone / tablet productivity layout (9% X step, 13-14% Y step, >50% clear center).
+        { id: 'mo-cmd', label: '⌘', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 7.5, yPct: 48, width: 50, height: 38, shape: 'rounded', tone: 'blue', fontSize: 15, locked: true },
+        { id: 'mo-ctrl', label: '⌃', type: 'key', vk: 0xa2, trigger: 'toggle', xPct: 7.5, yPct: 61, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mo-opt', label: '⌥', type: 'key', vk: 0xa4, trigger: 'toggle', xPct: 7.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mo-shift', label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle', xPct: 7.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mo-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 16.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mo-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 16.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+
+        { id: 'mo-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 83.5, yPct: 48, width: 50, height: 36, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
+        { id: 'mo-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 92.5, yPct: 48, width: 48, height: 36, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        { id: 'mo-copy', label: '⌘C', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', xPct: 83.5, yPct: 61, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mo-paste', label: '⌘V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', xPct: 92.5, yPct: 61, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mo-undo', label: '⌘Z', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', xPct: 74.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mo-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 83.5, yPct: 74, width: 50, height: 40, shape: 'rounded', tone: 'blue', fontSize: 14, locked: true },
+        { id: 'mo-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 92.5, yPct: 74, width: 50, height: 40, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mo-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 74.5, yPct: 88, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mo-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 83.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mo-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 92.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'mobile-terminal',
+      name: '移动 · 终端与代码',
+      device: 'mobile',
+      builtin: true,
+      buttons: [
+        // Landscape phone / tablet CLI, Vim, TUI, and long-document reading layout.
+        { id: 'mt-ctrlc', label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', xPct: 7.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'red', fontSize: 12, locked: true },
+        { id: 'mt-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 16.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mt-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 25.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mt-up', label: '↑', type: 'key', vk: 0x26, trigger: 'hold', xPct: 16.5, yPct: 73, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
+        { id: 'mt-left', label: '←', type: 'key', vk: 0x25, trigger: 'hold', xPct: 7.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
+        { id: 'mt-down', label: '↓', type: 'key', vk: 0x28, trigger: 'hold', xPct: 16.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
+        { id: 'mt-right', label: '→', type: 'key', vk: 0x27, trigger: 'hold', xPct: 25.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true },
+
+        { id: 'mt-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'hold', xPct: 92.5, yPct: 48, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mt-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'hold', xPct: 92.5, yPct: 61, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mt-save', label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', xPct: 83.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
+        { id: 'mt-find', label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', xPct: 92.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'blue', fontSize: 12, locked: true },
+        { id: 'mt-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 74.5, yPct: 88, width: 48, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        { id: 'mt-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 83.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mt-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 92.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
       ].map(sanitizeButton),
     },
   ];
 }
 
-export function createDefaultCustomButtonsState() {
+export function getRecommendedProfileId(profiles = [], { isTouch = false } = {}) {
+  const preferredId = isTouch ? 'mobile-onehand' : 'desktop-shortcuts';
+  if (profiles.some((p) => p.id === preferredId)) return preferredId;
+  const preferredDevice = isTouch ? 'mobile' : 'desktop';
+  const deviceMatch = profiles.find((p) => p.device === preferredDevice);
+  return deviceMatch?.id || profiles[0]?.id || '';
+}
+
+function isUnmodifiedLegacyBuiltin(profile) {
+  if (!profile || !profile.builtin) return false;
+  const expectedIds = LEGACY_BUILTIN_BUTTON_IDS[profile.id];
+  if (!expectedIds) return false;
+  if (!Array.isArray(profile.buttons) || profile.buttons.length !== expectedIds.length) {
+    return false;
+  }
+  return expectedIds.every((id, idx) => profile.buttons[idx]?.id === id);
+}
+
+export function createDefaultCustomButtonsState({ isTouch = false } = {}) {
   const profiles = createBuiltinProfiles();
   return {
     version: 1,
+    builtinPresetsVersion: BUILTIN_PRESETS_VERSION,
     enabled: false,
     collapsed: false,
     showFloatingBall: true,
     fabPos: { xPct: 95, yPct: 32 },
     globalOpacity: 0.85,
     snapToGrid: true,
-    activeProfileId: profiles[0].id,
+    activeProfileId: getRecommendedProfileId(profiles, { isTouch }),
     profiles,
   };
 }
@@ -496,16 +576,18 @@ export function sanitizeProfile(raw = {}) {
           return clean;
         })
     : [];
+  const device = PROFILE_DEVICE_OPTIONS.includes(src.device) ? src.device : null;
   return {
     id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createProfileId(),
     name: typeof src.name === 'string' && src.name.trim() ? src.name.trim().slice(0, 40) : 'Custom Layout',
+    device,
     builtin: Boolean(src.builtin),
     buttons,
   };
 }
 
-export function loadCustomButtonsState() {
-  const fallback = createDefaultCustomButtonsState();
+export function loadCustomButtonsState({ isTouch = false } = {}) {
+  const fallback = createDefaultCustomButtonsState({ isTouch });
   try {
     const raw = localStorage.getItem(CUSTOM_BUTTONS_STORAGE_KEY);
     if (!raw) return fallback;
@@ -516,7 +598,7 @@ export function loadCustomButtonsState() {
       ? parsed.profiles.filter(isPlainObject).slice(0, MAX_PROFILES_COUNT)
       : [];
     const seenProfileIds = new Set();
-    const profiles =
+    let profiles =
       validProfiles.length > 0
         ? validProfiles.map((p) => {
             const clean = sanitizeProfile(p);
@@ -528,9 +610,49 @@ export function loadCustomButtonsState() {
           })
         : fallback.profiles;
 
-    const activeProfileId = profiles.some((p) => p.id === parsed.activeProfileId)
-      ? parsed.activeProfileId
-      : profiles[0].id;
+    const storedPresetVer = Number(parsed.builtinPresetsVersion) || 1;
+    let activeProfileId = parsed.activeProfileId;
+
+    // Smoothly upgrade legacy v1 built-in profiles while preserving any user edits or custom profiles.
+    if (storedPresetVer < BUILTIN_PRESETS_VERSION) {
+      const hasLegacyBuiltin = profiles.some(
+        (p) => p.builtin && Object.prototype.hasOwnProperty.call(LEGACY_BUILTIN_BUTTON_IDS, p.id)
+      );
+      if (hasLegacyBuiltin) {
+        const preserved = [];
+        let replacedActiveId = false;
+        for (const p of profiles) {
+          if (p.builtin && Object.prototype.hasOwnProperty.call(LEGACY_BUILTIN_BUTTON_IDS, p.id)) {
+            if (isUnmodifiedLegacyBuiltin(p)) {
+              if (p.id === activeProfileId) replacedActiveId = true;
+              continue;
+            }
+            // User modified a legacy built-in layout directly: preserve it as a custom layout.
+            preserved.push({
+              ...p,
+              id: createProfileId(),
+              builtin: false,
+              device: null,
+              name: `${p.name} (自定义)`.slice(0, 40),
+            });
+            if (p.id === activeProfileId) {
+              activeProfileId = preserved[preserved.length - 1].id;
+            }
+          } else {
+            preserved.push(p);
+          }
+        }
+        const freshBuiltins = createBuiltinProfiles();
+        profiles = [...freshBuiltins, ...preserved].slice(0, MAX_PROFILES_COUNT);
+        if (replacedActiveId || !profiles.some((p) => p.id === activeProfileId)) {
+          activeProfileId = getRecommendedProfileId(profiles, { isTouch });
+        }
+      }
+    }
+
+    if (!profiles.some((p) => p.id === activeProfileId)) {
+      activeProfileId = getRecommendedProfileId(profiles, { isTouch });
+    }
 
     const fabPos = isPlainObject(parsed.fabPos)
       ? {
@@ -541,6 +663,7 @@ export function loadCustomButtonsState() {
 
     return {
       version: 1,
+      builtinPresetsVersion: BUILTIN_PRESETS_VERSION,
       enabled: Boolean(parsed.enabled),
       collapsed: Boolean(parsed.collapsed),
       showFloatingBall: parsed.showFloatingBall !== false,
@@ -560,6 +683,10 @@ export function saveCustomButtonsState(state) {
     const src = isPlainObject(state) ? state : createDefaultCustomButtonsState();
     const payload = {
       version: 1,
+      builtinPresetsVersion:
+        Number.isFinite(Number(src.builtinPresetsVersion))
+          ? Number(src.builtinPresetsVersion)
+          : BUILTIN_PRESETS_VERSION,
       enabled: Boolean(src.enabled),
       collapsed: Boolean(src.collapsed),
       showFloatingBall: src.showFloatingBall !== false,

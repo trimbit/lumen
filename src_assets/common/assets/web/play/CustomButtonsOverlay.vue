@@ -349,6 +349,13 @@
                   <span class="cb-pm-badge" :class="p.builtin ? 'cb-pm-badge-builtin' : 'cb-pm-badge-custom'">
                     {{ p.builtin ? $t('play.custom_profile_builtin') : $t('play.custom_profile_custom') }}
                   </span>
+                  <span
+                    v-if="p.device === 'desktop' || p.device === 'mobile'"
+                    class="cb-pm-badge"
+                    :class="p.device === 'desktop' ? 'cb-pm-badge-desktop' : 'cb-pm-badge-mobile'"
+                  >
+                    {{ p.device === 'desktop' ? $t('play.custom_profile_desktop') : $t('play.custom_profile_mobile') }}
+                  </span>
                   <span>{{ $t('play.custom_profile_btn_count', { count: p.buttons.length }) }}</span>
                 </div>
               </div>
@@ -1366,6 +1373,7 @@ import {
   encodeUtf8TextPackets,
 } from './moonlight_input.js';
 import {
+  BUILTIN_PRESETS_VERSION,
   CLIENT_ACTION_OPTIONS,
   KEY_GROUPS,
   MODIFIER_OPTIONS,
@@ -1381,6 +1389,7 @@ import {
   exportAllProfilesJson,
   exportProfileJson,
   formatComboLabel,
+  getRecommendedProfileId,
   modifiersToMask,
   parseImportedProfilesJson,
   sanitizeButton,
@@ -1883,9 +1892,11 @@ function computeButtonAnchor(btn) {
 
 function buttonStyle(btn) {
   const op = btn.opacity !== null && btn.opacity !== undefined ? btn.opacity : props.state.globalOpacity;
+  const halfW = Math.ceil((btn.width || 54) / 2) + 6;
+  const halfH = Math.ceil((btn.height || 42) / 2) + 6;
   const style = {
-    left: `${btn.xPct}%`,
-    top: `${btn.yPct}%`,
+    left: `clamp(${halfW}px, ${btn.xPct}%, calc(100vw - ${halfW}px))`,
+    top: `clamp(${halfH}px, ${btn.yPct}%, calc(100vh - ${halfH}px))`,
     width: `${btn.width}px`,
     height: `${btn.height}px`,
     fontSize: `${btn.fontSize || 13}px`,
@@ -3273,8 +3284,11 @@ function resetPresets() {
   const builtins = createBuiltinProfiles();
   const customOnly = props.state.profiles.filter((p) => !p.builtin);
   props.state.profiles.splice(0, props.state.profiles.length, ...builtins, ...customOnly);
+  props.state.builtinPresetsVersion = BUILTIN_PRESETS_VERSION;
   if (!props.state.profiles.some((p) => p.id === props.state.activeProfileId)) {
-    props.state.activeProfileId = builtins[0].id;
+    const isTouch =
+      typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    props.state.activeProfileId = getRecommendedProfileId(props.state.profiles, { isTouch });
   }
   clearSelection();
   emit('toast', t('play.custom_presets_restored'));
@@ -4265,6 +4279,16 @@ defineExpose({
 .cb-pm-badge-builtin {
   background: rgba(148, 163, 184, 0.2);
   color: #cbd5e1;
+}
+
+.cb-pm-badge-desktop {
+  background: rgba(124, 92, 255, 0.24);
+  color: #c4b5fd;
+}
+
+.cb-pm-badge-mobile {
+  background: rgba(20, 184, 166, 0.24);
+  color: #5eead4;
 }
 
 .cb-pm-rename-input {

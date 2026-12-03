@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BUILTIN_PRESETS_VERSION,
   CUSTOM_BUTTONS_STORAGE_KEY,
   MAX_BUTTONS_PER_PROFILE,
   MAX_IMPORT_JSON_BYTES,
   MAX_PROFILES_COUNT,
+  createBuiltinProfiles,
   createDefaultCustomButtonsState,
   exportAllProfilesJson,
   exportProfileJson,
@@ -151,5 +153,130 @@ test('loadCustomButtonsState survives null elements and saveCustomButtonsState c
     assert.equal(loaded.profiles[0].name, 'Kept');
     assert.equal(loaded.profiles[0].buttons.length, 1);
     assert.equal(loaded.activeProfileId, 'valid-p');
+  });
+});
+
+function computeClampedRect(btn, vw, vh) {
+  const halfW = Math.ceil(btn.width / 2) + 6;
+  const halfH = Math.ceil(btn.height / 2) + 6;
+  const cx = Math.max(halfW, Math.min(vw - halfW, (btn.xPct / 100) * vw));
+  const cy = Math.max(halfH, Math.min(vh - halfH, (btn.yPct / 100) * vh));
+  return {
+    left: cx - btn.width / 2,
+    right: cx + btn.width / 2,
+    top: cy - btn.height / 2,
+    bottom: cy + btn.height / 2,
+  };
+}
+
+function rectsOverlap(a, b) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+test('built-in desktop and mobile presets are device-aware and have zero button overlap on target viewports', () => {
+  const desktopDefault = createDefaultCustomButtonsState({ isTouch: false });
+  assert.equal(desktopDefault.activeProfileId, 'desktop-shortcuts');
+  assert.equal(desktopDefault.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+
+  const mobileDefault = createDefaultCustomButtonsState({ isTouch: true });
+  assert.equal(mobileDefault.activeProfileId, 'mobile-onehand');
+
+  const profiles = createBuiltinProfiles();
+  const byId = new Map(profiles.map((p) => [p.id, p]));
+  assert.ok(byId.has('desktop-shortcuts'));
+  assert.ok(byId.has('desktop-minimal'));
+  assert.ok(byId.has('mobile-onehand'));
+  assert.ok(byId.has('mobile-office'));
+  assert.ok(byId.has('mobile-terminal'));
+
+  const viewportMatrix = [
+    ['desktop-shortcuts', [[1024, 720], [1280, 720], [1440, 900], [1920, 1080]]],
+    ['desktop-minimal', [[1024, 720], [1440, 900]]],
+    ['mobile-onehand', [[390, 844], [844, 390], [667, 375], [1024, 768]]],
+    ['mobile-office', [[667, 375], [844, 390], [1024, 768]]],
+    ['mobile-terminal', [[667, 375], [844, 390], [1024, 768]]],
+  ];
+
+  for (const [profileId, viewports] of viewportMatrix) {
+    const profile = byId.get(profileId);
+    for (const [vw, vh] of viewports) {
+      const rects = profile.buttons.map((b) => ({ id: b.id, rect: computeClampedRect(b, vw, vh) }));
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          assert.equal(
+            rectsOverlap(rects[i].rect, rects[j].rect),
+            false,
+            `${profileId} buttons ${rects[i].id} and ${rects[j].id} overlap at ${vw}x${vh}`
+          );
+        }
+      }
+      // Ensure buttons stay clear of default FAB at (95%, 32%)
+      if (profile.device === 'desktop') {
+        const fabRect = {
+          left: 0.95 * vw - 18,
+          right: 0.95 * vw + 18,
+          top: 0.32 * vh - 18,
+          bottom: 0.32 * vh + 18,
+        };
+        for (const item of rects) {
+          assert.equal(
+            rectsOverlap(item.rect, fabRect),
+            false,
+            `${profileId} button ${item.id} overlaps default FAB at ${vw}x${vh}`
+          );
+        }
+      }
+    }
+  }
+});
+
+test('loadCustomButtonsState smoothly upgrades legacy v1 built-ins while preserving custom edits', () => {
+  withMockLocalStorage((map) => {
+    const legacyUnmodified = {
+      version: 1,
+      enabled: true,
+      activeProfileId: 'macos-office',
+      profiles: [
+        {
+          id: 'macos-office',
+          name: 'macOS 效率办公',
+          builtin: true,
+          buttons: [
+            'mo-cmd', 'mo-ctrl', 'mo-opt', 'mo-shift', 'mo-esc', 'mo-tab',
+            'mo-kb', 'mo-undo', 'mo-spot', 'mo-copy', 'mo-paste',
+            'mo-lmb', 'mo-rmb', 'mo-sw', 'mo-bs', 'mo-ret',
+          ].map((id) => ({ id, label: 'K', type: 'key', vk: 0x41 })),
+        },
+        {
+          id: 'minimal-office',
+          name: '极简高频键',
+          builtin: true,
+          buttons: [
+            { id: 'min-cmd', label: '⌘', type: 'key', vk: 0x5b },
+            { id: 'custom-added', label: 'X', type: 'key', vk: 0x58 },
+          ],
+        },
+        {
+          id: 'my-custom',
+          name: '我的方案',
+          builtin: false,
+          buttons: [{ id: 'c1', label: 'A', type: 'key', vk: 0x41 }],
+        },
+      ],
+    };
+
+    map.set(CUSTOM_BUTTONS_STORAGE_KEY, JSON.stringify(legacyUnmodified));
+    const upgradedDesktop = loadCustomButtonsState({ isTouch: false });
+    assert.equal(upgradedDesktop.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+    assert.equal(upgradedDesktop.activeProfileId, 'desktop-shortcuts');
+    // 5 fresh built-ins + 1 modified legacy built-in preserved as custom + 1 user custom profile
+    assert.equal(upgradedDesktop.profiles.length, 7);
+    assert.equal(upgradedDesktop.profiles.filter((p) => p.builtin).length, 5);
+    assert.ok(upgradedDesktop.profiles.some((p) => p.id === 'my-custom' && !p.builtin));
+    assert.ok(upgradedDesktop.profiles.some((p) => p.name.includes('极简高频键') && !p.builtin));
+
+    // On a touch device, an unmodified legacy active profile upgrades to mobile-onehand
+    const upgradedMobile = loadCustomButtonsState({ isTouch: true });
+    assert.equal(upgradedMobile.activeProfileId, 'mobile-onehand');
   });
 });

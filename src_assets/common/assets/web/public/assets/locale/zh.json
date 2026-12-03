@@ -817,6 +817,8 @@
     "custom_save_as_profile_hint": "将当前布局另存为新的自定义方案",
     "custom_profile_builtin": "内置",
     "custom_profile_custom": "自定义",
+    "custom_profile_desktop": "桌面",
+    "custom_profile_mobile": "移动",
     "custom_profile_btn_count": "{count} 个按键",
     "custom_export_current": "当前方案",
     "custom_export_all": "全部方案",

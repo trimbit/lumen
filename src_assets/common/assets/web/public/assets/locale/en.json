@@ -817,6 +817,8 @@
     "custom_save_as_profile_hint": "Save current layout as a new custom profile",
     "custom_profile_builtin": "Built-in",
     "custom_profile_custom": "Custom",
+    "custom_profile_desktop": "Desktop",
+    "custom_profile_mobile": "Mobile",
     "custom_profile_btn_count": "{count} keys",
     "custom_export_current": "Current Profile",
     "custom_export_all": "All Profiles",
