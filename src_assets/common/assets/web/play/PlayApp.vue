@@ -533,6 +533,7 @@
           :style="videoStyle"
           autoplay
           playsinline
+          webkit-playsinline
         ></video>
         <canvas
           v-show="webglActive"
@@ -1797,7 +1798,9 @@ let webglRenderer = null;
 let wakeLockSentinel = null;
 let toastTimer = null;
 let resizeTimer = null;
+let orientationTimer = null;
 let scaleUpdateTimer = null;
+let defaultThemeColor = '#0f172a';
 const isMacClient =
   typeof navigator !== 'undefined' &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
@@ -1819,6 +1822,49 @@ const windowResolution = computed(() => {
   const w = Math.max(640, Math.round(windowSize.width * dpr)) & ~1;
   const h = Math.max(360, Math.round(windowSize.height * dpr)) & ~1;
   return { width: w, height: h };
+});
+
+function syncWindowMetrics() {
+  if (typeof window === 'undefined') return;
+  let w = window.innerWidth || 1920;
+  let h = window.innerHeight || 1080;
+  if (isStreaming.value && stageRef.value) {
+    const rect = stageRef.value.getBoundingClientRect();
+    const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(stageRef.value) : null;
+    const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 0;
+    const padY = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 0;
+    const innerW = Math.round(rect.width - padX);
+    const innerH = Math.round(rect.height - padY);
+    if (innerW > 0 && innerH > 0) {
+      w = innerW;
+      h = innerH;
+    }
+  }
+  windowSize.width = w;
+  windowSize.height = h;
+  windowSize.dpr = window.devicePixelRatio || 1;
+}
+
+function applyStreamingDocumentChrome(streaming) {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle('play-streaming-active', Boolean(streaming));
+  document.body?.classList.toggle('play-streaming-active', Boolean(streaming));
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    if (streaming) {
+      const current = themeMeta.getAttribute('content');
+      if (current && current !== '#000000') {
+        defaultThemeColor = current;
+      }
+      themeMeta.setAttribute('content', '#000000');
+    } else {
+      themeMeta.setAttribute('content', defaultThemeColor || '#0f172a');
+    }
+  }
+}
+
+watch(isStreaming, (streaming) => {
+  applyStreamingDocumentChrome(streaming);
 });
 
 const videoStyle = computed(() => {
@@ -2513,10 +2559,12 @@ async function startStream() {
   connecting.value = true;
   connectionState.value = 'connecting';
 
+  syncWindowMetrics();
   const { width, height } = resolveDimensions();
 
   // Unlock video audio directly on user gesture
   if (videoRef.value) {
+    videoRef.value.playsInline = true;
     videoRef.value.muted = Boolean(form.muteAudio);
     videoRef.value.volume = Math.max(0, Math.min(1, Number(form.volume) / 100));
   }
@@ -2627,6 +2675,10 @@ async function startStream() {
         showHudToast(`Host cursor: ${msg.enabled ? 'ON' : 'OFF'}`);
       }
     },
+    onAutoplayMuted: () => {
+      form.muteAudio = true;
+      showHudToast('Muted for autoplay — tap volume to unmute');
+    },
     onWarning: (msg) => {
       warningMsg.value = msg;
     },
@@ -2719,9 +2771,28 @@ async function startStream() {
 
     await nextTick();
     if (isUnmounted || session !== newSession || !isStreaming.value) return;
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+    viewport.scale = 1;
+    viewport.panX = 0;
+    viewport.panY = 0;
+    keyboardLiftY.value = 0;
+    syncWindowMetrics();
+    baselineViewportHeight = Math.max(window.innerHeight, Math.round(window.visualViewport?.height || 0));
     clampHudPosition();
     stageRef.value?.focus();
+    await newSession.ensureVideoPlayback();
+    if (isUnmounted || session !== newSession || !isStreaming.value) return;
     startRendererIfNeeded();
+    if (form.dynamicResize && form.resolution === 'window') {
+      const target = windowResolution.value;
+      const curW = negotiated.value?.width || stats.videoWidth || 0;
+      const curH = negotiated.value?.height || stats.videoHeight || 0;
+      if (Math.abs(target.width - curW) >= 4 || Math.abs(target.height - curH) >= 4) {
+        newSession.requestResize(target.width, target.height);
+      }
+    }
 
     inputHandler = new StreamInputHandler({
       targetEl: stageRef.value,
@@ -3377,6 +3448,8 @@ async function reconnectStream() {
 async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
   clearTimeout(resizeTimer);
   resizeTimer = null;
+  clearTimeout(orientationTimer);
+  orientationTimer = null;
   clearTimeout(scaleUpdateTimer);
   scaleUpdateTimer = null;
   scaleUpdating.value = false;
@@ -3518,9 +3591,7 @@ function onResize() {
   if (softKeyboardOpen.value) {
     const widthChanged = Math.abs(window.innerWidth - windowSize.width) > 40;
     if (widthChanged) {
-      windowSize.width = window.innerWidth;
-      windowSize.height = window.innerHeight;
-      windowSize.dpr = window.devicePixelRatio || 1;
+      syncWindowMetrics();
       baselineViewportHeight = Math.max(window.innerHeight, Math.round(window.visualViewport?.height || 0));
       clampHudPosition();
       if (webglRenderer) {
@@ -3531,10 +3602,8 @@ function onResize() {
     updateKeyboardLift(false);
     return;
   }
-  windowSize.width = window.innerWidth;
-  windowSize.height = window.innerHeight;
-  windowSize.dpr = window.devicePixelRatio || 1;
-  baselineViewportHeight = window.innerHeight;
+  syncWindowMetrics();
+  baselineViewportHeight = Math.max(window.innerHeight, Math.round(window.visualViewport?.height || 0));
   clampHudPosition();
   if (webglRenderer) {
     webglRenderer.syncSize();
@@ -3544,6 +3613,7 @@ function onResize() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (!isStreaming.value || !session || !form.dynamicResize || softKeyboardOpen.value) return;
+      syncWindowMetrics();
       const target = windowResolution.value;
       const curW = negotiated.value?.width || stats.videoWidth || 0;
       const curH = negotiated.value?.height || stats.videoHeight || 0;
@@ -3552,6 +3622,21 @@ function onResize() {
       }
     }, 650);
   }
+}
+
+function onOrientationChange() {
+  onResize();
+  clearTimeout(orientationTimer);
+  orientationTimer = setTimeout(() => {
+    if (isUnmounted) return;
+    if (isStreaming.value && typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+    onResize();
+    if (isStreaming.value && session) {
+      session.ensureVideoPlayback();
+    }
+  }, 220);
 }
 
 function onPageUnload() {
@@ -3579,6 +3664,7 @@ onMounted(() => {
   loadConfig();
   initClipboardPermissionMonitor();
   window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onOrientationChange);
   window.visualViewport?.addEventListener('resize', onVisualViewportChange);
   window.visualViewport?.addEventListener('scroll', onVisualViewportChange);
   window.addEventListener('beforeunload', onPageUnload);
@@ -3603,6 +3689,7 @@ onBeforeUnmount(() => {
   }
   clearTimeout(toastTimer);
   clearTimeout(resizeTimer);
+  clearTimeout(orientationTimer);
   clearTimeout(scaleUpdateTimer);
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
@@ -3610,7 +3697,9 @@ onBeforeUnmount(() => {
   detachHudDragListeners();
   hudDragSession = null;
   hudDragging.value = false;
+  applyStreamingDocumentChrome(false);
   window.removeEventListener('resize', onResize);
+  window.removeEventListener('orientationchange', onOrientationChange);
   window.visualViewport?.removeEventListener('resize', onVisualViewportChange);
   window.visualViewport?.removeEventListener('scroll', onVisualViewportChange);
   window.removeEventListener('beforeunload', onPageUnload);
@@ -3655,6 +3744,8 @@ onBeforeUnmount(() => {
 .play-stage {
   position: fixed;
   inset: 0;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
   background: #000;
   display: flex;
   align-items: center;
@@ -3750,9 +3841,11 @@ onBeforeUnmount(() => {
   height: calc(16px * var(--hud-scale, 1));
 }
 
-.play-hud-icon-btn:hover {
-  background: var(--play-surface-bar-solid);
-  border-color: var(--play-border-accent);
+@media (hover: hover) {
+  .play-hud-icon-btn:hover {
+    background: var(--play-surface-bar-solid);
+    border-color: var(--play-border-accent);
+  }
 }
 
 .play-hud-wrapper.play-hud-hover-opaque .play-hud-icon-btn:hover,
@@ -3920,8 +4013,10 @@ onBeforeUnmount(() => {
   height: calc(15px * var(--hud-scale, 1));
 }
 
-.play-hud-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
+@media (hover: hover) {
+  .play-hud-btn:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.2);
+  }
 }
 
 .play-hud-btn.active {
@@ -3942,8 +4037,10 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
-.play-hud-btn-danger:hover {
-  background: rgba(239, 68, 68, 0.95);
+@media (hover: hover) {
+  .play-hud-btn-danger:hover {
+    background: rgba(239, 68, 68, 0.95);
+  }
 }
 
 .play-hud-toast {
@@ -4042,8 +4139,10 @@ onBeforeUnmount(() => {
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.play-chip:hover {
-  background: var(--play-surface-control-hover);
+@media (hover: hover) {
+  .play-chip:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
 }
 
 .play-chip.active {
@@ -4058,8 +4157,10 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
-.play-chip-danger:hover {
-  background: var(--play-danger-hover);
+@media (hover: hover) {
+  .play-chip-danger:hover:not(:disabled) {
+    background: var(--play-danger-hover);
+  }
 }
 
 .play-chip:disabled {

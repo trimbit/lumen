@@ -80,6 +80,7 @@
             :key="preset.id"
             type="button"
             class="hc-chip"
+            :class="{ active: activePresetId === preset.id }"
             @click="onApplyPreset(preset.id)"
           >
             {{ $t(preset.i18nKey) }}
@@ -544,6 +545,40 @@ const previewStyle = computed(() => ({
   '--hud-opacity': String(props.config.opacity),
 }));
 
+const PRESET_SNAPSHOTS = HUD_PRESETS.map((preset) => ({
+  id: preset.id,
+  config: preset.build(),
+}));
+
+const activePresetId = computed(() => {
+  const cur = props.config;
+  if (!cur) return '';
+  for (const snap of PRESET_SNAPSHOTS) {
+    const p = snap.config;
+    if (
+      Math.abs(Number(cur.scale) - Number(p.scale)) >= 0.005 ||
+      Math.abs(Number(cur.opacity) - Number(p.opacity)) >= 0.005 ||
+      Boolean(cur.hoverOpaque) !== Boolean(p.hoverOpaque) ||
+      Boolean(cur.showGrip) !== Boolean(p.showGrip) ||
+      Boolean(cur.showStatusDot) !== Boolean(p.showStatusDot) ||
+      Boolean(cur.showBitrateTarget) !== Boolean(p.showBitrateTarget)
+    ) {
+      continue;
+    }
+    const statsMatch = HUD_STAT_ITEMS.every(
+      (item) => Boolean(cur.stats?.[item.id]) === Boolean(p.stats?.[item.id])
+    );
+    if (!statsMatch) continue;
+    const buttonsMatch = HUD_BUTTON_ITEMS.every(
+      (item) => Boolean(cur.visibleButtons?.[item.id]) === Boolean(p.visibleButtons?.[item.id])
+    );
+    if (buttonsMatch) {
+      return snap.id;
+    }
+  }
+  return '';
+});
+
 function isTextButton(id) {
   return id === 'scaleMode' || id === 'touchMode' || id === 'vkeys';
 }
@@ -740,9 +775,11 @@ defineExpose({
   cursor: pointer !important;
 }
 
-.hc-link-btn:hover {
-  color: var(--play-text);
-  text-decoration: underline;
+@media (hover: hover) {
+  .hc-link-btn:hover {
+    color: var(--play-text);
+    text-decoration: underline;
+  }
 }
 
 .hc-accent-code {
@@ -775,8 +812,10 @@ defineExpose({
   transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
 }
 
-.hc-swatch:hover {
-  transform: scale(1.1);
+@media (hover: hover) {
+  .hc-swatch:hover {
+    transform: scale(1.1);
+  }
 }
 
 .hc-swatch.active {
@@ -841,8 +880,10 @@ defineExpose({
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.hc-mini-chip:hover {
-  background: var(--play-surface-control-hover);
+@media (hover: hover) {
+  .hc-mini-chip:hover:not(.active) {
+    background: var(--play-surface-control-hover);
+  }
 }
 
 .hc-mini-chip.active {
@@ -871,8 +912,10 @@ defineExpose({
   transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
 
-.hc-chip:hover:not(:disabled) {
-  background: var(--play-surface-control-hover);
+@media (hover: hover) {
+  .hc-chip:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
 }
 
 .hc-chip.active {
@@ -988,9 +1031,11 @@ defineExpose({
   cursor: pointer !important;
 }
 
-.hc-order-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.18);
-  color: #fff;
+@media (hover: hover) {
+  .hc-order-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+    color: #fff;
+  }
 }
 
 .hc-order-btn:disabled {

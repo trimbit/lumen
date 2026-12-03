@@ -76,6 +76,12 @@
   --play-drawer-width-lg: min(416px, calc(100vw - 24px));
 }
 
+html.play-streaming-active,
+body.play-streaming-active {
+  background-color: #000000 !important;
+  overscroll-behavior: none;
+}
+
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
 .play-shell-drawer input[type='range'],
 .play-shell-drawer .form-range,
@@ -115,8 +121,10 @@
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
-.play-ui-icon-btn:hover:not(:disabled) {
-  background: var(--play-surface-control-hover);
+@media (hover: hover) {
+  .play-ui-icon-btn:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
 }
 
 .play-ui-icon-btn.active {
@@ -147,8 +155,10 @@
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
-.play-ui-chip:hover:not(:disabled) {
-  background: var(--play-surface-control-hover);
+@media (hover: hover) {
+  .play-ui-chip:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
 }
 
 .play-ui-chip.active {
@@ -163,8 +173,10 @@
   color: #ffffff;
 }
 
-.play-ui-chip-danger:hover:not(:disabled) {
-  background: var(--play-danger-hover);
+@media (hover: hover) {
+  .play-ui-chip-danger:hover:not(:disabled) {
+    background: var(--play-danger-hover);
+  }
 }
 
 .play-ui-chip:disabled {

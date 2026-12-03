@@ -267,3 +267,34 @@ test('WebGlVideoRenderer avoids per-frame layout reflow and falls back after rep
   assert.equal(fallbacks.length, 1);
   assert.equal(renderer.running, false);
 });
+
+test('WebRtcStreamSession.ensureVideoPlayback falls back to muted play on autoplay NotAllowedError', async () => {
+  let mutedCallbackCount = 0;
+  let playAttempts = 0;
+  const session = new WebRtcStreamSession({
+    onAutoplayMuted: () => {
+      mutedCallbackCount += 1;
+    },
+  });
+
+  const videoEl = {
+    srcObject: { id: 'stream-1' },
+    muted: false,
+    play() {
+      playAttempts += 1;
+      if (!this.muted) {
+        const err = new Error('The request is not allowed by the user agent');
+        err.name = 'NotAllowedError';
+        return Promise.reject(err);
+      }
+      return Promise.resolve();
+    },
+  };
+
+  session.videoEl = videoEl;
+  const ok = await session.ensureVideoPlayback();
+  assert.equal(ok, true);
+  assert.equal(playAttempts, 2);
+  assert.equal(videoEl.muted, true);
+  assert.equal(mutedCallbackCount, 1);
+});

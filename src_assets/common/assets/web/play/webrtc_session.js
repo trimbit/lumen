@@ -132,6 +132,50 @@ export class WebRtcStreamSession {
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.closed = false;
+    this._videoPlaybackHandler = null;
+  }
+
+  _detachVideoPlaybackListeners() {
+    if (this.videoEl && this._videoPlaybackHandler && typeof this.videoEl.removeEventListener === 'function') {
+      try {
+        this.videoEl.removeEventListener('loadedmetadata', this._videoPlaybackHandler);
+        this.videoEl.removeEventListener('canplay', this._videoPlaybackHandler);
+      } catch (_) {}
+    }
+    this._videoPlaybackHandler = null;
+  }
+
+  async ensureVideoPlayback() {
+    const videoEl = this.videoEl;
+    if (!videoEl || this.closed || !videoEl.srcObject || typeof videoEl.play !== 'function') {
+      return false;
+    }
+    try {
+      const maybePromise = videoEl.play();
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        await maybePromise;
+      }
+      return true;
+    } catch (err) {
+      if (this.closed || this.videoEl !== videoEl) return false;
+      const errName = err?.name || '';
+      if (!videoEl.muted && (errName === 'NotAllowedError' || errName === 'AbortError' || errName === '')) {
+        try {
+          videoEl.muted = true;
+          const retry = videoEl.play();
+          if (retry && typeof retry.then === 'function') {
+            await retry;
+          }
+          this.callbacks.onAutoplayMuted?.();
+          return true;
+        } catch (mutedErr) {
+          console.warn('[play] Muted video autoplay fallback failed:', mutedErr);
+        }
+      } else {
+        console.warn('[play] Video autoplay play() notice:', err);
+      }
+      return false;
+    }
   }
 
   async _notifyServerStop(sessionId, { beacon = false } = {}) {
@@ -195,10 +239,25 @@ export class WebRtcStreamSession {
     this.remoteStream = new MediaStream();
 
     if (videoEl) {
+      this._detachVideoPlaybackListeners();
       videoEl.srcObject = this.remoteStream;
       videoEl.autoplay = true;
       videoEl.playsInline = true;
+      if (typeof videoEl.setAttribute === 'function') {
+        videoEl.setAttribute('playsinline', '');
+        videoEl.setAttribute('webkit-playsinline', '');
+      }
       videoEl.muted = Boolean(options.muteAudio);
+      if (typeof videoEl.addEventListener === 'function') {
+        this._videoPlaybackHandler = () => {
+          if (this.closed || this.videoEl !== videoEl) return;
+          if (videoEl.paused) {
+            this.ensureVideoPlayback();
+          }
+        };
+        videoEl.addEventListener('loadedmetadata', this._videoPlaybackHandler);
+        videoEl.addEventListener('canplay', this._videoPlaybackHandler);
+      }
     }
 
     pc.ontrack = (event) => {
@@ -221,9 +280,7 @@ export class WebRtcStreamSession {
         this.remoteStream.addTrack(event.track);
       }
       if (this.videoEl) {
-        this.videoEl.play().catch((err) => {
-          console.warn('[play] Video autoplay play() notice:', err);
-        });
+        this.ensureVideoPlayback();
       }
     };
 
@@ -870,6 +927,7 @@ export class WebRtcStreamSession {
       }
       this.micStream = null;
     }
+    this._detachVideoPlaybackListeners();
     if (this.videoEl) {
       this.videoEl.srcObject = null;
     }
