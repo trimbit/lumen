@@ -1,0 +1,854 @@
+/**
+ * @file src/file_transfer.cpp
+ * @brief Sandboxed HTTPS file browsing, chunked upload, and streaming download for Web UI.
+ */
+
+// standard includes
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+// local includes
+#include "file_transfer.h"
+#include "logging.h"
+#include "platform/common.h"
+
+using namespace std::literals;
+
+namespace file_transfer {
+  namespace fs = std::filesystem;
+
+  namespace {
+    constexpr std::string_view TEMP_PREFIX = ".lumen_upload_";
+    constexpr std::string_view TEMP_SUFFIX = ".part";
+
+    std::string to_lower_ascii(std::string_view input) {
+      std::string out;
+      out.reserve(input.size());
+      for (unsigned char c : input) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+      }
+      return out;
+    }
+
+    bool is_valid_utf8(std::string_view s) {
+      std::size_t i = 0;
+      const std::size_t n = s.size();
+      while (i < n) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c <= 0x7F) {
+          ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+          if (i + 1 >= n || (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80 || c < 0xC2) {
+            return false;
+          }
+          i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+          if (i + 2 >= n) {
+            return false;
+          }
+          const auto c1 = static_cast<unsigned char>(s[i + 1]);
+          const auto c2 = static_cast<unsigned char>(s[i + 2]);
+          if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
+            return false;
+          }
+          if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) {
+            return false;
+          }
+          i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+          if (i + 3 >= n) {
+            return false;
+          }
+          const auto c1 = static_cast<unsigned char>(s[i + 1]);
+          const auto c2 = static_cast<unsigned char>(s[i + 2]);
+          const auto c3 = static_cast<unsigned char>(s[i + 3]);
+          if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+            return false;
+          }
+          if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90) || c > 0xF4) {
+            return false;
+          }
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    std::string generate_upload_id() {
+      static constexpr char HEX[] = "0123456789abcdef";
+      std::random_device rd;
+      std::array<std::uint32_t, 4> words {rd(), rd(), rd(), rd()};
+      std::string id;
+      id.reserve(32);
+      for (std::uint32_t w : words) {
+        for (int shift = 28; shift >= 0; shift -= 4) {
+          id.push_back(HEX[(w >> shift) & 0xF]);
+        }
+      }
+      return id;
+    }
+
+    std::int64_t file_time_to_epoch_ms(fs::file_time_type ftime) {
+      const auto approx_sys = std::chrono::time_point_cast<std::chrono::milliseconds>(
+        ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now()
+      );
+      return static_cast<std::int64_t>(approx_sys.time_since_epoch().count());
+    }
+
+    api_result_t make_error(int status, std::string message) {
+      return api_result_t {
+        status,
+        nlohmann::json {
+          {"status", false},
+          {"error", std::move(message)},
+        },
+      };
+    }
+
+    bool is_temp_part_name(std::string_view name) {
+      return name.size() > TEMP_PREFIX.size() + TEMP_SUFFIX.size() &&
+             name.starts_with(TEMP_PREFIX) &&
+             name.ends_with(TEMP_SUFFIX);
+    }
+
+    std::string percent_encode_rfc5987(std::string_view input) {
+      static constexpr char HEX[] = "0123456789ABCDEF";
+      std::string out;
+      out.reserve(input.size() * 3);
+      for (unsigned char c : input) {
+        const bool unreserved =
+          (c >= 'A' && c <= 'Z') ||
+          (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') ||
+          c == '!' || c == '#' || c == '$' || c == '&' || c == '+' ||
+          c == '-' || c == '.' || c == '^' || c == '_' || c == '`' ||
+          c == '|' || c == '~';
+        if (unreserved) {
+          out.push_back(static_cast<char>(c));
+        } else {
+          out.push_back('%');
+          out.push_back(HEX[(c >> 4) & 0xF]);
+          out.push_back(HEX[c & 0xF]);
+        }
+      }
+      return out;
+    }
+
+    std::string ascii_filename_fallback(std::string_view filename) {
+      std::string out;
+      out.reserve(filename.size());
+      for (unsigned char c : filename) {
+        if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\' && c != ';') {
+          out.push_back(static_cast<char>(c));
+        } else if (c >= 0x80) {
+          out.push_back('_');
+        }
+      }
+      if (out.empty() || std::all_of(out.begin(), out.end(), [](char c) { return c == '_' || c == '.'; })) {
+        return "download";
+      }
+      return out;
+    }
+
+    std::vector<std::string> split_lowercase_segments(const fs::path &rel_path) {
+      std::vector<std::string> segments;
+      for (const auto &part : rel_path) {
+        const auto s = part.string();
+        if (s.empty() || s == ".") {
+          continue;
+        }
+        segments.push_back(to_lower_ascii(s));
+      }
+      return segments;
+    }
+
+    bool matches_prefix(const std::vector<std::string> &segments, std::initializer_list<std::string_view> prefix) {
+      if (segments.size() < prefix.size()) {
+        return false;
+      }
+      std::size_t idx = 0;
+      for (std::string_view expected : prefix) {
+        if (segments[idx++] != expected) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }  // namespace
+
+  std::string content_disposition_attachment(std::string_view filename) {
+    const auto fallback = ascii_filename_fallback(filename);
+    const auto encoded = percent_encode_rfc5987(filename);
+    return "attachment; filename=\"" + fallback + "\"; filename*=UTF-8''" + encoded;
+  }
+
+  fs::path default_root_dir() {
+    std::error_code ec;
+    if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+      auto canonical = fs::weakly_canonical(fs::path(home), ec);
+      if (!ec && !canonical.empty()) {
+        return canonical;
+      }
+      return fs::path(home);
+    }
+    auto fallback = platf::appdata().parent_path();
+    auto canonical = fs::weakly_canonical(fallback, ec);
+    return (!ec && !canonical.empty()) ? canonical : fallback;
+  }
+
+  bool is_valid_filename(std::string_view filename) {
+    if (filename.empty() || filename.size() > 255) {
+      return false;
+    }
+    if (filename == "." || filename == "..") {
+      return false;
+    }
+    if (filename.starts_with(TEMP_PREFIX)) {
+      return false;
+    }
+    if (!is_valid_utf8(filename)) {
+      return false;
+    }
+    for (unsigned char c : filename) {
+      if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  transfer_service_t::transfer_service_t(
+    fs::path root_dir,
+    std::uint64_t max_file_size,
+    std::chrono::milliseconds session_ttl
+  ):
+      max_file_size_(max_file_size),
+      session_ttl_(session_ttl) {
+    std::error_code ec;
+    auto canonical = fs::weakly_canonical(root_dir, ec);
+    root_dir_ = (!ec && !canonical.empty()) ? std::move(canonical) : std::move(root_dir);
+  }
+
+  transfer_service_t::~transfer_service_t() {
+    cleanup_all();
+  }
+
+  bool transfer_service_t::is_within_root(const fs::path &canonical_target) const {
+    auto root_it = root_dir_.begin();
+    auto target_it = canonical_target.begin();
+    for (; root_it != root_dir_.end(); ++root_it, ++target_it) {
+      if (target_it == canonical_target.end() || *root_it != *target_it) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool transfer_service_t::is_blocked_relative_path(const fs::path &rel_path) const {
+    const auto segments = split_lowercase_segments(rel_path);
+    if (segments.empty()) {
+      return false;
+    }
+    return matches_prefix(segments, {".ssh"}) ||
+           matches_prefix(segments, {".gnupg"}) ||
+           matches_prefix(segments, {".aws"}) ||
+           matches_prefix(segments, {".config", "sunshine"}) ||
+           matches_prefix(segments, {".local", "share", "lumen"}) ||
+           matches_prefix(segments, {"library", "keychains"}) ||
+           matches_prefix(segments, {"library", "application support", "lumen"});
+  }
+
+  fs::path transfer_service_t::default_browse_dir() const {
+    std::error_code ec;
+    const auto downloads = root_dir_ / "Downloads";
+    if (fs::exists(downloads, ec) && fs::is_directory(downloads, ec) && !fs::is_symlink(downloads, ec)) {
+      return downloads;
+    }
+    return root_dir_;
+  }
+
+  transfer_service_t::resolved_path_t transfer_service_t::resolve_existing_path(std::string_view raw_path) const {
+    resolved_path_t res;
+    if (raw_path.find('\0') != std::string_view::npos) {
+      res.http_status = 400;
+      res.error = "Invalid path";
+      return res;
+    }
+
+    fs::path candidate;
+    if (raw_path.empty()) {
+      candidate = default_browse_dir();
+    } else if (raw_path == "~") {
+      candidate = root_dir_;
+    } else if (raw_path.starts_with("~/")) {
+      candidate = root_dir_ / fs::path(raw_path.substr(2));
+    } else {
+      fs::path p(raw_path);
+      candidate = p.is_absolute() ? std::move(p) : (root_dir_ / p);
+    }
+
+    std::error_code ec;
+    const auto sym_status = fs::symlink_status(candidate, ec);
+    if (ec || !fs::exists(sym_status)) {
+      res.http_status = 404;
+      res.error = "Path not found";
+      return res;
+    }
+
+    // Reject broken symlinks explicitly.
+    if (fs::is_symlink(sym_status)) {
+      const auto target_status = fs::status(candidate, ec);
+      if (ec || !fs::exists(target_status)) {
+        res.http_status = 403;
+        res.error = "Broken symlink is not allowed";
+        return res;
+      }
+    }
+
+    const auto canonical = fs::canonical(candidate, ec);
+    if (ec) {
+      res.http_status = 404;
+      res.error = "Unable to resolve path";
+      return res;
+    }
+
+    if (!is_within_root(canonical)) {
+      res.http_status = 403;
+      res.error = "Access outside allowed root is forbidden";
+      return res;
+    }
+
+    const auto rel = fs::relative(canonical, root_dir_, ec);
+    if (ec) {
+      res.http_status = 403;
+      res.error = "Unable to resolve relative path";
+      return res;
+    }
+
+    if (is_blocked_relative_path(rel)) {
+      res.http_status = 403;
+      res.error = "Access to sensitive directory is forbidden";
+      return res;
+    }
+
+    res.ok = true;
+    res.http_status = 200;
+    res.full_path = canonical;
+    res.rel_path = (rel == ".") ? fs::path() : rel;
+    return res;
+  }
+
+  api_result_t transfer_service_t::list_directory(std::string_view raw_path, bool include_hidden) const {
+    const auto resolved = resolve_existing_path(raw_path);
+    if (!resolved.ok) {
+      return make_error(resolved.http_status, resolved.error);
+    }
+
+    std::error_code ec;
+    if (!fs::is_directory(resolved.full_path, ec)) {
+      return make_error(400, "Target path is not a directory");
+    }
+
+    struct entry_item_t {
+      std::string name;
+      std::string path;
+      bool is_dir = false;
+      std::uint64_t size = 0;
+      std::int64_t mtime_ms = 0;
+    };
+
+    std::vector<entry_item_t> items;
+    auto it = fs::directory_iterator(resolved.full_path, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+      return make_error(403, "Permission denied reading directory");
+    }
+
+    for (; it != fs::directory_iterator(); it.increment(ec)) {
+      if (ec) {
+        ec.clear();
+        continue;
+      }
+      const auto &dir_entry = *it;
+      const auto entry_path = dir_entry.path();
+      const auto name = entry_path.filename().string();
+      if (name.empty() || !is_valid_utf8(name)) {
+        continue;
+      }
+      if (is_temp_part_name(name)) {
+        continue;
+      }
+      if (!include_hidden && name.front() == '.') {
+        continue;
+      }
+
+      std::error_code stat_ec;
+      const auto canonical_entry = fs::canonical(entry_path, stat_ec);
+      if (stat_ec || !is_within_root(canonical_entry)) {
+        continue;
+      }
+      const auto rel_entry = fs::relative(canonical_entry, root_dir_, stat_ec);
+      if (stat_ec || is_blocked_relative_path(rel_entry)) {
+        continue;
+      }
+
+      const auto status = fs::status(canonical_entry, stat_ec);
+      if (stat_ec) {
+        continue;
+      }
+      const bool is_dir = fs::is_directory(status);
+      const bool is_reg = fs::is_regular_file(status);
+      if (!is_dir && !is_reg) {
+        continue;
+      }
+
+      std::uint64_t size = 0;
+      if (is_reg) {
+        size = fs::file_size(canonical_entry, stat_ec);
+        if (stat_ec) {
+          size = 0;
+          stat_ec.clear();
+        }
+      }
+
+      std::int64_t mtime_ms = 0;
+      const auto ftime = fs::last_write_time(canonical_entry, stat_ec);
+      if (!stat_ec) {
+        mtime_ms = file_time_to_epoch_ms(ftime);
+      }
+
+      items.push_back(entry_item_t {
+        name,
+        canonical_entry.string(),
+        is_dir,
+        size,
+        mtime_ms,
+      });
+    }
+
+    // Sort newest modified first so freshly exported office docs always appear at the top.
+    std::sort(items.begin(), items.end(), [](const entry_item_t &a, const entry_item_t &b) {
+      if (a.mtime_ms != b.mtime_ms) {
+        return a.mtime_ms > b.mtime_ms;
+      }
+      if (a.is_dir != b.is_dir) {
+        return a.is_dir > b.is_dir;
+      }
+      return to_lower_ascii(a.name) < to_lower_ascii(b.name);
+    });
+
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto &item : items) {
+      entries.push_back(nlohmann::json {
+        {"name", item.name},
+        {"path", item.path},
+        {"isDir", item.is_dir},
+        {"size", item.size},
+        {"mtimeMs", item.mtime_ms},
+      });
+    }
+
+    nlohmann::json shortcuts = nlohmann::json::array();
+    const std::array<std::pair<const char *, const char *>, 3> candidate_shortcuts {{
+      {"downloads", "Downloads"},
+      {"desktop", "Desktop"},
+      {"documents", "Documents"},
+    }};
+    for (const auto &[key, subdir] : candidate_shortcuts) {
+      std::error_code sc_ec;
+      const auto p = root_dir_ / subdir;
+      if (fs::exists(p, sc_ec) && fs::is_directory(p, sc_ec)) {
+        const auto canon = fs::canonical(p, sc_ec);
+        if (!sc_ec && is_within_root(canon)) {
+          shortcuts.push_back(nlohmann::json {
+            {"key", key},
+            {"path", canon.string()},
+          });
+        }
+      }
+    }
+    shortcuts.push_back(nlohmann::json {
+      {"key", "home"},
+      {"path", root_dir_.string()},
+    });
+
+    std::string parent_path;
+    if (resolved.full_path != root_dir_) {
+      const auto p = resolved.full_path.parent_path();
+      if (is_within_root(p)) {
+        parent_path = p.string();
+      }
+    }
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"root", root_dir_.string()},
+        {"path", resolved.full_path.string()},
+        {"relPath", resolved.rel_path.generic_string()},
+        {"parent", parent_path},
+        {"defaultUploadDir", default_browse_dir().string()},
+        {"maxFileSize", max_file_size_},
+        {"chunkSize", DEFAULT_CHUNK_SIZE},
+        {"shortcuts", std::move(shortcuts)},
+        {"entries", std::move(entries)},
+      },
+    };
+  }
+
+  download_info_t transfer_service_t::prepare_download(std::string_view raw_path) const {
+    download_info_t info;
+    if (raw_path.empty()) {
+      info.http_status = 400;
+      info.error = "File path is required";
+      return info;
+    }
+
+    const auto resolved = resolve_existing_path(raw_path);
+    if (!resolved.ok) {
+      info.http_status = resolved.http_status;
+      info.error = resolved.error;
+      return info;
+    }
+
+    const auto filename = resolved.full_path.filename().string();
+    if (is_temp_part_name(filename)) {
+      info.http_status = 403;
+      info.error = "Temporary staging file cannot be downloaded";
+      return info;
+    }
+
+    std::error_code ec;
+    if (!fs::is_regular_file(resolved.full_path, ec)) {
+      info.http_status = 400;
+      info.error = "Target path is not a regular file";
+      return info;
+    }
+
+    const auto size = fs::file_size(resolved.full_path, ec);
+    if (ec) {
+      info.http_status = 500;
+      info.error = "Unable to read file size";
+      return info;
+    }
+
+    info.ok = true;
+    info.http_status = 200;
+    info.full_path = resolved.full_path;
+    info.filename = filename;
+    info.size = size;
+    return info;
+  }
+
+  fs::path transfer_service_t::allocate_unique_target(const fs::path &dir, std::string_view filename) const {
+    const fs::path raw_name {std::string(filename)};
+    fs::path candidate = dir / raw_name;
+    std::error_code ec;
+    if (!fs::exists(candidate, ec) && !fs::is_symlink(candidate, ec)) {
+      return candidate;
+    }
+
+    const std::string stem = raw_name.stem().string();
+    const std::string ext = raw_name.extension().string();
+    for (int idx = 1; idx <= 9999; ++idx) {
+      const std::string next_name = stem + " (" + std::to_string(idx) + ")" + ext;
+      candidate = dir / next_name;
+      ec.clear();
+      if (!fs::exists(candidate, ec) && !fs::is_symlink(candidate, ec)) {
+        return candidate;
+      }
+    }
+    return dir / (stem + "_" + generate_upload_id().substr(0, 8) + ext);
+  }
+
+  void transfer_service_t::remove_temp_file(const fs::path &temp_path) {
+    if (temp_path.empty()) {
+      return;
+    }
+    std::error_code ec;
+    fs::remove(temp_path, ec);
+  }
+
+  std::size_t transfer_service_t::prune_expired_locked(std::chrono::steady_clock::time_point now) {
+    std::size_t removed = 0;
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+      auto session = it->second;
+      bool expired = false;
+      {
+        std::lock_guard<std::mutex> slock(session->mutex);
+        if (now - session->last_activity > session_ttl_) {
+          expired = true;
+          if (session->stream.is_open()) {
+            session->stream.close();
+          }
+          session->finalized = true;
+          remove_temp_file(session->temp_path);
+        }
+      }
+      if (expired) {
+        it = sessions_.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  std::size_t transfer_service_t::prune_expired() {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    return prune_expired_locked(std::chrono::steady_clock::now());
+  }
+
+  void transfer_service_t::cleanup_all() {
+    std::unordered_map<std::string, std::shared_ptr<upload_session_t>> leftover;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      leftover.swap(sessions_);
+    }
+    for (auto &[id, session] : leftover) {
+      std::lock_guard<std::mutex> slock(session->mutex);
+      if (session->stream.is_open()) {
+        session->stream.close();
+      }
+      session->finalized = true;
+      remove_temp_file(session->temp_path);
+    }
+  }
+
+  api_result_t transfer_service_t::init_upload(
+    std::string_view raw_dir,
+    std::string_view filename,
+    std::uint64_t total_size
+  ) {
+    if (!is_valid_filename(filename)) {
+      return make_error(400, "Invalid filename");
+    }
+    if (total_size > max_file_size_) {
+      return make_error(413, "File exceeds maximum allowed size");
+    }
+
+    const auto resolved = resolve_existing_path(raw_dir);
+    if (!resolved.ok) {
+      return make_error(resolved.http_status, resolved.error);
+    }
+
+    std::error_code ec;
+    if (!fs::is_directory(resolved.full_path, ec)) {
+      return make_error(400, "Upload destination is not a directory");
+    }
+
+    const auto space = fs::space(resolved.full_path, ec);
+    if (!ec && space.available < total_size) {
+      return make_error(507, "Insufficient disk space");
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    prune_expired_locked(now);
+
+    if (sessions_.size() >= MAX_ACTIVE_UPLOADS) {
+      return make_error(429, "Too many concurrent uploads");
+    }
+
+    auto session = std::make_shared<upload_session_t>();
+    session->id = generate_upload_id();
+    session->target_dir = resolved.full_path;
+    session->filename = std::string(filename);
+    session->temp_path = resolved.full_path / (std::string(TEMP_PREFIX) + session->id + std::string(TEMP_SUFFIX));
+    session->total_size = total_size;
+    session->received_bytes = 0;
+    session->last_activity = now;
+
+    session->stream.open(session->temp_path, std::ios::binary | std::ios::out | std::ios::trunc);
+    if (!session->stream.is_open()) {
+      return make_error(500, "Failed to create upload staging file");
+    }
+
+    const std::string upload_id = session->id;
+    sessions_.emplace(upload_id, std::move(session));
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"uploadId", upload_id},
+        {"chunkSize", DEFAULT_CHUNK_SIZE},
+        {"maxFileSize", max_file_size_},
+      },
+    };
+  }
+
+  api_result_t transfer_service_t::write_chunk(
+    std::string_view upload_id,
+    std::uint64_t offset,
+    const char *data,
+    std::size_t length
+  ) {
+    if (upload_id.empty()) {
+      return make_error(400, "uploadId is required");
+    }
+    if (length > MAX_CHUNK_SIZE) {
+      return make_error(413, "Chunk exceeds maximum allowed size");
+    }
+
+    std::shared_ptr<upload_session_t> session;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      auto it = sessions_.find(std::string(upload_id));
+      if (it == sessions_.end()) {
+        return make_error(404, "Upload session not found");
+      }
+      session = it->second;
+    }
+
+    std::lock_guard<std::mutex> slock(session->mutex);
+    if (session->finalized || !session->stream.is_open()) {
+      return make_error(409, "Upload session is no longer active");
+    }
+
+    if (offset > session->received_bytes) {
+      return make_error(409, "Chunk offset skips unreceived bytes");
+    }
+    if (length > session->total_size || offset > session->total_size - length) {
+      return make_error(400, "Chunk exceeds declared file size");
+    }
+
+    session->stream.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (length > 0 && data != nullptr) {
+      session->stream.write(data, static_cast<std::streamsize>(length));
+    }
+    if (!session->stream.good()) {
+      return make_error(500, "Failed to write upload chunk");
+    }
+
+    session->received_bytes = std::max(session->received_bytes, offset + static_cast<std::uint64_t>(length));
+    session->last_activity = std::chrono::steady_clock::now();
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"receivedBytes", session->received_bytes},
+        {"totalSize", session->total_size},
+      },
+    };
+  }
+
+  api_result_t transfer_service_t::finish_upload(std::string_view upload_id) {
+    if (upload_id.empty()) {
+      return make_error(400, "uploadId is required");
+    }
+
+    std::shared_ptr<upload_session_t> session;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      auto it = sessions_.find(std::string(upload_id));
+      if (it == sessions_.end()) {
+        return make_error(404, "Upload session not found");
+      }
+      session = it->second;
+    }
+
+    std::lock_guard<std::mutex> slock(session->mutex);
+    if (session->finalized) {
+      return make_error(409, "Upload session already finalized");
+    }
+    if (session->received_bytes != session->total_size) {
+      return make_error(400, "Upload is incomplete");
+    }
+
+    if (session->stream.is_open()) {
+      session->stream.flush();
+      const bool ok = session->stream.good();
+      session->stream.close();
+      if (!ok) {
+        remove_temp_file(session->temp_path);
+        session->finalized = true;
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        sessions_.erase(session->id);
+        return make_error(500, "Failed to flush uploaded file");
+      }
+    }
+
+    fs::path final_path;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      final_path = allocate_unique_target(session->target_dir, session->filename);
+      std::error_code ec;
+      fs::rename(session->temp_path, final_path, ec);
+      sessions_.erase(session->id);
+      session->finalized = true;
+      if (ec) {
+        remove_temp_file(session->temp_path);
+        return make_error(500, "Failed to finalize uploaded file: " + ec.message());
+      }
+    }
+
+    std::error_code rel_ec;
+    const auto rel = fs::relative(final_path, root_dir_, rel_ec);
+
+    BOOST_LOG(info) << "FileTransfer: uploaded ["sv << final_path.string() << "] ("sv << session->total_size << " bytes)"sv;
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"path", final_path.string()},
+        {"relPath", rel_ec ? final_path.filename().string() : rel.generic_string()},
+        {"filename", final_path.filename().string()},
+        {"size", session->total_size},
+      },
+    };
+  }
+
+  api_result_t transfer_service_t::abort_upload(std::string_view upload_id) {
+    if (upload_id.empty()) {
+      return make_error(400, "uploadId is required");
+    }
+
+    std::shared_ptr<upload_session_t> session;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      auto it = sessions_.find(std::string(upload_id));
+      if (it == sessions_.end()) {
+        return api_result_t {
+          200,
+          nlohmann::json {
+            {"status", true},
+            {"aborted", false},
+          },
+        };
+      }
+      session = std::move(it->second);
+      sessions_.erase(it);
+    }
+
+    std::lock_guard<std::mutex> slock(session->mutex);
+    if (session->stream.is_open()) {
+      session->stream.close();
+    }
+    session->finalized = true;
+    remove_temp_file(session->temp_path);
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"aborted", true},
+      },
+    };
+  }
+
+  transfer_service_t &default_service() {
+    static transfer_service_t instance(default_root_dir());
+    return instance;
+  }
+}  // namespace file_transfer

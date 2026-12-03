@@ -10,15 +10,27 @@
               <MonitorPlay :size="22" class="icon" />
               <h2 class="h5 mb-0">{{ $t('play.title') }}</h2>
             </div>
-            <button
-              type="button"
-              class="btn btn-sm btn-outline-secondary"
-              :disabled="loadingConfig"
-              @click="loadConfig"
-              :title="$t('play.refresh_config')"
-            >
-              <RefreshCw :size="15" :class="{ 'spin-icon': loadingConfig }" />
-            </button>
+            <div class="d-flex align-items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-primary d-inline-flex align-items-center gap-1"
+                @click="toggleFileDrawer"
+                :title="$t('play.file_transfer')"
+              >
+                <FolderUp :size="15" />
+                <span>{{ $t('play.file_transfer') }}</span>
+                <span v-if="activeFileUploads > 0" class="badge text-bg-primary rounded-pill">{{ activeFileUploads }}</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                :disabled="loadingConfig"
+                @click="loadConfig"
+                :title="$t('play.refresh_config')"
+              >
+                <RefreshCw :size="15" :class="{ 'spin-icon': loadingConfig }" />
+              </button>
+            </div>
           </div>
 
           <div class="card-body">
@@ -438,6 +450,10 @@
       class="play-stage"
       :class="{ 'play-hide-cursor': form.hideLocalCursor || isPointerLocked }"
       tabindex="0"
+      @dragenter.prevent="onStageDragEnter"
+      @dragover.prevent="onStageDragOver"
+      @dragleave.prevent="onStageDragLeave"
+      @drop.prevent="onStageDrop"
     >
       <div
         class="play-viewport"
@@ -606,6 +622,17 @@
             :title="$t('play.sync_clipboard')"
           >
             <ClipboardCopy :size="15" />
+          </button>
+
+          <button
+            type="button"
+            class="play-hud-btn play-hud-file-btn"
+            :class="{ active: fileDrawerOpen || activeFileUploads > 0 }"
+            @click="toggleFileDrawer"
+            :title="$t('play.file_transfer')"
+          >
+            <FolderUp :size="15" />
+            <span v-if="activeFileUploads > 0" class="play-hud-badge">{{ activeFileUploads }}</span>
           </button>
 
           <button
@@ -1105,7 +1132,26 @@
           </div>
         </div>
       </div>
+
+      <!-- Drag & Drop Upload Overlay on Streaming Stage -->
+      <div v-if="stageDragActive" class="play-drop-overlay" aria-hidden="true">
+        <div class="play-drop-card">
+          <FolderUp :size="30" />
+          <div class="play-drop-title">{{ $t('play.ft_stage_drop_title') }}</div>
+          <div class="play-drop-sub">{{ $t('play.ft_stage_drop_sub') }}</div>
+        </div>
+      </div>
     </div>
+
+    <!-- Shared File Transfer Drawer (available before and during streaming) -->
+    <FileTransferDrawer
+      ref="fileDrawerRef"
+      :open="fileDrawerOpen"
+      :streaming="isStreaming"
+      @close="closeFileDrawer"
+      @toast="showHudToast"
+      @queue-change="activeFileUploads = $event"
+    />
   </div>
 </template>
 
@@ -1116,6 +1162,7 @@ import {
   ChevronUp,
   ChevronsUp,
   ClipboardCopy,
+  FolderUp,
   GripVertical,
   Keyboard,
   LayoutGrid,
@@ -1139,6 +1186,7 @@ import {
 } from 'lucide-vue-next';
 import Navbar from '../Navbar.vue';
 import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
+import FileTransferDrawer from './FileTransferDrawer.vue';
 import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
 import { StreamInputHandler } from './input_handler.js';
@@ -1381,6 +1429,10 @@ function pushTouchRipple(fb) {
 }
 const hudToast = ref('');
 const drawerOpen = ref(false);
+const fileDrawerOpen = ref(false);
+const activeFileUploads = ref(0);
+const stageDragActive = ref(false);
+let stageDragDepth = 0;
 const showPerfOverlay = ref(false);
 const hudKeysOpen = ref(false);
 const softKeyboardOpen = ref(false);
@@ -1434,6 +1486,7 @@ const videoRef = ref(null);
 const canvasRef = ref(null);
 const hudRef = ref(null);
 const drawerRef = ref(null);
+const fileDrawerRef = ref(null);
 const customOverlayRef = ref(null);
 const reconnectRef = ref(null);
 const customButtonsState = reactive(loadCustomButtonsState());
@@ -1706,6 +1759,7 @@ function isHudElement(el) {
   return Boolean(
     (hudRef.value && hudRef.value.contains(el)) ||
       (drawerRef.value && drawerRef.value.contains(el)) ||
+      (fileDrawerRef.value && fileDrawerRef.value.containsNode?.(el)) ||
       (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
       (reconnectRef.value && reconnectRef.value.contains(el))
   );
@@ -2477,12 +2531,77 @@ function onDrawerMouseDown(e) {
 
 function toggleDrawer() {
   drawerOpen.value = !drawerOpen.value;
+  if (drawerOpen.value) {
+    fileDrawerOpen.value = false;
+  }
   inputHandler?.releaseAllInputs();
   if (!drawerOpen.value) {
     if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
       document.activeElement.blur();
     }
     stageRef.value?.focus({ preventScroll: true });
+  }
+}
+
+function toggleFileDrawer() {
+  fileDrawerOpen.value = !fileDrawerOpen.value;
+  if (fileDrawerOpen.value) {
+    drawerOpen.value = false;
+  }
+  inputHandler?.releaseAllInputs();
+  if (!fileDrawerOpen.value && isStreaming.value) {
+    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    stageRef.value?.focus({ preventScroll: true });
+  }
+}
+
+function closeFileDrawer() {
+  if (!fileDrawerOpen.value) return;
+  fileDrawerOpen.value = false;
+  if (isStreaming.value) {
+    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    stageRef.value?.focus({ preventScroll: true });
+  }
+}
+
+function hasDraggedFilesEvent(e) {
+  const types = e.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes('Files');
+}
+
+function onStageDragEnter(e) {
+  if (!hasDraggedFilesEvent(e)) return;
+  stageDragDepth += 1;
+  stageDragActive.value = true;
+}
+
+function onStageDragOver(e) {
+  if (!hasDraggedFilesEvent(e)) return;
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy';
+  }
+  stageDragActive.value = true;
+}
+
+function onStageDragLeave(e) {
+  if (!hasDraggedFilesEvent(e)) return;
+  stageDragDepth = Math.max(0, stageDragDepth - 1);
+  if (stageDragDepth === 0) {
+    stageDragActive.value = false;
+  }
+}
+
+function onStageDrop(e) {
+  stageDragDepth = 0;
+  stageDragActive.value = false;
+  const files = e.dataTransfer?.files;
+  if (files && files.length > 0) {
+    fileDrawerRef.value?.enqueueFiles(files);
   }
 }
 
@@ -3752,5 +3871,62 @@ onBeforeUnmount(() => {
     transform: scale(1.45);
     opacity: 0;
   }
+}
+
+.play-hud-file-btn {
+  position: relative;
+}
+
+.play-hud-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.play-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1055;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 14, 24, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.play-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 40px;
+  border-radius: 16px;
+  border: 2px dashed rgba(96, 165, 250, 0.85);
+  background: rgba(20, 26, 40, 0.88);
+  color: #eff6ff;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+.play-drop-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.play-drop-sub {
+  font-size: 12px;
+  color: #93c5fd;
 }
 </style>

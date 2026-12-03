@@ -37,6 +37,7 @@
 #include "crypto.h"
 #include "display_device.h"
 #include "file_handler.h"
+#include "file_transfer.h"
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
@@ -1984,6 +1985,266 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  SimpleWeb::StatusCode status_code_from_int(int code) {
+    switch (code) {
+      case 200:
+        return SimpleWeb::StatusCode::success_ok;
+      case 400:
+        return SimpleWeb::StatusCode::client_error_bad_request;
+      case 401:
+        return SimpleWeb::StatusCode::client_error_unauthorized;
+      case 403:
+        return SimpleWeb::StatusCode::client_error_forbidden;
+      case 404:
+        return SimpleWeb::StatusCode::client_error_not_found;
+      case 409:
+        return SimpleWeb::StatusCode::client_error_conflict;
+      case 413:
+        return SimpleWeb::StatusCode::client_error_payload_too_large;
+      case 429:
+        return SimpleWeb::StatusCode::client_error_too_many_requests;
+      case 507:
+        return SimpleWeb::StatusCode::server_error_insufficient_storage;
+      default:
+        return SimpleWeb::StatusCode::server_error_internal_server_error;
+    }
+  }
+
+  void send_file_transfer_result(resp_https_t response, const file_transfer::api_result_t &result) {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(status_code_from_int(result.http_status), result.body.dump(), headers);
+  }
+
+  void listFiles(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto query = request->parse_query_string();
+    std::string raw_path;
+    if (auto it = query.find("path"); it != query.end()) {
+      raw_path = it->second;
+    }
+    bool include_hidden = false;
+    if (auto it = query.find("hidden"); it != query.end()) {
+      include_hidden = (it->second == "1" || it->second == "true");
+    }
+    send_file_transfer_result(response, file_transfer::default_service().list_directory(raw_path, include_hidden));
+  }
+
+  void downloadFile(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto query = request->parse_query_string();
+    std::string raw_path;
+    if (auto it = query.find("path"); it != query.end()) {
+      raw_path = it->second;
+    }
+
+    const auto info = file_transfer::default_service().prepare_download(raw_path);
+    if (!info.ok) {
+      send_file_transfer_result(
+        response,
+        file_transfer::api_result_t {
+          info.http_status,
+          nlohmann::json {
+            {"status", false},
+            {"error", info.error},
+          },
+        }
+      );
+      return;
+    }
+
+    struct stream_state_t {
+      std::ifstream ifs;
+      std::vector<char> buffer;
+      std::uint64_t remaining = 0;
+    };
+
+    auto state = std::make_shared<stream_state_t>();
+    state->ifs.open(info.full_path, std::ios::binary);
+    if (!state->ifs.is_open()) {
+      send_file_transfer_result(
+        response,
+        file_transfer::api_result_t {
+          500,
+          nlohmann::json {
+            {"status", false},
+            {"error", "Failed to open file for reading"},
+          },
+        }
+      );
+      return;
+    }
+    state->buffer.resize(file_transfer::DOWNLOAD_CHUNK_SIZE);
+    state->remaining = info.size;
+
+    *response << "HTTP/1.1 200 OK\r\n"
+              << "Content-Type: application/octet-stream\r\n"
+              << "Content-Length: " << info.size << "\r\n"
+              << "Content-Disposition: " << file_transfer::content_disposition_attachment(info.filename) << "\r\n"
+              << "X-Content-Type-Options: nosniff\r\n"
+              << "Cache-Control: no-store\r\n"
+              << "X-Frame-Options: DENY\r\n"
+              << "Content-Security-Policy: frame-ancestors 'none';\r\n"
+              << "\r\n";
+
+    auto send_next = std::make_shared<std::function<void(const SimpleWeb::error_code &)>>();
+    *send_next = [response, state, send_next](const SimpleWeb::error_code &ec) {
+      if (ec) {
+        response->close_connection_after_response = true;
+        *send_next = nullptr;
+        return;
+      }
+      if (state->remaining == 0) {
+        *send_next = nullptr;
+        return;
+      }
+      const auto to_read = static_cast<std::streamsize>(
+        std::min<std::uint64_t>(state->remaining, state->buffer.size())
+      );
+      state->ifs.read(state->buffer.data(), to_read);
+      const auto bytes_read = state->ifs.gcount();
+      if (bytes_read <= 0) {
+        response->close_connection_after_response = true;
+        *send_next = nullptr;
+        return;
+      }
+      state->remaining -= static_cast<std::uint64_t>(bytes_read);
+      response->write(state->buffer.data(), bytes_read);
+      response->send(*send_next);
+    };
+
+    response->send(*send_next);
+  }
+
+  void initFileUpload(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto input = nlohmann::json::parse(ss);
+
+      const std::string dir = input.value("dir", "");
+      const std::string filename = input.value("filename", "");
+      if (!input.contains("size") || !input["size"].is_number_unsigned()) {
+        bad_request(response, request, "Valid unsigned size is required");
+        return;
+      }
+      const auto size = input["size"].get<std::uint64_t>();
+      send_file_transfer_result(response, file_transfer::default_service().init_upload(dir, filename, size));
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
+  void uploadFileChunk(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/octet-stream")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const auto query = request->parse_query_string();
+    auto id_it = query.find("uploadId");
+    auto offset_it = query.find("offset");
+    if (id_it == query.end() || offset_it == query.end()) {
+      bad_request(response, request, "uploadId and offset query parameters are required");
+      return;
+    }
+
+    std::uint64_t offset = 0;
+    try {
+      std::size_t pos = 0;
+      offset = std::stoull(offset_it->second, &pos);
+      if (pos != offset_it->second.size()) {
+        bad_request(response, request, "Invalid offset");
+        return;
+      }
+    } catch (const std::exception &) {
+      bad_request(response, request, "Invalid offset");
+      return;
+    }
+
+    const auto content_size = request->content.size();
+    if (content_size > file_transfer::MAX_CHUNK_SIZE) {
+      send_file_transfer_result(
+        response,
+        file_transfer::api_result_t {
+          413,
+          nlohmann::json {
+            {"status", false},
+            {"error", "Chunk exceeds maximum allowed size"},
+          },
+        }
+      );
+      return;
+    }
+
+    std::string chunk;
+    chunk.resize(content_size);
+    if (content_size > 0) {
+      request->content.read(chunk.data(), static_cast<std::streamsize>(content_size));
+      const auto actually_read = static_cast<std::size_t>(request->content.gcount());
+      chunk.resize(actually_read);
+    }
+
+    send_file_transfer_result(
+      response,
+      file_transfer::default_service().write_chunk(id_it->second, offset, chunk.data(), chunk.size())
+    );
+  }
+
+  void finishFileUpload(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto input = nlohmann::json::parse(ss);
+      const std::string upload_id = input.value("uploadId", "");
+      send_file_transfer_result(response, file_transfer::default_service().finish_upload(upload_id));
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
+  void abortFileUpload(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto input = nlohmann::json::parse(ss);
+      const std::string upload_id = input.value("uploadId", "");
+      send_file_transfer_result(response, file_transfer::default_service().abort_upload(upload_id));
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
   void start() {
     platf::set_thread_name("confighttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
@@ -2058,12 +2319,19 @@ namespace confighttp {
     server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
     server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
+    server.resource["^/api/files/list$"]["GET"] = listFiles;
+    server.resource["^/api/files/download$"]["GET"] = downloadFile;
+    server.resource["^/api/files/upload/init$"]["POST"] = initFileUpload;
+    server.resource["^/api/files/upload/chunk$"]["POST"] = uploadFileChunk;
+    server.resource["^/api/files/upload/finish$"]["POST"] = finishFileUpload;
+    server.resource["^/api/files/upload/abort$"]["POST"] = abortFileUpload;
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/images/sunshine-playing.svg$"]["GET"] = getSunshinePlayingSvg;
     server.resource["^/images/sunshine-playing.png$"]["GET"] = getSunshinePlayingPng;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
+    server.config.thread_pool_size = 4;
     const auto bind_address = net::get_bind_address(address_family);
     server.config.address = bind_address;
     server.config.port = port_https;
@@ -2092,6 +2360,7 @@ namespace confighttp {
     shutdown_event->view();
 
     webrtc::terminate_sessions();
+    file_transfer::default_service().cleanup_all();
     server.stop();
 
     tcp.join();
