@@ -1,5 +1,7 @@
 <template>
   <div ref="playRootRef" class="play-root" :style="playThemeVars">
+    <!-- Suppresses iOS 26 Safari/PWA top Liquid Glass blur overlay while staying visually transparent -->
+    <div class="play-ios-status-fix" aria-hidden="true"></div>
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
       <Navbar />
@@ -511,7 +513,6 @@
     </template>
 
     <!-- Full-viewport streaming stage -->
-    <div v-if="isStreaming" class="play-ios-status-fix" aria-hidden="true"></div>
     <div
       v-show="isStreaming"
       ref="stageRef"
@@ -3721,21 +3722,15 @@ onBeforeUnmount(() => {
 }
 
 .play-ios-status-fix {
-  display: none;
-}
-
-@media (display-mode: standalone) {
-  .play-ios-status-fix {
-    display: block;
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: min(10px, env(safe-area-inset-top, 0px));
-    background-color: #000000;
-    pointer-events: none;
-    z-index: 2147483647;
-  }
+  position: fixed;
+  inset: 0 0 auto;
+  width: 100%;
+  height: 11px;
+  z-index: 2147483647;
+  pointer-events: none;
+  background-color: #000000;
+  -webkit-background-clip: text;
+  background-clip: text;
 }
 
 .play-stage {
