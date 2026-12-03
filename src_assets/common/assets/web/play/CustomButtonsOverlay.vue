@@ -3948,6 +3948,7 @@ defineExpose({
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--play-z-floating);
+  pointer-events: auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4158,6 +4159,7 @@ defineExpose({
   box-shadow: var(--play-shadow-panel);
   color: var(--play-text);
   z-index: var(--play-z-floating-high);
+  pointer-events: auto;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4343,6 +4345,7 @@ defineExpose({
   box-shadow: var(--play-shadow-panel);
   color: var(--play-text);
   z-index: var(--play-z-palette);
+  pointer-events: auto;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4417,6 +4420,7 @@ defineExpose({
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--play-z-floating);
+  pointer-events: auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4465,6 +4469,7 @@ defineExpose({
   box-shadow: var(--play-shadow-panel);
   color: var(--play-text);
   z-index: var(--play-z-floating);
+  pointer-events: auto;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4746,6 +4751,7 @@ defineExpose({
   position: fixed;
   inset: 0;
   z-index: var(--play-z-modal);
+  pointer-events: auto;
   background: var(--play-surface-backdrop);
   backdrop-filter: var(--play-blur-subtle);
   -webkit-backdrop-filter: var(--play-blur-subtle);
