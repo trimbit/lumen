@@ -1454,13 +1454,13 @@ const HIDPI_SCALE_OPTIONS = [
 
 function snapScaleOption(scale) {
   const s = Number(scale) || 1.0;
-  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.005);
+  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.015);
   return matched ? matched.value : s;
 }
 
 function formatScaleLabel(scale) {
   const s = Number(scale) || 1.0;
-  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.005);
+  const matched = HIDPI_SCALE_OPTIONS.find((opt) => Math.abs(opt.value - s) < 0.015);
   return matched ? matched.label : `${s.toFixed(2).replace(/\.?0+$/, '')}×`;
 }
 
@@ -1826,22 +1826,8 @@ const windowResolution = computed(() => {
 
 function syncWindowMetrics() {
   if (typeof window === 'undefined') return;
-  let w = window.innerWidth || 1920;
-  let h = window.innerHeight || 1080;
-  if (isStreaming.value && stageRef.value) {
-    const rect = stageRef.value.getBoundingClientRect();
-    const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(stageRef.value) : null;
-    const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 0;
-    const padY = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 0;
-    const innerW = Math.round(rect.width - padX);
-    const innerH = Math.round(rect.height - padY);
-    if (innerW > 0 && innerH > 0) {
-      w = innerW;
-      h = innerH;
-    }
-  }
-  windowSize.width = w;
-  windowSize.height = h;
+  windowSize.width = window.innerWidth || 1920;
+  windowSize.height = window.innerHeight || 1080;
   windowSize.dpr = window.devicePixelRatio || 1;
 }
 
@@ -2785,14 +2771,6 @@ async function startStream() {
     await newSession.ensureVideoPlayback();
     if (isUnmounted || session !== newSession || !isStreaming.value) return;
     startRendererIfNeeded();
-    if (form.dynamicResize && form.resolution === 'window') {
-      const target = windowResolution.value;
-      const curW = negotiated.value?.width || stats.videoWidth || 0;
-      const curH = negotiated.value?.height || stats.videoHeight || 0;
-      if (Math.abs(target.width - curW) >= 4 || Math.abs(target.height - curH) >= 4) {
-        newSession.requestResize(target.width, target.height);
-      }
-    }
 
     inputHandler = new StreamInputHandler({
       targetEl: stageRef.value,
@@ -3744,8 +3722,6 @@ onBeforeUnmount(() => {
 .play-stage {
   position: fixed;
   inset: 0;
-  box-sizing: border-box;
-  padding-top: env(safe-area-inset-top, 0px);
   background: #000;
   display: flex;
   align-items: center;
