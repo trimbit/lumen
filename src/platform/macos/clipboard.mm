@@ -95,12 +95,18 @@ namespace clipboard {
         NSString *text = [[NSString alloc] initWithBytes:text_bytes->data()
                                                   length:text_bytes->size()
                                                 encoding:NSUTF8StringEncoding];
-        ok = text != nil && [pasteboard setString:text forType:NSPasteboardTypeString];
-        echoes.remember(kind_e::text, *text_bytes);
+        const bool text_ok = text != nil && [pasteboard setString:text forType:NSPasteboardTypeString];
+        ok = text_ok;
+        if (text_ok) {
+          echoes.remember(kind_e::text, *text_bytes);
+        }
       }
       if (png_bytes) {
-        ok = [pasteboard setData:to_data(*png_bytes) forType:NSPasteboardTypePNG] && ok;
-        echoes.remember(kind_e::png, *png_bytes);
+        const bool png_ok = [pasteboard setData:to_data(*png_bytes) forType:NSPasteboardTypePNG];
+        ok = png_ok && ok;
+        if (png_ok) {
+          echoes.remember(kind_e::png, *png_bytes);
+        }
       }
       last_change_count = pasteboard.changeCount;
       return ok;
@@ -253,15 +259,15 @@ namespace clipboard {
         }
 
         @autoreleasepool {
-          for (const auto &message : inbound) {
-            apply_inbound(message);
-          }
-          compounds.sweep_expired();
           NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
           if (pasteboard.changeCount != last_change_count) {
             last_change_count = pasteboard.changeCount;
             publish_local_change();
           }
+          for (const auto &message : inbound) {
+            apply_inbound(message);
+          }
+          compounds.sweep_expired();
         }
       }
       state.ready.store(false, std::memory_order_release);

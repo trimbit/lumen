@@ -866,10 +866,24 @@ namespace platf {
   void scroll(input_t &input, int distance);
   void hscroll(input_t &input, int distance);
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, uint8_t modifiers);
+#ifdef __APPLE__
+  /**
+   * @brief Cancel transient macOS keyboard state (e.g. pending Caps Lock short-tap/long-press)
+   *        before releasing stuck keys during session reset.
+   */
+  void cancel_pending_keyboard_state(input_t &input);
+#else
+  inline void cancel_pending_keyboard_state(input_t &) {
+  }
+#endif
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state);
   void unicode(input_t &input, char *utf8, int size);
 
-  typedef deinit_t client_input_t;
+  class client_input_t: public deinit_t {
+  public:
+    virtual void reset() {
+    }
+  };
 
   /**
    * @brief Allocate a context to store per-client input data.

@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -76,6 +78,7 @@ namespace platf {
     CGPoint virtual_mouse_location {};
     CGDirectDisplayID virtual_mouse_display {};
     bool virtual_mouse_location_valid {};
+    std::mutex virtual_mouse_mutex;
 
     // keyboard related stuff
     std::shared_ptr<macos_keyboard_state_t> keyboard;
@@ -657,6 +660,15 @@ const KeyCodeMap kKeyCodesMap[] = {
     CFRelease(event);
   }
 
+  void cancel_pending_keyboard_state(input_t &input) {
+    auto *macos_input = static_cast<macos_input_t *>(input.get());
+    if (!macos_input || !macos_input->keyboard) {
+      return;
+    }
+    std::lock_guard lock {macos_input->keyboard->mutex};
+    macos_input->keyboard->caps_lock.reset();
+  }
+
   void unicode(input_t &input, char *utf8, int size) {
     if (!utf8 || size <= 0) {
       return;
@@ -809,6 +821,19 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
   }
 
+  static CGPoint clamp_point_to_bounds(double x, double y, CGRect bounds) {
+    const double min_x = static_cast<double>(bounds.origin.x);
+    const double min_y = static_cast<double>(bounds.origin.y);
+    const double max_x = bounds.size.width >= 1.0 ? (min_x + static_cast<double>(bounds.size.width) - 1.0) : min_x;
+    const double max_y = bounds.size.height >= 1.0 ? (min_y + static_cast<double>(bounds.size.height) - 1.0) : min_y;
+    const double safe_x = std::isfinite(x) ? x : min_x;
+    const double safe_y = std::isfinite(y) ? y : min_y;
+    return CGPoint {
+      std::clamp(safe_x, min_x, max_x),
+      std::clamp(safe_y, min_y, max_y),
+    };
+  }
+
   // returns current mouse location:
   util::point_t get_mouse_loc(input_t &input) {
     // Creating a new event every time to avoid any reuse risk
@@ -818,6 +843,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     CFRelease(snapshot_event);
 
     const auto vd_id = virtual_display_get_id();
+    std::lock_guard lock {macos_input->virtual_mouse_mutex};
     if (vd_id) {
       const auto bounds = CGDisplayBounds((CGDirectDisplayID)vd_id);
       if (macos_input->virtual_mouse_display != (CGDirectDisplayID)vd_id) {
@@ -869,14 +895,11 @@ const KeyCodeMap kKeyCodesMap[] = {
     // limit mouse to current display bounds if configured
     CGPoint location;
     if (config::input.mouse_confine_to_stream_display) {
-      location = CGPoint {
-        std::clamp(raw_location.x, display_bounds.origin.x, display_bounds.origin.x + display_bounds.size.width - 1),
-        std::clamp(raw_location.y, display_bounds.origin.y, display_bounds.origin.y + display_bounds.size.height - 1)
-      };
+      location = clamp_point_to_bounds(raw_location.x, raw_location.y, display_bounds);
     } else {
       location = CGPoint {
-        raw_location.x,
-        raw_location.y
+        std::isfinite(raw_location.x) ? raw_location.x : static_cast<double>(display_bounds.origin.x),
+        std::isfinite(raw_location.y) ? raw_location.y : static_cast<double>(display_bounds.origin.y)
       };
 
       if (raw_location.x < display_bounds.origin.x ||
@@ -891,6 +914,7 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     if (vd_id) {
+      std::lock_guard lock {macos_input->virtual_mouse_mutex};
       macos_input->virtual_mouse_display = display;
       macos_input->virtual_mouse_location = location;
       macos_input->virtual_mouse_location_valid = true;
@@ -954,6 +978,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     const auto display = (vd_id && !is_locked) ? (CGDirectDisplayID)vd_id : macos_input->display;
 
     CGRect display_bounds = CGDisplayBounds(display);
+    if (!std::isfinite(x) || !std::isfinite(y) ||
+        display_bounds.size.width < 1.0 || display_bounds.size.height < 1.0) {
+      return;
+    }
     util::point_t location;
     if (vd_id && !is_locked) {
       // Sunshine's absolute coordinates are in the stream target space. A
@@ -974,8 +1002,9 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     // Absolute mouse coordinates must always be confined to the streaming display bounds
-    location.x = std::clamp(location.x, (double)display_bounds.origin.x, (double)(display_bounds.origin.x + display_bounds.size.width - 1));
-    location.y = std::clamp(location.y, (double)display_bounds.origin.y, (double)(display_bounds.origin.y + display_bounds.size.height - 1));
+    const CGPoint clamped = clamp_point_to_bounds(location.x, location.y, display_bounds);
+    location.x = clamped.x;
+    location.y = clamped.y;
 
     post_mouse(input, kCGMouseButtonLeft, event_type_mouse(input), location, get_mouse_loc(input), 0);
   }
@@ -1095,17 +1124,20 @@ const KeyCodeMap kKeyCodesMap[] = {
       return host ? host->display : CGMainDisplayID();
     }
 
-    CGPoint map_normalized_to_display_point(const macos_input_t *host, float norm_x, float norm_y) {
+    std::optional<CGPoint> map_normalized_to_display_point(const macos_input_t *host, float norm_x, float norm_y) {
+      if (!std::isfinite(norm_x) || !std::isfinite(norm_y)) {
+        return std::nullopt;
+      }
       const auto display = active_stream_display_id(host);
       const CGRect bounds = CGDisplayBounds(display);
+      if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        return std::nullopt;
+      }
       const double cx = std::clamp(static_cast<double>(norm_x), 0.0, 1.0);
       const double cy = std::clamp(static_cast<double>(norm_y), 0.0, 1.0);
       const double px = bounds.origin.x + cx * bounds.size.width;
       const double py = bounds.origin.y + cy * bounds.size.height;
-      return CGPoint {
-        std::clamp(px, static_cast<double>(bounds.origin.x), static_cast<double>(bounds.origin.x + bounds.size.width - 1.0)),
-        std::clamp(py, static_cast<double>(bounds.origin.y), static_cast<double>(bounds.origin.y + bounds.size.height - 1.0)),
-      };
+      return clamp_point_to_bounds(px, py, bounds);
     }
 
     bool cf_string_equals(CFTypeRef val, CFStringRef expected) {
@@ -1114,14 +1146,16 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     bool is_direct_drag_target_at(CGPoint point) {
-      if (!AXIsProcessTrusted()) {
+      if (!AXIsProcessTrusted() || !std::isfinite(point.x) || !std::isfinite(point.y)) {
         return false;
       }
 
+      constexpr float kAxMessagingTimeoutSec = 0.05f;
       AXUIElementRef sys = AXUIElementCreateSystemWide();
       if (!sys) {
         return false;
       }
+      AXUIElementSetMessagingTimeout(sys, kAxMessagingTimeoutSec);
 
       AXUIElementRef elem = nullptr;
       const AXError err = AXUIElementCopyElementAtPosition(
@@ -1134,6 +1168,7 @@ const KeyCodeMap kKeyCodesMap[] = {
       if (err != kAXErrorSuccess || !elem) {
         return false;
       }
+      AXUIElementSetMessagingTimeout(elem, kAxMessagingTimeoutSec);
 
       bool is_drag = false;
       CFTypeRef role = nullptr;
@@ -1181,6 +1216,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         }
 
         if (win) {
+          AXUIElementSetMessagingTimeout(win, kAxMessagingTimeoutSec);
           CFTypeRef pos_val = nullptr;
           CFTypeRef size_val = nullptr;
           CGPoint win_pos {};
@@ -1244,6 +1280,19 @@ const KeyCodeMap kKeyCodesMap[] = {
       bool has_pen_loc {false};
     };
 
+    void sync_host_virtual_mouse(macos_touch_client_state_t &st, CGPoint location) {
+      if (!st.host || !std::isfinite(location.x) || !std::isfinite(location.y)) {
+        return;
+      }
+      const auto vd_id = virtual_display_get_id();
+      if (vd_id && !is_screen_locked()) {
+        std::lock_guard lock {st.host->virtual_mouse_mutex};
+        st.host->virtual_mouse_display = static_cast<CGDirectDisplayID>(vd_id);
+        st.host->virtual_mouse_location = location;
+        st.host->virtual_mouse_location_valid = true;
+      }
+    }
+
     void post_touch_mouse(
       macos_touch_client_state_t &st,
       CGMouseButton button,
@@ -1251,12 +1300,13 @@ const KeyCodeMap kKeyCodesMap[] = {
       CGPoint location,
       int click_count
     ) {
-      if (!st.source) {
+      if (!st.source || !std::isfinite(location.x) || !std::isfinite(location.y)) {
         return;
       }
       const CGPoint prev = st.has_cursor_loc ? st.cursor_loc : location;
       st.cursor_loc = location;
       st.has_cursor_loc = true;
+      sync_host_virtual_mouse(st, location);
 
       CGEventRef event = CGEventCreateMouseEvent(st.source, type, location, button);
       if (!event) {
@@ -1303,7 +1353,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         switch (action.type) {
           case macos::touch_action_type_e::move_cursor: {
             const CGPoint pt {action.x, action.y};
-            const CGEventType type = st.engine.is_left_button_held() ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+            const CGEventType type = action.dragged ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
             post_touch_mouse(st, kCGMouseButtonLeft, type, pt, 0);
             break;
           }
@@ -1385,7 +1435,7 @@ const KeyCodeMap kKeyCodesMap[] = {
       std::uint8_t tilt,
       std::uint16_t rotation
     ) {
-      if (!st.source) {
+      if (!st.source || !std::isfinite(location.x) || !std::isfinite(location.y)) {
         return;
       }
       const CGPoint prev = st.has_pen_loc ? st.pen_loc : location;
@@ -1393,6 +1443,7 @@ const KeyCodeMap kKeyCodesMap[] = {
       st.has_pen_loc = true;
       st.cursor_loc = location;
       st.has_cursor_loc = true;
+      sync_host_virtual_mouse(st, location);
 
       CGEventRef event = CGEventCreateMouseEvent(st.source, type, location, button);
       if (!event) {
@@ -1403,7 +1454,8 @@ const KeyCodeMap kKeyCodesMap[] = {
       CGEventSetDoubleValueField(event, kCGMouseEventDeltaY, location.y - prev.y);
       CGEventSetIntegerValueField(event, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
       CGEventSetIntegerValueField(event, kCGTabletEventDeviceID, 1);
-      CGEventSetDoubleValueField(event, kCGTabletEventPointPressure, std::clamp(static_cast<double>(pressure), 0.0, 1.0));
+      const double safe_pressure = std::isfinite(pressure) ? std::clamp(static_cast<double>(pressure), 0.0, 1.0) : 0.0;
+      CGEventSetDoubleValueField(event, kCGTabletEventPointPressure, safe_pressure);
       const auto tilt_axes = macos::pen_tilt_to_axes(tilt, rotation);
       if (tilt_axes.valid) {
         CGEventSetDoubleValueField(event, kCGTabletEventTiltX, tilt_axes.tilt_x);
@@ -1417,6 +1469,25 @@ const KeyCodeMap kKeyCodesMap[] = {
       CGWarpMouseCursorPosition(location);
     }
 
+    void reset_active_inputs_locked(macos_touch_client_state_t &st) {
+      auto actions = st.engine.reset();
+      if (!actions.empty()) {
+        dispatch_touch_actions(st, actions);
+      }
+      if (st.pen_down) {
+        st.pen_down = false;
+        post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseUp, st.pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+      }
+      if (st.pen_right_down) {
+        st.pen_right_down = false;
+        post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseUp, st.pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+      }
+      if (st.pen_in_proximity) {
+        st.pen_in_proximity = false;
+        post_pen_proximity(st, false, st.pen_tool_type);
+      }
+    }
+
     class macos_client_input_t final: public client_input_t {
     public:
       explicit macos_client_input_t(macos_input_t *host):
@@ -1426,22 +1497,36 @@ const KeyCodeMap kKeyCodesMap[] = {
         state->queue = dispatch_queue_create("com.lumen.macos.touch_input", DISPATCH_QUEUE_SERIAL);
         state->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state->queue);
 
-        std::weak_ptr<macos_touch_client_state_t> weak_state = state;
-        dispatch_source_set_event_handler(state->timer, ^{
-          auto locked = weak_state.lock();
-          if (!locked) {
-            return;
-          }
-          std::lock_guard guard {locked->mutex};
-          if (!locked->alive) {
-            return;
-          }
-          auto actions = locked->engine.on_tick(steady_now_ms());
-          if (!actions.empty()) {
-            dispatch_touch_actions(*locked, actions);
-          }
-          sync_touch_timer_locked(*locked);
-        });
+        if (state->timer) {
+          std::weak_ptr<macos_touch_client_state_t> weak_state = state;
+          dispatch_source_set_event_handler(state->timer, ^{
+            auto locked = weak_state.lock();
+            if (!locked) {
+              return;
+            }
+            std::lock_guard guard {locked->mutex};
+            if (!locked->alive) {
+              return;
+            }
+            auto actions = locked->engine.on_tick(steady_now_ms());
+            if (!actions.empty()) {
+              dispatch_touch_actions(*locked, actions);
+            }
+            sync_touch_timer_locked(*locked);
+          });
+        }
+      }
+
+      void reset() override {
+        if (!state) {
+          return;
+        }
+        std::lock_guard guard {state->mutex};
+        if (!state->alive) {
+          return;
+        }
+        reset_active_inputs_locked(*state);
+        sync_touch_timer_locked(*state);
       }
 
       ~macos_client_input_t() override {
@@ -1451,22 +1536,7 @@ const KeyCodeMap kKeyCodesMap[] = {
         {
           std::lock_guard guard {state->mutex};
           state->alive = false;
-          auto actions = state->engine.reset();
-          if (!actions.empty()) {
-            dispatch_touch_actions(*state, actions);
-          }
-          if (state->pen_down) {
-            state->pen_down = false;
-            post_pen_mouse_event(*state, kCGMouseButtonLeft, kCGEventLeftMouseUp, state->pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
-          }
-          if (state->pen_right_down) {
-            state->pen_right_down = false;
-            post_pen_mouse_event(*state, kCGMouseButtonRight, kCGEventRightMouseUp, state->pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
-          }
-          if (state->pen_in_proximity) {
-            state->pen_in_proximity = false;
-            post_pen_proximity(*state, false, state->pen_tool_type);
-          }
+          reset_active_inputs_locked(*state);
 
           if (state->timer) {
             // macOS libdispatch requires resuming a suspended source before cancellation/release.
@@ -1525,15 +1595,42 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     wake_display_if_asleep();
 
+    const bool coords_optional =
+      touch.eventType == LI_TOUCH_EVENT_CANCEL ||
+      touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+      touch.eventType == LI_TOUCH_EVENT_HOVER_LEAVE ||
+      touch.eventType == LI_TOUCH_EVENT_BUTTON_ONLY;
+
+    CGPoint pt {0.0, 0.0};
+    bool should_probe_drag = false;
+    {
+      std::lock_guard guard {client->state->mutex};
+      if (!client->state->alive) {
+        return;
+      }
+      if (!coords_optional) {
+        auto mapped = map_normalized_to_display_point(client->state->host, touch.x, touch.y);
+        if (!mapped) {
+          if (touch.eventType == LI_TOUCH_EVENT_UP) {
+            pt = CGPoint {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+          } else {
+            return;
+          }
+        } else {
+          pt = *mapped;
+          should_probe_drag =
+            (touch.eventType == LI_TOUCH_EVENT_DOWN && client->state->engine.active_pointer_count() == 0);
+        }
+      }
+    }
+
+    // Perform cross-process Accessibility hit-testing outside state->mutex so the
+    // touch timer and client destructor cannot stall behind an unresponsive target app.
+    const bool direct_drag_hit = should_probe_drag ? is_direct_drag_target_at(pt) : false;
+
     std::lock_guard guard {client->state->mutex};
     if (!client->state->alive) {
       return;
-    }
-
-    const CGPoint pt = map_normalized_to_display_point(client->state->host, touch.x, touch.y);
-    bool direct_drag_hit = false;
-    if (touch.eventType == LI_TOUCH_EVENT_DOWN && client->state->engine.active_pointer_count() == 0) {
-      direct_drag_hit = is_direct_drag_target_at(pt);
     }
 
     auto actions = client->state->engine.on_touch(
@@ -1572,9 +1669,25 @@ const KeyCodeMap kKeyCodesMap[] = {
     }
 
     const bool want_right = (pen.penButtons & (LI_PEN_BUTTON_PRIMARY | LI_PEN_BUTTON_SECONDARY)) != 0;
-    const CGPoint pt = (pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && st.has_pen_loc)
-                         ? st.pen_loc
-                         : map_normalized_to_display_point(st.host, pen.x, pen.y);
+    const bool coords_optional =
+      pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY ||
+      pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE ||
+      pen.eventType == LI_TOUCH_EVENT_CANCEL ||
+      pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL;
+
+    CGPoint pt = st.has_pen_loc ? st.pen_loc : CGPoint {0.0, 0.0};
+    if (pen.eventType != LI_TOUCH_EVENT_BUTTON_ONLY || !st.has_pen_loc) {
+      auto mapped = map_normalized_to_display_point(st.host, pen.x, pen.y);
+      if (mapped) {
+        pt = *mapped;
+      } else if (!coords_optional) {
+        if (pen.eventType == LI_TOUCH_EVENT_UP && st.has_pen_loc) {
+          pt = st.pen_loc;
+        } else {
+          return;
+        }
+      }
+    }
 
     const auto ensure_proximity = [&]() {
       const std::uint8_t tool = (pen.toolType == LI_TOOL_TYPE_ERASER) ? LI_TOOL_TYPE_ERASER : LI_TOOL_TYPE_PEN;
@@ -1599,11 +1712,23 @@ const KeyCodeMap kKeyCodesMap[] = {
       case LI_TOUCH_EVENT_DOWN: {
         ensure_proximity();
         if (want_right) {
-          st.pen_right_down = true;
-          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+          if (st.pen_down) {
+            st.pen_down = false;
+            post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseUp, pt, 1, 0.0f, pen.tilt, pen.rotation);
+          }
+          if (!st.pen_right_down) {
+            st.pen_right_down = true;
+            post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+          }
         } else {
-          st.pen_down = true;
-          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+          if (st.pen_right_down) {
+            st.pen_right_down = false;
+            post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseUp, pt, 1, 0.0f, pen.tilt, pen.rotation);
+          }
+          if (!st.pen_down) {
+            st.pen_down = true;
+            post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+          }
         }
         break;
       }
@@ -1694,13 +1819,15 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     const auto macos_input = static_cast<macos_input_t *>(result.get());
 
-    NSDictionary *ax_options = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
-    const bool is_trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ax_options);
-    NSString *main_bid = [[NSBundle mainBundle] bundleIdentifier];
-    NSString *curr_bid = [[NSRunningApplication currentApplication] bundleIdentifier];
-    BOOST_LOG(info) << "macOS Accessibility permission trusted: "sv << (is_trusted ? "YES" : "NO")
-                    << " (mainBundle: "sv << (main_bid ? [main_bid UTF8String] : "null")
-                    << ", currentApp: "sv << (curr_bid ? [curr_bid UTF8String] : "null") << ")";
+    @autoreleasepool {
+      NSDictionary *ax_options = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+      const bool is_trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ax_options);
+      NSString *main_bid = [[NSBundle mainBundle] bundleIdentifier];
+      NSString *curr_bid = [[NSRunningApplication currentApplication] bundleIdentifier];
+      BOOST_LOG(info) << "macOS Accessibility permission trusted: "sv << (is_trusted ? "YES" : "NO")
+                      << " (mainBundle: "sv << (main_bid ? [main_bid UTF8String] : "null")
+                      << ", currentApp: "sv << (curr_bid ? [curr_bid UTF8String] : "null") << ")";
+    }
     BOOST_LOG(info) << "macOS mouse confinement to stream display: "sv
                     << (config::input.mouse_confine_to_stream_display ? "enabled" : "disabled");
 
@@ -1728,8 +1855,15 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     // Input coordinates are based on the virtual resolution not the physical, so we need the scaling factor
     const CGDisplayModeRef mode = CGDisplayCopyDisplayMode(macos_input->display);
-    macos_input->displayScaling = ((CGFloat) CGDisplayPixelsWide(macos_input->display)) / ((CGFloat) CGDisplayModeGetPixelWidth(mode));
-    CFRelease(mode);
+    if (mode) {
+      const size_t pixel_width = CGDisplayModeGetPixelWidth(mode);
+      macos_input->displayScaling = pixel_width > 0
+                                      ? ((CGFloat) CGDisplayPixelsWide(macos_input->display)) / ((CGFloat) pixel_width)
+                                      : 1.0;
+      CFRelease(mode);
+    } else {
+      macos_input->displayScaling = 1.0;
+    }
 
     macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     macos_input->keyboard = std::make_shared<macos_keyboard_state_t>();

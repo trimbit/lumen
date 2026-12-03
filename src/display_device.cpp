@@ -21,6 +21,9 @@
 #include "platform/common.h"
 #include "platform/macos/hdr_capture.h"
 #include "platform/macos/virtual_display_geometry.h"
+#ifdef __APPLE__
+  #include "platform/macos/virtual_display.h"
+#endif
 #include "rtsp.h"
 
 // platform-specific includes
@@ -865,22 +868,29 @@ namespace display_device {
       }
     }
     const auto vd_identity = virtual_display::identity_for_geometry(*geometry, LUMEN_VD_PRIMARY_SLOT);
+    const auto requested_range = platf::macos_hdr::dynamic_range_from_view(video_config.vt.capture_dynamic_range_macos);
+    const bool effective_hdr = platf::macos_hdr::virtual_display_should_enable_hdr({
+      .range = requested_range,
+      .platform_supports_hdr = platf::macos_platform_supports_hdr_capture(),
+      .session_requests_hdr = enable_hdr,
+    });
     platf::wake_display();
-    const auto prev_id = platf::virtual_display_get_id();
-    const auto vd_id = platf::virtual_display_resize(
+    bool recreated = false;
+    const auto vd_id = ::virtual_display_resize_ex(
       geometry->stream_width, geometry->stream_height, geometry->refresh_rate,
       geometry->logical_width, geometry->logical_height,
       geometry->backing_width, geometry->backing_height,
       vd_identity.product_id,
-      enable_hdr
+      effective_hdr,
+      &recreated
     );
     if (vd_id == 0) {
       BOOST_LOG(warning) << "Failed to resize virtual display to " << width << "x" << height << "@" << fps;
       return false;
     }
-    const bool recreated = (vd_id != prev_id);
     BOOST_LOG(info) << "Resized virtual display " << vd_id << " (" << width << "x" << height << "@" << fps
                     << "Hz, scale=" << geometry->effective_scale
+                    << ", hdr=" << (effective_hdr ? "yes" : "no")
                     << ", mode=" << (recreated ? "recreated" : "in-place") << ")";
     if (recreated) {
       std::this_thread::sleep_for(1500ms);

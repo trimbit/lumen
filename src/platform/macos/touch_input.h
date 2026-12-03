@@ -61,6 +61,7 @@ namespace platf::macos {
     touch_action_type_e type {touch_action_type_e::move_cursor};
     double x {0.0};
     double y {0.0};
+    bool dragged {false};
     touch_mouse_button_e button {touch_mouse_button_e::left};
     bool button_down {false};
     int click_count {1};
@@ -171,8 +172,14 @@ namespace platf::macos {
       }
 
       if (event_type == touch_event::down) {
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+          return actions;
+        }
         handle_down(pointer_id, x, y, now_ms, direct_drag_hit, actions);
       } else if (event_type == touch_event::move) {
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+          return actions;
+        }
         handle_move(pointer_id, x, y, now_ms, actions);
       } else if (event_type == touch_event::up) {
         handle_up(pointer_id, x, y, now_ms, actions);
@@ -190,7 +197,7 @@ namespace platf::macos {
       if (state_ == state_e::single_pending && !braked_momentum_ &&
           (now_ms - single_down_ms_) >= config_.long_press_ms) {
         state_ = state_e::single_long_press_consumed;
-        emit_move(actions, single_curr_x_, single_curr_y_);
+        emit_move(actions, single_curr_x_, single_curr_y_, false);
         emit_button(actions, touch_mouse_button_e::right, true, 1);
         emit_button(actions, touch_mouse_button_e::right, false, 1);
         last_tap_count_ = 0;
@@ -198,6 +205,15 @@ namespace platf::macos {
       }
 
       if (momentum_active_ && pointers_.empty()) {
+        if (!std::isfinite(momentum_vx_) || !std::isfinite(momentum_vy_) ||
+            !std::isfinite(momentum_rem_x_) || !std::isfinite(momentum_rem_y_)) {
+          if (momentum_started_) {
+            emit_scroll(actions, 0, 0, scroll_phase::none, momentum_phase::end);
+          }
+          clear_momentum();
+          return actions;
+        }
+
         const std::int64_t raw_dt = now_ms - last_momentum_ms_;
         if (raw_dt <= 0) {
           return actions;
@@ -207,6 +223,13 @@ namespace platf::macos {
 
         momentum_rem_x_ += momentum_vx_ * dt;
         momentum_rem_y_ += momentum_vy_ * dt;
+        if (!std::isfinite(momentum_rem_x_) || !std::isfinite(momentum_rem_y_)) {
+          if (momentum_started_) {
+            emit_scroll(actions, 0, 0, scroll_phase::none, momentum_phase::end);
+          }
+          clear_momentum();
+          return actions;
+        }
 
         const auto ix = static_cast<std::int32_t>(std::trunc(momentum_rem_x_));
         const auto iy = static_cast<std::int32_t>(std::trunc(momentum_rem_y_));
@@ -224,7 +247,7 @@ namespace platf::macos {
           emit_scroll(actions, ix, iy, scroll_phase::none, mphase);
         }
 
-        if (speed < config_.stop_speed_pt_per_ms) {
+        if (!std::isfinite(speed) || speed < config_.stop_speed_pt_per_ms) {
           if (momentum_started_) {
             emit_scroll(actions, 0, 0, scroll_phase::none, momentum_phase::end);
           }
@@ -239,7 +262,8 @@ namespace platf::macos {
      * @brief Returns true when the host should run a periodic tick timer.
      */
     bool needs_timer() const {
-      return momentum_active_ || (state_ == state_e::single_pending && !braked_momentum_);
+      return (momentum_active_ && pointers_.empty()) ||
+             (state_ == state_e::single_pending && !braked_momentum_);
     }
 
     bool is_momentum_active() const {
@@ -294,11 +318,12 @@ namespace platf::macos {
       std::int64_t time_ms {0};
     };
 
-    static void emit_move(std::vector<touch_action_t> &out, double x, double y) {
+    static void emit_move(std::vector<touch_action_t> &out, double x, double y, bool dragged = false) {
       touch_action_t a {};
       a.type = touch_action_type_e::move_cursor;
       a.x = x;
       a.y = y;
+      a.dragged = dragged;
       out.push_back(a);
     }
 
@@ -376,6 +401,9 @@ namespace platf::macos {
         if ((now_ms - s.time_ms) > config_.velocity_window_ms) {
           break;
         }
+        if (!std::isfinite(s.dx) || !std::isfinite(s.dy)) {
+          continue;
+        }
         sum_dx += s.dx;
         sum_dy += s.dy;
         earliest_ms = std::min(earliest_ms, s.time_ms);
@@ -393,13 +421,16 @@ namespace platf::macos {
       double vy = sum_dy / span_ms;
 
       const double speed = std::hypot(vx, vy);
-      if (speed < config_.min_flick_speed_pt_per_ms) {
+      if (!std::isfinite(speed) || speed < config_.min_flick_speed_pt_per_ms) {
         return;
       }
       if (speed > config_.max_flick_speed_pt_per_ms) {
         const double scale = config_.max_flick_speed_pt_per_ms / speed;
         vx *= scale;
         vy *= scale;
+      }
+      if (!std::isfinite(vx) || !std::isfinite(vy)) {
+        return;
       }
       out_vx = vx;
       out_vy = vy;
@@ -604,6 +635,13 @@ namespace platf::macos {
         return;
       }
 
+      if (momentum_active_ && !was_empty) {
+        if (momentum_started_) {
+          emit_scroll(actions, 0, 0, scroll_phase::none, momentum_phase::end);
+        }
+        clear_momentum();
+      }
+
       if (pointers_.size() == 2) {
         if (state_ == state_e::single_pending || state_ == state_e::single_scroll || state_ == state_e::single_drag) {
           abort_active_gesture(actions, /*cancelled=*/false);
@@ -624,6 +662,9 @@ namespace platf::macos {
           multi_last_x_ = multi_start_x_;
           multi_last_y_ = multi_start_y_;
           multi_down_ms_ = now_ms;
+        } else if (state_ == state_e::two_finger_scroll) {
+          abort_active_gesture(actions, /*cancelled=*/false);
+          state_ = state_e::wait_all_up;
         }
         return;
       }
@@ -661,9 +702,9 @@ namespace platf::macos {
           if (direct_drag_hit_ || double_tap_candidate_) {
             state_ = state_e::single_drag;
             left_held_ = true;
-            emit_move(actions, single_down_x_, single_down_y_);
+            emit_move(actions, single_down_x_, single_down_y_, false);
             emit_button(actions, touch_mouse_button_e::left, true, 1);
-            emit_move(actions, x, y);
+            emit_move(actions, x, y, true);
           } else {
             state_ = state_e::single_scroll;
             begin_scroll(
@@ -686,7 +727,7 @@ namespace platf::macos {
           }
           single_curr_x_ = x;
           single_curr_y_ = y;
-          emit_move(actions, x, y);
+          emit_move(actions, x, y, true);
           break;
         }
 
@@ -743,9 +784,9 @@ namespace platf::macos {
           if (std::hypot(cx - multi_start_x_, cy - multi_start_y_) >= config_.three_finger_drag_threshold_pt) {
             state_ = state_e::three_finger_drag;
             left_held_ = true;
-            emit_move(actions, multi_start_x_, multi_start_y_);
+            emit_move(actions, multi_start_x_, multi_start_y_, false);
             emit_button(actions, touch_mouse_button_e::left, true, 1);
-            emit_move(actions, cx, cy);
+            emit_move(actions, cx, cy, true);
             multi_last_x_ = cx;
             multi_last_y_ = cy;
           }
@@ -758,13 +799,16 @@ namespace platf::macos {
           centroid(cx, cy);
           multi_last_x_ = cx;
           multi_last_y_ = cy;
-          emit_move(actions, cx, cy);
+          emit_move(actions, cx, cy, true);
           break;
         }
 
         case state_e::idle:
         case state_e::single_long_press_consumed:
         case state_e::wait_all_up:
+          if (momentum_active_ && !momentum_started_ && (now_ms - last_momentum_ms_) > config_.velocity_stale_ms) {
+            clear_momentum();
+          }
           break;
       }
     }
@@ -777,11 +821,17 @@ namespace platf::macos {
       std::vector<touch_action_t> &actions
     ) {
       auto it = pointers_.find(pointer_id);
-      if (it != pointers_.end()) {
+      if (it == pointers_.end()) {
+        return;
+      }
+      if (std::isfinite(x) && std::isfinite(y)) {
         it->second.x = x;
         it->second.y = y;
-        pointers_.erase(it);
+      } else {
+        x = it->second.x;
+        y = it->second.y;
       }
+      pointers_.erase(it);
 
       switch (state_) {
         case state_e::single_pending: {
@@ -789,7 +839,7 @@ namespace platf::macos {
             // Tapping a coasting list brakes scrolling without accidentally clicking an item.
             last_tap_count_ = 0;
           } else {
-            emit_move(actions, x, y);
+            emit_move(actions, x, y, false);
             emit_button(actions, touch_mouse_button_e::left, true, pending_click_count_);
             emit_button(actions, touch_mouse_button_e::left, false, pending_click_count_);
             last_tap_ms_ = now_ms;
@@ -820,7 +870,7 @@ namespace platf::macos {
 
         case state_e::two_finger_pending: {
           if ((now_ms - multi_down_ms_) <= config_.two_finger_tap_ms) {
-            emit_move(actions, multi_start_x_, multi_start_y_);
+            emit_move(actions, multi_start_x_, multi_start_y_, false);
             emit_button(actions, touch_mouse_button_e::right, true, 1);
             emit_button(actions, touch_mouse_button_e::right, false, 1);
           }
@@ -852,6 +902,13 @@ namespace platf::macos {
         case state_e::idle: {
           if (pointers_.empty()) {
             state_ = state_e::idle;
+            if (momentum_active_ && !momentum_started_) {
+              if ((now_ms - last_momentum_ms_) > config_.velocity_stale_ms) {
+                clear_momentum();
+              } else {
+                last_momentum_ms_ = now_ms;
+              }
+            }
           } else {
             state_ = state_e::wait_all_up;
           }

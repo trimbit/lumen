@@ -107,7 +107,11 @@ namespace input {
    * @return Clamped native endianess float value.
    */
   float from_clamped_netfloat(netfloat f, float min, float max) {
-    return std::clamp(from_netfloat(f), min, max);
+    const float val = from_netfloat(f);
+    if (!std::isfinite(val)) {
+      return min;
+    }
+    return std::clamp(val, min, max);
   }
 
   static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
@@ -980,6 +984,15 @@ namespace input {
       return;
     }
 
+    const bool coords_optional =
+      packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+      packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+      packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE ||
+      packet->eventType == LI_TOUCH_EVENT_BUTTON_ONLY;
+    if (!coords_optional && (!std::isfinite(from_netfloat(packet->x)) || !std::isfinite(from_netfloat(packet->y)))) {
+      return;
+    }
+
     // Convert the client normalized coordinates to touchport coordinates
     auto coords = client_to_touchport(input, {from_clamped_netfloat(packet->x, 0.0f, 1.0f) * 65535.f, from_clamped_netfloat(packet->y, 0.0f, 1.0f) * 65535.f}, {65535.f, 65535.f});
     if (!coords) {
@@ -1033,6 +1046,15 @@ namespace input {
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_PEN_PACKET packet) {
     if (!config::input.mouse) {
+      return;
+    }
+
+    const bool coords_optional =
+      packet->eventType == LI_TOUCH_EVENT_CANCEL ||
+      packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL ||
+      packet->eventType == LI_TOUCH_EVENT_HOVER_LEAVE ||
+      packet->eventType == LI_TOUCH_EVENT_BUTTON_ONLY;
+    if (!coords_optional && (!std::isfinite(from_netfloat(packet->x)) || !std::isfinite(from_netfloat(packet->y)))) {
       return;
     }
 
@@ -1769,10 +1791,18 @@ namespace input {
 
   void reset(std::shared_ptr<input_t> &input) {
     task_pool.cancel(key_press_repeat_id);
-    task_pool.cancel(input->mouse_left_button_timeout);
+    if (input) {
+      task_pool.cancel(input->mouse_left_button_timeout);
+    }
 
     // Ensure input is synchronous, by using the task_pool
-    task_pool.push([]() {
+    task_pool.push([input]() {
+      if (input && input->client_context) {
+        input->client_context->reset();
+      }
+
+      platf::cancel_pending_keyboard_state(platf_input);
+
       for (int x = 0; x < mouse_press.size(); ++x) {
         if (mouse_press[x]) {
           platf::button_mouse(platf_input, x, true);

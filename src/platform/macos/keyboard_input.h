@@ -181,5 +181,9 @@ namespace platf::macos {
       pressed_while_locked = false;
       ++press_generation;
     }
+
+    void reset() {
+      cancel();
+    }
   };
 }  // namespace platf::macos

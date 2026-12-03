@@ -72,6 +72,8 @@ static CGVirtualDisplay *keepAlive = nil;
 static CGVirtualDisplayDescriptor *keepDesc = nil;
 static BOOL currentHidpi = NO;
 static BOOL currentHDR = NO;
+static dispatch_source_t stdin_src = nil;
+static dispatch_queue_t ctrl_queue = nil;
 
 static volatile sig_atomic_t shouldExit = 0;
 
@@ -187,12 +189,12 @@ static void setupShutdownHandlers(void) {
     dispatch_resume(sighup_src);
   }
 
-  // Monitor stdin commands and EOF (when parent Sunshine closes pipe or exits)
-  static dispatch_source_t stdin_src;
-  static dispatch_queue_t ctrl_queue;
+  // Prepare stdin command/EOF source; resumed in main() only after initial display creation succeeds
+  // so handleInPlaceResize never races with initial setup on keepAlive/keepDesc.
   ctrl_queue = dispatch_queue_create("com.lumen.vd_helper.ctrl", DISPATCH_QUEUE_SERIAL);
   static char cmd_buf[512];
   static size_t cmd_len = 0;
+  static BOOL cmd_overflow = NO;
   stdin_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, ctrl_queue);
   if (stdin_src) {
     dispatch_source_set_event_handler(stdin_src, ^{
@@ -206,24 +208,37 @@ static void setupShutdownHandlers(void) {
         char ch = chunk[i];
         if (ch == '\n') {
           cmd_buf[cmd_len] = '\0';
-          int logW = 0, logH = 0, backW = 0, backH = 0, reqFps = 0, reqHidpi = 0, reqHdr = 0;
-          if (sscanf(cmd_buf, "RESIZE %d %d %d %d %d %d %d",
-                     &logW, &logH, &backW, &backH, &reqFps, &reqHidpi, &reqHdr) == 7) {
-            BOOL resized = handleInPlaceResize(logW, logH, backW, backH, reqFps, reqHidpi != 0, reqHdr != 0);
-            if (resized && keepAlive && keepAlive.displayID != 0) {
-              fprintf(stdout, "OK %u\n", keepAlive.displayID);
+          if (cmd_overflow) {
+            fprintf(stderr, "[vd_helper] Control command exceeded buffer limit\n");
+            fprintf(stdout, "ERR\n");
+            fflush(stdout);
+          } else if (cmd_len > 0) {
+            int logW = 0, logH = 0, backW = 0, backH = 0, reqFps = 0, reqHidpi = 0, reqHdr = 0;
+            if (sscanf(cmd_buf, "RESIZE %d %d %d %d %d %d %d",
+                       &logW, &logH, &backW, &backH, &reqFps, &reqHidpi, &reqHdr) == 7) {
+              BOOL resized = handleInPlaceResize(logW, logH, backW, backH, reqFps, reqHidpi != 0, reqHdr != 0);
+              if (resized && keepAlive && keepAlive.displayID != 0) {
+                fprintf(stdout, "OK %u\n", keepAlive.displayID);
+              } else {
+                fprintf(stdout, "ERR\n");
+              }
             } else {
+              fprintf(stderr, "[vd_helper] Malformed control command: %s\n", cmd_buf);
               fprintf(stdout, "ERR\n");
             }
             fflush(stdout);
           }
           cmd_len = 0;
-        } else if (ch != '\r' && cmd_len + 1 < sizeof(cmd_buf)) {
-          cmd_buf[cmd_len++] = ch;
+          cmd_overflow = NO;
+        } else if (ch != '\r') {
+          if (cmd_len + 1 < sizeof(cmd_buf)) {
+            cmd_buf[cmd_len++] = ch;
+          } else {
+            cmd_overflow = YES;
+          }
         }
       }
     });
-    dispatch_resume(stdin_src);
   }
 }
 
@@ -643,18 +658,19 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
 static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
                                 int backingWidth, int backingHeight,
                                 int fps, BOOL hidpi, BOOL hdr) {
-  if (!keepAlive || !keepDesc || keepAlive.displayID == 0) {
+  if (shouldExit || !keepAlive || !keepDesc || keepAlive.displayID == 0) {
     return NO;
   }
   if (hidpi || currentHidpi || hdr != currentHDR) {
     fprintf(stderr, "[vd_helper] In-place resize skipped (hidpi/hdr change requires recreate)\n");
     return NO;
   }
-  if (backingWidth <= 0 || backingHeight <= 0 || fps <= 0 ||
+  if (logicalWidth <= 0 || logicalHeight <= 0 ||
+      backingWidth <= 0 || backingHeight <= 0 || fps <= 0 ||
       (unsigned int)backingWidth > keepDesc.maxPixelsWide ||
       (unsigned int)backingHeight > keepDesc.maxPixelsHigh) {
-    fprintf(stderr, "[vd_helper] In-place resize %dx%d exceeds descriptor max %ux%u\n",
-            backingWidth, backingHeight, keepDesc.maxPixelsWide, keepDesc.maxPixelsHigh);
+    fprintf(stderr, "[vd_helper] In-place resize logical=%dx%d backing=%dx%d invalid or exceeds descriptor max %ux%u\n",
+            logicalWidth, logicalHeight, backingWidth, backingHeight, keepDesc.maxPixelsWide, keepDesc.maxPixelsHigh);
     return NO;
   }
 
@@ -791,11 +807,21 @@ int main(int argc, const char *argv[]) {
     }
 
     if (ok && resultID != 0) {
+      if (stdin_src) {
+        dispatch_resume(stdin_src);
+      }
       fprintf(stdout, "%u %.4f\n", resultID, potEDR);
       fflush(stdout);
 
       while (!shouldExit) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+      }
+      // Cancel stdin control source and drain any in-flight handleInPlaceResize before releasing display objects.
+      if (stdin_src) {
+        dispatch_source_cancel(stdin_src);
+      }
+      if (ctrl_queue) {
+        dispatch_sync(ctrl_queue, ^{});
       }
       fprintf(stderr, "[vd_helper] Shutting down, releasing display %u\n", resultID);
       keepAlive = nil;
