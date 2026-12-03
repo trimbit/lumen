@@ -38,6 +38,16 @@ export function buildDownloadUrl(path) {
   return `/api/files/download?path=${encodeURIComponent(path || '')}`;
 }
 
+export async function setDefaultUploadDir(defaultDir = '') {
+  const res = await fetch('/api/files/config', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultDir }),
+  });
+  return parseJsonResponse(res);
+}
+
 export async function abortUploadSession(uploadId) {
   if (!uploadId) return;
   try {

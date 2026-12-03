@@ -1138,7 +1138,7 @@
         <div class="play-drop-card">
           <FolderUp :size="30" />
           <div class="play-drop-title">{{ $t('play.ft_stage_drop_title') }}</div>
-          <div class="play-drop-sub">{{ $t('play.ft_stage_drop_sub') }}</div>
+          <div class="play-drop-sub">{{ $t('play.ft_stage_drop_sub', { dir: fileDefaultDirLabel }) }}</div>
         </div>
       </div>
     </div>
@@ -1151,6 +1151,7 @@
       @close="closeFileDrawer"
       @toast="showHudToast"
       @queue-change="activeFileUploads = $event"
+      @default-dir-change="fileDefaultDirLabel = $event"
     />
   </div>
 </template>
@@ -1431,6 +1432,7 @@ const hudToast = ref('');
 const drawerOpen = ref(false);
 const fileDrawerOpen = ref(false);
 const activeFileUploads = ref(0);
+const fileDefaultDirLabel = ref('~/Downloads/lumen/webplay');
 const stageDragActive = ref(false);
 let stageDragDepth = 0;
 const showPerfOverlay = ref(false);

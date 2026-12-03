@@ -208,6 +208,14 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
       <div class="form-text">{{ $t('config.webrtc_port_range_desc') }}</div>
     </div>
 
+    <!-- Web (/play) File Transfer Default Directory -->
+    <div class="mb-3">
+      <label for="web_file_transfer_dir" class="form-label">{{ $t('config.web_file_transfer_dir') }}</label>
+      <input type="text" class="form-control" id="web_file_transfer_dir" placeholder="~/Downloads/lumen/webplay"
+             v-model="config.web_file_transfer_dir" />
+      <div class="form-text">{{ $t('config.web_file_transfer_dir_desc') }}</div>
+    </div>
+
   </div>
 </template>
 

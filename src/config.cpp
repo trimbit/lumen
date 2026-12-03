@@ -552,6 +552,7 @@ namespace config {
     {},  // webrtc_turn_password
     {},  // webrtc_turn_secret
     {},  // webrtc_port_range
+    {},  // web_file_transfer_dir
   };
 
   nvhttp_t nvhttp {
@@ -1417,6 +1418,7 @@ namespace config {
     string_f(vars, "webrtc_turn_password", stream.webrtc_turn_password);
     string_f(vars, "webrtc_turn_secret", stream.webrtc_turn_secret);
     string_f(vars, "webrtc_port_range", stream.webrtc_port_range);
+    string_f(vars, "web_file_transfer_dir", stream.web_file_transfer_dir);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

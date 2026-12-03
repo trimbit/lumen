@@ -30,6 +30,15 @@
         <button
           type="button"
           class="ft-icon-btn"
+          :class="{ active: dirConfigOpen }"
+          @click="toggleDirConfig"
+          :title="$t('play.ft_default_dir_settings')"
+        >
+          <Settings :size="14" />
+        </button>
+        <button
+          type="button"
+          class="ft-icon-btn"
           :class="{ active: showHidden }"
           @click="toggleHidden"
           :title="$t('play.ft_toggle_hidden')"
@@ -62,6 +71,42 @@
         class="d-none"
         @change="onFileInputChange"
       />
+    </div>
+
+    <!-- Custom Default Directory Panel -->
+    <div v-if="dirConfigOpen" class="ft-dir-config">
+      <div class="ft-dir-config-header">
+        <span>{{ $t('play.ft_default_dir_label') }}</span>
+        <button
+          v-if="isCustomDefaultDir"
+          type="button"
+          class="ft-link-btn"
+          :disabled="savingDefaultDir"
+          @click="resetDefaultDir"
+        >
+          {{ $t('play.ft_reset_default_dir') }}
+        </button>
+      </div>
+      <div class="ft-dir-config-row">
+        <input
+          v-model="defaultDirDraft"
+          type="text"
+          class="ft-dir-input"
+          placeholder="~/Downloads/lumen/webplay"
+          autocomplete="off"
+          spellcheck="false"
+          @keydown.enter.prevent="saveDefaultDir"
+        />
+        <button
+          type="button"
+          class="ft-btn ft-btn-primary"
+          :disabled="savingDefaultDir"
+          @click="saveDefaultDir"
+        >
+          {{ $t('play.ft_save_default_dir') }}
+        </button>
+      </div>
+      <div class="ft-dir-config-hint">{{ $t('play.ft_default_dir_hint') }}</div>
     </div>
 
     <!-- Upload Queue Strip -->
@@ -130,6 +175,7 @@
         type="button"
         class="ft-chip"
         :class="{ active: currentPath === sc.path }"
+        :title="sc.key === 'default' ? defaultDisplayPath : sc.path"
         @click="navigateTo(sc.path)"
       >
         {{ shortcutLabel(sc.key) }}
@@ -162,6 +208,17 @@
             </button>
           </template>
         </div>
+        <button
+          v-if="currentPath && currentPath !== defaultUploadDir"
+          type="button"
+          class="ft-pin-btn"
+          :disabled="savingDefaultDir"
+          @click="pinCurrentAsDefault"
+          :title="$t('play.ft_set_as_default')"
+        >
+          <Pin :size="12" />
+          <span>{{ $t('play.ft_set_default_short') }}</span>
+        </button>
       </div>
       <div class="ft-search-row">
         <Search :size="13" class="ft-search-icon" />
@@ -272,9 +329,11 @@ import {
   FileText,
   Folder,
   FolderUp,
+  Pin,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Upload,
   X,
 } from 'lucide-vue-next';
@@ -284,6 +343,7 @@ import {
   formatFileSize,
   formatModifiedTime,
   listFiles,
+  setDefaultUploadDir,
   uploadFileChunked,
 } from './file_transfer.js';
 
@@ -298,7 +358,7 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['close', 'toast', 'queue-change']);
+const emit = defineEmits(['close', 'toast', 'queue-change', 'default-dir-change']);
 
 const { t, locale } = useI18n();
 
@@ -312,6 +372,11 @@ const currentPath = ref('');
 const relPath = ref('');
 const parentPath = ref('');
 const defaultUploadDir = ref('');
+const defaultUploadRelPath = ref('Downloads/lumen/webplay');
+const isCustomDefaultDir = ref(false);
+const dirConfigOpen = ref(false);
+const defaultDirDraft = ref('');
+const savingDefaultDir = ref(false);
 const maxFileSize = ref(MAX_FILE_SIZE_BYTES);
 const shortcuts = ref([]);
 const entries = ref([]);
@@ -349,10 +414,16 @@ const breadcrumbs = computed(() => {
   return out;
 });
 
+const defaultDisplayPath = computed(() => {
+  if (defaultUploadRelPath.value) return `~/${defaultUploadRelPath.value}`;
+  if (defaultUploadDir.value && rootPath.value && defaultUploadDir.value === rootPath.value) return '~';
+  return '~/Downloads/lumen/webplay';
+});
+
 const displayTargetDir = computed(() => {
   if (relPath.value) return `~/${relPath.value}`;
   if (currentPath.value) return '~';
-  return '~/Downloads';
+  return defaultDisplayPath.value;
 });
 
 const filteredEntries = computed(() => {
@@ -363,6 +434,7 @@ const filteredEntries = computed(() => {
 
 function shortcutLabel(key) {
   const map = {
+    default: t('play.ft_dir_default'),
     downloads: t('play.ft_dir_downloads'),
     desktop: t('play.ft_dir_desktop'),
     documents: t('play.ft_dir_documents'),
@@ -402,6 +474,14 @@ async function navigateTo(targetPath = '') {
     relPath.value = data.relPath || '';
     parentPath.value = data.parent || '';
     defaultUploadDir.value = data.defaultUploadDir || '';
+    defaultUploadRelPath.value = typeof data.defaultUploadRelPath === 'string'
+      ? data.defaultUploadRelPath
+      : 'Downloads/lumen/webplay';
+    isCustomDefaultDir.value = Boolean(data.isCustomDefaultDir);
+    if (!dirConfigOpen.value) {
+      defaultDirDraft.value = defaultDisplayPath.value;
+    }
+    emit('default-dir-change', defaultDisplayPath.value);
     if (Number(data.maxFileSize) > 0) {
       maxFileSize.value = Number(data.maxFileSize);
     }
@@ -422,6 +502,48 @@ function refresh() {
 function toggleHidden() {
   showHidden.value = !showHidden.value;
   refresh();
+}
+
+function toggleDirConfig() {
+  dirConfigOpen.value = !dirConfigOpen.value;
+  if (dirConfigOpen.value) {
+    defaultDirDraft.value = defaultDisplayPath.value;
+  }
+}
+
+async function applyDefaultDir(rawDir) {
+  savingDefaultDir.value = true;
+  errorMsg.value = '';
+  try {
+    const res = await setDefaultUploadDir(rawDir);
+    defaultUploadDir.value = res.defaultUploadDir || '';
+    defaultUploadRelPath.value = typeof res.defaultUploadRelPath === 'string'
+      ? res.defaultUploadRelPath
+      : 'Downloads/lumen/webplay';
+    isCustomDefaultDir.value = Boolean(res.isCustomDefaultDir);
+    defaultDirDraft.value = defaultDisplayPath.value;
+    dirConfigOpen.value = false;
+    emit('default-dir-change', defaultDisplayPath.value);
+    emit('toast', t('play.ft_default_dir_saved', { dir: defaultDisplayPath.value }));
+    await navigateTo(res.defaultUploadDir || '');
+  } catch (err) {
+    errorMsg.value = err?.message || t('play.ft_default_dir_failed');
+  } finally {
+    savingDefaultDir.value = false;
+  }
+}
+
+function saveDefaultDir() {
+  applyDefaultDir(defaultDirDraft.value.trim());
+}
+
+function resetDefaultDir() {
+  applyDefaultDir('');
+}
+
+function pinCurrentAsDefault() {
+  if (!currentPath.value) return;
+  applyDefaultDir(currentPath.value);
 }
 
 function triggerFilePicker() {
@@ -499,7 +621,7 @@ function enqueueFiles(fileList, targetDir = '') {
   const arr = Array.from(fileList || []).filter((f) => f && typeof f.name === 'string');
   if (arr.length === 0) return 0;
 
-  const resolvedDir = targetDir || currentPath.value || defaultUploadDir.value || '';
+  const resolvedDir = targetDir || (props.open ? currentPath.value : '') || '';
   let added = 0;
 
   for (const file of arr) {
@@ -780,6 +902,76 @@ defineExpose({
 
 .ft-link-btn:hover {
   text-decoration: underline;
+}
+
+.ft-dir-config {
+  padding: 9px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(59, 130, 246, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ft-dir-config-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 500;
+  color: #cbd5e1;
+}
+
+.ft-dir-config-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ft-dir-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.3);
+  color: #f9fafb;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.ft-dir-input:focus {
+  border-color: rgba(96, 165, 250, 0.8);
+}
+
+.ft-dir-config-hint {
+  font-size: 11px;
+  color: #9ca3af;
+}
+
+.ft-pin-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(96, 165, 250, 0.4);
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ft-pin-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.32);
+  color: #fff;
+}
+
+.ft-pin-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ft-queue {

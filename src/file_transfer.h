@@ -26,6 +26,7 @@ namespace file_transfer {
   inline constexpr std::size_t DOWNLOAD_CHUNK_SIZE = 256 * 1024;  // 256 KiB
   inline constexpr std::size_t MAX_ACTIVE_UPLOADS = 4;
   inline constexpr std::chrono::minutes UPLOAD_SESSION_TTL {10};
+  inline constexpr std::string_view DEFAULT_SUBDIR = "Downloads/lumen/webplay";
 
   struct api_result_t {
     int http_status = 200;
@@ -77,7 +78,18 @@ namespace file_transfer {
     }
 
     /**
-     * @brief List entries in a sandboxed directory (defaulting to ~/Downloads if empty).
+     * @brief Configure the default transfer/upload directory (empty resets to ~/Downloads/lumen/webplay).
+     * Creates the directory if needed inside the sandbox root.
+     */
+    api_result_t set_default_dir(std::string_view raw_dir);
+
+    /**
+     * @brief Return the current configured default directory string (empty means built-in default).
+     */
+    std::string configured_default_dir() const;
+
+    /**
+     * @brief List entries in a sandboxed directory (defaulting to configured default dir if empty).
      */
     api_result_t list_directory(std::string_view raw_path, bool include_hidden = false) const;
 
@@ -139,7 +151,8 @@ namespace file_transfer {
     };
 
     resolved_path_t resolve_existing_path(std::string_view raw_path) const;
-    std::filesystem::path default_browse_dir() const;
+    resolved_path_t resolve_or_create_dir(std::string_view raw_path) const;
+    std::filesystem::path ensure_default_dir() const;
     bool is_within_root(const std::filesystem::path &canonical_target) const;
     bool is_blocked_relative_path(const std::filesystem::path &rel_path) const;
     std::filesystem::path allocate_unique_target(const std::filesystem::path &dir, std::string_view filename) const;
@@ -149,6 +162,9 @@ namespace file_transfer {
     std::filesystem::path root_dir_;
     std::uint64_t max_file_size_;
     std::chrono::milliseconds session_ttl_;
+
+    mutable std::mutex config_mutex_;
+    std::string custom_default_dir_;
 
     mutable std::mutex sessions_mutex_;
     std::unordered_map<std::string, std::shared_ptr<upload_session_t>> sessions_;

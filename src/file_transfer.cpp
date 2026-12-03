@@ -26,6 +26,18 @@ namespace file_transfer {
     constexpr std::string_view TEMP_PREFIX = ".lumen_upload_";
     constexpr std::string_view TEMP_SUFFIX = ".part";
 
+    std::string trim_ascii(std::string_view input) {
+      std::size_t start = 0;
+      while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start]))) {
+        ++start;
+      }
+      std::size_t end = input.size();
+      while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1]))) {
+        --end;
+      }
+      return std::string(input.substr(start, end - start));
+    }
+
     std::string to_lower_ascii(std::string_view input) {
       std::string out;
       out.reserve(input.size());
@@ -265,13 +277,186 @@ namespace file_transfer {
            matches_prefix(segments, {"library", "application support", "lumen"});
   }
 
-  fs::path transfer_service_t::default_browse_dir() const {
+  transfer_service_t::resolved_path_t transfer_service_t::resolve_or_create_dir(std::string_view raw_path) const {
+    resolved_path_t res;
+    if (raw_path.find('\0') != std::string_view::npos) {
+      res.http_status = 400;
+      res.error = "Invalid path";
+      return res;
+    }
+
+    const std::string trimmed = trim_ascii(raw_path);
+    fs::path candidate;
+    if (trimmed.empty()) {
+      candidate = root_dir_ / fs::path(DEFAULT_SUBDIR);
+    } else if (trimmed == "~") {
+      candidate = root_dir_;
+    } else if (trimmed.starts_with("~/")) {
+      candidate = root_dir_ / fs::path(trimmed.substr(2));
+    } else {
+      fs::path p(trimmed);
+      candidate = p.is_absolute() ? std::move(p) : (root_dir_ / p);
+    }
+
+    // Walk up to the nearest existing ancestor to catch broken symlinks before weakly_canonical.
     std::error_code ec;
-    const auto downloads = root_dir_ / "Downloads";
-    if (fs::exists(downloads, ec) && fs::is_directory(downloads, ec) && !fs::is_symlink(downloads, ec)) {
-      return downloads;
+    for (fs::path probe = candidate; !probe.empty();) {
+      ec.clear();
+      const auto sym_status = fs::symlink_status(probe, ec);
+      if (!ec && fs::exists(sym_status)) {
+        if (fs::is_symlink(sym_status)) {
+          const auto target_status = fs::status(probe, ec);
+          if (ec || !fs::exists(target_status)) {
+            res.http_status = 403;
+            res.error = "Broken symlink is not allowed";
+            return res;
+          }
+        }
+        break;
+      }
+      const auto parent = probe.parent_path();
+      if (parent == probe) {
+        break;
+      }
+      probe = parent;
+    }
+
+    ec.clear();
+    const auto weak_canon = fs::weakly_canonical(candidate, ec);
+    if (ec || weak_canon.empty()) {
+      res.http_status = 400;
+      res.error = "Unable to resolve directory path";
+      return res;
+    }
+
+    if (!is_within_root(weak_canon)) {
+      res.http_status = 403;
+      res.error = "Access outside allowed root is forbidden";
+      return res;
+    }
+
+    const auto rel_before = weak_canon.lexically_relative(root_dir_);
+    if (is_blocked_relative_path(rel_before)) {
+      res.http_status = 403;
+      res.error = "Access to sensitive directory is forbidden";
+      return res;
+    }
+
+    ec.clear();
+    if (fs::exists(weak_canon, ec)) {
+      if (!fs::is_directory(weak_canon, ec)) {
+        res.http_status = 400;
+        res.error = "Target path is not a directory";
+        return res;
+      }
+    } else {
+      ec.clear();
+      fs::create_directories(weak_canon, ec);
+      if (ec) {
+        res.http_status = 500;
+        res.error = "Failed to create directory: " + ec.message();
+        return res;
+      }
+    }
+
+    ec.clear();
+    const auto canonical = fs::canonical(weak_canon, ec);
+    if (ec || !is_within_root(canonical)) {
+      res.http_status = 403;
+      res.error = "Access outside allowed root is forbidden";
+      return res;
+    }
+
+    const auto rel = fs::relative(canonical, root_dir_, ec);
+    if (ec || is_blocked_relative_path(rel)) {
+      res.http_status = 403;
+      res.error = "Access to sensitive directory is forbidden";
+      return res;
+    }
+
+    res.ok = true;
+    res.http_status = 200;
+    res.full_path = canonical;
+    res.rel_path = (rel == ".") ? fs::path() : rel;
+    return res;
+  }
+
+  fs::path transfer_service_t::ensure_default_dir() const {
+    std::string configured;
+    {
+      std::lock_guard<std::mutex> lock(config_mutex_);
+      configured = custom_default_dir_;
+    }
+
+    if (!configured.empty()) {
+      const auto resolved = resolve_or_create_dir(configured);
+      if (resolved.ok) {
+        return resolved.full_path;
+      }
+      BOOST_LOG(warning) << "FileTransfer: configured default dir ["sv << configured << "] is invalid ("sv << resolved.error << "), falling back to built-in default"sv;
+    }
+
+    const auto builtin = resolve_or_create_dir("");
+    if (builtin.ok) {
+      return builtin.full_path;
     }
     return root_dir_;
+  }
+
+  std::string transfer_service_t::configured_default_dir() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return custom_default_dir_;
+  }
+
+  api_result_t transfer_service_t::set_default_dir(std::string_view raw_dir) {
+    const std::string trimmed = trim_ascii(raw_dir);
+    if (trimmed.empty()) {
+      const auto builtin = resolve_or_create_dir("");
+      if (!builtin.ok) {
+        return make_error(builtin.http_status, builtin.error);
+      }
+      {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        custom_default_dir_.clear();
+      }
+      return api_result_t {
+        200,
+        nlohmann::json {
+          {"status", true},
+          {"defaultUploadDir", builtin.full_path.string()},
+          {"defaultUploadRelPath", builtin.rel_path.generic_string()},
+          {"configValue", ""},
+          {"isCustomDefaultDir", false},
+        },
+      };
+    }
+
+    const auto resolved = resolve_or_create_dir(trimmed);
+    if (!resolved.ok) {
+      return make_error(resolved.http_status, resolved.error);
+    }
+
+    const std::string rel_str = resolved.rel_path.generic_string();
+    const bool is_builtin = (rel_str == DEFAULT_SUBDIR);
+    const std::string config_val = is_builtin
+                                     ? std::string {}
+                                     : (rel_str.empty() ? std::string("~") : ("~/" + rel_str));
+
+    {
+      std::lock_guard<std::mutex> lock(config_mutex_);
+      custom_default_dir_ = config_val;
+    }
+
+    return api_result_t {
+      200,
+      nlohmann::json {
+        {"status", true},
+        {"defaultUploadDir", resolved.full_path.string()},
+        {"defaultUploadRelPath", rel_str},
+        {"configValue", config_val},
+        {"isCustomDefaultDir", !is_builtin},
+      },
+    };
   }
 
   transfer_service_t::resolved_path_t transfer_service_t::resolve_existing_path(std::string_view raw_path) const {
@@ -284,7 +469,7 @@ namespace file_transfer {
 
     fs::path candidate;
     if (raw_path.empty()) {
-      candidate = default_browse_dir();
+      candidate = ensure_default_dir();
     } else if (raw_path == "~") {
       candidate = root_dir_;
     } else if (raw_path.starts_with("~/")) {
@@ -454,7 +639,18 @@ namespace file_transfer {
       });
     }
 
+    const auto default_dir = ensure_default_dir();
+    std::error_code def_rel_ec;
+    const auto default_rel = fs::relative(default_dir, root_dir_, def_rel_ec);
+    const std::string default_rel_str = (!def_rel_ec && default_rel != ".") ? default_rel.generic_string() : std::string {};
+    const bool is_custom_default = !configured_default_dir().empty();
+
     nlohmann::json shortcuts = nlohmann::json::array();
+    shortcuts.push_back(nlohmann::json {
+      {"key", "default"},
+      {"path", default_dir.string()},
+    });
+
     const std::array<std::pair<const char *, const char *>, 3> candidate_shortcuts {{
       {"downloads", "Downloads"},
       {"desktop", "Desktop"},
@@ -465,7 +661,7 @@ namespace file_transfer {
       const auto p = root_dir_ / subdir;
       if (fs::exists(p, sc_ec) && fs::is_directory(p, sc_ec)) {
         const auto canon = fs::canonical(p, sc_ec);
-        if (!sc_ec && is_within_root(canon)) {
+        if (!sc_ec && is_within_root(canon) && canon != default_dir) {
           shortcuts.push_back(nlohmann::json {
             {"key", key},
             {"path", canon.string()},
@@ -473,10 +669,12 @@ namespace file_transfer {
         }
       }
     }
-    shortcuts.push_back(nlohmann::json {
-      {"key", "home"},
-      {"path", root_dir_.string()},
-    });
+    if (root_dir_ != default_dir) {
+      shortcuts.push_back(nlohmann::json {
+        {"key", "home"},
+        {"path", root_dir_.string()},
+      });
+    }
 
     std::string parent_path;
     if (resolved.full_path != root_dir_) {
@@ -494,7 +692,9 @@ namespace file_transfer {
         {"path", resolved.full_path.string()},
         {"relPath", resolved.rel_path.generic_string()},
         {"parent", parent_path},
-        {"defaultUploadDir", default_browse_dir().string()},
+        {"defaultUploadDir", default_dir.string()},
+        {"defaultUploadRelPath", default_rel_str},
+        {"isCustomDefaultDir", is_custom_default},
         {"maxFileSize", max_file_size_},
         {"chunkSize", DEFAULT_CHUNK_SIZE},
         {"shortcuts", std::move(shortcuts)},

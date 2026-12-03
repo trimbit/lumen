@@ -219,6 +219,9 @@ namespace config {
     std::string webrtc_turn_password;
     std::string webrtc_turn_secret;
     std::string webrtc_port_range;
+
+    // Web (/play) file transfer default directory (defaults to ~/Downloads/lumen/webplay when empty)
+    std::string web_file_transfer_dir;
   };
 
   struct nvhttp_t {

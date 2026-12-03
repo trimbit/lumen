@@ -1536,6 +1536,15 @@ namespace confighttp {
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
       file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+      const std::string new_ft_dir = input_tree.contains("web_file_transfer_dir") && input_tree["web_file_transfer_dir"].is_string()
+                                       ? input_tree["web_file_transfer_dir"].get<std::string>()
+                                       : std::string {};
+      if (new_ft_dir != config::stream.web_file_transfer_dir) {
+        const auto ft_res = file_transfer::default_service().set_default_dir(new_ft_dir);
+        if (ft_res.http_status == 200) {
+          config::stream.web_file_transfer_dir = ft_res.body.value("configValue", std::string {});
+        }
+      }
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {
@@ -2019,6 +2028,46 @@ namespace confighttp {
     response->write(status_code_from_int(result.http_status), result.body.dump(), headers);
   }
 
+  void setFileTransferConfig(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto input = nlohmann::json::parse(ss);
+      const std::string requested_dir = input.value("defaultDir", "");
+
+      const auto res = file_transfer::default_service().set_default_dir(requested_dir);
+      if (res.http_status == 200) {
+        const std::string config_val = res.body.value("configValue", std::string {});
+        config::stream.web_file_transfer_dir = config_val;
+
+        auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+        if (config_val.empty()) {
+          vars.erase("web_file_transfer_dir");
+        } else {
+          vars["web_file_transfer_dir"] = config_val;
+        }
+        std::stringstream config_stream;
+        for (const auto &[k, v] : vars) {
+          if (v.empty()) {
+            continue;
+          }
+          config_stream << k << " = " << v << std::endl;
+        }
+        file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+      }
+      send_file_transfer_result(response, res);
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
   void listFiles(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
       return;
@@ -2319,12 +2368,22 @@ namespace confighttp {
     server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
     server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
+    server.resource["^/api/files/config$"]["POST"] = setFileTransferConfig;
     server.resource["^/api/files/list$"]["GET"] = listFiles;
     server.resource["^/api/files/download$"]["GET"] = downloadFile;
     server.resource["^/api/files/upload/init$"]["POST"] = initFileUpload;
     server.resource["^/api/files/upload/chunk$"]["POST"] = uploadFileChunk;
     server.resource["^/api/files/upload/finish$"]["POST"] = finishFileUpload;
     server.resource["^/api/files/upload/abort$"]["POST"] = abortFileUpload;
+
+    if (!config::stream.web_file_transfer_dir.empty()) {
+      const auto init_dir_res = file_transfer::default_service().set_default_dir(config::stream.web_file_transfer_dir);
+      if (init_dir_res.http_status != 200) {
+        BOOST_LOG(warning) << "FileTransfer: ignoring invalid web_file_transfer_dir ["sv
+                           << config::stream.web_file_transfer_dir << "]: "sv
+                           << init_dir_res.body.value("error", "unknown error");
+      }
+    }
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/images/sunshine-playing.svg$"]["GET"] = getSunshinePlayingSvg;

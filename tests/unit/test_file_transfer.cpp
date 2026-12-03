@@ -74,19 +74,23 @@ TEST_F(FileTransferTest, FilenameValidationAndContentDisposition) {
 }
 
 TEST_F(FileTransferTest, ListDirectoryDefaultsAndFiltersSensitiveAndHidden) {
-  write_text(root_dir_ / "Downloads" / "older.pdf", "old");
+  const auto default_webplay = root_dir_ / "Downloads" / "lumen" / "webplay";
+  fs::create_directories(default_webplay);
+  write_text(default_webplay / "older.pdf", "old");
   const auto older_time = fs::file_time_type::clock::now() - 5min;
-  fs::last_write_time(root_dir_ / "Downloads" / "older.pdf", older_time);
+  fs::last_write_time(default_webplay / "older.pdf", older_time);
 
-  write_text(root_dir_ / "Downloads" / "newer.docx", "new-content");
-  write_text(root_dir_ / "Downloads" / ".hidden.txt", "secret-dot");
-  write_text(root_dir_ / "Downloads" / ".lumen_upload_1234.part", "staging");
+  write_text(default_webplay / "newer.docx", "new-content");
+  write_text(default_webplay / ".hidden.txt", "secret-dot");
+  write_text(default_webplay / ".lumen_upload_1234.part", "staging");
 
   file_transfer::transfer_service_t svc(root_dir_);
   const auto res = svc.list_directory("", false);
   ASSERT_EQ(res.http_status, 200);
   EXPECT_TRUE(res.body["status"].get<bool>());
-  EXPECT_EQ(res.body["relPath"].get<std::string>(), "Downloads");
+  EXPECT_EQ(res.body["relPath"].get<std::string>(), "Downloads/lumen/webplay");
+  EXPECT_EQ(res.body["defaultUploadRelPath"].get<std::string>(), "Downloads/lumen/webplay");
+  EXPECT_FALSE(res.body["isCustomDefaultDir"].get<bool>());
 
   const auto &entries = res.body["entries"];
   ASSERT_EQ(entries.size(), 2u);
@@ -94,7 +98,7 @@ TEST_F(FileTransferTest, ListDirectoryDefaultsAndFiltersSensitiveAndHidden) {
   EXPECT_EQ(entries[1]["name"].get<std::string>(), "older.pdf");
 
   // With include_hidden=true, .hidden.txt appears but .lumen_upload_*.part stays hidden.
-  const auto res_hidden = svc.list_directory("Downloads", true);
+  const auto res_hidden = svc.list_directory("Downloads/lumen/webplay", true);
   ASSERT_EQ(res_hidden.http_status, 200);
   EXPECT_EQ(res_hidden.body["entries"].size(), 3u);
 
@@ -104,6 +108,50 @@ TEST_F(FileTransferTest, ListDirectoryDefaultsAndFiltersSensitiveAndHidden) {
   for (const auto &entry : home_hidden.body["entries"]) {
     EXPECT_NE(entry["name"].get<std::string>(), ".ssh");
   }
+}
+
+TEST_F(FileTransferTest, AutoCreatesDefaultSubdirAndSupportsCustomDefaultDir) {
+  file_transfer::transfer_service_t svc(root_dir_);
+
+  // Built-in Downloads/lumen/webplay does not exist yet; first browse/upload auto-creates it.
+  const auto expected_default = root_dir_ / "Downloads" / "lumen" / "webplay";
+  EXPECT_FALSE(fs::exists(expected_default));
+
+  const auto list_res = svc.list_directory("", false);
+  ASSERT_EQ(list_res.http_status, 200);
+  EXPECT_TRUE(fs::is_directory(expected_default));
+  EXPECT_EQ(list_res.body["relPath"].get<std::string>(), "Downloads/lumen/webplay");
+
+  // Reject custom default directories outside root or inside sensitive directories.
+  EXPECT_EQ(svc.set_default_dir("../outside").http_status, 403);
+  EXPECT_EQ(svc.set_default_dir(outside_dir_.string()).http_status, 403);
+  EXPECT_EQ(svc.set_default_dir("~/.config/sunshine").http_status, 403);
+  EXPECT_EQ(svc.set_default_dir("~/.ssh/keys").http_status, 403);
+
+  // Set a non-existent custom folder under ~/Desktop; it should be auto-created and become default.
+  const auto set_res = svc.set_default_dir("~/Desktop/office_inbox");
+  ASSERT_EQ(set_res.http_status, 200);
+  EXPECT_TRUE(fs::is_directory(root_dir_ / "Desktop" / "office_inbox"));
+  EXPECT_EQ(set_res.body["defaultUploadRelPath"].get<std::string>(), "Desktop/office_inbox");
+  EXPECT_EQ(set_res.body["configValue"].get<std::string>(), "~/Desktop/office_inbox");
+  EXPECT_TRUE(set_res.body["isCustomDefaultDir"].get<bool>());
+
+  // Uploading with empty dir should now land inside ~/Desktop/office_inbox.
+  const std::string doc = "meeting notes";
+  const auto up = svc.init_upload("", "notes.docx", doc.size());
+  ASSERT_EQ(up.http_status, 200);
+  const auto uid = up.body["uploadId"].get<std::string>();
+  ASSERT_EQ(svc.write_chunk(uid, 0, doc.data(), doc.size()).http_status, 200);
+  const auto fin = svc.finish_upload(uid);
+  ASSERT_EQ(fin.http_status, 200);
+  EXPECT_EQ(fin.body["relPath"].get<std::string>(), "Desktop/office_inbox/notes.docx");
+  EXPECT_EQ(read_text(root_dir_ / "Desktop" / "office_inbox" / "notes.docx"), doc);
+
+  // Resetting with empty string restores built-in ~/Downloads/lumen/webplay.
+  const auto reset_res = svc.set_default_dir("");
+  ASSERT_EQ(reset_res.http_status, 200);
+  EXPECT_EQ(reset_res.body["defaultUploadRelPath"].get<std::string>(), "Downloads/lumen/webplay");
+  EXPECT_FALSE(reset_res.body["isCustomDefaultDir"].get<bool>());
 }
 
 TEST_F(FileTransferTest, BlocksTraversalSymlinkEscapeAndSensitiveDirectories) {
