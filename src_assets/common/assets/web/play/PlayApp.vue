@@ -1,7 +1,5 @@
 <template>
   <div ref="playRootRef" class="play-root" :style="playThemeVars">
-    <!-- Suppresses iOS 26 Safari/PWA top Liquid Glass blur overlay while staying visually transparent -->
-    <div class="play-ios-status-fix" aria-hidden="true"></div>
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
       <Navbar />
@@ -3719,18 +3717,6 @@ onBeforeUnmount(() => {
 
 .play-root:fullscreen {
   background: #000;
-}
-
-.play-ios-status-fix {
-  position: fixed;
-  inset: 0 0 auto;
-  width: 100%;
-  height: 11px;
-  z-index: 2147483647;
-  pointer-events: none;
-  background-color: #000000;
-  -webkit-background-clip: text;
-  background-clip: text;
 }
 
 .play-stage {
