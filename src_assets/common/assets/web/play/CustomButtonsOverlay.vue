@@ -3933,7 +3933,7 @@ defineExpose({
 
 .cb-panel-dragging {
   opacity: 0.82 !important;
-  border-color: rgba(56, 189, 248, 0.78) !important;
+  border-color: var(--play-border-accent-strong) !important;
   cursor: grabbing !important;
 }
 
@@ -3954,15 +3954,15 @@ defineExpose({
   letter-spacing: 0.03em;
   padding: 2px 6px;
   border-radius: 6px;
-  background: rgba(56, 189, 248, 0.22);
-  color: #7dd3fc;
+  background: var(--play-accent-soft);
+  color: var(--play-accent-text);
   white-space: nowrap;
 }
 
 .cb-bar-sep {
   width: 1px;
   height: 16px;
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--play-border);
 }
 
 .cb-tbtn {
@@ -3973,10 +3973,10 @@ defineExpose({
   height: 27px;
   min-width: 27px;
   padding: 0 7px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer !important;
@@ -3984,13 +3984,13 @@ defineExpose({
 }
 
 .cb-tbtn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--play-surface-control-hover);
 }
 
 .cb-tbtn.active {
-  background: rgba(56, 189, 248, 0.28);
-  border-color: rgba(125, 211, 252, 0.7);
-  color: #e0f2fe;
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-text);
 }
 
 .cb-tbtn:disabled {
@@ -3999,9 +3999,9 @@ defineExpose({
 }
 
 .cb-tbtn-accent {
-  background: rgba(37, 99, 235, 0.75);
-  border-color: rgba(147, 197, 253, 0.5);
-  color: #ffffff;
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
 }
 
 .cb-tbtn-done {
@@ -4050,16 +4050,16 @@ defineExpose({
   height: 27px;
   padding: 0 8px;
   border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(30, 41, 59, 0.66);
-  color: #f8fafc;
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-input);
+  color: var(--play-text);
   font-size: 11px;
   outline: none;
 }
 
 .cb-select:focus,
 .cb-input:focus {
-  border-color: #38bdf8;
+  border-color: var(--play-accent);
 }
 
 .cb-profile-select {
@@ -4068,7 +4068,7 @@ defineExpose({
 
 .cb-range {
   width: 110px;
-  accent-color: #38bdf8;
+  accent-color: var(--play-accent);
   cursor: pointer !important;
 }
 
@@ -4144,8 +4144,8 @@ defineExpose({
 }
 
 .cb-pm-item.active {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(125, 211, 252, 0.65);
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
 }
 
 .cb-pm-item-main {
@@ -4341,16 +4341,16 @@ defineExpose({
 }
 
 .cb-pal-chip:hover {
-  background: rgba(59, 130, 246, 0.35);
-  border-color: rgba(147, 197, 253, 0.7);
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
 }
 
 .cb-pal-tag {
   font-size: 9px;
   padding: 1px 4px;
   border-radius: 4px;
-  background: rgba(56, 189, 248, 0.25);
-  color: #7dd3fc;
+  background: var(--play-accent-soft);
+  color: var(--play-accent-text);
 }
 
 /* Bottom Edit Hint & Floating Quick Action / Batch Bars */
@@ -4402,7 +4402,7 @@ defineExpose({
 .cb-qbar-name {
   font-size: 12px;
   font-weight: 700;
-  color: #7dd3fc;
+  color: var(--play-accent-text);
   padding: 0 4px;
   max-width: 110px;
   overflow: hidden;
@@ -4480,9 +4480,9 @@ defineExpose({
 }
 
 .cb-ins-tab.active {
-  color: #7dd3fc;
-  border-bottom-color: #38bdf8;
-  background: rgba(56, 189, 248, 0.08);
+  color: var(--play-accent-text);
+  border-bottom-color: var(--play-accent);
+  background: var(--play-accent-subtle);
 }
 
 .cb-ins-body {
@@ -4551,9 +4551,9 @@ defineExpose({
 }
 
 .cb-seg-btn.active {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.75);
-  color: #ffffff;
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
 }
 
 .cb-recorder-input {
@@ -4563,9 +4563,9 @@ defineExpose({
 }
 
 .cb-recorder-input.recording {
-  border-color: #38bdf8;
-  background: rgba(14, 165, 233, 0.2);
-  color: #7dd3fc;
+  border-color: var(--play-accent);
+  background: var(--play-accent-soft);
+  color: var(--play-accent-text);
 }
 
 /* Symbol Quick Picks */
@@ -4580,15 +4580,15 @@ defineExpose({
   height: 22px;
   padding: 0;
   border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f8fafc;
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text);
   font-size: 11px;
   cursor: pointer !important;
 }
 
 .cb-sym-btn:hover {
-  background: rgba(59, 130, 246, 0.45);
+  background: var(--play-accent-soft);
 }
 
 /* Macro Builder */
@@ -4638,8 +4638,8 @@ defineExpose({
 }
 
 .cb-mini-mod.active {
-  background: rgba(59, 130, 246, 0.85);
-  color: #ffffff;
+  background: var(--play-accent-bg);
+  color: var(--play-accent-fg);
 }
 
 .cb-macro-key {
@@ -4749,12 +4749,12 @@ defineExpose({
 
 .cb-modal-summary {
   font-size: 11px;
-  color: #93c5fd;
+  color: var(--play-accent-text);
   padding: 5px 8px;
   margin-bottom: 8px;
   border-radius: 7px;
-  background: rgba(59, 130, 246, 0.14);
-  border: 1px solid rgba(96, 165, 250, 0.25);
+  background: var(--play-accent-subtle);
+  border: 1px solid var(--play-border-accent);
 }
 
 .cb-dropzone {

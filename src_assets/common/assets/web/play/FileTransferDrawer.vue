@@ -788,11 +788,11 @@ defineExpose({
 .ft-btn-primary {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
 }
 
 .ft-btn-primary:hover {
-  background: #1d4ed8;
+  background: var(--play-accent-hover);
 }
 
 .ft-mini-btn {
@@ -816,9 +816,9 @@ defineExpose({
 .ft-link-btn {
   border: none;
   background: transparent;
-  color: #93c5fd;
+  color: var(--play-accent-text);
   font-size: 11px;
-  cursor: pointer;
+  cursor: pointer !important;
   padding: 0;
 }
 
@@ -828,8 +828,8 @@ defineExpose({
 
 .ft-dir-config {
   padding: 9px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(59, 130, 246, 0.08);
+  border-bottom: 1px solid var(--play-border);
+  background: var(--play-accent-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -864,12 +864,12 @@ defineExpose({
 }
 
 .ft-dir-input:focus {
-  border-color: rgba(96, 165, 250, 0.8);
+  border-color: var(--play-border-accent-strong);
 }
 
 .ft-dir-config-hint {
   font-size: 11px;
-  color: #9ca3af;
+  color: var(--play-text-muted);
 }
 
 .ft-pin-btn {
@@ -879,16 +879,16 @@ defineExpose({
   gap: 4px;
   padding: 3px 7px;
   border-radius: 7px;
-  border: 1px solid rgba(96, 165, 250, 0.4);
-  background: rgba(59, 130, 246, 0.16);
-  color: #bfdbfe;
+  border: 1px solid var(--play-border-accent);
+  background: var(--play-accent-soft);
+  color: var(--play-accent-text);
   font-size: 11px;
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 .ft-pin-btn:hover:not(:disabled) {
-  background: rgba(59, 130, 246, 0.32);
-  color: #fff;
+  background: var(--play-accent-bg);
+  color: var(--play-accent-fg);
 }
 
 .ft-pin-btn:disabled {
@@ -956,7 +956,7 @@ defineExpose({
 
 .ft-progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, #3b82f6, #60a5fa);
+  background: linear-gradient(90deg, var(--play-accent), var(--play-accent-text));
   transition: width 0.12s linear;
 }
 
@@ -973,23 +973,23 @@ defineExpose({
 }
 
 .ft-chip {
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #e5e7eb;
-  border-radius: 999px;
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text-secondary);
+  border-radius: var(--play-radius-pill);
   padding: 3px 10px;
   font-size: 12px;
-  cursor: pointer;
+  cursor: pointer !important;
 }
 
 .ft-chip:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--play-surface-control-hover);
 }
 
 .ft-chip.active {
-  background: rgba(59, 130, 246, 0.28);
-  border-color: rgba(96, 165, 250, 0.65);
-  color: #dbeafe;
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-text);
 }
 
 .ft-nav {
@@ -1183,14 +1183,14 @@ defineExpose({
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  color: #93c5fd;
-  background: rgba(59, 130, 246, 0.14);
+  color: var(--play-accent-text);
+  background: var(--play-accent-soft);
   text-decoration: none;
 }
 
 .ft-dl-btn:hover {
-  background: rgba(59, 130, 246, 0.32);
-  color: #fff;
+  background: var(--play-accent-bg);
+  color: var(--play-accent-fg);
 }
 
 .ft-dir-chevron {
@@ -1225,7 +1225,7 @@ defineExpose({
 
 .ft-drop-mask-sub {
   font-size: 12px;
-  color: #93c5fd;
+  color: var(--play-accent-text);
 }
 
 .ft-spin {

@@ -128,10 +128,98 @@
         </div>
       </div>
 
-      <!-- Appearance: Size & Opacity -->
+      <!-- Appearance: Theme, Panel Glass, Size & Opacity -->
       <div class="hc-section">
         <div class="hc-section-head">
           <span class="hc-section-title">{{ $t('play.hud_appearance') }}</span>
+        </div>
+
+        <div class="hc-slider-block">
+          <div class="hc-row">
+            <span>{{ $t('play.theme_accent') }}</span>
+            <span class="hc-accent-code">{{ activeAccentHex.toUpperCase() }}</span>
+          </div>
+          <div class="hc-swatches">
+            <button
+              v-for="theme in PLAY_ACCENT_THEMES"
+              :key="theme.id"
+              type="button"
+              class="hc-swatch"
+              :class="{ active: config.accentTheme === theme.id }"
+              :style="{ '--swatch-color': theme.hex }"
+              :title="$t(theme.i18nKey)"
+              @click="selectAccentTheme(theme.id)"
+            >
+              <Check v-if="config.accentTheme === theme.id" :size="12" />
+            </button>
+            <label
+              class="hc-swatch hc-swatch-custom"
+              :class="{ active: config.accentTheme === 'custom' }"
+              :style="{ '--swatch-color': config.customAccent }"
+              :title="$t('play.theme_accent_custom')"
+            >
+              <input
+                type="color"
+                class="hc-color-input"
+                :value="config.customAccent"
+                @input="onCustomAccentInput"
+              />
+              <span class="hc-swatch-plus">+</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="hc-slider-block">
+          <div class="hc-row">
+            <span>{{ $t('play.panel_opacity') }}: <strong>{{ Math.round(config.panelOpacity * 100) }}%</strong></span>
+            <div class="hc-mini-group">
+              <button
+                v-for="presetAlpha in PANEL_OPACITY_SHORTCUTS"
+                :key="presetAlpha"
+                type="button"
+                class="hc-mini-chip"
+                :class="{ active: Math.abs(config.panelOpacity - presetAlpha) < 0.01 }"
+                @click="config.panelOpacity = presetAlpha"
+              >
+                {{ Math.round(presetAlpha * 100) }}%
+              </button>
+            </div>
+          </div>
+          <input
+            type="range"
+            class="form-range"
+            :min="PANEL_OPACITY_MIN"
+            :max="PANEL_OPACITY_MAX"
+            :step="PANEL_OPACITY_STEP"
+            v-model.number="config.panelOpacity"
+          />
+        </div>
+
+        <div class="hc-slider-block">
+          <div class="hc-row">
+            <span>{{ $t('play.panel_blur') }}: <strong>{{ config.backdropBlur ? `${config.panelBlur}px` : '0px' }}</strong></span>
+            <div class="hc-mini-group">
+              <button
+                v-for="presetBlur in PANEL_BLUR_SHORTCUTS"
+                :key="presetBlur"
+                type="button"
+                class="hc-mini-chip"
+                :class="{ active: (config.backdropBlur ? config.panelBlur : 0) === presetBlur }"
+                @click="setPanelBlur(presetBlur)"
+              >
+                {{ presetBlur === 0 ? $t('play.off') : `${presetBlur}` }}
+              </button>
+            </div>
+          </div>
+          <input
+            type="range"
+            class="form-range"
+            :min="PANEL_BLUR_MIN"
+            :max="PANEL_BLUR_MAX"
+            :step="PANEL_BLUR_STEP"
+            :value="config.backdropBlur ? config.panelBlur : 0"
+            @input="setPanelBlur(Number($event.target.value))"
+          />
         </div>
 
         <div class="hc-slider-block">
@@ -355,9 +443,17 @@ import {
   HUD_SCALE_MIN,
   HUD_SCALE_STEP,
   HUD_STAT_ITEMS,
+  PANEL_BLUR_MAX,
+  PANEL_BLUR_MIN,
+  PANEL_BLUR_STEP,
+  PANEL_OPACITY_MAX,
+  PANEL_OPACITY_MIN,
+  PANEL_OPACITY_STEP,
+  PLAY_ACCENT_THEMES,
   applyHudPreset,
   hasAnyVisibleStat,
   moveHudButton,
+  resolveAccentHex,
 } from './hud_config.js';
 
 const props = defineProps({
@@ -389,6 +485,28 @@ const drawerRef = ref(null);
 
 const SCALE_SHORTCUTS = [0.85, 1.0, 1.15];
 const OPACITY_SHORTCUTS = [0.45, 0.75, 0.95];
+const PANEL_OPACITY_SHORTCUTS = [0.4, 0.65, 0.82, 0.95];
+const PANEL_BLUR_SHORTCUTS = [0, 8, 16, 24];
+
+const activeAccentHex = computed(() => resolveAccentHex(props.config));
+
+function selectAccentTheme(id) {
+  props.config.accentTheme = id;
+}
+
+function onCustomAccentInput(e) {
+  const val = String(e.target?.value || '').trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+    props.config.customAccent = val.toLowerCase();
+    props.config.accentTheme = 'custom';
+  }
+}
+
+function setPanelBlur(px) {
+  const next = Math.max(PANEL_BLUR_MIN, Math.min(PANEL_BLUR_MAX, Math.round(px)));
+  props.config.panelBlur = next;
+  props.config.backdropBlur = next > 0;
+}
 
 const BUTTON_MAP = Object.fromEntries(HUD_BUTTON_ITEMS.map((item) => [item.id, item]));
 
@@ -459,15 +577,15 @@ defineExpose({
 .hc-preview-stage {
   border-radius: 10px;
   padding: 8px 10px 12px;
-  background: radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.26), transparent 55%),
-    radial-gradient(circle at 80% 80%, rgba(99, 102, 241, 0.24), transparent 55%),
-    #0b1120;
+  background: radial-gradient(circle at 20% 20%, var(--play-accent-soft), transparent 55%),
+    radial-gradient(circle at 80% 80%, rgba(255, 255, 255, 0.08), transparent 55%),
+    #0c0c10;
   border: 1px solid var(--play-border);
 }
 
 .hc-preview-caption {
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--play-text-muted);
   margin-bottom: 8px;
 }
 
@@ -482,12 +600,12 @@ defineExpose({
   align-items: center;
   gap: calc(5px * var(--hud-scale, 1));
   padding: calc(4px * var(--hud-scale, 1)) calc(8px * var(--hud-scale, 1));
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  border: 1px solid var(--play-border-strong);
+  color: var(--play-text);
   font-size: calc(11px * var(--hud-scale, 1));
   opacity: var(--hud-opacity, 0.95);
   white-space: nowrap;
@@ -501,12 +619,12 @@ defineExpose({
 .hc-preview-pill.hc-preview-no-blur {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  background: rgba(15, 23, 42, 0.92);
+  background: var(--play-surface-bar-solid);
 }
 
 .hc-preview-grip {
   display: inline-flex;
-  color: rgba(203, 213, 225, 0.6);
+  color: var(--play-text-muted);
 }
 
 .hc-preview-dot {
@@ -526,10 +644,10 @@ defineExpose({
 
 .hc-preview-codec {
   padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(59, 130, 246, 0.28);
-  border: 1px solid rgba(96, 165, 250, 0.45);
-  color: #dbeafe;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-accent-soft);
+  border: 1px solid var(--play-accent-border);
+  color: var(--play-accent-text);
   font-size: calc(9px * var(--hud-scale, 1));
   font-weight: 700;
 }
@@ -609,14 +727,81 @@ defineExpose({
   border: none;
   background: transparent;
   padding: 0;
-  color: #60a5fa;
+  color: var(--play-accent-text);
   font-size: 11px;
   cursor: pointer !important;
 }
 
 .hc-link-btn:hover {
-  color: var(--play-accent-text);
+  color: var(--play-text);
   text-decoration: underline;
+}
+
+.hc-accent-code {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--play-text-muted);
+}
+
+.hc-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.hc-swatch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--play-radius-pill);
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  background: var(--swatch-color);
+  color: var(--play-accent-fg);
+  cursor: pointer !important;
+  transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
+}
+
+.hc-swatch:hover {
+  transform: scale(1.1);
+}
+
+.hc-swatch.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--play-accent-glow);
+  transform: scale(1.06);
+}
+
+.hc-swatch-custom {
+  overflow: hidden;
+  background: conic-gradient(from 0deg, #f43f5e, #f59e0b, #10b981, #06b6d4, #7c5cff, #f43f5e);
+  color: #ffffff;
+}
+
+.hc-swatch-custom.active {
+  background: var(--swatch-color);
+}
+
+.hc-swatch-plus {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+  pointer-events: none;
+}
+
+.hc-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer !important;
 }
 
 .hc-slider-block {
@@ -655,7 +840,7 @@ defineExpose({
 .hc-mini-chip.active {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
 }
 
 .hc-chips {
@@ -685,7 +870,7 @@ defineExpose({
 .hc-chip.active {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
 }
 
 .hc-chip:disabled {
@@ -705,15 +890,15 @@ defineExpose({
   justify-content: space-between;
   gap: 6px;
   padding: 5px 7px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--play-radius-control);
+  background: var(--play-surface-subtle);
+  border: 1px solid var(--play-border-subtle);
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .hc-btn-item.enabled {
-  background: rgba(30, 58, 138, 0.22);
-  border-color: rgba(96, 165, 250, 0.3);
+  background: var(--play-accent-subtle);
+  border-color: var(--play-border-accent);
 }
 
 .hc-btn-toggle {
@@ -735,17 +920,17 @@ defineExpose({
   height: 16px;
   border-radius: 4px;
   border: 1px solid rgba(255, 255, 255, 0.28);
-  background: rgba(15, 23, 42, 0.5);
+  background: rgba(0, 0, 0, 0.35);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: #fff;
+  color: var(--play-accent-fg);
 }
 
 .hc-btn-check.checked {
-  background: #3b82f6;
-  border-color: #60a5fa;
+  background: var(--play-accent);
+  border-color: var(--play-accent-border);
 }
 
 .hc-btn-icon {

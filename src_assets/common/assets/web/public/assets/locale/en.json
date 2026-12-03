@@ -918,7 +918,18 @@
     "hud_stat_decode": "Decode Time",
     "hud_stat_loss": "Packet Loss",
     "hud_btn_scale_mode": "1:1 Native Pixels",
-    "hud_btn_renderer": "WebGL2 Renderer"
+    "hud_btn_renderer": "WebGL2 Renderer",
+    "theme_accent": "Accent Color",
+    "theme_accent_violet": "Nebula Violet",
+    "theme_accent_amber": "Lumen Amber",
+    "theme_accent_teal": "Aurora Teal",
+    "theme_accent_emerald": "Emerald",
+    "theme_accent_rose": "Crimson Rose",
+    "theme_accent_mono": "Minimal Silver",
+    "theme_accent_custom": "Custom Color",
+    "panel_opacity": "Panel Opacity",
+    "panel_blur": "Backdrop Blur Strength",
+    "off": "Off"
   },
   "welcome": {
     "confirm_password": "Confirm password",

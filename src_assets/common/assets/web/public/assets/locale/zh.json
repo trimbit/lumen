@@ -912,7 +912,18 @@
     "hud_stat_decode": "解码耗时",
     "hud_stat_loss": "丢包率",
     "hud_btn_scale_mode": "1:1 原始像素",
-    "hud_btn_renderer": "WebGL2 渲染器"
+    "hud_btn_renderer": "WebGL2 渲染器",
+    "theme_accent": "主题主色",
+    "theme_accent_violet": "星云紫",
+    "theme_accent_amber": "流明金",
+    "theme_accent_teal": "极光青",
+    "theme_accent_emerald": "松石绿",
+    "theme_accent_rose": "绯樱粉",
+    "theme_accent_mono": "极简银白",
+    "theme_accent_custom": "自定义颜色",
+    "panel_opacity": "面板透明度",
+    "panel_blur": "毛玻璃模糊",
+    "off": "关"
   },
   "welcome": {
     "confirm_password": "确认密码",

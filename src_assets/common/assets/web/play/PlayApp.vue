@@ -1,5 +1,5 @@
 <template>
-  <div class="play-root">
+  <div class="play-root" :style="playThemeVars">
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
       <Navbar />
@@ -1226,7 +1226,7 @@
                 v-model.number="hudConfig.scale"
               />
             </div>
-            <div class="play-drawer-row mb-0">
+            <div class="play-drawer-row">
               <span>{{ $t('play.hud_opacity') }}: <strong>{{ Math.round(hudConfig.opacity * 100) }}%</strong></span>
               <input
                 type="range"
@@ -1235,6 +1235,17 @@
                 :max="HUD_OPACITY_MAX"
                 :step="HUD_OPACITY_STEP"
                 v-model.number="hudConfig.opacity"
+              />
+            </div>
+            <div class="play-drawer-row mb-0">
+              <span>{{ $t('play.panel_opacity') }}: <strong>{{ Math.round(hudConfig.panelOpacity * 100) }}%</strong></span>
+              <input
+                type="range"
+                class="form-range w-50"
+                :min="PANEL_OPACITY_MIN"
+                :max="PANEL_OPACITY_MAX"
+                :step="PANEL_OPACITY_STEP"
+                v-model.number="hudConfig.panelOpacity"
               />
             </div>
           </div>
@@ -1389,7 +1400,11 @@ import {
   HUD_SCALE_MAX,
   HUD_SCALE_MIN,
   HUD_SCALE_STEP,
+  PANEL_OPACITY_MAX,
+  PANEL_OPACITY_MIN,
+  PANEL_OPACITY_STEP,
   applyHudPreset,
+  buildPlayThemeVars,
   hasAnyVisibleStat,
   loadHudConfig,
   saveHudConfig,
@@ -1520,6 +1535,8 @@ const visibleHudButtons = computed(() =>
   hudConfig.buttonOrder.filter((id) => Boolean(hudConfig.visibleButtons[id]))
 );
 
+const playThemeVars = computed(() => buildPlayThemeVars(hudConfig));
+
 const hudWrapperStyle = computed(() => {
   const base = {
     '--hud-scale': String(hudConfig.scale),
@@ -1546,7 +1563,7 @@ watch(
 );
 
 function resetHudConfig() {
-  applyHudPreset(hudConfig, 'full');
+  applyHudPreset(hudConfig, 'full', { includeTheme: true });
 }
 
 const hudFlipUp = computed(() => {
@@ -3727,10 +3744,10 @@ onBeforeUnmount(() => {
 
 .play-hud-codec {
   padding: calc(1px * var(--hud-scale, 1)) calc(6px * var(--hud-scale, 1));
-  border-radius: 999px;
-  background: rgba(59, 130, 246, 0.28);
-  border: 1px solid rgba(96, 165, 250, 0.45);
-  color: #dbeafe;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-accent-soft);
+  border: 1px solid var(--play-accent-border);
+  color: var(--play-accent-text);
   font-size: calc(10px * var(--hud-scale, 1));
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -3815,8 +3832,8 @@ onBeforeUnmount(() => {
 }
 
 .play-hud-btn.active {
-  background: rgba(59, 130, 246, 0.85);
-  color: #ffffff;
+  background: var(--play-accent-bg);
+  color: var(--play-accent-fg);
 }
 
 .play-hud-btn-text {
@@ -3921,7 +3938,7 @@ onBeforeUnmount(() => {
 .play-chip.active {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
 }
 
 .play-chip-danger {
@@ -4015,7 +4032,7 @@ onBeforeUnmount(() => {
 .play-mbtn.active {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
 }
 
 .play-reconnect-backdrop {
@@ -4166,9 +4183,9 @@ onBeforeUnmount(() => {
   min-width: 15px;
   height: 15px;
   padding: 0 3px;
-  border-radius: 999px;
-  background: #2563eb;
-  color: #fff;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-accent);
+  color: var(--play-accent-fg);
   font-size: 10px;
   font-weight: 700;
   line-height: 15px;
@@ -4209,6 +4226,6 @@ onBeforeUnmount(() => {
 
 .play-drop-sub {
   font-size: 12px;
-  color: #93c5fd;
+  color: var(--play-accent-text);
 }
 </style>
