@@ -1573,7 +1573,7 @@ namespace webrtc {
               if (action.new_bitrate_kbps > 0) {
                 BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
                                 << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-                stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
+                stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false, false);
                 send_control_json({
                   {"type", "bitrate"},
                   {"ok", true},
@@ -2047,7 +2047,7 @@ namespace webrtc {
           const auto key = stream::session::client_key(*ss);
           BOOST_LOG(info) << "WebRTC REMB ["sv << cfg_.session_id << "]: est="sv << decision.smoothed_remb_kbps
                           << "Kbps -> bitrate "sv << decision.new_bitrate_kbps << "Kbps"sv;
-          stream::session::set_session_bitrate(key, decision.new_bitrate_kbps, false);
+          stream::session::set_session_bitrate(key, decision.new_bitrate_kbps, false, false);
           abr::sync_bitrate(key, decision.new_bitrate_kbps, now);
           send_control_json({
             {"type", "bitrate"},

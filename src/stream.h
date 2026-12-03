@@ -125,7 +125,12 @@ namespace stream {
       const std::string &client_name,
       const std::string &normalized_address
     );
-    bool set_session_bitrate(const std::string &client_key, int total_bitrate_kbps, bool notify_client = true);
+    bool set_session_bitrate(
+      const std::string &client_key,
+      int total_bitrate_kbps,
+      bool notify_client = true,
+      bool update_wanted = true
+    );
     void apply_host_bitrate_cap();
     bool set_session_fec(const std::string &client_key, int fec_preference);
     void set_session_client_abr_active(const std::string &client_key, bool active);

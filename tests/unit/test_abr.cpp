@@ -242,3 +242,22 @@ TEST(AbrHostCeiling, PreservesWebRtcRembCapAcrossHostCeilingChanges) {
 
   abr::cleanup(client);
 }
+
+TEST(AbrHostCeiling, ResolveTargetFollowsAbrInsteadOfJumpingToWanted) {
+  // Active ABR at 20000 (wanted=80000) stays at 20000 when host ceiling rises to 50000.
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/true, 20000, 80000, 50000), 20000);
+  // Active ABR whose min floor raised current to 30000 follows 30000 (not 50000/80000).
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/true, 30000, 80000, 50000), 30000);
+  // Active ABR under WebRTC REMB cap at 11600 stays at 11600 when host ceiling rises to 50000.
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/true, 11600, 50000, 50000), 11600);
+  // Active ABR when host lowers ceiling to 20000 (after apply_host_ceiling clamped ABR to 20000) targets 20000.
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/true, 20000, 80000, 20000), 20000);
+  // Active ABR with uninitialized bitrate returns 0 (no-op).
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/true, 0, 80000, 50000), 0);
+
+  // Non-ABR sessions restore min(wanted, cap), or full wanted when cap == 0.
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/false, 0, 80000, 50000), 50000);
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/false, 0, 80000, 100000), 80000);
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/false, 0, 80000, 0), 80000);
+  EXPECT_EQ(abr::resolve_host_ceiling_target_kbps(/*abr_enabled=*/false, 0, 0, 50000), 0);
+}

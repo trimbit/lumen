@@ -180,6 +180,29 @@ namespace abr {
     return {min_kbps, max_kbps};
   }
 
+  int resolve_host_ceiling_target_kbps(
+    bool abr_enabled,
+    int abr_current_kbps,
+    int wanted_kbps,
+    int host_max_bitrate_kbps
+  ) {
+    const int cap = std::max(0, host_max_bitrate_kbps);
+    if (abr_enabled) {
+      if (abr_current_kbps <= 0) {
+        return 0;
+      }
+      return (cap > 0) ? std::min(abr_current_kbps, cap) : abr_current_kbps;
+    }
+    if (wanted_kbps <= 0) {
+      return 0;
+    }
+    int target = (cap > 0) ? std::min(wanted_kbps, cap) : wanted_kbps;
+    const int floor_kbps = (cap > 0 && cap < dynamic_param::min_bitrate_kbps) ?
+                             std::max(1, cap) :
+                             dynamic_param::min_bitrate_kbps;
+    return std::max(target, floor_kbps);
+  }
+
   std::optional<mode_e> parse_mode(std::string_view text) {
     if (text == "balanced") {
       return mode_e::balanced;

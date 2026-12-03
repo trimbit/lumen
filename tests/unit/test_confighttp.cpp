@@ -630,3 +630,50 @@ TEST_F(ConfigHttpTest, FileTransferHttpUploadOffsetValidationDownloadAndConfigIn
     EXPECT_NE(cd->second.find("attachment;"), std::string::npos);
   }
 }
+
+TEST_F(ConfigHttpTest, SaveConfigHotUpdatesMaxBitrateForTrimmedOverflowAndFloatValues) {
+  using nlohmann::json;
+  const std::string saved_config_file = config::sunshine.config_file;
+  const int saved_max_bitrate = config::host_max_bitrate_kbps();
+  const auto tmp_conf = test_dir / "max_bitrate_hot.conf";
+  config::sunshine.config_file = tmp_conf.string();
+  config::set_host_max_bitrate_kbps(0);
+
+  auto cleanup_guard = util::fail_guard([&]() {
+    config::sunshine.config_file = saved_config_file;
+    config::set_host_max_bitrate_kbps(saved_max_bitrate);
+  });
+
+  const std::string same_origin = std::format("https://localhost:{}", port);
+  auto headers = authenticated_json_headers();
+  headers.emplace("Origin", same_origin);
+  headers.emplace("Sec-Fetch-Site", "same-origin");
+
+  // Trimmed numeric string updates host_max_bitrate_kbps.
+  {
+    const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", " 50000 "}}.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(config::host_max_bitrate_kbps(), 50000);
+  }
+
+  // Integer-valued JSON float updates host_max_bitrate_kbps.
+  {
+    const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", 60000.0}}.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(config::host_max_bitrate_kbps(), 60000);
+  }
+
+  // Overflowing positive numeric string clamps to INT_MAX instead of dropping to 0.
+  {
+    const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", "99999999999999999999999"}}.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(config::host_max_bitrate_kbps(), std::numeric_limits<int>::max());
+  }
+
+  // Zero resets ceiling to 0 (unlimited).
+  {
+    const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", 0}}.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(config::host_max_bitrate_kbps(), 0);
+  }
+}

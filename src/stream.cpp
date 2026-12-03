@@ -633,7 +633,7 @@ namespace stream {
         );
         if (action.new_bitrate_kbps > 0) {
           BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-          apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+          apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
         }
       }
     }
@@ -1448,7 +1448,7 @@ namespace stream {
           );
           if (action.new_bitrate_kbps > 0) {
             BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
           }
         }
       } else if (!recent_idr_loss && sent > 0) {
@@ -1468,7 +1468,7 @@ namespace stream {
           );
           if (action.new_bitrate_kbps > 0) {
             BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+            apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
           }
         }
       }
@@ -1535,7 +1535,7 @@ namespace stream {
             );
             if (action.new_bitrate_kbps > 0) {
               BOOST_LOG(info) << "Host ABR from 0x5510 ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-              apply_session_total_bitrate(*session, action.new_bitrate_kbps, true);
+              apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
             }
           }
         }
@@ -2775,7 +2775,10 @@ namespace stream {
 
         const int active_video_kbps = session->current_video_bitrate_kbps.load(std::memory_order_relaxed);
         const int configured_kbps = active_video_kbps > 0 ? active_video_kbps : session->config.monitor.bitrate;
-        const auto frame_interval = streaming::video_frame_interval(session->config.monitor.framerate);
+        const double target_fps = (session->config.monitor.framerateX100 > 0) ?
+                                    (static_cast<double>(session->config.monitor.framerateX100) / 100.0) :
+                                    static_cast<double>(session->config.monitor.framerate);
+        const auto frame_interval = streaming::video_frame_interval(target_fps);
         const auto planned_layout = video_fec::plan(
           frame_data_shards,
           static_cast<unsigned>(std::max(0, fecPercentage)),
@@ -3688,14 +3691,14 @@ namespace stream {
       return std::nullopt;
     }
 
-    bool set_session_bitrate(const std::string &client_key, int total_bitrate_kbps, bool notify_client) {
+    bool set_session_bitrate(const std::string &client_key, int total_bitrate_kbps, bool notify_client, bool update_wanted) {
       std::lock_guard lg {g_active_sessions_mutex};
       for (auto *session : g_active_sessions) {
         if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
           continue;
         }
         if (session->client_key == client_key) {
-          return apply_session_total_bitrate(*session, total_bitrate_kbps, notify_client);
+          return apply_session_total_bitrate(*session, total_bitrate_kbps, notify_client, update_wanted);
         }
       }
       return false;
@@ -3711,19 +3714,14 @@ namespace stream {
           continue;
         }
         const int current = session->current_total_bitrate_kbps.load(std::memory_order_relaxed);
+        const bool abr_active = abr::is_enabled(session->client_key);
+        const int abr_kbps = abr_active ? abr::current_bitrate(session->client_key) : 0;
         const int wanted = session->wanted_total_bitrate_kbps.load(std::memory_order_relaxed);
-        if (wanted <= 0) {
-          continue;
-        }
-        int target = (cap > 0) ? std::min(wanted, cap) : wanted;
-        const int floor_kbps = (cap > 0 && cap < dynamic_param::min_bitrate_kbps) ?
-                                 std::max(1, cap) :
-                                 dynamic_param::min_bitrate_kbps;
-        target = std::max(target, floor_kbps);
-        if (target != current) {
+        const int target = abr::resolve_host_ceiling_target_kbps(abr_active, abr_kbps, wanted, cap);
+        if (target > 0 && target != current) {
           BOOST_LOG(info) << "Host bitrate ceiling ("sv << cap << " Kbps): adjusting session "sv
                           << session->client_key << " "sv << current << " -> "sv << target << " Kbps"sv;
-          apply_session_total_bitrate(*session, wanted, true, false);
+          apply_session_total_bitrate(*session, target, true, false);
         }
       }
     }

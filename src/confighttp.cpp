@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1672,75 +1673,106 @@ namespace confighttp {
         requested_ft_dir = input_tree["web_file_transfer_dir"].get<std::string>();
       }
 
-      std::lock_guard<std::mutex> lock(config_file_mutex);
-      const auto existing_vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+      bool bitrate_cap_changed = false;
+      {
+        std::lock_guard<std::mutex> lock(config_file_mutex);
+        const auto existing_vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
 
-      std::string effective_ft_dir = config::stream.web_file_transfer_dir;
-      if (requested_ft_dir != config::stream.web_file_transfer_dir) {
-        const auto ft_res = file_transfer::default_service().set_default_dir(requested_ft_dir);
-        if (ft_res.http_status != 200) {
-          bad_request(response, request, ft_res.body.value("error", "Invalid web_file_transfer_dir"));
-          return;
+        std::string effective_ft_dir = config::stream.web_file_transfer_dir;
+        if (requested_ft_dir != config::stream.web_file_transfer_dir) {
+          const auto ft_res = file_transfer::default_service().set_default_dir(requested_ft_dir);
+          if (ft_res.http_status != 200) {
+            bad_request(response, request, ft_res.body.value("error", "Invalid web_file_transfer_dir"));
+            return;
+          }
+          effective_ft_dir = ft_res.body.value("configValue", std::string {});
+          if (has_config_value_injection(effective_ft_dir)) {
+            bad_request(response, request, "Invalid characters in web_file_transfer_dir");
+            return;
+          }
         }
-        effective_ft_dir = ft_res.body.value("configValue", std::string {});
-        if (has_config_value_injection(effective_ft_dir)) {
-          bad_request(response, request, "Invalid characters in web_file_transfer_dir");
-          return;
-        }
-      }
 
-      std::stringstream config_stream;
-      for (const auto &[k, v] : input_tree.items()) {
-        if (k == "web_file_transfer_dir") {
-          continue;
-        }
-        if (v.is_null()) {
-          continue;
-        }
-        if (v.is_string()) {
-          std::string val = v.get<std::string>();
-          if (val.empty()) {
+        std::stringstream config_stream;
+        for (const auto &[k, v] : input_tree.items()) {
+          if (k == "web_file_transfer_dir") {
             continue;
           }
-          if (is_masked_config_key(k) && val == CONFIG_SECRET_MASK) {
-            auto it = existing_vars.find(k);
-            if (it == existing_vars.end() || it->second.empty() || has_config_value_injection(it->second)) {
+          if (v.is_null()) {
+            continue;
+          }
+          if (v.is_string()) {
+            std::string val = v.get<std::string>();
+            if (val.empty()) {
               continue;
             }
-            val = it->second;
-          }
-          config_stream << k << " = " << val << std::endl;
-        } else {
-          config_stream << k << " = " << v.dump() << std::endl;
-        }
-      }
-      if (!effective_ft_dir.empty()) {
-        config_stream << "web_file_transfer_dir = " << effective_ft_dir << std::endl;
-      }
-
-      write_config_file_atomic(config::sunshine.config_file, config_stream.str());
-      config::stream.web_file_transfer_dir = effective_ft_dir;
-
-      int next_max_bitrate = 0;
-      if (const auto it = input_tree.find("max_bitrate"); it != input_tree.end() && !it->is_null()) {
-        if (it->is_number_integer()) {
-          const auto v = it->get<std::int64_t>();
-          if (v > 0) {
-            next_max_bitrate = static_cast<int>(std::min<std::int64_t>(v, std::numeric_limits<int>::max()));
-          }
-        } else if (it->is_string()) {
-          const auto s = it->get<std::string>();
-          int parsed = 0;
-          const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
-          if (ec == std::errc {} && end == s.data() + s.size() && parsed > 0) {
-            next_max_bitrate = parsed;
+            if (is_masked_config_key(k) && val == CONFIG_SECRET_MASK) {
+              auto it = existing_vars.find(k);
+              if (it == existing_vars.end() || it->second.empty() || has_config_value_injection(it->second)) {
+                continue;
+              }
+              val = it->second;
+            }
+            config_stream << k << " = " << val << std::endl;
+          } else {
+            config_stream << k << " = " << v.dump() << std::endl;
           }
         }
+        if (!effective_ft_dir.empty()) {
+          config_stream << "web_file_transfer_dir = " << effective_ft_dir << std::endl;
+        }
+
+        write_config_file_atomic(config::sunshine.config_file, config_stream.str());
+        config::stream.web_file_transfer_dir = effective_ft_dir;
+
+        int next_max_bitrate = 0;
+        if (const auto it = input_tree.find("max_bitrate"); it != input_tree.end() && !it->is_null()) {
+          constexpr auto kMaxInt = std::numeric_limits<int>::max();
+          if (it->is_number_unsigned()) {
+            const auto v = it->get<std::uint64_t>();
+            if (v > 0) {
+              next_max_bitrate = static_cast<int>(std::min<std::uint64_t>(v, static_cast<std::uint64_t>(kMaxInt)));
+            }
+          } else if (it->is_number_integer()) {
+            const auto v = it->get<std::int64_t>();
+            if (v > 0) {
+              next_max_bitrate = static_cast<int>(std::min<std::int64_t>(v, kMaxInt));
+            }
+          } else if (it->is_number_float()) {
+            const double d = it->get<double>();
+            if (std::isfinite(d) && d > 0.0 && std::trunc(d) == d) {
+              next_max_bitrate = (d >= static_cast<double>(kMaxInt)) ? kMaxInt : static_cast<int>(d);
+            }
+          } else if (it->is_string()) {
+            std::string_view sv = it->get_ref<const std::string &>();
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+              sv.remove_prefix(1);
+            }
+            while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+              sv.remove_suffix(1);
+            }
+            if (!sv.empty() && sv.front() == '+') {
+              sv.remove_prefix(1);
+            }
+            if (!sv.empty()) {
+              std::int64_t parsed = 0;
+              const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+              if (ec == std::errc {} && end == sv.data() + sv.size() && parsed > 0) {
+                next_max_bitrate = static_cast<int>(std::min<std::int64_t>(parsed, kMaxInt));
+              } else if (ec == std::errc::result_out_of_range && end == sv.data() + sv.size() && sv.front() != '-') {
+                next_max_bitrate = kMaxInt;
+              }
+            }
+          }
+        }
+        if (next_max_bitrate != config::host_max_bitrate_kbps()) {
+          BOOST_LOG(info) << "Host bitrate ceiling updated: "sv << config::host_max_bitrate_kbps()
+                          << " -> "sv << next_max_bitrate << " Kbps (0 = none)"sv;
+          config::set_host_max_bitrate_kbps(next_max_bitrate);
+          bitrate_cap_changed = true;
+        }
       }
-      if (next_max_bitrate != config::host_max_bitrate_kbps()) {
-        BOOST_LOG(info) << "Host bitrate ceiling updated: "sv << config::host_max_bitrate_kbps()
-                        << " -> "sv << next_max_bitrate << " Kbps (0 = none)"sv;
-        config::set_host_max_bitrate_kbps(next_max_bitrate);
+
+      if (bitrate_cap_changed) {
         stream::session::apply_host_bitrate_cap();
       }
 

@@ -1563,7 +1563,7 @@ namespace nvhttp {
 
       bool bitrate_applied = true;
       if (session_info->total_bitrate_kbps > 0 && session_info->total_bitrate_kbps > effective_max) {
-        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, effective_max, true);
+        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, effective_max, true, false);
       }
 
       nlohmann::json reply {
@@ -1643,7 +1643,7 @@ namespace nvhttp {
                        << action.reason << ", new=" << action.new_bitrate_kbps << " Kbps";
       bool bitrate_applied = true;
       if (action.new_bitrate_kbps > 0) {
-        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, action.new_bitrate_kbps, true);
+        bitrate_applied = stream::session::set_session_bitrate(session_info->client_key, action.new_bitrate_kbps, true, false);
         if (bitrate_applied) {
           BOOST_LOG(info) << "ABR adjusted bitrate for " << session_info->client_key
                           << " -> " << action.new_bitrate_kbps << " Kbps (" << action.reason << ")";

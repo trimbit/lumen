@@ -92,6 +92,17 @@ namespace abr {
     int host_max_bitrate_kbps
   );
 
+  /**
+   * @brief Compute the session total bitrate to apply after a host ceiling update.
+   * When ABR is enabled, follows ABR's clamped current bitrate instead of jumping straight to wanted_kbps.
+   */
+  [[nodiscard]] int resolve_host_ceiling_target_kbps(
+    bool abr_enabled,
+    int abr_current_kbps,
+    int wanted_kbps,
+    int host_max_bitrate_kbps
+  );
+
   void enable(
     const std::string &client_key,
     config_t cfg,
