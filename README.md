@@ -37,9 +37,9 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Client microphone streaming** — Receives client microphone audio and routes/mixes it into a virtual macOS microphone device (e.g., BlackHole 2ch or configured `virtual_sink`) via CoreAudio AUHAL (`stream_mic = enabled`).
 
-- **Bidirectional clipboard sync** — Foundation Sunshine (`0x5508`) text and PNG clipboard synchronization with the macOS pasteboard (`clipboard_sync = enabled`).
+- **Bidirectional clipboard sync & cross-device file copy/paste** — Foundation Sunshine (`0x5508`) text, PNG, and Finder `Cmd+C` / `Cmd+V` file/folder synchronization (`kind 4` / `kind 5` offers + paired HTTPS `Range` downloads) with the macOS pasteboard (`clipboard_sync = enabled`).
 
-- **Adaptive bitrate, dynamic FEC & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), sliding-window auto video FEC (`0%` on zero-loss LAN with trailing zero-padding omitted), staged idle FPS ramp-down, and FEC-aligned audio silence gating.
+- **Adaptive bitrate, dynamic FEC, video pacing & idle bandwidth savings** — Mid-stream native `VTCompressionSession` bitrate updates (`AverageBitRate` + `1.5x/2.0s DataRateLimits`), host `max_bitrate` ABR ceiling recomputation & range restoration (`apply_host_ceiling`), sliding-window auto video FEC with hysteresis backoff (`0%` on zero-loss LAN with trailing zero-padding omitted), large-frame UDP video pacing (`video_pacing_threshold`), staged idle FPS ramp-down, and FEC-aligned audio silence gating.
 
 - **On-demand HDR/EDR virtual displays & dynamic HDR** — Apple Silicon macOS 15+ creates an on-demand 10x (1000-nit) EDR virtual display when clients request HDR (`capture_dynamic_range_macos = auto`), supporting HDR10, HDR10+, HLG, Dolby Vision 8.1/8.4, and HEVC 4:4:4 10-bit with seamless SDR fallback (see [macOS HDR/EDR Guide](docs/macos-hdr.md)).
 
@@ -213,7 +213,10 @@ auto_fec = disabled
 # Deep-idle minimum framerate (0 = staged ramp-down: 5 FPS after 2s -> 0.25 FPS after 10s)
 minimum_fps_target = 0
 
-# Bidirectional Foundation clipboard sync (text & PNG)
+# Minimum encoded frame size in bytes before UDP large-frame video pacing kicks in (0 disables; default 65536)
+video_pacing_threshold = 65536
+
+# Bidirectional Foundation clipboard sync (text, PNG, and cross-device files)
 clipboard_sync = enabled
 
 # Virtual display — "enabled" creates displays on-demand (recommended)
@@ -492,7 +495,7 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 | `src/platform/macos/hdr_capture.h` | ScreenCaptureKit EDR/HDR10 mastering luminance derivation and metadata helpers |
 | `src/hdr_negotiation.h` & `src/platform/macos/hdr_dynamic_metadata.h` / `.cpp` | Foundation-Sunshine / MoonlightEnhanced dynamic HDR negotiation (`X-SS-Dynamic-HDR`), HDR10+ ST 2094-40 T.35 SEI, and Dolby Vision 8.1/8.4 `UNSPEC62` RPU generation |
 | `src/platform/macos/hdr_luminance_analyzer.h` / `.mm` | Zero-copy 2-pass Metal compute luminance analyzer for scene-adaptive dynamic HDR metadata |
-| `src/platform/macos/clipboard.mm` | Bidirectional macOS pasteboard sync for Foundation `0x5508` clipboard protocol |
+| `src/platform/macos/clipboard.mm` | Bidirectional macOS pasteboard sync for Foundation `0x5508` clipboard protocol (text, PNG, and Finder `NSPasteboardTypeFileURL` `kind 4` / `kind 5` file copy/paste) |
 | `src/platform/macos/get_display_origin.m` | Helper utility to query a display's screen coordinates — used by app launch scripts to position windows on the virtual display |
 
 #### Key Modified Core & Build Files
@@ -586,12 +589,13 @@ Lumen enables `PARALLEL_ENCODING` for the VideoToolbox encoder, which decouples 
 Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error Correction (FEC)** for both **Moonlight V+ (6.5.0+/6.5.4)** and standard Moonlight clients such as **VoidLink**:
 
 - **Live VideoToolbox Bitrate Control:** Uses `VTSessionSetProperty` directly on the native `VTCompressionSession` to update `kVTCompressionPropertyKey_AverageBitRate` together with a `1.5x / 2.0s` `kVTCompressionPropertyKey_DataRateLimits` window, enforcing the target rate seamlessly without tearing down the session or starving forced IDR keyframes.
-- **Dynamic & Auto FEC (`src/video_fec.*`):**
+- **Dynamic & Auto FEC (`src/video_fec.*`) & Video Pacing (`src/video_pacing.h`):**
   - Negotiates Foundation `a=x-ss-video[0].fecControlVersion:1`, `x-ml-video.fecPercentage` (`-2`=Host, `-1`=Auto, `0–100%` fixed), `x-ml-video.fecSummaryVersion:1`, and control packets `0x5510` (FEC summary) and `0x5506` (`type=4` live FEC changes).
-  - Maintains a 10-second sliding loss window and selects the lowest Reed-Solomon redundancy percentage meeting the `0.001` frame-failure target (`0%` on zero-loss LAN links).
-  - When effective video FEC is `0%`, omits trailing zero-padding on the final video shard (`src/stream.cpp`).
-- **Adaptive Bitrate (`src/abr.*`, `src/nvhttp.cpp`, `src/stream.cpp`):**
+  - Maintains a zero-heap-allocation 10-second sliding peak-loss window with doubling hysteresis backoff (up to 160s) before releasing redundant parity, selecting the lowest Reed-Solomon redundancy percentage meeting the `0.001` frame-failure target (`0%` on zero-loss LAN links).
+  - When effective video FEC is `0%`, omits trailing zero-padding on the final video shard (`src/stream.cpp`), and smoothly paces large encoded frames above `video_pacing_threshold` bytes (`65536` default) across the frame interval (`src/video_pacing.h`).
+- **Adaptive Bitrate (`src/abr.*`, `src/nvhttp.cpp`, `src/confighttp.cpp`, `src/stream.cpp`):**
   - Implements Foundation ABR HTTPS endpoints (`/api/abr/capabilities`, `/api/abr`, `/api/abr/feedback`), runtime `GET /bitrate`, capability `bitrate_callback (0x4000)`, and bidirectional `0x5506` (`type=2`) bitrate synchronization.
+  - Preserves client-requested `client_min_kbps` / `client_max_kbps` bounds across host `max_bitrate` ceiling changes (`abr::apply_host_ceiling`), automatically clamping active sessions when lowered and restoring the original client ABR range when raised or removed while preserving WebRTC `remb_cap_kbps` capping.
   - Provides Web UI Advanced options (`auto_fec`, `auto_bitrate`) for host-driven fallback using standard `IDX_LOSS_STATS` (`0x0201`) and post-warmup `IDX_REQUEST_IDR_FRAME`/`IDX_INVALIDATE_REF_FRAMES` recovery signals for VoidLink and standard clients.
 
 ### macOS Full HDR/EDR Stack & Network Controls
@@ -608,9 +612,9 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 
 - **Client-to-Host Microphone (`src/mic_mixer.*`, `src/platform/macos/microphone.mm`, `src/stream.cpp`):** Controlled by `stream_mic` (default `enabled`). Decodes incoming client microphone streams, mixes audio in `mic_mixer`, and outputs via CoreAudio AUHAL to a virtual macOS microphone device (e.g., `BlackHole 2ch` via `brew install blackhole-2ch`, or a custom `virtual_sink`), while excluding that device from host system-audio capture to prevent feedback loops.
 
-### Bidirectional Clipboard Sync
+### Bidirectional Clipboard Sync & Cross-Device File Transfer
 
-- **Foundation `0x5508` Clipboard Protocol (`src/clipboard.*`, `src/platform/macos/clipboard.mm`, `src/nvhttp.cpp`):** Controlled by `clipboard_sync` (default `enabled`). Synchronizes UTF-8 text and PNG images between macOS pasteboard and compatible Moonlight clients using authenticated HTTPS blob transfer, size/MIME validation, per-flavor echo suppression, and session-isolated, TTL/size-bounded compound reassembly.
+- **Foundation `0x5508` Clipboard & File Offer/Pull Protocol (`src/clipboard.*`, `src/clipboard_file_offer.*`, `src/clipboard_file_pull.*`, `src/platform/macos/clipboard.mm`, `src/nvhttp.cpp`):** Controlled by `clipboard_sync` (default `enabled`). Synchronizes UTF-8 text, PNG images, and Finder `Cmd+C` / `Cmd+V` file/folder offers (`kind 4` / `kind 5`) between the macOS pasteboard and paired Moonlight clients. Host-copied files and folders are offered via `kind_e::file_offer` (`kind 4`) and served directly over paired mTLS HTTPS (`GET /api/v1/file-transfer/<id>/<index>` and single-file compatibility `GET /api/v1/file-transfer/<id>`) with `Range: bytes=N-` (`206 Partial Content`) resume and inode/mtime/size integrity checks; inbound client file offers are pulled chunk-by-chunk (`kind 5` + `POST /api/v1/file-transfer/chunk/<ticket>`), validated against path traversal, and staged safely for Finder paste with echo suppression.
 
 ---
 
