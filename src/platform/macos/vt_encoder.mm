@@ -1249,7 +1249,7 @@ namespace video {
     }
 
     // Rate control: AverageBitRate + 1.5x / 2.0s DataRateLimits
-    const int initial_kbps = vt::clamp_bitrate_kbps(config.bitrate, config::video.max_bitrate);
+    const int initial_kbps = vt::clamp_bitrate_kbps(config.bitrate, config::host_max_bitrate_kbps());
     BOOST_LOG(info) << "VideoToolbox: streaming bitrate is "sv << (static_cast<int64_t>(initial_kbps) * 1000LL);
     apply_vt_bitrate_locked(session, initial_kbps, false);
 

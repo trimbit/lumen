@@ -1131,7 +1131,7 @@ namespace rtsp_stream {
         initial_fec_pct,
         config.audio.channels,
         config.audio.flags[audio::config_t::HIGH_QUALITY],
-        config::video.max_bitrate
+        config::host_max_bitrate_kbps()
       );
       BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << config.monitor.bitrate << " Kbps"sv;
     }

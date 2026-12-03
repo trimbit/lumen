@@ -1471,8 +1471,8 @@ namespace webrtc {
               const bool ok = stream::session::set_session_bitrate(key, req_kbps, false);
               const int actual = stream::session::current_total_bitrate_kbps(*ss);
               if (ok) {
-                configured_total_bitrate_kbps_.store(actual, std::memory_order_relaxed);
-                abr::update_current_bitrate(key, actual, config::video.max_bitrate);
+                configured_total_bitrate_kbps_.store(req_kbps, std::memory_order_relaxed);
+                abr::update_current_bitrate(key, req_kbps, config::host_max_bitrate_kbps());
                 BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live bitrate set to "sv << actual << " Kbps"sv;
               }
               send_control_json({
@@ -1493,8 +1493,10 @@ namespace webrtc {
                 abr_cfg.enabled = true;
                 abr_cfg.min_bitrate_kbps = std::min(2000, ceil_kbps);
                 abr_cfg.max_bitrate_kbps = ceil_kbps;
+                abr_cfg.client_min_kbps = 0;
+                abr_cfg.client_max_kbps = ceil_kbps;
                 abr_cfg.mode = abr::mode_e::low_latency;
-                abr::enable(key, abr_cfg, cur, config::video.max_bitrate);
+                abr::enable(key, abr_cfg, cur, config::host_max_bitrate_kbps());
               } else {
                 abr::disable(key);
               }
@@ -1997,8 +1999,9 @@ namespace webrtc {
         const auto now = std::chrono::steady_clock::now();
         const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
         const int configured_total = configured_total_bitrate_kbps_.load(std::memory_order_relaxed);
-        const int host_max = (config::video.max_bitrate > 0) ?
-                               std::min(configured_total, config::video.max_bitrate) :
+        const int host_cap = config::host_max_bitrate_kbps();
+        const int host_max = (host_cap > 0) ?
+                               std::min(configured_total, host_cap) :
                                configured_total;
         const int max_bitrate = std::max(dynamic_param::min_bitrate_kbps, std::max(host_max, cur_bitrate));
         const int min_bitrate = std::min(2000, max_bitrate);
@@ -3186,7 +3189,7 @@ namespace webrtc {
       0,
       stream_cfg.audio.channels,
       false,
-      config::video.max_bitrate
+      config::host_max_bitrate_kbps()
     );
     stream_cfg.monitor.slicesPerFrame = 1;
     stream_cfg.monitor.numRefFrames = 1;

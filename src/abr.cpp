@@ -115,6 +115,10 @@ namespace abr {
 
     struct session_state_t {
       config_t config;
+      int client_min_kbps = 0;
+      int client_max_kbps = 0;
+      int preset_min_kbps = 2000;
+      int preset_max_kbps = 150000;
       int current_bitrate_kbps = 0;
       int stable_ticks = 0;
       std::optional<std::chrono::steady_clock::time_point> last_adjust_time;
@@ -126,7 +130,55 @@ namespace abr {
     std::unordered_map<std::string, session_state_t> g_sessions;
 
     constexpr int min_step_kbps = 250;
+
+    void apply_range(session_state_t &state, int host_max_bitrate_kbps) {
+      auto range = range_under_ceiling(
+        state.client_min_kbps,
+        state.client_max_kbps,
+        state.preset_min_kbps,
+        state.preset_max_kbps,
+        host_max_bitrate_kbps
+      );
+      if (range.max_kbps <= 0) {
+        range.max_kbps = state.preset_max_kbps;
+      }
+      range.max_kbps = std::clamp(range.max_kbps, dynamic_param::min_bitrate_kbps, dynamic_param::max_bitrate_kbps);
+      if (range.min_kbps <= 0) {
+        range.min_kbps = std::min(state.preset_min_kbps, range.max_kbps);
+      } else {
+        range.min_kbps = std::max(range.min_kbps, dynamic_param::min_bitrate_kbps);
+      }
+      if (range.min_kbps > range.max_kbps) {
+        range.min_kbps = range.max_kbps;
+      }
+
+      state.config.min_bitrate_kbps = range.min_kbps;
+      state.config.max_bitrate_kbps = range.max_kbps;
+      if (state.current_bitrate_kbps > 0) {
+        state.current_bitrate_kbps = std::clamp(state.current_bitrate_kbps, range.min_kbps, range.max_kbps);
+      } else {
+        state.current_bitrate_kbps = range.max_kbps;
+      }
+    }
   }  // namespace
+
+  bitrate_range_t range_under_ceiling(
+    int client_min_kbps,
+    int client_max_kbps,
+    int preset_min_kbps,
+    int preset_max_kbps,
+    int host_max_bitrate_kbps
+  ) {
+    const int ceiling = std::max(0, host_max_bitrate_kbps);
+    const int max_kbps = client_max_kbps > 0 ?
+                           (ceiling > 0 ? std::min(client_max_kbps, ceiling) : client_max_kbps) :
+                           (ceiling > 0 ? ceiling : std::max(0, preset_max_kbps));
+    int min_kbps = client_min_kbps > 0 ? client_min_kbps : std::max(0, preset_min_kbps);
+    if (max_kbps > 0 && min_kbps > max_kbps) {
+      min_kbps = max_kbps;
+    }
+    return {min_kbps, max_kbps};
+  }
 
   std::optional<mode_e> parse_mode(std::string_view text) {
     if (text == "balanced") {
@@ -163,37 +215,29 @@ namespace abr {
       return;
     }
 
-    cfg.enabled = true;
-
-    if (host_max_bitrate_kbps > 0) {
-      cfg.max_bitrate_kbps = (cfg.max_bitrate_kbps > 0) ?
-                               std::min(cfg.max_bitrate_kbps, host_max_bitrate_kbps) :
-                               host_max_bitrate_kbps;
-    } else if (cfg.max_bitrate_kbps <= 0) {
-      cfg.max_bitrate_kbps = 150000;
-    }
-    cfg.max_bitrate_kbps = std::clamp(cfg.max_bitrate_kbps, dynamic_param::min_bitrate_kbps, dynamic_param::max_bitrate_kbps);
-
-    if (cfg.min_bitrate_kbps <= 0) {
-      cfg.min_bitrate_kbps = std::min(2000, cfg.max_bitrate_kbps);
-    } else {
-      cfg.min_bitrate_kbps = std::max(cfg.min_bitrate_kbps, dynamic_param::min_bitrate_kbps);
-    }
-    if (cfg.min_bitrate_kbps > cfg.max_bitrate_kbps) {
-      cfg.min_bitrate_kbps = cfg.max_bitrate_kbps;
-    }
-
-    const int clamped_initial = (initial_bitrate_kbps > 0) ?
-                                  std::clamp(initial_bitrate_kbps, cfg.min_bitrate_kbps, cfg.max_bitrate_kbps) :
-                                  cfg.max_bitrate_kbps;
+    session_state_t state;
+    state.config = cfg;
+    state.config.enabled = true;
+    state.client_min_kbps = cfg.client_min_kbps >= 0 ? cfg.client_min_kbps : std::max(0, cfg.min_bitrate_kbps);
+    state.client_max_kbps = cfg.client_max_kbps >= 0 ? cfg.client_max_kbps : std::max(0, cfg.max_bitrate_kbps);
+    state.preset_min_kbps = 2000;
+    state.preset_max_kbps = 150000;
+    state.current_bitrate_kbps = initial_bitrate_kbps;
+    apply_range(state, host_max_bitrate_kbps);
 
     std::lock_guard lg {g_mutex};
-    g_sessions[client_key] = session_state_t {
-      cfg,
-      clamped_initial,
-      0,
-      std::nullopt,
-    };
+    g_sessions[client_key] = std::move(state);
+  }
+
+  void apply_host_ceiling(int host_max_bitrate_kbps) {
+    std::lock_guard lg {g_mutex};
+    for (auto &[client_key, state] : g_sessions) {
+      (void) client_key;
+      if (!state.config.enabled) {
+        continue;
+      }
+      apply_range(state, host_max_bitrate_kbps);
+    }
   }
 
   void disable(const std::string &client_key) {
@@ -211,6 +255,27 @@ namespace abr {
     return it != g_sessions.end() && it->second.config.enabled;
   }
 
+  std::optional<bitrate_range_t> current_range(const std::string &client_key) {
+    std::lock_guard lg {g_mutex};
+    const auto it = g_sessions.find(client_key);
+    if (it == g_sessions.end() || !it->second.config.enabled) {
+      return std::nullopt;
+    }
+    return bitrate_range_t {
+      it->second.config.min_bitrate_kbps,
+      it->second.config.max_bitrate_kbps,
+    };
+  }
+
+  int current_bitrate(const std::string &client_key) {
+    std::lock_guard lg {g_mutex};
+    const auto it = g_sessions.find(client_key);
+    if (it == g_sessions.end() || !it->second.config.enabled) {
+      return 0;
+    }
+    return it->second.current_bitrate_kbps;
+  }
+
   void update_current_bitrate(const std::string &client_key, int bitrate_kbps, int host_max_bitrate_kbps) {
     if (bitrate_kbps <= 0) {
       return;
@@ -220,16 +285,13 @@ namespace abr {
     if (it == g_sessions.end()) {
       return;
     }
-    auto &cfg = it->second.config;
-    int clamped = std::clamp(bitrate_kbps, dynamic_param::min_bitrate_kbps, dynamic_param::max_bitrate_kbps);
-    if (host_max_bitrate_kbps > 0) {
-      clamped = std::min(clamped, host_max_bitrate_kbps);
+    const int requested = std::clamp(bitrate_kbps, dynamic_param::min_bitrate_kbps, dynamic_param::max_bitrate_kbps);
+    it->second.client_max_kbps = requested;
+    if (it->second.client_min_kbps > 0 && it->second.client_min_kbps > requested) {
+      it->second.client_min_kbps = requested;
     }
-    cfg.max_bitrate_kbps = clamped;
-    if (cfg.min_bitrate_kbps > cfg.max_bitrate_kbps) {
-      cfg.min_bitrate_kbps = cfg.max_bitrate_kbps;
-    }
-    it->second.current_bitrate_kbps = clamped;
+    apply_range(it->second, host_max_bitrate_kbps);
+    it->second.current_bitrate_kbps = it->second.config.max_bitrate_kbps;
     it->second.stable_ticks = 0;
   }
 

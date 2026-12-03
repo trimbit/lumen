@@ -59,6 +59,15 @@ namespace abr {
     int min_bitrate_kbps = 2000;
     int max_bitrate_kbps = 150000;
     mode_e mode = mode_e::balanced;
+    /// Client-requested bounds before host ceiling (0 = omitted, -1 = not separately given: fall back to min/max above).
+    int client_min_kbps = -1;
+    int client_max_kbps = -1;
+  };
+
+  struct bitrate_range_t {
+    int min_kbps = 0;
+    int max_kbps = 0;
+    bool operator==(const bitrate_range_t &) const = default;
   };
 
   struct network_feedback_t {
@@ -75,6 +84,14 @@ namespace abr {
     std::string reason;
   };
 
+  [[nodiscard]] bitrate_range_t range_under_ceiling(
+    int client_min_kbps,
+    int client_max_kbps,
+    int preset_min_kbps,
+    int preset_max_kbps,
+    int host_max_bitrate_kbps
+  );
+
   void enable(
     const std::string &client_key,
     config_t cfg,
@@ -82,9 +99,17 @@ namespace abr {
     int host_max_bitrate_kbps
   );
 
+  /**
+   * @brief Recompute all enabled ABR sessions' [min, max] ranges and current bitrate under a new host ceiling (0 = none).
+   * Restores the client's original range when the ceiling is raised or removed.
+   */
+  void apply_host_ceiling(int host_max_bitrate_kbps);
+
   void disable(const std::string &client_key);
   void cleanup(const std::string &client_key);
   [[nodiscard]] bool is_enabled(const std::string &client_key);
+  [[nodiscard]] std::optional<bitrate_range_t> current_range(const std::string &client_key);
+  [[nodiscard]] int current_bitrate(const std::string &client_key);
   void update_current_bitrate(const std::string &client_key, int bitrate_kbps, int host_max_bitrate_kbps = 0);
   void sync_bitrate(
     const std::string &client_key,

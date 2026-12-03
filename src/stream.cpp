@@ -505,6 +505,7 @@ namespace stream {
 
     video_fec::controller_t fec_controller;
     std::atomic<int> last_logged_fec_percentage {-1};
+    std::atomic<int> wanted_total_bitrate_kbps {0};
     std::atomic<int> current_total_bitrate_kbps {0};
     std::atomic<int> current_video_bitrate_kbps {0};
     double virtual_display_scale {1.0};
@@ -538,17 +539,22 @@ namespace stream {
         .count();
     }
 
-    bool apply_session_total_bitrate(session_t &session, int total_bitrate_kbps, bool notify_client) {
+    bool apply_session_total_bitrate(session_t &session, int total_bitrate_kbps, bool notify_client, bool update_wanted = true) {
       if (total_bitrate_kbps <= 0 || total_bitrate_kbps > dynamic_param::max_bitrate_kbps) {
         return false;
       }
 
-      int effective_total = total_bitrate_kbps;
-      if (config::video.max_bitrate > 0) {
-        effective_total = std::min(effective_total, config::video.max_bitrate);
+      if (update_wanted) {
+        session.wanted_total_bitrate_kbps.store(total_bitrate_kbps, std::memory_order_relaxed);
       }
-      const int floor_kbps = (config::video.max_bitrate > 0 && config::video.max_bitrate < dynamic_param::min_bitrate_kbps) ?
-                               std::max(1, config::video.max_bitrate) :
+
+      const int host_max = config::host_max_bitrate_kbps();
+      int effective_total = total_bitrate_kbps;
+      if (host_max > 0) {
+        effective_total = std::min(effective_total, host_max);
+      }
+      const int floor_kbps = (host_max > 0 && host_max < dynamic_param::min_bitrate_kbps) ?
+                               std::max(1, host_max) :
                                dynamic_param::min_bitrate_kbps;
       effective_total = std::max(effective_total, floor_kbps);
 
@@ -559,7 +565,7 @@ namespace stream {
         budget_fec,
         session.config.audio.channels,
         session.config.audio.flags[audio::config_t::HIGH_QUALITY],
-        config::video.max_bitrate
+        host_max
       );
 
       session.current_total_bitrate_kbps.store(effective_total, std::memory_order_relaxed);
@@ -1546,7 +1552,7 @@ namespace stream {
         case dynamic_param::type_e::bitrate:
           if (apply_session_total_bitrate(*session, param_value, true)) {
             const int applied = session->current_total_bitrate_kbps.load(std::memory_order_relaxed);
-            abr::update_current_bitrate(session->client_key, applied, config::video.max_bitrate);
+            abr::update_current_bitrate(session->client_key, param_value, config::host_max_bitrate_kbps());
             BOOST_LOG(info) << "Dynamic 0x5506 bitrate change -> total="sv << applied
                             << " Kbps, video="sv << session->current_video_bitrate_kbps.load(std::memory_order_relaxed) << " Kbps"sv;
           } else {
@@ -3438,16 +3444,20 @@ namespace stream {
       session.started_at = std::chrono::steady_clock::now();
 
       if (config::stream.auto_bitrate || (session.webrtc && session.webrtc->abr_enabled())) {
+        const int raw_client_kbps = session.wanted_total_bitrate_kbps.load(std::memory_order_relaxed);
+        const int initial_kbps = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
         abr::config_t cfg;
         cfg.enabled = true;
         cfg.min_bitrate_kbps = 2000;
-        cfg.max_bitrate_kbps = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
+        cfg.max_bitrate_kbps = raw_client_kbps;
+        cfg.client_min_kbps = 0;
+        cfg.client_max_kbps = raw_client_kbps;
         cfg.mode = session.webrtc ? abr::mode_e::low_latency : abr::mode_e::balanced;
         abr::enable(
           session.client_key,
           cfg,
-          session.current_total_bitrate_kbps.load(std::memory_order_relaxed),
-          config::video.max_bitrate
+          initial_kbps,
+          config::host_max_bitrate_kbps()
         );
       }
 
@@ -3509,7 +3519,19 @@ namespace stream {
       const int initial_total_kbps = (config.configuredBitrateKbps > 0) ?
                                        config.configuredBitrateKbps :
                                        config.monitor.bitrate;
-      session->current_total_bitrate_kbps.store(initial_total_kbps, std::memory_order_relaxed);
+      const int host_max = config::host_max_bitrate_kbps();
+      int effective_initial_kbps = initial_total_kbps;
+      if (host_max > 0) {
+        effective_initial_kbps = std::min(effective_initial_kbps, host_max);
+      }
+      const int floor_kbps = (host_max > 0 && host_max < dynamic_param::min_bitrate_kbps) ?
+                               std::max(1, host_max) :
+                               dynamic_param::min_bitrate_kbps;
+      if (effective_initial_kbps > 0) {
+        effective_initial_kbps = std::max(effective_initial_kbps, floor_kbps);
+      }
+      session->wanted_total_bitrate_kbps.store(initial_total_kbps, std::memory_order_relaxed);
+      session->current_total_bitrate_kbps.store(effective_initial_kbps, std::memory_order_relaxed);
       session->current_video_bitrate_kbps.store(config.monitor.bitrate, std::memory_order_relaxed);
 
       video_fec::mode_e fec_mode = video_fec::mode_e::host;
@@ -3671,6 +3693,33 @@ namespace stream {
         }
       }
       return false;
+    }
+
+    void apply_host_bitrate_cap() {
+      const int cap = config::host_max_bitrate_kbps();
+      abr::apply_host_ceiling(cap);
+
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        const int current = session->current_total_bitrate_kbps.load(std::memory_order_relaxed);
+        const int wanted = session->wanted_total_bitrate_kbps.load(std::memory_order_relaxed);
+        if (wanted <= 0) {
+          continue;
+        }
+        int target = (cap > 0) ? std::min(wanted, cap) : wanted;
+        const int floor_kbps = (cap > 0 && cap < dynamic_param::min_bitrate_kbps) ?
+                                 std::max(1, cap) :
+                                 dynamic_param::min_bitrate_kbps;
+        target = std::max(target, floor_kbps);
+        if (target != current) {
+          BOOST_LOG(info) << "Host bitrate ceiling ("sv << cap << " Kbps): adjusting session "sv
+                          << session->client_key << " "sv << current << " -> "sv << target << " Kbps"sv;
+          apply_session_total_bitrate(*session, wanted, true, false);
+        }
+      }
     }
 
     bool set_session_fec(const std::string &client_key, int fec_preference) {

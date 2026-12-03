@@ -117,3 +117,128 @@ TEST(AbrEngine, RespectsModesAndMinFloor) {
 
   abr::cleanup(client);
 }
+
+TEST(AbrHostCeiling, RangeUnderCeilingPreservesClientBoundsAndHandlesOmittedValues) {
+  EXPECT_EQ(abr::range_under_ceiling(0, 80000, 2000, 150000, 20000), (abr::bitrate_range_t {2000, 20000}));
+  EXPECT_EQ(abr::range_under_ceiling(30000, 80000, 2000, 150000, 20000), (abr::bitrate_range_t {20000, 20000}));
+  EXPECT_EQ(abr::range_under_ceiling(0, 0, 2000, 150000, 90000), (abr::bitrate_range_t {2000, 90000}));
+  EXPECT_EQ(abr::range_under_ceiling(0, 0, 2000, 150000, 0), (abr::bitrate_range_t {2000, 150000}));
+  EXPECT_EQ(abr::range_under_ceiling(0, 0, 2000, 150000, -5), (abr::bitrate_range_t {2000, 150000}));
+  EXPECT_EQ(abr::range_under_ceiling(8000, 0, 2000, 150000, 0), (abr::bitrate_range_t {8000, 150000}));
+
+  const auto at = [](int ceiling) {
+    return abr::range_under_ceiling(5000, 80000, 2000, 150000, ceiling);
+  };
+  EXPECT_EQ(at(20000), (abr::bitrate_range_t {5000, 20000}));
+  EXPECT_EQ(at(50000), (abr::bitrate_range_t {5000, 50000}));
+  EXPECT_EQ(at(120000), (abr::bitrate_range_t {5000, 80000}));
+  EXPECT_EQ(at(0), (abr::bitrate_range_t {5000, 80000}));
+}
+
+TEST(AbrHostCeiling, RecomputesAndRestoresClientRangeWhenHostCeilingChanges) {
+  const std::string client = "test-host-ceiling-client";
+  const std::string omitted_client = "test-host-ceiling-omitted";
+  abr::cleanup(client);
+  abr::cleanup(omitted_client);
+
+  // Explicit client range [30000, 80000] starts under a 20000 host ceiling -> squeezed to [20000, 20000].
+  abr::config_t explicit_cfg;
+  explicit_cfg.enabled = true;
+  explicit_cfg.min_bitrate_kbps = 20000;
+  explicit_cfg.max_bitrate_kbps = 20000;
+  explicit_cfg.client_min_kbps = 30000;
+  explicit_cfg.client_max_kbps = 80000;
+  explicit_cfg.mode = abr::mode_e::balanced;
+  abr::enable(client, explicit_cfg, 80000, 20000);
+
+  // Omitted client bounds (0, 0) start under the same 20000 host ceiling -> [2000, 20000].
+  abr::config_t omitted_cfg;
+  omitted_cfg.enabled = true;
+  omitted_cfg.min_bitrate_kbps = 2000;
+  omitted_cfg.max_bitrate_kbps = 20000;
+  omitted_cfg.client_min_kbps = 0;
+  omitted_cfg.client_max_kbps = 0;
+  omitted_cfg.mode = abr::mode_e::balanced;
+  abr::enable(omitted_client, omitted_cfg, 20000, 20000);
+
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {20000, 20000}));
+  EXPECT_EQ(abr::current_bitrate(client), 20000);
+  EXPECT_EQ(abr::current_range(omitted_client), (abr::bitrate_range_t {2000, 20000}));
+
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+  // Clean ticks at ceiling do not exceed 20000.
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 4s).new_bitrate_kbps, 0);
+
+  // Raise ceiling to 50000 -> explicit client recovers min=30000 and max=50000; omitted rises to 50000.
+  abr::apply_host_ceiling(50000);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {30000, 50000}));
+  EXPECT_EQ(abr::current_bitrate(client), 30000);
+  EXPECT_EQ(abr::current_range(omitted_client), (abr::bitrate_range_t {2000, 50000}));
+
+  // Clean feedback now probes up above the old 20000 ceiling.
+  (void) abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 8s);
+  const auto probe_after_raise = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 12s);
+  EXPECT_GT(probe_after_raise.new_bitrate_kbps, 30000);
+  EXPECT_LE(probe_after_raise.new_bitrate_kbps, 50000);
+
+  // Raise ceiling to 120000 -> explicit client stops at its own 80000; omitted climbs to 120000.
+  abr::apply_host_ceiling(120000);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {30000, 80000}));
+  EXPECT_EQ(abr::current_range(omitted_client), (abr::bitrate_range_t {2000, 120000}));
+
+  // Remove ceiling (0) -> explicit stays [30000, 80000]; omitted returns to default [2000, 150000].
+  abr::apply_host_ceiling(0);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {30000, 80000}));
+  EXPECT_EQ(abr::current_range(omitted_client), (abr::bitrate_range_t {2000, 150000}));
+
+  // Manual request above current ceiling (90000 while ceiling is 40000) remembers 90000 for later raise.
+  abr::update_current_bitrate(client, 90000, 40000);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {30000, 40000}));
+  EXPECT_EQ(abr::current_bitrate(client), 40000);
+
+  abr::apply_host_ceiling(100000);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {30000, 90000}));
+
+  // Lowering ceiling mid-stream clamps current bitrate immediately, and loss drops from the new ceiling.
+  abr::update_current_bitrate(client, 70000, 0);
+  EXPECT_EQ(abr::current_bitrate(client), 70000);
+  abr::apply_host_ceiling(45000);
+  EXPECT_EQ(abr::current_bitrate(client), 45000);
+  const auto drop_after_cap = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 20s);
+  EXPECT_EQ(drop_after_cap.new_bitrate_kbps, static_cast<int>(45000 * 0.70));
+
+  abr::cleanup(client);
+  abr::cleanup(omitted_client);
+}
+
+TEST(AbrHostCeiling, PreservesWebRtcRembCapAcrossHostCeilingChanges) {
+  const std::string client = "test-remb-with-host-ceiling";
+  abr::cleanup(client);
+
+  abr::config_t cfg;
+  cfg.enabled = true;
+  cfg.min_bitrate_kbps = 2000;
+  cfg.max_bitrate_kbps = 20000;
+  cfg.client_min_kbps = 2000;
+  cfg.client_max_kbps = 50000;
+  cfg.mode = abr::mode_e::balanced;
+  abr::enable(client, cfg, 20000, 20000);
+  abr::sync_bitrate(client, 11600, std::chrono::steady_clock::time_point {} + 5s);
+
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+  // Host raises ceiling to 50000, but browser REMB still caps probe_up at 12000.
+  abr::apply_host_ceiling(50000);
+  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {2000, 50000}));
+
+  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 12000}, t0);
+  const auto capped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 12000}, t0 + 4s);
+  EXPECT_EQ(capped.new_bitrate_kbps, 12000);
+
+  // When REMB recovers (0 / disabled), probe_up climbs freely above 12000 toward restored 50000 ceiling.
+  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 0}, t0 + 8s);
+  const auto uncapped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 0}, t0 + 12s);
+  EXPECT_GT(uncapped.new_bitrate_kbps, 12000);
+
+  abr::cleanup(client);
+}

@@ -10,11 +10,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1718,6 +1720,29 @@ namespace confighttp {
 
       write_config_file_atomic(config::sunshine.config_file, config_stream.str());
       config::stream.web_file_transfer_dir = effective_ft_dir;
+
+      int next_max_bitrate = 0;
+      if (const auto it = input_tree.find("max_bitrate"); it != input_tree.end() && !it->is_null()) {
+        if (it->is_number_integer()) {
+          const auto v = it->get<std::int64_t>();
+          if (v > 0) {
+            next_max_bitrate = static_cast<int>(std::min<std::int64_t>(v, std::numeric_limits<int>::max()));
+          }
+        } else if (it->is_string()) {
+          const auto s = it->get<std::string>();
+          int parsed = 0;
+          const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
+          if (ec == std::errc {} && end == s.data() + s.size() && parsed > 0) {
+            next_max_bitrate = parsed;
+          }
+        }
+      }
+      if (next_max_bitrate != config::host_max_bitrate_kbps()) {
+        BOOST_LOG(info) << "Host bitrate ceiling updated: "sv << config::host_max_bitrate_kbps()
+                        << " -> "sv << next_max_bitrate << " Kbps (0 = none)"sv;
+        config::set_host_max_bitrate_kbps(next_max_bitrate);
+        stream::session::apply_host_bitrate_cap();
+      }
 
       output_tree["status"] = true;
       send_response(response, output_tree);

@@ -2078,7 +2078,8 @@ namespace video {
         }
       }
 
-      auto bitrate = ((config::video.max_bitrate > 0) ? std::min(config.bitrate, config::video.max_bitrate) : config.bitrate) * 1000;
+      const int host_max = config::host_max_bitrate_kbps();
+      auto bitrate = ((host_max > 0) ? std::min(config.bitrate, host_max) : config.bitrate) * 1000;
       BOOST_LOG(info) << "Streaming bitrate is " << bitrate;
       ctx->rc_max_rate = bitrate;
       ctx->bit_rate = bitrate;
@@ -2365,8 +2366,9 @@ namespace video {
       if (bitrate_events->peek()) {
         if (auto new_bitrate_kbps = bitrate_events->pop(0ms)) {
           int clamped_kbps = *new_bitrate_kbps;
-          if (config::video.max_bitrate > 0) {
-            clamped_kbps = std::min(clamped_kbps, config::video.max_bitrate);
+          const int host_max = config::host_max_bitrate_kbps();
+          if (host_max > 0) {
+            clamped_kbps = std::min(clamped_kbps, host_max);
           }
           clamped_kbps = std::max(clamped_kbps, 1000);
           config.bitrate = clamped_kbps;

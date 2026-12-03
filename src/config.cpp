@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -1243,6 +1244,14 @@ namespace config {
       opts.emplace_back(opt.name);
     }
     return opts;
+  }
+
+  int host_max_bitrate_kbps() {
+    return std::max(0, std::atomic_ref<int>(video.max_bitrate).load(std::memory_order_relaxed));
+  }
+
+  void set_host_max_bitrate_kbps(int kbps) {
+    std::atomic_ref<int>(video.max_bitrate).store(std::max(0, kbps), std::memory_order_relaxed);
   }
 
   bool cap_stream_resolution(int &width, int &height) {

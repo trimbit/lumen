@@ -353,6 +353,8 @@ namespace config {
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
   void save_show_cursor(bool show_cursor);
+  int host_max_bitrate_kbps();
+  void set_host_max_bitrate_kbps(int kbps);
 
   /**
    * @brief Apply the configured stream resolution cap to a client-requested resolution.

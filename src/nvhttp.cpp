@@ -1434,7 +1434,7 @@ namespace nvhttp {
       {"version", 1},
       {"features", nlohmann::json::array({"fallback_threshold", "bitrate_cap"})},
       {"llmEnabled", false},
-      {"hostMaxBitrate", std::max(config::video.max_bitrate, 0)},
+      {"hostMaxBitrate", config::host_max_bitrate_kbps()},
     };
     write_abr_json(response, SimpleWeb::StatusCode::success_ok, reply);
   }
@@ -1499,7 +1499,7 @@ namespace nvhttp {
         return;
       }
 
-      const int host_max = std::max(config::video.max_bitrate, 0);
+      const int host_max = config::host_max_bitrate_kbps();
       int effective_max = max_bitrate;
       if (host_max > 0) {
         effective_max = (max_bitrate > 0) ? std::min(max_bitrate, host_max) : host_max;
@@ -1526,6 +1526,8 @@ namespace nvhttp {
       cfg.min_bitrate_kbps = effective_min;
       cfg.max_bitrate_kbps = effective_max;
       cfg.mode = *parsed_mode;
+      cfg.client_min_kbps = min_bitrate;
+      cfg.client_max_kbps = max_bitrate;
       abr::enable(session_info->client_key, cfg, initial_bitrate, host_max);
       stream::session::set_session_client_abr_active(session_info->client_key, true);
 
@@ -1695,7 +1697,7 @@ namespace nvhttp {
 
       const auto updated = stream::session::find_running_session_by_client_or_address(client_name, client_addr);
       const int effective = updated ? updated->total_bitrate_kbps : bitrate;
-      abr::update_current_bitrate(session_info->client_key, effective, config::video.max_bitrate);
+      abr::update_current_bitrate(session_info->client_key, bitrate, config::host_max_bitrate_kbps());
 
       tree.put("root.bitrate", 1);
       tree.put("root.<xmlattr>.status_code", 200);
