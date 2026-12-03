@@ -80,6 +80,18 @@ static volatile sig_atomic_t shouldExit = 0;
 static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
                                 int backingWidth, int backingHeight,
                                 int fps, BOOL hidpi, BOOL hdr);
+static CGDisplayModeRef copyMatchingDisplayMode(CGDirectDisplayID displayID,
+                                                int expectedLogicalWidth, int expectedLogicalHeight,
+                                                int expectedPixelWidth, int expectedPixelHeight,
+                                                int expectedFPS);
+
+static double vdStartUptime = 0.0;
+static long long vdElapsedMs(void) {
+  if (vdStartUptime <= 0.0) {
+    return 0;
+  }
+  return (long long)llround(([[NSProcessInfo processInfo] systemUptime] - vdStartUptime) * 1000.0);
+}
 
 // Stable display identity for ColorSync / WindowServer persistence.
 // Full contract lives in virtual_display_identity.h — read it before touching
@@ -410,7 +422,7 @@ static BOOL waitForDisplayValidation(CGDirectDisplayID displayID, int expectedLo
   int elapsedMs = 0;
   int unmirrorSettleRemainingMs = 0;
   int unmirrorAttempts = 0;
-  const int stepMs = 50;
+  const int stepMs = 25;
 
   while (elapsedMs < maxWaitMs) {
     usleep((useconds_t)stepMs * 1000u);
@@ -423,7 +435,7 @@ static BOOL waitForDisplayValidation(CGDirectDisplayID displayID, int expectedLo
     if (checkMirror && (CGDisplayIsInMirrorSet(displayID) || CGDisplayMirrorsDisplay(displayID) != 0)) {
       mirrored = YES;
       if (unmirrorAttempts < 2 && unmirrorSettleRemainingMs == 0) {
-        fprintf(stderr, "[vd_helper] Mirror detected at %dms, forcing extend mode\n", elapsedMs);
+        fprintf(stderr, "[vd_helper +%lldms] Mirror detected at %dms, forcing extend mode\n", vdElapsedMs(), elapsedMs);
         forceExtendMode(displayID);
         unmirrorAttempts++;
         unmirrorSettleRemainingMs = 150;
@@ -435,11 +447,40 @@ static BOOL waitForDisplayValidation(CGDirectDisplayID displayID, int expectedLo
       continue;
     }
 
-    if (checkDisplayInList(displayID, NULL) &&
-        validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
-                        expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, NO)) {
-      return validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
-                             expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, YES);
+    if (checkDisplayInList(displayID, NULL)) {
+      if (validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                          expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, NO)) {
+        return validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                               expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, YES);
+      }
+
+      // On macOS versions that initialize a HiDPI virtual display in its LoDPI twin
+      // (logical == backing) even when HiDPI was requested in settings, break out as soon
+      // as WindowServer has synthesized the target HiDPI mode so tryLegacyModeSelection()
+      // can switch immediately instead of burning the remaining 1000ms wait budget.
+      if (hidpi) {
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
+        BOOL inLodpiTwin = NO;
+        if (cur) {
+          inLodpiTwin = (CGDisplayModeGetWidth(cur) == (size_t)expectedPixelWidth &&
+                         CGDisplayModeGetHeight(cur) == (size_t)expectedPixelHeight &&
+                         CGDisplayModeGetPixelWidth(cur) == (size_t)expectedPixelWidth &&
+                         CGDisplayModeGetPixelHeight(cur) == (size_t)expectedPixelHeight);
+          CFRelease(cur);
+        }
+        if (inLodpiTwin) {
+          CGDisplayModeRef synthesized = copyMatchingDisplayMode(
+            displayID, expectedLogicalWidth, expectedLogicalHeight,
+            expectedPixelWidth, expectedPixelHeight, expectedFPS
+          );
+          if (synthesized) {
+            CFRelease(synthesized);
+            fprintf(stderr, "[vd_helper +%lldms] Display active in LoDPI twin with HiDPI mode ready; switching early\n",
+                    vdElapsedMs());
+            return NO;
+          }
+        }
+      }
     }
   }
 
@@ -488,8 +529,7 @@ static BOOL waitForModeMatch(CGDirectDisplayID displayID,
                              int expectedLogicalWidth, int expectedLogicalHeight,
                              int expectedPixelWidth, int expectedPixelHeight,
                              int maxWaitMs) {
-  for (int waitedMs = 0; waitedMs < maxWaitMs; waitedMs += 50) {
-    usleep(50000);
+  for (int waitedMs = 0; waitedMs <= maxWaitMs; waitedMs += 25) {
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
     if (cur) {
       const BOOL matched =
@@ -502,6 +542,10 @@ static BOOL waitForModeMatch(CGDirectDisplayID displayID,
         return YES;
       }
     }
+    if (waitedMs >= maxWaitMs) {
+      break;
+    }
+    usleep(25000);
   }
   return NO;
 }
@@ -700,27 +744,27 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
   keepAlive = display;
   keepDesc = desc;
   uint32_t resultID = display.displayID;
-  fprintf(stderr, "[vd_helper] Display %u created (%s), activating...\n", resultID, stage);
+  fprintf(stderr, "[vd_helper +%lldms] Display %u created (%s), activating...\n", vdElapsedMs(), resultID, stage);
   logLiveDisplayIdentity(resultID);
 
   CGDisplayConfigRef cgConfig = NULL;
   CGError err = SLSBeginDisplayConfiguration(&cgConfig);
-  fprintf(stderr, "[vd_helper] SLSBeginDisplayConfiguration: %d\n", err);
+  fprintf(stderr, "[vd_helper +%lldms] SLSBeginDisplayConfiguration: %d\n", vdElapsedMs(), err);
   if (err == kCGErrorSuccess && cgConfig) {
     err = SLSConfigureDisplayEnabled(cgConfig, resultID, true);
-    fprintf(stderr, "[vd_helper] SLSConfigureDisplayEnabled(%u, true): %d\n", resultID, err);
+    fprintf(stderr, "[vd_helper +%lldms] SLSConfigureDisplayEnabled(%u, true): %d\n", vdElapsedMs(), resultID, err);
     CGDirectDisplayID mainDisplay = CGMainDisplayID();
     CGRect mainBounds = CGDisplayBounds(mainDisplay);
     SLSConfigureDisplayOrigin(cgConfig, resultID,
                               (int32_t)llround(mainBounds.origin.x + mainBounds.size.width),
                               (int32_t)llround(mainBounds.origin.y));
     CGError completeErr = SLSCompleteDisplayConfiguration(cgConfig, kCGConfigureForSession, 0);
-    fprintf(stderr, "[vd_helper] SLSCompleteDisplayConfiguration: %d\n", completeErr);
+    fprintf(stderr, "[vd_helper +%lldms] SLSCompleteDisplayConfiguration: %d\n", vdElapsedMs(), completeErr);
   }
 
   BOOL valid = waitForDisplayValidation(resultID, logicalWidth, logicalHeight,
                                         backingWidth, backingHeight, fps, hidpi,
-                                        150, 1000, YES);
+                                        100, 1000, YES);
   if (hidpi && !valid) {
     tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps);
     valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi, YES);
@@ -829,6 +873,7 @@ static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    vdStartUptime = [[NSProcessInfo processInfo] systemUptime];
     if (argc != 9 && argc != 10) {
       fprintf(stdout, "0\n");
       fflush(stdout);

@@ -526,6 +526,11 @@ namespace webrtc {
       std::string scale_override_key;
       std::shared_ptr<stream::session_t> stream_session;
       std::shared_ptr<webrtc_session_sink_t> sink;
+      std::atomic<bool> host_prepared {false};
+      std::atomic<bool> stream_started {false};
+      std::atomic<bool> startup_cancelled {false};
+      std::mutex startup_mutex;
+      std::thread startup_thread;
     };
 
     std::string json_string_or(const nlohmann::json &obj, const char *key, std::string def = {}) {
@@ -1189,6 +1194,16 @@ namespace webrtc {
 
       void mark_stopping_by_manager() noexcept {
         stopping_by_manager_.store(true, std::memory_order_release);
+      }
+
+      [[nodiscard]] bool is_closed() const noexcept {
+        return closed_.load(std::memory_order_acquire);
+      }
+
+      void notify_stream_started() {
+        if (video_open_.load(std::memory_order_acquire) && !closed_.load(std::memory_order_acquire)) {
+          request_idr_now();
+        }
       }
 
       void close() override {
@@ -2876,7 +2891,13 @@ namespace webrtc {
 
   int session_count() {
     std::lock_guard lg {g_sessions_mutex};
-    return static_cast<int>(g_sessions.size()) + g_pending_sessions;
+    int active = g_pending_sessions;
+    for (const auto &[_, managed] : g_sessions) {
+      if (managed && managed->host_prepared.load(std::memory_order_acquire)) {
+        ++active;
+      }
+    }
+    return active;
   }
 
   offer_response_t create_session(const offer_request_t &req) {
@@ -3240,7 +3261,7 @@ namespace webrtc {
         }
       } else if (!has_external_ice) {
         if (type == rtc::Candidate::Type::Host) {
-          settle_window = 150ms;
+          settle_window = 50ms;
         }
       } else {
         if (type == rtc::Candidate::Type::Relayed) {
@@ -3287,33 +3308,76 @@ namespace webrtc {
       return resp;
     }
 
-    stream::host_session_prepare_result_t prep {};
-    bool pending_reserved = false;
+    const std::string remote_addr = !req.remote_address.empty() ? req.remote_address : "127.0.0.1";
+    auto managed = std::make_shared<managed_session_t>();
+    managed->session_id = session_id;
+    managed->scale_override_key = scale_override_key;
+    managed->stream_session = stream_session;
+    managed->sink = sink;
+
+    // Register the session and kick off host preparation + stream startup asynchronously so
+    // the HTTP SDP Answer returns immediately once server ICE gathering settles (~5-50ms on LAN).
+    // Browser ICE connectivity checks and DTLS/SRTP handshake now overlap completely with
+    // macOS virtual display creation instead of waiting serially behind it.
     {
-      const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
-      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app, true);
-      if (!prep.ok) {
-        resp.status_code = prep.status_code;
-        resp.error = prep.status_message;
-        return resp;
-      }
-      {
-        std::lock_guard lg {g_sessions_mutex};
-        ++g_pending_sessions;
-        pending_reserved = true;
+      std::lock_guard lg {g_sessions_mutex};
+      g_sessions.emplace(session_id, managed);
+    }
+    cleanup_pc_guard.disable();
+    cleanup_scale_guard.disable();
+
+    const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
+    {
+      std::lock_guard slg {managed->startup_mutex};
+      if (!managed->startup_cancelled.load(std::memory_order_acquire)) {
+        managed->startup_thread = std::thread([managed, launch_session, resolved_appid, should_execute_app, remote_addr]() {
+          platf::set_thread_name("webrtc::startup");
+          if (managed->startup_cancelled.load(std::memory_order_acquire) || managed->sink->is_closed()) {
+            return;
+          }
+
+          auto prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app, true);
+          if (!prep.ok) {
+            BOOST_LOG(error) << "WebRTC ["sv << managed->session_id
+                             << "]: async host session preparation failed ("sv << prep.status_code
+                             << "): "sv << prep.status_message;
+            schedule_async_stop(managed->session_id);
+            return;
+          }
+
+          if (managed->startup_cancelled.load(std::memory_order_acquire) || managed->sink->is_closed()) {
+            stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
+            return;
+          }
+
+          // Mark host_prepared before releasing prep.pending_token so total_active_session_count()
+          // never observes a zero-count gap while transitioning from pending to active.
+          managed->host_prepared.store(true, std::memory_order_release);
+
+          int start_rc = -1;
+          try {
+            start_rc = stream::session::start(*managed->stream_session, remote_addr);
+          } catch (const std::exception &e) {
+            BOOST_LOG(error) << "WebRTC ["sv << managed->session_id << "]: stream::session::start threw: "sv << e.what();
+            start_rc = -1;
+          }
+
+          if (start_rc != 0) {
+            managed->host_prepared.store(false, std::memory_order_release);
+            stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
+            BOOST_LOG(error) << "WebRTC ["sv << managed->session_id << "]: failed to start streaming session"sv;
+            schedule_async_stop(managed->session_id);
+            return;
+          }
+
+          managed->stream_started.store(true, std::memory_order_release);
+          stream::release_pending_host_session(prep.pending_token, false, false);
+          managed->sink->notify_stream_started();
+        });
       }
     }
 
-    auto cleanup_host_guard = util::fail_guard([&]() {
-      if (pending_reserved) {
-        std::lock_guard lg {g_sessions_mutex};
-        --g_pending_sessions;
-        pending_reserved = false;
-      }
-      stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
-    });
-
-    const auto hard_deadline = gather_start + (has_external_ice ? 2500ms : 1000ms);
+    const auto hard_deadline = gather_start + (has_external_ice ? 2500ms : 800ms);
     {
       std::unique_lock lk {gather_state->mutex};
       while (!gather_state->done && !sink->has_peer_failed()) {
@@ -3339,49 +3403,9 @@ namespace webrtc {
 
     auto local_desc = pc->localDescription();
     if (!local_desc || is_peer_failed()) {
-      resp.status_code = 500;
-      resp.error = !local_desc ? "Failed to generate WebRTC SDP answer" : "WebRTC PeerConnection failed during setup";
-      return resp;
-    }
-
-    const std::string remote_addr = !req.remote_address.empty() ? req.remote_address : "127.0.0.1";
-    auto managed = std::make_shared<managed_session_t>();
-    managed->session_id = session_id;
-    managed->scale_override_key = scale_override_key;
-    managed->stream_session = stream_session;
-    managed->sink = sink;
-
-    int start_rc = -1;
-    try {
-      start_rc = stream::session::start(*stream_session, remote_addr);
-    } catch (const std::exception &e) {
-      BOOST_LOG(error) << "WebRTC ["sv << session_id << "]: stream::session::start threw: "sv << e.what();
-      start_rc = -1;
-    }
-    if (start_rc != 0) {
-      resp.status_code = 500;
-      resp.error = "Failed to start streaming session";
-      return resp;
-    }
-
-    {
-      std::lock_guard lg {g_sessions_mutex};
-      g_sessions.emplace(session_id, managed);
-      if (pending_reserved) {
-        --g_pending_sessions;
-        pending_reserved = false;
-      }
-    }
-    stream::release_pending_host_session(prep.pending_token, false, false);
-
-    cleanup_host_guard.disable();
-    cleanup_pc_guard.disable();
-    cleanup_scale_guard.disable();
-
-    if (is_peer_failed()) {
       stop_session(session_id);
       resp.status_code = 500;
-      resp.error = "WebRTC PeerConnection failed during session startup";
+      resp.error = !local_desc ? "Failed to generate WebRTC SDP answer" : "WebRTC PeerConnection failed during setup";
       return resp;
     }
 
@@ -3439,11 +3463,29 @@ namespace webrtc {
 
     BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: stopping session"sv;
 
+    managed->startup_cancelled.store(true, std::memory_order_release);
+
     if (managed->sink) {
       managed->sink->mark_stopping_by_manager();
       managed->sink->close();
     }
-    if (managed->stream_session) {
+
+    std::thread startup_to_join;
+    {
+      std::lock_guard slg {managed->startup_mutex};
+      if (managed->startup_thread.joinable()) {
+        startup_to_join = std::move(managed->startup_thread);
+      }
+    }
+    if (startup_to_join.joinable()) {
+      if (startup_to_join.get_id() != std::this_thread::get_id()) {
+        startup_to_join.join();
+      } else {
+        startup_to_join.detach();
+      }
+    }
+
+    if (managed->stream_session && managed->stream_started.load(std::memory_order_acquire)) {
       stream::session::stop(*managed->stream_session);
       stream::session::join(*managed->stream_session);
     }

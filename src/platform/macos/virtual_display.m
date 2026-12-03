@@ -198,13 +198,13 @@ static void terminate_helper_process(pid_t pid, uint32_t display_id) {
 
   int status;
   bool exited = false;
-  for (int i = 0; i < 15; i++) {
+  for (int i = 0; i < 75; i++) {
     pid_t waited = waitpid(pid, &status, WNOHANG);
     if (waited == pid || (waited == -1 && errno == ECHILD)) {
       exited = true;
       break;
     }
-    usleep(100000); // 100ms
+    usleep(20000); // 20ms
   }
 
   if (!exited) {
