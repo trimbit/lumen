@@ -1079,6 +1079,66 @@ namespace nvhttp {
     }
   }
 
+  void identify_launch_session_client(
+    const req_https_t &request,
+    const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session
+  ) {
+    if (!launch_session) {
+      return;
+    }
+
+    // Identify connecting client from TLS peer certificate or query uniqueid
+    try {
+      auto socket = request ? request->get_socket() : nullptr;
+      if (socket) {
+        SSL *ssl = socket->native_handle();
+        if (ssl) {
+#if OPENSSL_VERSION_MAJOR >= 3
+          X509 *peer = SSL_get1_peer_certificate(ssl);
+#else
+          X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
+          if (peer) {
+            crypto::x509_t peer_x509 {peer};
+            std::lock_guard lock {client_auth_mutex()};
+            for (auto &dev : client_root.named_devices) {
+              auto dev_x509 = crypto::x509(dev.cert);
+              if (dev_x509 && X509_cmp(peer_x509.get(), dev_x509.get()) == 0) {
+                launch_session->client_name = dev.name;
+                launch_session->client_uuid = dev.uuid;
+                if (dev.unique_id.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
+                  dev.unique_id = launch_session->unique_id;
+                  save_state();
+                }
+                if (dev.scale >= 1.0 && dev.scale <= 2.0) {
+                  config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (...) {
+    }
+
+    // Fallback match by unique_id if peer cert wasn't matched
+    if (launch_session->client_uuid.empty() && launch_session->client_name.empty() &&
+        !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
+      std::lock_guard lock {client_auth_mutex()};
+      for (auto &dev : client_root.named_devices) {
+        if (!dev.unique_id.empty() && dev.unique_id == launch_session->unique_id) {
+          launch_session->client_name = dev.name;
+          launch_session->client_uuid = dev.uuid;
+          if (dev.scale >= 1.0 && dev.scale <= 2.0) {
+            config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
+          }
+          break;
+        }
+      }
+    }
+  }
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1129,56 +1189,7 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
-
-    // Identify connecting client from TLS peer certificate or query uniqueid
-    try {
-      auto socket = request->get_socket();
-      if (socket) {
-        SSL *ssl = socket->native_handle();
-        if (ssl) {
-#if OPENSSL_VERSION_MAJOR >= 3
-          X509 *peer = SSL_get1_peer_certificate(ssl);
-#else
-          X509 *peer = SSL_get_peer_certificate(ssl);
-#endif
-          if (peer) {
-            crypto::x509_t peer_x509 {peer};
-            std::lock_guard lock {client_auth_mutex()};
-            for (auto &dev : client_root.named_devices) {
-              auto dev_x509 = crypto::x509(dev.cert);
-              if (dev_x509 && X509_cmp(peer_x509.get(), dev_x509.get()) == 0) {
-                launch_session->client_name = dev.name;
-                launch_session->client_uuid = dev.uuid;
-                if (dev.unique_id.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
-                  dev.unique_id = launch_session->unique_id;
-                  save_state();
-                }
-                if (dev.scale >= 1.0 && dev.scale <= 2.0) {
-                  config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
-                }
-                break;
-              }
-            }
-          }
-        }
-      }
-    } catch (...) {
-    }
-
-    // Fallback match by unique_id if peer cert wasn't matched
-    if (launch_session->client_name.empty() && !launch_session->unique_id.empty() && launch_session->unique_id != "unknown") {
-      std::lock_guard lock {client_auth_mutex()};
-      for (auto &dev : client_root.named_devices) {
-        if (!dev.unique_id.empty() && dev.unique_id == launch_session->unique_id) {
-          launch_session->client_name = dev.name;
-          launch_session->client_uuid = dev.uuid;
-          if (dev.scale >= 1.0 && dev.scale <= 2.0) {
-            config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
-          }
-          break;
-        }
-      }
-    }
+    identify_launch_session_client(request, launch_session);
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1273,6 +1284,7 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args);
+    identify_launch_session_client(request, launch_session);
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
