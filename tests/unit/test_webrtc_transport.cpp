@@ -444,3 +444,42 @@ TEST(WebRtcTransportTest, RembControllerAndAbrCoordination) {
 
   abr::cleanup(client);
 }
+
+TEST(WebRtcTransportTest, AudioRtpClockPreservesCadenceAndResyncsAfterSilenceGap) {
+  const auto t0 = std::chrono::steady_clock::now();
+  webrtc::audio_rtp_clock_t clock(1000u, 100ms);
+
+  // First packet marks start of initial talkspurt (RFC 3550 M=1).
+  const auto f0 = clock.next(10, t0);
+  EXPECT_EQ(f0.timestamp, 1000u);
+  EXPECT_TRUE(f0.marker);
+
+  // Continuous 10ms packets advance strictly by 480 samples despite small scheduling jitter.
+  const auto f1 = clock.next(10, t0 + 12ms);
+  EXPECT_EQ(f1.timestamp, 1480u);
+  EXPECT_FALSE(f1.marker);
+
+  const auto f2 = clock.next(10, t0 + 19ms);
+  EXPECT_EQ(f2.timestamp, 1960u);
+  EXPECT_FALSE(f2.marker);
+
+  // After a 10-second silence-suppression gap, RTP timestamp jumps by 480,000 samples with M=1.
+  const auto f3 = clock.next(10, t0 + 19ms + 10000ms);
+  EXPECT_EQ(f3.timestamp, 1960u + 480000u);
+  EXPECT_TRUE(f3.marker);
+
+  // Subsequent active packets resume clean 480-sample cadence with M=0.
+  const auto f4 = clock.next(10, t0 + 19ms + 10010ms);
+  EXPECT_EQ(f4.timestamp, 1960u + 480480u);
+  EXPECT_FALSE(f4.marker);
+
+  // Verify unsigned 32-bit wraparound across a silence gap.
+  webrtc::audio_rtp_clock_t wrap_clock(0xFFFFFF00u, 100ms);
+  const auto w0 = wrap_clock.next(10, t0);
+  EXPECT_EQ(w0.timestamp, 0xFFFFFF00u);
+  EXPECT_TRUE(w0.marker);
+
+  const auto w1 = wrap_clock.next(10, t0 + 1000ms);
+  EXPECT_EQ(w1.timestamp, static_cast<std::uint32_t>(0xFFFFFF00u + 48000u));
+  EXPECT_TRUE(w1.marker);
+}

@@ -908,12 +908,12 @@ namespace webrtc {
         }
 
         const std::uint16_t seq = audio_seq_++;
-        const std::uint32_t ts = audio_timestamp_;
-        audio_timestamp_ += static_cast<std::uint32_t>(std::max(1, packet_duration_ms) * 48);
+        const auto frame = audio_rtp_clock_.next(packet_duration_ms);
+        const std::uint32_t ts = frame.timestamp;
 
         rtc::binary rtp(12 + size);
         rtp[0] = static_cast<std::byte>(0x80);  // V=2
-        rtp[1] = static_cast<std::byte>(cfg_.audio_pt & 0x7F);
+        rtp[1] = static_cast<std::byte>((frame.marker ? 0x80u : 0x00u) | (cfg_.audio_pt & 0x7Fu));
         write_be16(rtp.data() + 2, seq);
         write_be32(rtp.data() + 4, ts);
         write_be32(rtp.data() + 8, cfg_.audio_ssrc);
@@ -924,7 +924,7 @@ namespace webrtc {
             audio_track_->send(std::move(rtp));
             ++audio_sr_packet_count_;
             audio_sr_octet_count_ += static_cast<std::uint32_t>(size);
-            maybe_send_audio_rtcp_sr(ts);
+            maybe_send_audio_rtcp_sr(ts, frame.marker);
           }
         } catch (const std::exception &e) {
           BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: audio send error: "sv << e.what();
@@ -1467,9 +1467,9 @@ namespace webrtc {
         }
       }
 
-      void maybe_send_audio_rtcp_sr(std::uint32_t last_rtp_ts) {
+      void maybe_send_audio_rtcp_sr(std::uint32_t last_rtp_ts, bool force = false) {
         const auto now = std::chrono::steady_clock::now();
-        if (last_audio_sr_time_ != std::chrono::steady_clock::time_point {} && (now - last_audio_sr_time_) < 500ms) {
+        if (!force && last_audio_sr_time_ != std::chrono::steady_clock::time_point {} && (now - last_audio_sr_time_) < 500ms) {
           return;
         }
         if (!audio_track_ || !audio_track_->isOpen()) {
@@ -1807,10 +1807,47 @@ namespace webrtc {
       std::atomic<std::uint64_t> disconnect_gen_ {0};
 
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
-      std::uint32_t audio_timestamp_ {random_u32()};
+      audio_rtp_clock_t audio_rtp_clock_ {random_u32()};
       std::atomic<std::uint32_t> clipboard_token_ {1};
     };
   }  // namespace
+
+  audio_rtp_frame_t audio_rtp_clock_t::next(
+    int packet_duration_ms,
+    std::chrono::steady_clock::time_point now
+  ) noexcept {
+    const std::uint32_t step = static_cast<std::uint32_t>(std::max(1, packet_duration_ms) * 48);
+    if (!initialized_) {
+      initialized_ = true;
+      last_send_time_ = now;
+      last_step_samples_ = step;
+      const std::uint32_t ts = next_timestamp_;
+      next_timestamp_ = static_cast<std::uint32_t>(ts + step);
+      return {ts, true};
+    }
+
+    const auto elapsed = now - last_send_time_;
+    if (elapsed >= gap_threshold_) {
+      const std::uint32_t prev_ts = static_cast<std::uint32_t>(next_timestamp_ - last_step_samples_);
+      const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+      const std::uint64_t raw_samples =
+        (static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_us)) * 48ULL + 500ULL) / 1000ULL;
+      const std::uint64_t step_u64 = static_cast<std::uint64_t>(step);
+      const std::uint64_t rounded_frames = (raw_samples + step_u64 / 2ULL) / step_u64;
+      const std::uint64_t advance_samples = std::max<std::uint64_t>(last_step_samples_, rounded_frames * step_u64);
+      const std::uint32_t ts = static_cast<std::uint32_t>(prev_ts + static_cast<std::uint32_t>(advance_samples));
+      next_timestamp_ = static_cast<std::uint32_t>(ts + step);
+      last_send_time_ = now;
+      last_step_samples_ = step;
+      return {ts, true};
+    }
+
+    const std::uint32_t ts = next_timestamp_;
+    next_timestamp_ = static_cast<std::uint32_t>(ts + step);
+    last_send_time_ = now;
+    last_step_samples_ = step;
+    return {ts, false};
+  }
 
   std::string strip_mdns_candidates(std::string_view sdp) {
     std::string out;
@@ -2576,7 +2613,7 @@ namespace webrtc {
     launch_session->appid = resolved_appid;
     launch_session->host_audio = req.host_audio;
     launch_session->surround_info = (0x3 << 16) | 2;
-    launch_session->continuous_audio = true;
+    launch_session->continuous_audio = false;  // Reuse audio::silence_gate_t during silence to save ~136 kbps CBR Opus + SRTP overhead
     launch_session->enable_hdr = false;
     launch_session->enable_sops = false;
     launch_session->enable_mic = req.enable_mic && config::audio.stream_mic;
@@ -2782,7 +2819,7 @@ namespace webrtc {
     stream_cfg.audio.mask = 0x3;
     stream_cfg.audio.packetDuration = 10;
     stream_cfg.audio.flags[audio::config_t::HIGH_QUALITY] = false;  // 96 kbps stereo Opus (matches Moonlight)
-    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
+    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = false;  // Reuse audio::silence_gate_t (DTX via audio_rtp_clock_t)
     stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = req.host_audio;
 
     stream_cfg.monitor.width = width;

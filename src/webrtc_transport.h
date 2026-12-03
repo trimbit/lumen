@@ -203,6 +203,40 @@ namespace webrtc {
     bool dropping_until_idr_ = false;
   };
 
+  struct audio_rtp_frame_t {
+    std::uint32_t timestamp = 0;
+    bool marker = false;
+  };
+
+  /**
+   * @brief Tracks 48 kHz Opus RTP timestamps across silence-suppressed (DTX) gaps.
+   *
+   * Preserves exact sample-count cadence during continuous talkspurts and advances the RTP
+   * timestamp by elapsed wall-clock time (setting the RTP marker bit per RFC 3550) when
+   * audio resumes after a silence-suppression gap so WebRTC NetEq and RTCP SR stay synced.
+   */
+  class audio_rtp_clock_t {
+  public:
+    explicit audio_rtp_clock_t(
+      std::uint32_t initial_timestamp = 0,
+      std::chrono::milliseconds gap_threshold = std::chrono::milliseconds(100)
+    ) noexcept:
+        next_timestamp_(initial_timestamp),
+        gap_threshold_(gap_threshold) {}
+
+    audio_rtp_frame_t next(
+      int packet_duration_ms,
+      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+    ) noexcept;
+
+  private:
+    std::uint32_t next_timestamp_ = 0;
+    std::chrono::milliseconds gap_threshold_ {100};
+    std::chrono::steady_clock::time_point last_send_time_ {};
+    std::uint32_t last_step_samples_ = 480;
+    bool initialized_ = false;
+  };
+
   /**
    * @brief Compute the 24-bit WebRTC abs-send-time value (6.18 fixed-point seconds mod 64s).
    */
