@@ -27,6 +27,18 @@ ok()    { echo -e "${GREEN}[OK]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
 error() { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
+unique_backup_path() {
+    local prefix="$1"
+    local ts="${2:-$(date +%Y%m%d%H%M%S)}"
+    local candidate="${prefix}.backup-${ts}"
+    local n=1
+    while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+        candidate="${prefix}.backup-${ts}.${n}"
+        n=$((n + 1))
+    done
+    printf '%s\n' "$candidate"
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./install.sh --deploy [options]
@@ -79,12 +91,18 @@ if [ "$WEB_ONLY" = true ]; then
     mkdir -p "$STAGED_WEB"
     cp -Rf "$BUILD_DIR/assets/web/." "$STAGED_WEB/"
 
-    WEB_BACKUP="$INSTALL_DIR/assets.web.backup-$(date +%Y%m%d%H%M%S)"
+    WEB_BACKUP=""
     if [ -d "$INSTALL_DIR/assets/web" ]; then
+        WEB_BACKUP="$(unique_backup_path "$INSTALL_DIR/assets.web")"
         mv "$INSTALL_DIR/assets/web" "$WEB_BACKUP"
     fi
-    mv "$STAGED_WEB" "$INSTALL_DIR/assets/web"
-    ok "Web UI hot-deployed (backup: $WEB_BACKUP)"
+    if ! mv "$STAGED_WEB" "$INSTALL_DIR/assets/web"; then
+        if [ -n "$WEB_BACKUP" ] && [ -d "$WEB_BACKUP" ] && [ ! -e "$INSTALL_DIR/assets/web" ]; then
+            mv "$WEB_BACKUP" "$INSTALL_DIR/assets/web" || true
+        fi
+        error "Failed to activate staged Web UI; previous version restored."
+    fi
+    ok "Web UI hot-deployed${WEB_BACKUP:+ (backup: $WEB_BACKUP)}"
     echo "Refresh your browser (Ctrl+F5 / Cmd+Shift+R) — no service restart required."
     exit 0
 fi
@@ -200,37 +218,60 @@ if [[ "$AVAILABLE_IDENTITIES" == *"\"$SIGNING_IDENTITY\""* ]]; then
     ok "Signed staged app with persistent identity: $SIGNING_IDENTITY"
 else
     warn "Persistent identity '$SIGNING_IDENTITY' not found; using an ad-hoc signature"
-    codesign --force --deep --sign - "$STAGED_APP"
+    if [ "$AMFI_OFF" = true ]; then
+        codesign --force --deep --sign - --entitlements "$STAGED_ENTITLEMENTS" "$STAGED_APP"
+    else
+        codesign --force --deep --sign - "$STAGED_APP"
+    fi
 fi
 codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
 
 DEPLOY_TIMESTAMP="$(date +%Y%m%d%H%M%S)"
+APP_BACKUP=""
+ASSETS_BACKUP=""
+rollback_swap() {
+    if [ -n "$APP_BACKUP" ] && [ -d "$APP_BACKUP" ] && [ ! -e "$INSTALL_DIR/Lumen.app" ]; then
+        mv "$APP_BACKUP" "$INSTALL_DIR/Lumen.app" || true
+    fi
+    if [ -n "$ASSETS_BACKUP" ] && [ -d "$ASSETS_BACKUP" ] && [ ! -e "$INSTALL_DIR/assets" ]; then
+        mv "$ASSETS_BACKUP" "$INSTALL_DIR/assets" || true
+    fi
+}
 if [ -d "$INSTALL_DIR/Lumen.app" ]; then
-    mv "$INSTALL_DIR/Lumen.app" "$INSTALL_DIR/Lumen.app.backup-$DEPLOY_TIMESTAMP"
+    APP_BACKUP="$(unique_backup_path "$INSTALL_DIR/Lumen.app" "$DEPLOY_TIMESTAMP")"
+    mv "$INSTALL_DIR/Lumen.app" "$APP_BACKUP"
 fi
 if [ "$NO_WEB" = false ]; then
     if [ -d "$INSTALL_DIR/assets" ]; then
-        mv "$INSTALL_DIR/assets" "$INSTALL_DIR/assets.backup-$DEPLOY_TIMESTAMP"
+        ASSETS_BACKUP="$(unique_backup_path "$INSTALL_DIR/assets" "$DEPLOY_TIMESTAMP")"
+        mv "$INSTALL_DIR/assets" "$ASSETS_BACKUP"
     fi
 fi
 for legacy_binary in sunshine vd_helper get_display_origin; do
     if [ -e "$INSTALL_DIR/$legacy_binary" ]; then
-        mv "$INSTALL_DIR/$legacy_binary" "$INSTALL_DIR/$legacy_binary.backup-$DEPLOY_TIMESTAMP"
+        mv "$INSTALL_DIR/$legacy_binary" "$(unique_backup_path "$INSTALL_DIR/$legacy_binary" "$DEPLOY_TIMESTAMP")"
     fi
 done
-mv "$STAGED_APP" "$INSTALL_DIR/Lumen.app"
+if ! mv "$STAGED_APP" "$INSTALL_DIR/Lumen.app"; then
+    rollback_swap
+    error "Failed to activate staged Lumen.app; previous installation restored."
+fi
 if [ "$NO_WEB" = false ]; then
-    mv "$STAGED_ASSETS" "$INSTALL_DIR/assets"
+    if ! mv "$STAGED_ASSETS" "$INSTALL_DIR/assets"; then
+        rm -rf "$INSTALL_DIR/Lumen.app" || true
+        rollback_swap
+        error "Failed to activate staged assets; previous installation restored."
+    fi
 fi
 cp -f "$STAGED_ENTITLEMENTS" "$INSTALL_DIR/hid_entitlements.plist"
 ok "Installed and verified Lumen.app"
 
-# Example launch scripts are code supplied by this release, not user state.
-for script in "$LUMEN_DIR/scripts/"*.sh; do
-    [ "$(basename "$script")" = "build.sh" ] && continue
+# Example app launch scripts are code supplied by this release, not user state.
+for script in "$LUMEN_DIR/scripts/"launch_*.sh; do
+    [ -f "$script" ] || continue
     cp -f "$script" "$CONFIG_DIR/scripts/"
 done
-chmod +x "$CONFIG_DIR/scripts/"*.sh 2>/dev/null || true
+chmod +x "$CONFIG_DIR/scripts/"launch_*.sh 2>/dev/null || true
 
 write_default_config() {
     local destination="$1"
@@ -291,40 +332,51 @@ fi
 # replace sunshine_state.json.
 STATE_FILE="$CONFIG_DIR/sunshine_state.json"
 if [ ! -f "$STATE_FILE" ]; then
-    echo ""
-    info "Setting up Web UI credentials..."
-    printf "  Username: "
-    read -r LUMEN_USER
-    printf "  Password: "
-    read -rs LUMEN_PASS
-    echo ""
-    if [ -n "$LUMEN_USER" ] && [ -n "$LUMEN_PASS" ]; then
-        "$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine" --creds "$LUMEN_USER" "$LUMEN_PASS"
+    if [ -n "${LUMEN_INIT_USER:-}" ] && [ -n "${LUMEN_INIT_PASS:-}" ]; then
+        info "Configuring Web UI credentials from LUMEN_INIT_USER/LUMEN_INIT_PASS..."
+        "$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine" --creds "$LUMEN_INIT_USER" "$LUMEN_INIT_PASS"
+        ok "Configured initial Web UI credentials"
+    elif [ -t 0 ]; then
+        echo ""
+        info "Setting up Web UI credentials..."
+        LUMEN_USER=""
+        LUMEN_PASS=""
+        printf "  Username: "
+        read -r LUMEN_USER || true
+        printf "  Password: "
+        read -rs LUMEN_PASS || true
+        echo ""
+        if [ -n "$LUMEN_USER" ] && [ -n "$LUMEN_PASS" ]; then
+            "$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine" --creds "$LUMEN_USER" "$LUMEN_PASS"
+        else
+            warn "Skipped credentials; configure them via https://localhost:47990/welcome or '$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine --creds <user> <pass>'"
+        fi
     else
-        warn "Skipped credentials; configure them before using the Web UI"
+        warn "Non-interactive shell without existing credentials; skipping prompt. Configure via https://localhost:47990/welcome, '$INSTALL_DIR/Lumen.app/Contents/MacOS/sunshine --creds <user> <pass>', or LUMEN_INIT_USER/LUMEN_INIT_PASS."
     fi
 else
     ok "Preserved Web UI credentials and paired-client state"
 fi
 
 # The launcher is read-only: deployment signs once, startup only verifies and runs.
-cat > "$BIN_DIR/lumen" <<'LAUNCHER'
+ESCAPED_APP_PATH="$(printf '%q' "$INSTALL_DIR/Lumen.app")"
+cat > "$BIN_DIR/lumen" <<LAUNCHER
 #!/bin/bash
 set -e
-APP="$HOME/.local/share/lumen/Lumen.app"
-BINARY="$APP/Contents/MacOS/sunshine"
+APP=${ESCAPED_APP_PATH}
+BINARY="\$APP/Contents/MacOS/sunshine"
 
-if [ ! -x "$BINARY" ]; then
-    echo "Lumen executable not found: $BINARY" >&2
+if [ ! -x "\$BINARY" ]; then
+    echo "Lumen executable not found: \$BINARY" >&2
     exit 1
 fi
 
-if ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
+if ! codesign --verify --deep --strict "\$APP" 2>/dev/null; then
     echo "Lumen signature verification failed; run ./install.sh --deploy from a trusted checkout." >&2
     exit 1
 fi
 
-exec "$BINARY" "$@"
+exec "\$BINARY" "\$@"
 LAUNCHER
 chmod +x "$BIN_DIR/lumen"
 ok "Installed read-only launcher to $BIN_DIR/lumen"

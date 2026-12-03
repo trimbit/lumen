@@ -62,7 +62,6 @@
    cmake -DCMAKE_BUILD_TYPE=Release \
      -DBUILD_DOCS=OFF \
      -DBUILD_WERROR=ON \
-     -DHOMEBREW_ALLOW_FETCHCONTENT=ON \
      -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
      -DSUNSHINE_ASSETS_DIR="$PWD/assets" \
      -DSUNSHINE_ASSETS_DIR_DEF="$PWD/assets" \
@@ -75,22 +74,27 @@
      ..
 
    make sunshine web-ui vd_helper -j$(sysctl -n hw.ncpu)
+   clang -framework CoreGraphics -o get_display_origin ../src/platform/macos/get_display_origin.m
    ```
 
 每个 worktree 必须使用自己的构建目录。若 `CMakeCache.txt` 中的
 `CMAKE_HOME_DIRECTORY` 指向其他 checkout，不得继续复用该目录。
 
 ### 测试说明
-- 测试套件基于 GoogleTest（内置于 `third-party/googletest`），由 CMake 选项 `BUILD_TESTS` 控制（默认开启）。
+- **C++ 单元测试**：基于 GoogleTest（内置于 `third-party/googletest`），由 CMake 选项 `BUILD_TESTS` 控制（默认开启；gcov 覆盖率埋点默认关闭，可按需开启 `-DENABLE_COVERAGE=ON`）。
 - 测试源码位于 `tests/`，构建后生成测试可执行文件 `test_sunshine`。
 - 当前 CMake 没有向 CTest 注册测试；`ctest` 显示 “No tests were found” 不代表测试通过。
-- **运行测试推荐使用安全脚本**：
+- **运行 C++ 测试推荐使用安全脚本**：
   ```bash
   ./scripts/test.sh
   # 或者传入 gtest 过滤参数：
   ./scripts/test.sh --gtest_filter="*BindAddress*"
   ```
-- **运行测试必须隔离环境**：严禁直接在宿主默认环境下执行 `test_sunshine`！测试代码会读取并写入 `$HOME/.config/sunshine/`，导致 mock 数据污染宿主机真实配置与客户端凭据。若手动执行，必须显式隔离 `HOME`：
+- **运行前端单元测试**：
+  ```bash
+  node --test tests/web/*.mjs
+  ```
+- **运行 C++ 测试必须隔离环境**：严禁直接在宿主默认环境下执行 `test_sunshine`！测试代码会读取并写入 `$HOME/.config/sunshine/`，导致 mock 数据污染宿主机真实配置与客户端凭据。若手动执行，必须显式隔离 `HOME`：
   ```bash
   HOME=$(mktemp -d /tmp/lumen-test-home.XXXXXX) ./build/tests/test_sunshine
   ```
@@ -133,21 +137,28 @@ launchctl kickstart -k gui/$(id -u)/com.lumen.stream
 ## 部署与备份还原机制
 
 ### 自动时间戳备份与一键秒级还原
-每次执行 `./install.sh --deploy` 时，脚本在替换生产前会自动在 `~/.local/share/lumen/` 下生成备份：
-- `~/.local/share/lumen/Lumen.app.backup-YYYYMMDDHHMMSS`
-- `~/.local/share/lumen/assets.backup-YYYYMMDDHHMMSS`
+每次执行部署命令时，脚本在替换生产前会自动在 `~/.local/share/lumen/` 下生成带时间戳的备份（同秒重复部署会自动追加 `.1`/`.2` 后缀避让冲突，且替换失败时自动回滚）：
+- 完整部署（`./install.sh --deploy`）：
+  - `~/.local/share/lumen/Lumen.app.backup-YYYYMMDDHHMMSS`
+  - `~/.local/share/lumen/assets.backup-YYYYMMDDHHMMSS`
+- 仅前端热部署（`./install.sh --deploy --web-only`）：
+  - `~/.local/share/lumen/assets.web.backup-YYYYMMDDHHMMSS`
 
 如果部署后发现异常需要立刻回滚还原：
 ```bash
 cd ~/.local/share/lumen
 # 1. 查看最新备份时间戳
 ls -ld *.backup-*
-# 2. 删掉当前异常版本，换回上一个备份（替换为实际的时间戳）
+
+# 2a. 完整部署还原（替换为实际时间戳）
 rm -rf Lumen.app assets
 mv Lumen.app.backup-20260909XXXXXX Lumen.app
 mv assets.backup-20260909XXXXXX assets
-# 3. 热重启服务生效
 launchctl kickstart -k gui/$(id -u)/com.lumen.stream
+
+# 2b. 仅前端 --web-only 还原（免重启服务，刷新浏览器即可）
+rm -rf assets/web
+mv assets.web.backup-20260909XXXXXX assets/web
 ```
 **客户端配对信息与 TLS 证书保存在 `~/.config/sunshine/sunshine_state.json`，还原过程中不受任何影响，Moonlight 客户端依然可以直接秒连。**
 

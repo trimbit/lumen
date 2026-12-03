@@ -44,6 +44,13 @@ done
 
 build_web_ui() {
     local target_root="$1"
+    if [ -z "$target_root" ] || [ "$target_root" = "/" ]; then
+        echo "error: invalid web UI target directory: '$target_root'" >&2
+        exit 1
+    fi
+    # Clear stale hashed bundles before rebuilding so old chunks do not accumulate
+    # in build/assets/web or propagate into install.sh deployments/backups.
+    rm -rf "$target_root/assets/web"
     mkdir -p "$target_root/assets/web"
     (
         cd "$LUMEN_DIR"
@@ -92,6 +99,11 @@ if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
 fi
 
 if [ -n "${LUMEN_CMAKE_GENERATOR:-}" ]; then
+    if [ -n "$EXISTING_GENERATOR" ] && [ "$LUMEN_CMAKE_GENERATOR" != "$EXISTING_GENERATOR" ]; then
+        echo "error: $BUILD_DIR was configured with generator '$EXISTING_GENERATOR', cannot switch to '$LUMEN_CMAKE_GENERATOR' in place." >&2
+        echo "       Remove $BUILD_DIR (or set a fresh LUMEN_BUILD_DIR) to switch generators." >&2
+        exit 1
+    fi
     CMAKE_GEN="$LUMEN_CMAKE_GENERATOR"
 elif [ -n "$EXISTING_GENERATOR" ]; then
     CMAKE_GEN="$EXISTING_GENERATOR"

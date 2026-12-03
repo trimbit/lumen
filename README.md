@@ -45,7 +45,7 @@ Upstream Sunshine has significant issues on macOS:
 
 - **Low latency** — Native async `VTCompressionSession` pipeline with bounded 2-frame in-flight backpressure, zero B-frame reordering, and monotonic wall-clock PTS for consistent latency across 120Hz/60Hz/idle transitions.
 
-- **Built-in WebRTC browser client (`/play`)** — Stream directly to any modern web browser via `https://<host>:47990/play` with hardware-decoded H.265/H.264 video, stereo Opus audio, Moonlight-compatible binary input (`input::passthrough`), clipboard sync, microphone passthrough, sandboxed HTTPS file transfer (drag-and-drop chunked upload up to 100 MB + streaming download drawer, defaulting to `~/Downloads/lumen/webplay` with customizable directory), customizable floating HUD toolbar (visible stats, button selection & order, scale, opacity, presets, and movable layout), and PWA fullscreen support. Reuses Lumen's multi-session capture/encode pipeline so Moonlight clients and web browsers can connect simultaneously and coexist on the same virtual display.
+- **Built-in WebRTC browser client (`/play`)** — Stream directly to any modern web browser via `https://<host>:47990/play` with hardware-decoded H.265/H.264 video, configurable stereo Opus audio (bitrate, packet duration, VBR, silence suppression with RTP clock resync), configurable STUN/TURN ICE (including Coturn HMAC-SHA1 ephemeral credentials) & RTCP REMB ABR, Moonlight-compatible binary input (`input::passthrough`), iOS-style native touch/pen passthrough with momentum scrolling, customizable on-screen button overlays with profiles & import/export, clipboard sync, microphone passthrough, sandboxed HTTPS file transfer (drag-and-drop chunked upload up to 100 MiB + streaming download drawer defaulting to `~/Downloads/lumen/webplay`, retaining `$HOME` browsing with hardened sensitive-path blacklists and write restrictions), customizable floating HUD & Obsidian/Violet theme appearance (accent color, panel opacity & blur, presets, movable layout), and PWA fullscreen support. Reuses Lumen's multi-session capture/encode pipeline so Moonlight clients and web browsers can connect simultaneously and coexist on the same virtual display.
 
 ---
 
@@ -66,9 +66,8 @@ cd Lumen
 ```
 
 The install script is an explicit deployment command. It handles everything:
-1. Checks macOS version and architecture
-2. Installs Homebrew (if not present)
-3. Installs all build dependencies with correct versions:
+1. Checks macOS version, architecture, and that Homebrew (`brew`) is installed
+2. Installs any missing build dependencies via Homebrew:
    - `cmake` — build system
    - `boost` — C++ utility libraries (Asio, Log, Process, Locale)
    - `pkg-config` — library path resolution
@@ -80,12 +79,12 @@ The install script is an explicit deployment command. It handles everything:
    - `node` — web UI build (Vue 3 + Vite)
    - `icu4c@78` — Unicode support (Boost.Locale dependency)
    - `miniupnpc` — UPnP port mapping for NAT traversal
-4. Detects the correct macOS SDK path and C++ header location
-5. Configures cmake with all necessary flags (see [macOS Build Fixes](#macos-build-fixes) for why this is needed)
-6. Builds from source with all CPU cores
-7. Installs the binary, virtual display helper, and assets to `~/.local/share/lumen/`
-8. Creates default configuration only when no existing configuration is present
-9. Creates a `lumen` launch command in `~/.local/bin/`
+3. Detects the correct macOS SDK path and C++ header location
+4. Configures cmake with all necessary flags (see [macOS Build Fixes](#macos-build-fixes) for why this is needed)
+5. Builds incrementally in `build-deploy/` via `scripts/build.sh` (`nice -n 10`, defaulting to `hw.ncpu - 2` parallel jobs so active streams stay smooth)
+6. Stages, signs, verifies, and installs `Lumen.app` and assets to `~/.local/share/lumen/` (with automatic timestamped backups)
+7. Creates default configuration only when no existing configuration is present
+8. Creates a read-only `lumen` launch command in `~/.local/bin/`
 
 Upgrades preserve `sunshine.conf`, `apps.json`, Web UI credentials, and paired
 clients. Use `./install.sh --deploy --reset-config` only when you intentionally want new
@@ -248,6 +247,19 @@ capture_dynamic_range_macos = auto
 # leaves Moonlight pairing cert/pkey untouched so existing paired clients stay valid)
 # web_cert = /path/to/fullchain.pem
 # web_pkey = /path/to/privkey.pem
+
+# Optional WebRTC (/play) ICE / STUN / TURN & UDP port range settings
+# webrtc_ice_servers = stun:stun.example.com:3478,turn:turn.example.com:3478?transport=udp
+# webrtc_turn_username =
+# webrtc_turn_password =
+# webrtc_turn_secret =
+# webrtc_port_range = 48100-48120
+
+# Optional default directory for /play sandboxed HTTPS file transfer (default: ~/Downloads/lumen/webplay).
+# Browsing stays rooted at $HOME with hardened blacklists blocking credential/keychain/launchd/history
+# paths (e.g. .ssh, .gnupg, .aws, .kube, .docker, .config/sunshine, Library/Keychains, Library/LaunchAgents,
+# shell history files, and active Lumen cert/state paths); uploads additionally block Library/* and dotfiles.
+# web_file_transfer_dir = ~/Downloads/lumen/webplay
 ```
 
 ### Adding Apps (apps.json)
@@ -329,9 +341,10 @@ For development and agent verification, use the build-only entry point:
 
 It writes only to the current worktree's `build/` directory and never changes
 the installed application, user configuration, credentials, launchd services,
-or code-signing state. It also compiles `build/tests/test_sunshine`; execute it
-safely with `./scripts/test.sh` (which isolates `HOME` to prevent mock test files
-from polluting `~/.config/sunshine`). Set `LUMEN_BUILD_TESTS=OFF` only when a
+or code-signing state. It also compiles `build/tests/test_sunshine`; execute C++
+tests safely with `./scripts/test.sh` (which isolates `HOME` to prevent mock test
+files from polluting `~/.config/sunshine`), and run Web UI unit tests with
+`node --test tests/web/*.mjs`. Set `LUMEN_BUILD_TESTS=OFF` only when a
 binary-only build is intentional.
 
 To configure the same build manually:
@@ -359,7 +372,6 @@ mkdir -p build && cd build
 cmake -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_DOCS=OFF \
   -DBUILD_WERROR=ON \
-  -DHOMEBREW_ALLOW_FETCHCONTENT=ON \
   -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3) \
   -DSUNSHINE_ASSETS_DIR="$PWD/assets" \
   -DSUNSHINE_ASSETS_DIR_DEF="$PWD/assets" \
@@ -372,6 +384,7 @@ cmake -DCMAKE_BUILD_TYPE=Release \
   ..
 
 make sunshine web-ui vd_helper -j$(sysctl -n hw.ncpu)
+clang -framework CoreGraphics -o get_display_origin ../src/platform/macos/get_display_origin.m
 ```
 
 ### Run (Development & Live Testing)
@@ -396,9 +409,12 @@ launchctl load ~/Library/LaunchAgents/com.lumen.stream.plist
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 47984-47990 | TCP | Control, RTSP, Web UI (HTTPS) |
-| 47998-48010 | UDP | Video/audio streaming |
-| 47990 | HTTPS | Web configuration UI |
+| 47984-47990 | TCP | Control, RTSP, Web UI & `/play` signaling (HTTPS) |
+| 47998-48010 | UDP | Moonlight video/audio streaming |
+| 47990 | HTTPS | Web configuration UI, `/play` client, and file transfer APIs |
+| Ephemeral / `webrtc_port_range` | UDP | WebRTC (`/play`) ICE media & data channels (configurable via `webrtc_port_range`, e.g. `48100-48120`) |
+
+> **Security Note:** `:47990` currently serves both `/play` and full administrative/file-transfer endpoints behind the same HTTPS listener. Keep `:47990` on LAN/VPN rather than exposing it directly to the public internet (see [docs/webrtc-public-direct.md](docs/webrtc-public-direct.md)).
 
 Lumen supports **UPnP** for automatic port mapping. For manual port forwarding, open the ports above on your router.
 

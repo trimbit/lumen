@@ -78,10 +78,9 @@ endif()
 
 # custom compile flags, must be after adding tests
 
-if (NOT BUILD_TESTS)
-    set(TEST_DIR "")
-else()
-    set(TEST_DIR "${CMAKE_SOURCE_DIR}/tests")
+set(SUNSHINE_SOURCE_PROP_DIRS "${CMAKE_SOURCE_DIR}")
+if (BUILD_TESTS)
+    list(APPEND SUNSHINE_SOURCE_PROP_DIRS "${CMAKE_SOURCE_DIR}/tests")
 endif()
 
 # Scope git-derived version macros to the only translation units that use them
@@ -89,18 +88,18 @@ if (DEFINED SUNSHINE_VERSION_DEFINITIONS)
     set_source_files_properties(
             "${CMAKE_SOURCE_DIR}/src/main.cpp"
             "${CMAKE_SOURCE_DIR}/src/confighttp.cpp"
-            DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+            DIRECTORY ${SUNSHINE_SOURCE_PROP_DIRS}
             PROPERTIES COMPILE_DEFINITIONS "${SUNSHINE_VERSION_DEFINITIONS}")
 endif()
 
 # src/upnp
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/upnp.cpp"
-        DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+        DIRECTORY ${SUNSHINE_SOURCE_PROP_DIRS}
         PROPERTIES COMPILE_FLAGS -Wno-pedantic)
 
 # third-party/nanors
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/rswrapper.c"
-        DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+        DIRECTORY ${SUNSHINE_SOURCE_PROP_DIRS}
         PROPERTIES COMPILE_FLAGS "-ftree-vectorize -funroll-loops")
 
 # third-party/ViGEmClient
@@ -111,7 +110,7 @@ string(APPEND VIGEM_COMPILE_FLAGS "-Wno-class-memaccess ")
 string(APPEND VIGEM_COMPILE_FLAGS "-Wno-unused-function ")
 string(APPEND VIGEM_COMPILE_FLAGS "-Wno-unused-variable ")
 set_source_files_properties("${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/src/ViGEmClient.cpp"
-        DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+        DIRECTORY ${SUNSHINE_SOURCE_PROP_DIRS}
         PROPERTIES
         COMPILE_DEFINITIONS "UNICODE=1;ERROR_INVALID_DEVICE_OBJECT_PARAMETER=650"
         COMPILE_FLAGS ${VIGEM_COMPILE_FLAGS})
