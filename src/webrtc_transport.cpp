@@ -1812,11 +1812,40 @@ namespace webrtc {
     };
   }  // namespace
 
+  audio_settings_t normalize_audio_settings(
+    int bitrate_kbps,
+    int packet_duration_ms,
+    bool vbr,
+    bool silence_suppression
+  ) noexcept {
+    audio_settings_t out {};
+    if (bitrate_kbps <= 0) {
+      out.bitrate_kbps = 64;
+    } else {
+      out.bitrate_kbps = std::clamp(bitrate_kbps, 24, 192);
+    }
+
+    if (packet_duration_ms <= 0) {
+      out.packet_duration_ms = 20;
+    } else if (packet_duration_ms <= 10) {
+      out.packet_duration_ms = 10;
+    } else if (packet_duration_ms <= 20) {
+      out.packet_duration_ms = 20;
+    } else {
+      out.packet_duration_ms = 40;
+    }
+
+    out.vbr = vbr;
+    out.silence_suppression = silence_suppression;
+    return out;
+  }
+
   audio_rtp_frame_t audio_rtp_clock_t::next(
     int packet_duration_ms,
     std::chrono::steady_clock::time_point now
   ) noexcept {
-    const std::uint32_t step = static_cast<std::uint32_t>(std::max(1, packet_duration_ms) * 48);
+    const int clamped_ms = std::max(1, packet_duration_ms);
+    const std::uint32_t step = static_cast<std::uint32_t>(clamped_ms * 48);
     if (!initialized_) {
       initialized_ = true;
       last_send_time_ = now;
@@ -1826,8 +1855,9 @@ namespace webrtc {
       return {ts, true};
     }
 
+    const auto effective_gap = std::max(gap_threshold_, std::chrono::milliseconds(clamped_ms * 3));
     const auto elapsed = now - last_send_time_;
-    if (elapsed >= gap_threshold_) {
+    if (elapsed >= effective_gap) {
       const std::uint32_t prev_ts = static_cast<std::uint32_t>(next_timestamp_ - last_step_samples_);
       const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
       const std::uint64_t raw_samples =
@@ -2611,9 +2641,16 @@ namespace webrtc {
     launch_session->fps = fps;
     launch_session->gcmap = 0;
     launch_session->appid = resolved_appid;
+    const auto audio_cfg = normalize_audio_settings(
+      req.audio_bitrate_kbps,
+      req.audio_packet_duration_ms,
+      req.audio_vbr,
+      req.audio_silence_suppression
+    );
+
     launch_session->host_audio = req.host_audio;
     launch_session->surround_info = (0x3 << 16) | 2;
-    launch_session->continuous_audio = false;  // Reuse audio::silence_gate_t during silence to save ~136 kbps CBR Opus + SRTP overhead
+    launch_session->continuous_audio = !audio_cfg.silence_suppression;
     launch_session->enable_hdr = false;
     launch_session->enable_sops = false;
     launch_session->enable_mic = req.enable_mic && config::audio.stream_mic;
@@ -2817,9 +2854,11 @@ namespace webrtc {
     stream::config_t stream_cfg {};
     stream_cfg.audio.channels = 2;
     stream_cfg.audio.mask = 0x3;
-    stream_cfg.audio.packetDuration = 10;
-    stream_cfg.audio.flags[audio::config_t::HIGH_QUALITY] = false;  // 96 kbps stereo Opus (matches Moonlight)
-    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = false;  // Reuse audio::silence_gate_t (DTX via audio_rtp_clock_t)
+    stream_cfg.audio.packetDuration = audio_cfg.packet_duration_ms;
+    stream_cfg.audio.bitrate = audio_cfg.bitrate_kbps * 1000;
+    stream_cfg.audio.flags[audio::config_t::HIGH_QUALITY] = false;
+    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = !audio_cfg.silence_suppression;
+    stream_cfg.audio.flags[audio::config_t::ENABLE_VBR] = audio_cfg.vbr;
     stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = req.host_audio;
 
     stream_cfg.monitor.width = width;
@@ -2968,6 +3007,10 @@ namespace webrtc {
       .packetsize = packetsize,
       .remb = remb_negotiated,
       .force_relay = effective_force_relay,
+      .audio_bitrate_kbps = audio_cfg.bitrate_kbps,
+      .audio_packet_duration_ms = audio_cfg.packet_duration_ms,
+      .audio_vbr = audio_cfg.vbr,
+      .audio_silence_suppression = audio_cfg.silence_suppression,
     };
 
     BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: session started codec="sv << resp.negotiated.codec
@@ -2975,6 +3018,9 @@ namespace webrtc {
                     << ", offered=["sv << video_info.offered_codecs << "], hevc_mode="sv << video::active_hevc_mode << ")"sv
                     << " "sv << width << 'x' << height << '@' << fps
                     << " bitrate="sv << bitrate_kbps << "Kbps (video="sv << stream_cfg.monitor.bitrate << "Kbps)"sv
+                    << " audio="sv << audio_cfg.bitrate_kbps << "Kbps/"sv << audio_cfg.packet_duration_ms << "ms/"sv
+                    << (audio_cfg.vbr ? "vbr"sv : "cbr"sv) << '/'
+                    << (audio_cfg.silence_suppression ? "dtx"sv : "cont"sv)
                     << " range="sv << (req.full_range ? "full"sv : "limited"sv)
                     << " abr="sv << (req.enable_abr ? "on"sv : "off"sv)
                     << " remb="sv << (remb_negotiated ? "on"sv : "off"sv)

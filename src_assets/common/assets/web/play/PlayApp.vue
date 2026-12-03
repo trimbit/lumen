@@ -291,7 +291,56 @@
 
               <!-- Section 2: Audio Settings -->
               <div class="play-section-title">{{ $t('play.section_audio') }}</div>
+              <div class="row g-3 mb-3">
+                <div class="col-md-6">
+                  <label for="play-audio-bitrate" class="form-label">{{ $t('play.audio_bitrate') }}</label>
+                  <select
+                    id="play-audio-bitrate"
+                    class="form-select"
+                    v-model.number="form.audioBitrateKbps"
+                    :disabled="connecting"
+                  >
+                    <option :value="32">32 kbps ({{ $t('play.audio_bitrate_voice') }})</option>
+                    <option :value="48">48 kbps ({{ $t('play.audio_bitrate_saver') }})</option>
+                    <option :value="64">64 kbps ({{ $t('play.audio_bitrate_balanced') }})</option>
+                    <option :value="96">96 kbps ({{ $t('play.audio_bitrate_high') }})</option>
+                    <option :value="128">128 kbps ({{ $t('play.audio_bitrate_ultra') }})</option>
+                    <option :value="192">192 kbps ({{ $t('play.audio_bitrate_max') }})</option>
+                  </select>
+                </div>
+
+                <div class="col-md-6">
+                  <label for="play-audio-ptime" class="form-label">{{ $t('play.audio_packet_duration') }}</label>
+                  <select
+                    id="play-audio-ptime"
+                    class="form-select"
+                    v-model.number="form.audioPacketDurationMs"
+                    :disabled="connecting"
+                  >
+                    <option :value="10">10 ms ({{ $t('play.audio_ptime_low_latency') }})</option>
+                    <option :value="20">20 ms ({{ $t('play.audio_ptime_balanced') }})</option>
+                    <option :value="40">40 ms ({{ $t('play.audio_ptime_low_overhead') }})</option>
+                  </select>
+                </div>
+              </div>
+
               <div class="d-flex flex-wrap gap-4 mb-4">
+                <div class="form-check form-switch">
+                  <input id="play-audio-vbr" class="form-check-input" type="checkbox" v-model="form.audioVbr" :disabled="connecting" />
+                  <label class="form-check-label" for="play-audio-vbr">{{ $t('play.audio_vbr') }}</label>
+                </div>
+
+                <div class="form-check form-switch">
+                  <input
+                    id="play-audio-silence"
+                    class="form-check-input"
+                    type="checkbox"
+                    v-model="form.audioSilenceSuppression"
+                    :disabled="connecting"
+                  />
+                  <label class="form-check-label" for="play-audio-silence">{{ $t('play.audio_silence_suppression') }}</label>
+                </div>
+
                 <div class="form-check form-switch">
                   <input id="play-host-audio" class="form-check-input" type="checkbox" v-model="form.hostAudio" :disabled="connecting" />
                   <label class="form-check-label" for="play-host-audio">{{ $t('play.host_audio') }}</label>
@@ -1253,6 +1302,10 @@ const DEFAULT_FORM = {
   jitterMode: 'ultra',
   hostAudio: false,
   muteAudio: false,
+  audioBitrateKbps: 64,
+  audioPacketDurationMs: 20,
+  audioVbr: true,
+  audioSilenceSuppression: true,
   volume: 100,
   muteOnFocusLoss: false,
   keepAwake: false,
@@ -1640,6 +1693,10 @@ function loadSavedSettings() {
     if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
     if (typeof saved.hostAudio === 'boolean') form.hostAudio = saved.hostAudio;
     if (typeof saved.muteAudio === 'boolean') form.muteAudio = saved.muteAudio;
+    if ([32, 48, 64, 96, 128, 192].includes(saved.audioBitrateKbps)) form.audioBitrateKbps = saved.audioBitrateKbps;
+    if ([10, 20, 40].includes(saved.audioPacketDurationMs)) form.audioPacketDurationMs = saved.audioPacketDurationMs;
+    if (typeof saved.audioVbr === 'boolean') form.audioVbr = saved.audioVbr;
+    if (typeof saved.audioSilenceSuppression === 'boolean') form.audioSilenceSuppression = saved.audioSilenceSuppression;
     if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 100) form.volume = saved.volume;
     if (typeof saved.muteOnFocusLoss === 'boolean') form.muteOnFocusLoss = saved.muteOnFocusLoss;
     if (typeof saved.keepAwake === 'boolean') form.keepAwake = saved.keepAwake;
@@ -2368,6 +2425,10 @@ async function startStream() {
         enableClipboard: form.enableClipboard && serverConfig.clipboardEnabled,
         hostAudio: form.hostAudio,
         muteAudio: form.muteAudio,
+        audioBitrateKbps: form.audioBitrateKbps,
+        audioPacketDurationMs: form.audioPacketDurationMs,
+        audioVbr: form.audioVbr,
+        audioSilenceSuppression: form.audioSilenceSuppression,
         fullRange: form.fullRange,
         enableAbr: form.enableAbr,
         forceRelay: form.forceRelay && activeHasTurn,

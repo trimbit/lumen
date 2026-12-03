@@ -482,4 +482,42 @@ TEST(WebRtcTransportTest, AudioRtpClockPreservesCadenceAndResyncsAfterSilenceGap
   const auto w1 = wrap_clock.next(10, t0 + 1000ms);
   EXPECT_EQ(w1.timestamp, static_cast<std::uint32_t>(0xFFFFFF00u + 48000u));
   EXPECT_TRUE(w1.marker);
+
+  // 40ms packet duration scales gap threshold to 120ms so 110ms jitter stays continuous without M=1.
+  webrtc::audio_rtp_clock_t clock40(5000u, 100ms);
+  const auto p0 = clock40.next(40, t0);
+  EXPECT_EQ(p0.timestamp, 5000u);
+  EXPECT_TRUE(p0.marker);
+
+  const auto p1 = clock40.next(40, t0 + 110ms);
+  EXPECT_EQ(p1.timestamp, 5000u + 1920u);
+  EXPECT_FALSE(p1.marker);
+
+  const auto p2 = clock40.next(40, t0 + 110ms + 400ms);
+  EXPECT_EQ(p2.timestamp, 5000u + 1920u + 19200u);
+  EXPECT_TRUE(p2.marker);
+}
+
+TEST(WebRtcTransportTest, NormalizeAudioSettingsClampsAndSnapsValues) {
+  const auto def = webrtc::normalize_audio_settings(0, 0, true, true);
+  EXPECT_EQ(def.bitrate_kbps, 64);
+  EXPECT_EQ(def.packet_duration_ms, 20);
+  EXPECT_TRUE(def.vbr);
+  EXPECT_TRUE(def.silence_suppression);
+
+  const auto low = webrtc::normalize_audio_settings(8, 5, false, false);
+  EXPECT_EQ(low.bitrate_kbps, 24);
+  EXPECT_EQ(low.packet_duration_ms, 10);
+  EXPECT_FALSE(low.vbr);
+  EXPECT_FALSE(low.silence_suppression);
+
+  const auto high = webrtc::normalize_audio_settings(512, 60, true, false);
+  EXPECT_EQ(high.bitrate_kbps, 192);
+  EXPECT_EQ(high.packet_duration_ms, 40);
+  EXPECT_TRUE(high.vbr);
+  EXPECT_FALSE(high.silence_suppression);
+
+  const auto mid = webrtc::normalize_audio_settings(96, 15, false, true);
+  EXPECT_EQ(mid.bitrate_kbps, 96);
+  EXPECT_EQ(mid.packet_duration_ms, 20);
 }

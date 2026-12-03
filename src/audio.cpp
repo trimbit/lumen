@@ -154,14 +154,21 @@ namespace audio {
       nullptr
     )};
 
-    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
-    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
+    const int effective_bitrate = config.bitrate > 0 ? config.bitrate : stream.bitrate;
+    const int use_vbr = config.flags[config_t::ENABLE_VBR] ? 1 : 0;
+
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(effective_bitrate));
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(use_vbr));
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_INBAND_FEC(1));
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_PACKET_LOSS_PERC(5));
 
     BOOST_LOG(info) << "Opus initialized: "sv << stream.sampleRate / 1000 << " kHz, "sv
                     << stream.channelCount << " channels, "sv
-                    << stream.bitrate / 1000 << " kbps (total), LOWDELAY"sv;
+                    << effective_bitrate / 1000 << " kbps ("sv
+                    << (use_vbr ? "VBR"sv : "CBR"sv) << ", "sv
+                    << config.packetDuration << "ms, "sv
+                    << (config.flags[config_t::CONTINUOUS_AUDIO] ? "continuous"sv : "silence-gated"sv)
+                    << "), LOWDELAY"sv;
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
     silence_gate_t silence_gate {config.flags[config_t::CONTINUOUS_AUDIO], config.packetDuration};

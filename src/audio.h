@@ -48,6 +48,7 @@ namespace audio {
       HOST_AUDIO,  ///< Host audio
       CUSTOM_SURROUND_PARAMS,  ///< Custom surround parameters
       CONTINUOUS_AUDIO,  ///< Continuous audio
+      ENABLE_VBR,  ///< Use variable bitrate (VBR) instead of CBR
       MAX_FLAGS  ///< Maximum number of flags
     };
 
@@ -58,6 +59,8 @@ namespace audio {
     stream_params_t customStreamParams;
 
     std::bitset<MAX_FLAGS> flags;
+
+    int bitrate = 0;  ///< Optional target bitrate override in bps (0 = use preset stream_configs)
   };
 
   struct audio_ctx_t {

@@ -614,6 +614,10 @@ namespace confighttp {
       offer_req.enable_mic = body.value("enableMic", false);
       offer_req.enable_clipboard = body.value("enableClipboard", true);
       offer_req.host_audio = body.value("hostAudio", false);
+      offer_req.audio_bitrate_kbps = body.value("audioBitrateKbps", 64);
+      offer_req.audio_packet_duration_ms = body.value("audioPacketDurationMs", 20);
+      offer_req.audio_vbr = body.value("audioVbr", true);
+      offer_req.audio_silence_suppression = body.value("audioSilenceSuppression", true);
       offer_req.full_range = body.value("fullRange", false);
       offer_req.enable_abr = body.value("enableAbr", false);
       offer_req.force_relay = body.value("forceRelay", false);
@@ -678,6 +682,10 @@ namespace confighttp {
                        {"packetsize", result.negotiated.packetsize},
                        {"remb", result.negotiated.remb},
                        {"forceRelay", result.negotiated.force_relay},
+                       {"audioBitrateKbps", result.negotiated.audio_bitrate_kbps},
+                       {"audioPacketDurationMs", result.negotiated.audio_packet_duration_ms},
+                       {"audioVbr", result.negotiated.audio_vbr},
+                       {"audioSilenceSuppression", result.negotiated.audio_silence_suppression},
                      }},
     };
     send_response(response, out);

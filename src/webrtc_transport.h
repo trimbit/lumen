@@ -33,6 +33,10 @@ namespace webrtc {
     bool enable_mic = false;
     bool enable_clipboard = true;
     bool host_audio = false;
+    int audio_bitrate_kbps = 64;
+    int audio_packet_duration_ms = 20;
+    bool audio_vbr = true;
+    bool audio_silence_suppression = true;
     bool full_range = false;
     bool enable_abr = false;
     bool force_relay = false;
@@ -40,6 +44,23 @@ namespace webrtc {
     std::string remote_address;
     std::string local_address;
   };
+
+  struct audio_settings_t {
+    int bitrate_kbps = 64;
+    int packet_duration_ms = 20;
+    bool vbr = true;
+    bool silence_suppression = true;
+  };
+
+  /**
+   * @brief Clamp and normalize WebRTC Opus audio settings to safe MTU-friendly values.
+   */
+  audio_settings_t normalize_audio_settings(
+    int bitrate_kbps,
+    int packet_duration_ms,
+    bool vbr,
+    bool silence_suppression
+  ) noexcept;
 
   struct negotiated_params_t {
     std::string codec;  // "hevc" | "h264"
@@ -50,6 +71,10 @@ namespace webrtc {
     int packetsize = 0;
     bool remb = false;
     bool force_relay = false;
+    int audio_bitrate_kbps = 64;
+    int audio_packet_duration_ms = 20;
+    bool audio_vbr = true;
+    bool audio_silence_suppression = true;
   };
 
   struct offer_response_t {
