@@ -15,6 +15,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace streaming {
 
@@ -50,6 +51,14 @@ namespace streaming {
     const long double budget_seconds = static_cast<long double>(frame_interval.count()) * 1e-9L *
                                        static_cast<long double>(video_pacing_frame_share_percent) / 100.0L;
     const auto needed = static_cast<long double>(wire_bytes) * 8.0L / budget_seconds;
+    if (!(needed > 0.0L)) {
+      return sustained_bps;
+    }
+    // 2^64 - 2048 is exact in IEEE-754 binary64 and strictly below UINT64_MAX even after +0.5L.
+    constexpr long double max_u64_safe = 18446744073709549568.0L;
+    if (needed >= max_u64_safe) {
+      return std::numeric_limits<std::uint64_t>::max();
+    }
     return std::max(sustained_bps, static_cast<std::uint64_t>(needed + 0.5L));
   }
 
@@ -152,9 +161,9 @@ namespace streaming {
         next_frame_start_ = now;
         return;
       }
-      next_frame_start_ = std::min(
-        frame.start + video_packet_slot(packets_sent, packet_bytes, frame.rate_bps),
-        frame.start + frame.interval
+      next_frame_start_ = frame.start + std::min(
+        video_packet_slot(packets_sent, packet_bytes, frame.rate_bps),
+        frame.interval
       );
     }
 

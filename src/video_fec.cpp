@@ -16,6 +16,7 @@ namespace video_fec {
     constexpr unsigned max_wire_percentage = 255;
     constexpr std::uint32_t sequence_half_range = 0x80000000U;
     constexpr std::int64_t feedback_timeout_ms = 3000;
+    constexpr std::int64_t loss_stats_timeout_ms = 12000;
     constexpr std::int64_t premature_release_ms = 4000;
     constexpr std::int64_t release_backoff_maximum_ms = 160000;
 
@@ -271,7 +272,7 @@ namespace video_fec {
     if (last_report_ms_ >= 0 && now_ms < last_report_ms_) {
       return false;
     }
-    if (last_report_ms_ >= 0 && now_ms - last_report_ms_ > feedback_timeout_ms) {
+    if (last_report_ms_ >= 0 && now_ms - last_report_ms_ > loss_stats_timeout_ms) {
       resume_since_ms_ = now_ms;
       loss_window_.clear();
       clean_since_ms_ = -1;
@@ -283,30 +284,37 @@ namespace video_fec {
   }
 
   unsigned controller_t::percentage(std::size_t data_shards, unsigned min_parity, std::int64_t now_ms) {
-    unsigned fallback = host_default_percentage_;
     double loss = 0.0;
     {
       std::lock_guard lg {mutex_};
       if (mode_ == mode_e::fixed) {
         return fixed_percentage_;
       }
-      fallback = host_default_percentage_;
+      const unsigned fallback = host_default_percentage_;
       const bool automatic = (mode_ == mode_e::automatic) || (mode_ == mode_e::host && host_automatic_);
-      const bool fresh_report = last_report_ms_ >= 0 && now_ms >= last_report_ms_ &&
-                                now_ms - last_report_ms_ <= feedback_timeout_ms;
-      if (!automatic || !fresh_report) {
+      if (!automatic || last_report_ms_ < 0 || now_ms < 0) {
         return fallback;
       }
 
-      const auto estimate = loss_window_.estimate(now_ms);
+      // Tolerate minor cross-thread steady clock ordering races where a control
+      // thread recorded last_report_ms_ slightly after the caller sampled now_ms.
+      const std::int64_t effective_now_ms = std::max(now_ms, last_report_ms_);
+      const std::int64_t timeout_ms = (!fec_summary_negotiated_ && allow_loss_stats_fallback_) ?
+                                        loss_stats_timeout_ms :
+                                        feedback_timeout_ms;
+      if (effective_now_ms - last_report_ms_ > timeout_ms) {
+        return fallback;
+      }
+
+      const auto estimate = loss_window_.estimate(effective_now_ms);
       if (!estimate || (*estimate == 0.0 && resume_since_ms_ >= 0 &&
-                        now_ms - resume_since_ms_ < loss_window_t::duration_ms)) {
+                        effective_now_ms - resume_since_ms_ < loss_window_t::duration_ms)) {
         return fallback;
       }
 
       if (*estimate > 0.0) {
         if (released_ms_ >= 0) {
-          if (now_ms - released_ms_ <= premature_release_ms) {
+          if (effective_now_ms - released_ms_ <= premature_release_ms) {
             release_delay_ms_ = release_delay_ms_ > 0 ?
                                   std::min(release_delay_ms_ * 2, release_backoff_maximum_ms) :
                                   loss_window_t::duration_ms;
@@ -321,9 +329,9 @@ namespace video_fec {
         clean_since_ms_ = -1;
         loss = epoch_loss_;
       } else if (released_ms_ >= 0) {
-        if (release_delay_ms_ > 0 && now_ms >= decay_at_ms_) {
+        if (release_delay_ms_ > 0 && effective_now_ms >= decay_at_ms_) {
           release_delay_ms_ /= 2;
-          decay_at_ms_ = now_ms + release_delay_ms_ + loss_window_t::duration_ms;
+          decay_at_ms_ = effective_now_ms + release_delay_ms_ + loss_window_t::duration_ms;
         }
         return 0;
       } else {
@@ -331,14 +339,15 @@ namespace video_fec {
           return 0;
         }
         if (clean_since_ms_ < 0) {
-          clean_since_ms_ = now_ms;
+          clean_since_ms_ = effective_now_ms;
         }
-        if (now_ms - clean_since_ms_ < release_delay_ms_) {
+        if (effective_now_ms - clean_since_ms_ < release_delay_ms_) {
           loss = epoch_loss_;
         } else {
-          released_ms_ = now_ms;
+          released_ms_ = effective_now_ms;
           released_loss_ = epoch_loss_;
-          decay_at_ms_ = now_ms + release_delay_ms_ + loss_window_t::duration_ms;
+          epoch_loss_ = 0.0;
+          decay_at_ms_ = effective_now_ms + release_delay_ms_ + loss_window_t::duration_ms;
           return 0;
         }
       }

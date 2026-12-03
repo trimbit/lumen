@@ -149,6 +149,88 @@ TEST(VideoFecController, SupportsVoidLinkLossStatsFallbackOnlyWhenNotNegotiated)
   EXPECT_EQ(fallback.percentage(40, 0, 12500), 0U);
 }
 
+TEST(VideoFecController, LossStatsFallbackHandlesStandardFiveSecondCadence) {
+  video_fec::controller_t fallback;
+  fallback.configure(video_fec::mode_e::host, 0, 20, true, false, true, 0);
+
+  // Standard Moonlight/VoidLink sends IDX_LOSS_STATS (0x0201) every 5000ms.
+  EXPECT_TRUE(fallback.report_loss_stats(0, 500, 5000));
+  EXPECT_EQ(fallback.percentage(40, 0, 5100), 0U);
+  EXPECT_EQ(fallback.percentage(40, 0, 9900), 0U);
+
+  // Subsequent 5000ms clean reports must not trip feedback timeout or stick on fallback.
+  EXPECT_TRUE(fallback.report_loss_stats(0, 500, 10000));
+  EXPECT_EQ(fallback.percentage(40, 0, 10100), 0U);
+  EXPECT_EQ(fallback.percentage(40, 0, 14900), 0U);
+
+  // Loss impulse at 15s arms protection, then cools down after 10s of 5s clean reports.
+  EXPECT_TRUE(fallback.report_loss_stats(25, 500, 15000));
+  EXPECT_GT(fallback.percentage(40, 0, 15100), 0U);
+
+  EXPECT_TRUE(fallback.report_loss_stats(0, 500, 20000));
+  EXPECT_TRUE(fallback.report_loss_stats(0, 500, 25000));
+  EXPECT_EQ(fallback.percentage(40, 0, 25100), 0U);
+
+  // Exceeding loss_stats_timeout_ms (12000ms) falls back to host default.
+  EXPECT_EQ(fallback.percentage(40, 0, 37500), 20U);
+}
+
+TEST(VideoFecController, ReleaseClearsEpochLossSoLaterSequenceJumpDoesNotResurrectIt) {
+  video_fec::controller_t ctrl;
+  ctrl.configure(video_fec::mode_e::automatic, 0, 20, false, true, false, 0);
+
+  // Arm with 10% loss, release once, then trigger premature release so release_delay_ms_ > 0.
+  std::uint32_t seq = 1;
+  EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 10, 1000));
+  const unsigned armed_10pct = ctrl.percentage(40, 0, 1100);
+  EXPECT_GT(armed_10pct, 10U);
+
+  for (std::int64_t t = 2000; t <= 11000; t += 1000) {
+    EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 0, t));
+  }
+  EXPECT_EQ(ctrl.percentage(40, 0, 11100), 0U);
+
+  // Premature release within 4s sets release_delay_ms_ = 10s.
+  EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 10, 13000));
+  EXPECT_EQ(ctrl.percentage(40, 0, 13100), armed_10pct);
+
+  // 10s loss window expires at t=23100 (arms clean_since_ms_ and still holds during extra 10s delay).
+  for (std::int64_t t = 14000; t <= 23000; t += 1000) {
+    EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 0, t));
+  }
+  EXPECT_EQ(ctrl.percentage(40, 0, 23100), armed_10pct);
+
+  // Another 10s of clean reports -> protection releases at t=33200 with release_delay_ms_ still 10s.
+  for (std::int64_t t = 24000; t <= 33000; t += 1000) {
+    EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 0, t));
+  }
+  EXPECT_EQ(ctrl.percentage(40, 0, 33200), 0U);
+
+  // A sequence jump clears released_ms_ and starts a 10s clean recovery window.
+  seq += 5;
+  EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 0, 34000));
+  for (std::int64_t t = 35000; t <= 44000; t += 1000) {
+    EXPECT_TRUE(ctrl.report_fec_summary(seq++, 100, 0, t));
+  }
+  // Once clean recovery completes, old 10% epoch_loss_ must NOT resurrect.
+  EXPECT_EQ(ctrl.percentage(40, 0, 44100), 0U);
+
+  // Mild 0.5% loss after recovery must compute FEC from 0.5%, not resurrect old 10%.
+  EXPECT_TRUE(ctrl.report_fec_summary(seq++, 200, 1, 45000));
+  const unsigned mild = ctrl.percentage(40, 0, 45100);
+  EXPECT_GT(mild, 0U);
+  EXPECT_LT(mild, armed_10pct);
+}
+
+TEST(VideoFecController, ToleratesMinorCrossThreadClockRace) {
+  video_fec::controller_t ctrl;
+  ctrl.configure(video_fec::mode_e::automatic, 0, 20, false, true, false, 0);
+
+  // Control thread stamps 2000ms just before video thread enters with 1999ms.
+  EXPECT_TRUE(ctrl.report_fec_summary(1, 100, 0, 2000));
+  EXPECT_EQ(ctrl.percentage(40, 0, 1999), 0U);
+}
+
 TEST(VideoPacing, RateSelectionFrameBudgetAndWaitingBypass) {
   using namespace std::chrono_literals;
 
@@ -179,4 +261,19 @@ TEST(VideoPacing, RateSelectionFrameBudgetAndWaitingBypass) {
   // end_frame caps next_frame_start at start + interval.
   pacer.end_frame(paced, 10000, 1400, t0);
   EXPECT_LE(pacer.next_frame_start(), paced.start + interval_60);
+
+  // Saturating video_packet_slot (INT64_MAX) must not overflow when added to frame.start.
+  streaming::video_pacer_t::frame_t extreme_frame;
+  extreme_frame.paced = true;
+  extreme_frame.start = t0;
+  extreme_frame.rate_bps = 1;
+  extreme_frame.interval = interval_60;
+  pacer.end_frame(extreme_frame, std::numeric_limits<std::size_t>::max(), 1400, t0);
+  EXPECT_EQ(pacer.next_frame_start(), extreme_frame.start + interval_60);
+
+  // Huge wire_bytes with tiny interval clamps cleanly to UINT64_MAX without float-to-uint64 UB.
+  EXPECT_EQ(
+    streaming::video_pacing_frame_rate_bps(1000, std::numeric_limits<std::size_t>::max(), std::chrono::nanoseconds {1}),
+    std::numeric_limits<std::uint64_t>::max()
+  );
 }
