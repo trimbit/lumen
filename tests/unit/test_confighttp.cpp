@@ -36,6 +36,10 @@
 namespace confighttp {
   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
+  void getLoginPage(resp_https_t response, req_https_t request);
+  void postLogin(resp_https_t response, req_https_t request);
+  void postLogout(resp_https_t response, req_https_t request);
+  void savePassword(resp_https_t response, req_https_t request);
   void redirectPlayTrailingSlash(resp_https_t response, req_https_t request);
   void getConfig(resp_https_t response, req_https_t request);
   void saveConfig(resp_https_t response, req_https_t request);
@@ -46,6 +50,9 @@ namespace confighttp {
   void uploadFileChunk(resp_https_t response, req_https_t request);
   void finishFileUpload(resp_https_t response, req_https_t request);
   void abortFileUpload(resp_https_t response, req_https_t request);
+  void clear_web_sessions();
+  void reload_web_sessions();
+  void reset_login_rate_limits();
 }  // namespace confighttp
 
 using namespace std::literals;
@@ -109,6 +116,7 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
     std::string saved_username;
     std::string saved_password;
     std::string saved_salt;
+    std::string saved_credentials_file;
     net::net_e saved_origin = net::PC;
     std::filesystem::path test_dir;
     std::filesystem::path cert_file;
@@ -118,6 +126,7 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       saved_username = config::sunshine.username;
       saved_password = config::sunshine.password;
       saved_salt = config::sunshine.salt;
+      saved_credentials_file = config::sunshine.credentials_file;
       saved_origin = http::origin_web_ui_allowed;
 
       config::sunshine.username = "testuser";
@@ -127,6 +136,9 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
 
       test_dir = std::filesystem::temp_directory_path() / "lumen_test_confighttp";
       std::filesystem::create_directories(test_dir);
+      config::sunshine.credentials_file = (test_dir / "sunshine_state.json").string();
+      confighttp::clear_web_sessions();
+      confighttp::reset_login_rate_limits();
 
       cert_file = test_dir / "test_cert.pem";
       key_file = test_dir / "test_key.pem";
@@ -145,6 +157,10 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       server->config.timeout_request = 5;
       server->config.timeout_content = 30;
       server->config.max_request_streambuf_size = file_transfer::MAX_CHUNK_SIZE + 64 * 1024;
+      server->resource["^/login/?$"]["GET"] = confighttp::getLoginPage;
+      server->resource["^/api/login$"]["POST"] = confighttp::postLogin;
+      server->resource["^/api/logout$"]["POST"] = confighttp::postLogout;
+      server->resource["^/api/password$"]["POST"] = confighttp::savePassword;
       server->resource["^/play/$"]["GET"] = confighttp::redirectPlayTrailingSlash;
       server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
       server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
@@ -179,9 +195,12 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       if (server_thread.joinable()) {
         server_thread.join();
       }
+      confighttp::clear_web_sessions();
+      confighttp::reset_login_rate_limits();
       config::sunshine.username = saved_username;
       config::sunshine.password = saved_password;
       config::sunshine.salt = saved_salt;
+      config::sunshine.credentials_file = saved_credentials_file;
       http::origin_web_ui_allowed = saved_origin;
 
       std::error_code ec;
@@ -675,5 +694,253 @@ TEST_F(ConfigHttpTest, SaveConfigHotUpdatesMaxBitrateForTrimmedOverflowAndFloatV
     const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", 0}}.dump(), headers);
     ASSERT_EQ(resp->status_code, "200 OK");
     EXPECT_EQ(config::host_max_bitrate_kbps(), 0);
+  }
+}
+
+namespace {
+  std::string extract_session_cookie_value(const SimpleWeb::CaseInsensitiveMultimap &headers) {
+    const auto it = headers.find("set-cookie");
+    if (it == headers.end()) {
+      return {};
+    }
+    constexpr std::string_view prefix = "lumen_session=";
+    const auto pos = it->second.find(prefix);
+    if (pos == std::string::npos) {
+      return {};
+    }
+    const auto start = pos + prefix.size();
+    const auto end = it->second.find(';', start);
+    return it->second.substr(start, end == std::string::npos ? std::string::npos : end - start);
+  }
+}  // namespace
+
+TEST_F(ConfigHttpTest, SessionLoginPersistsAcrossReloadAndSupportsLogout) {
+  using nlohmann::json;
+  const std::string same_origin = std::format("https://localhost:{}", port);
+
+  // Browser navigation to protected page redirects to /login?next=... without Basic challenge.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Accept", "text/html,application/xhtml+xml"},
+      {"Sec-Fetch-Mode", "navigate"},
+    };
+    const auto resp = client->request("GET", "/play/", "", headers);
+    EXPECT_EQ(resp->status_code, "307 Temporary Redirect");
+    const auto loc = resp->header.find("location");
+    ASSERT_NE(loc, resp->header.end());
+    EXPECT_EQ(loc->second, "/login?next=/play/");
+    EXPECT_EQ(resp->header.find("www-authenticate"), resp->header.end());
+  }
+
+  // Browser fetch to API gets 401 without WWW-Authenticate header so the browser never pops a Basic dialog.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Sec-Fetch-Mode", "cors"},
+      {"Origin", same_origin},
+    };
+    const auto resp = client->request("GET", "/api/config", "", headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+    EXPECT_EQ(resp->header.find("www-authenticate"), resp->header.end());
+  }
+
+  // Invalid credentials rejected with 401 and no WWW-Authenticate header.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto resp = client->request(
+      "POST",
+      "/api/login",
+      json {{"username", "testuser"}, {"password", "wrongpass"}, {"rememberMe", true}}.dump(),
+      headers
+    );
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+    EXPECT_EQ(resp->header.find("www-authenticate"), resp->header.end());
+  }
+
+  // Valid login issues a persistent HttpOnly Secure SameSite=Lax cookie.
+  std::string session_token;
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto resp = client->request(
+      "POST",
+      "/api/login",
+      json {{"username", "testuser"}, {"password", "testpass"}, {"rememberMe", true}}.dump(),
+      headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto set_cookie = resp->header.find("set-cookie");
+    ASSERT_NE(set_cookie, resp->header.end());
+    EXPECT_NE(set_cookie->second.find("HttpOnly"), std::string::npos);
+    EXPECT_NE(set_cookie->second.find("Secure"), std::string::npos);
+    EXPECT_NE(set_cookie->second.find("SameSite=Lax"), std::string::npos);
+    EXPECT_NE(set_cookie->second.find("Max-Age=2592000"), std::string::npos);
+    session_token = extract_session_cookie_value(resp->header);
+    ASSERT_EQ(session_token.size(), 64U);
+  }
+
+  // Session store file must exist and store only hashed tokens, never the raw cookie token.
+  {
+    const auto store_path = confighttp::session_store_path();
+    ASSERT_TRUE(std::filesystem::exists(store_path));
+    std::ifstream in(store_path);
+    const std::string raw_file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(raw_file.find(session_token), std::string::npos);
+  }
+
+  // Authenticated cookie works on API and /login redirects safely without open redirects.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Cookie", "lumen_session=" + session_token},
+    };
+    const auto api_resp = client->request("GET", "/api/config", "", headers);
+    EXPECT_EQ(api_resp->status_code, "200 OK");
+
+    const auto login_next = client->request("GET", "/login?next=/play", "", headers);
+    EXPECT_EQ(login_next->status_code, "307 Temporary Redirect");
+    const auto loc = login_next->header.find("location");
+    ASSERT_NE(loc, login_next->header.end());
+    EXPECT_EQ(loc->second, "/play");
+
+    const auto login_evil = client->request("GET", "/login?next=//evil.example/phish", "", headers);
+    EXPECT_EQ(login_evil->status_code, "307 Temporary Redirect");
+    const auto evil_loc = login_evil->header.find("location");
+    ASSERT_NE(evil_loc, login_evil->header.end());
+    EXPECT_EQ(evil_loc->second, "/");
+  }
+
+  // Simulating a server restart reloads persisted sessions from disk and keeps the cookie valid.
+  confighttp::reload_web_sessions();
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Cookie", "lumen_session=" + session_token},
+    };
+    const auto api_resp = client->request("GET", "/api/config", "", headers);
+    EXPECT_EQ(api_resp->status_code, "200 OK");
+  }
+
+  // Logout revokes the session server-side and clears the cookie.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Cookie", "lumen_session=" + session_token},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto logout_resp = client->request("POST", "/api/logout", "", headers);
+    ASSERT_EQ(logout_resp->status_code, "200 OK");
+    const auto set_cookie = logout_resp->header.find("set-cookie");
+    ASSERT_NE(set_cookie, logout_resp->header.end());
+    EXPECT_NE(set_cookie->second.find("Max-Age=0"), std::string::npos);
+  }
+
+  // Reusing the revoked cookie is rejected.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Cookie", "lumen_session=" + session_token},
+    };
+    const auto api_resp = client->request("GET", "/api/config", "", headers);
+    EXPECT_EQ(api_resp->status_code, "401 Unauthorized");
+  }
+}
+
+TEST_F(ConfigHttpTest, PasswordChangeInvalidatesSessionsAndWriteEndpointsEnforceCsrf) {
+  using nlohmann::json;
+  const std::string same_origin = std::format("https://localhost:{}", port);
+
+  // Obtain a session cookie.
+  std::string session_token;
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto resp = client->request(
+      "POST",
+      "/api/login",
+      json {{"username", "testuser"}, {"password", "testpass"}, {"rememberMe", true}}.dump(),
+      headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+    session_token = extract_session_cookie_value(resp->header);
+    ASSERT_EQ(session_token.size(), 64U);
+  }
+
+  // Cross-origin POST using a valid session cookie must be rejected by CSRF same-origin protection.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Cookie", "lumen_session=" + session_token},
+      {"Origin", "https://evil.example:47990"},
+    };
+    const auto resp = client->request("POST", "/api/config", json {{"max_bitrate", "0"}}.dump(), headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+
+  // Changing password clears all active sessions.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Cookie", "lumen_session=" + session_token},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto resp = client->request(
+      "POST",
+      "/api/password",
+      json {
+        {"currentUsername", "testuser"},
+        {"currentPassword", "testpass"},
+        {"newUsername", "testuser"},
+        {"newPassword", "newpass123"},
+        {"confirmNewPassword", "newpass123"},
+      }
+        .dump(),
+      headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto set_cookie = resp->header.find("set-cookie");
+    ASSERT_NE(set_cookie, resp->header.end());
+    EXPECT_NE(set_cookie->second.find("Max-Age=0"), std::string::npos);
+  }
+
+  // Old session cookie is no longer valid after password rotation.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Cookie", "lumen_session=" + session_token},
+    };
+    const auto resp = client->request("GET", "/api/config", "", headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+
+  // Logging in with the new password succeeds.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Origin", same_origin},
+      {"Sec-Fetch-Site", "same-origin"},
+    };
+    const auto resp = client->request(
+      "POST",
+      "/api/login",
+      json {{"username", "testuser"}, {"password", "newpass123"}, {"rememberMe", false}}.dump(),
+      headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto set_cookie = resp->header.find("set-cookie");
+    ASSERT_NE(set_cookie, resp->header.end());
+    EXPECT_EQ(set_cookie->second.find("Max-Age="), std::string::npos);
+    const std::string new_token = extract_session_cookie_value(resp->header);
+    ASSERT_EQ(new_token.size(), 64U);
+
+    SimpleWeb::CaseInsensitiveMultimap auth_headers {{"Cookie", "lumen_session=" + new_token}};
+    const auto api_resp = client->request("GET", "/api/config", "", auth_headers);
+    EXPECT_EQ(api_resp->status_code, "200 OK");
   }
 }

@@ -460,6 +460,7 @@
     "configuration": "Configuration",
     "featured": "Featured Apps",
     "home": "Home",
+    "logout": "Sign Out",
     "password": "Change Password",
     "pin": "PIN",
     "play": "Play",
@@ -939,6 +940,17 @@
     "panel_opacity": "Panel Opacity",
     "panel_blur": "Backdrop Blur Strength",
     "off": "Off"
+  },
+  "login": {
+    "title": "Sign In",
+    "subtitle": "Lumen Web UI",
+    "remember_me": "Keep me signed in (30 days)",
+    "sign_in": "Sign In",
+    "signing_in": "Signing in...",
+    "invalid_credentials": "Invalid username or password.",
+    "too_many_attempts": "Too many failed login attempts. Please try again later.",
+    "failed": "Sign in failed. Please try again.",
+    "network_error": "Unable to reach the server. Please check your connection."
   },
   "welcome": {
     "confirm_password": "Confirm password",

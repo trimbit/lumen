@@ -13,6 +13,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -20,10 +21,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
 #ifndef _WIN32
+  #include <sys/stat.h>
   #include <unistd.h>
 #endif
 
@@ -32,6 +35,7 @@
 #include <boost/asio/ssl/context.hpp>
 #include <boost/filesystem.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
 #include <Simple-Web-Server/crypto.hpp>
 #include <Simple-Web-Server/server_https.hpp>
 
@@ -217,7 +221,13 @@ namespace confighttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << (boost::iequals(name, "Authorization") ? "CREDENTIALS REDACTED" : val);
+      if (boost::iequals(name, "Authorization")) {
+        BOOST_LOG(debug) << name << " -- CREDENTIALS REDACTED"sv;
+      } else if (boost::iequals(name, "Cookie")) {
+        BOOST_LOG(debug) << name << " -- COOKIE REDACTED"sv;
+      } else {
+        BOOST_LOG(debug) << name << " -- " << val;
+      }
     }
 
     BOOST_LOG(debug) << " [--] "sv;
@@ -242,12 +252,539 @@ namespace confighttp {
     response->write(output_tree.dump(), headers);
   }
 
+  bool check_same_origin(resp_https_t response, req_https_t request);
+
+  namespace {
+    constexpr std::string_view SESSION_COOKIE_NAME = "lumen_session";
+    constexpr std::int64_t PERSISTENT_SESSION_TTL_SECONDS = 30LL * 24LL * 60LL * 60LL;  // 30 days
+    constexpr std::int64_t EPHEMERAL_SESSION_TTL_SECONDS = 24LL * 60LL * 60LL;  // 24 hours
+    constexpr std::size_t MAX_WEB_SESSIONS = 32;
+    constexpr int LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60;
+    constexpr std::size_t LOGIN_RATE_LIMIT_MAX_FAILURES = 10;
+    constexpr std::size_t LOGIN_RATE_LIMIT_MAX_TRACKED_IPS = 256;
+
+    bool constant_time_equals(std::string_view lhs, std::string_view rhs) {
+      if (lhs.size() != rhs.size()) {
+        return false;
+      }
+      if (lhs.empty()) {
+        return true;
+      }
+      return CRYPTO_memcmp(lhs.data(), rhs.data(), lhs.size()) == 0;
+    }
+
+    std::int64_t unix_now_seconds() {
+      return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()
+      )
+        .count();
+    }
+
+    std::string current_creds_fingerprint() {
+      if (config::sunshine.username.empty() || config::sunshine.password.empty()) {
+        return {};
+      }
+      const std::string material = std::to_string(config::sunshine.username.size()) + ":" +
+                                   config::sunshine.username + ":" +
+                                   config::sunshine.salt + ":" +
+                                   config::sunshine.password;
+      return util::hex(crypto::hash(material)).to_string();
+    }
+
+    bool verify_user_credentials(std::string_view username, std::string_view password) {
+      if (config::sunshine.username.empty() || config::sunshine.password.empty()) {
+        return false;
+      }
+      if (username.empty() || password.empty()) {
+        return false;
+      }
+      const auto hash = util::hex(crypto::hash(std::string(password) + config::sunshine.salt)).to_string();
+      return boost::iequals(username, config::sunshine.username) &&
+             constant_time_equals(hash, config::sunshine.password);
+    }
+
+    std::string trim_ascii_whitespace(std::string_view value) {
+      std::size_t start = 0;
+      while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start]))) {
+        ++start;
+      }
+      std::size_t end = value.size();
+      while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+      }
+      return std::string(value.substr(start, end - start));
+    }
+
+    std::optional<std::string> extract_cookie(const req_https_t &request, std::string_view cookie_name) {
+      const auto range = request->header.equal_range("cookie");
+      for (auto it = range.first; it != range.second; ++it) {
+        const std::string_view header_val = it->second;
+        std::size_t pos = 0;
+        while (pos < header_val.size()) {
+          const std::size_t semi = header_val.find(';', pos);
+          const std::string_view part = (semi == std::string_view::npos)
+                                          ? header_val.substr(pos)
+                                          : header_val.substr(pos, semi - pos);
+          const std::size_t eq = part.find('=');
+          if (eq != std::string_view::npos) {
+            const std::string name = trim_ascii_whitespace(part.substr(0, eq));
+            if (name == cookie_name) {
+              std::string val = trim_ascii_whitespace(part.substr(eq + 1));
+              if (!val.empty()) {
+                return val;
+              }
+            }
+          }
+          if (semi == std::string_view::npos) {
+            break;
+          }
+          pos = semi + 1;
+        }
+      }
+      return std::nullopt;
+    }
+
+    std::string make_session_set_cookie(const std::string &token, bool persistent) {
+      std::string cookie = std::string(SESSION_COOKIE_NAME) + "=" + token + "; Path=/; HttpOnly; Secure; SameSite=Lax";
+      if (persistent) {
+        cookie += "; Max-Age=" + std::to_string(PERSISTENT_SESSION_TTL_SECONDS);
+      }
+      return cookie;
+    }
+
+    std::string make_clear_session_set_cookie() {
+      return std::string(SESSION_COOKIE_NAME) + "=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+    }
+
+    bool is_browser_navigation(const req_https_t &request) {
+      const auto sec_fetch_mode = request->header.find("sec-fetch-mode");
+      if (sec_fetch_mode != request->header.end()) {
+        return boost::iequals(sec_fetch_mode->second, "navigate");
+      }
+      const auto accept = request->header.find("accept");
+      if (accept != request->header.end()) {
+        return boost::icontains(accept->second, "text/html");
+      }
+      return false;
+    }
+
+    bool is_browser_fetch(const req_https_t &request) {
+      const auto sec_fetch_mode = request->header.find("sec-fetch-mode");
+      if (sec_fetch_mode != request->header.end()) {
+        return !boost::iequals(sec_fetch_mode->second, "navigate");
+      }
+      return request->header.find("origin") != request->header.end();
+    }
+
+    std::string url_encode_query_value(std::string_view value) {
+      static constexpr char HEX[] = "0123456789ABCDEF";
+      std::string out;
+      out.reserve(value.size() * 3);
+      for (const unsigned char ch : value) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~' || ch == '/') {
+          out.push_back(static_cast<char>(ch));
+        } else {
+          out.push_back('%');
+          out.push_back(HEX[(ch >> 4) & 0x0F]);
+          out.push_back(HEX[ch & 0x0F]);
+        }
+      }
+      return out;
+    }
+
+    std::string sanitize_next_path(std::string_view raw_next) {
+      if (raw_next.empty() || raw_next.front() != '/') {
+        return "/";
+      }
+      if (raw_next.size() >= 2 && (raw_next[1] == '/' || raw_next[1] == '\\')) {
+        return "/";
+      }
+      for (const unsigned char ch : raw_next) {
+        if (ch < 0x20 || ch == 0x7F || ch == '\\') {
+          return "/";
+        }
+      }
+      std::string_view path_only = raw_next;
+      if (const auto q = path_only.find('?'); q != std::string_view::npos) {
+        path_only = path_only.substr(0, q);
+      }
+      if (path_only == "/login" || path_only == "/login/" || path_only == "/welcome" || path_only == "/welcome/") {
+        return "/";
+      }
+      return std::string(raw_next);
+    }
+
+    std::string build_login_redirect_location(const req_https_t &request) {
+      std::string target = request->path;
+      if (!request->query_string.empty()) {
+        target += '?';
+        target += request->query_string;
+      }
+      const std::string safe_next = sanitize_next_path(target);
+      if (safe_next == "/") {
+        return "/login";
+      }
+      return "/login?next=" + url_encode_query_value(safe_next);
+    }
+
+    struct web_session_entry_t {
+      std::string token_hash;
+      std::string username;
+      std::string creds_fingerprint;
+      std::int64_t created_at = 0;
+      std::int64_t expires_at = 0;
+      bool persistent = true;
+    };
+
+    class web_session_store_t {
+    public:
+      std::string create_session(const std::string &username, bool persistent) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensure_loaded_locked();
+
+        const std::int64_t now = unix_now_seconds();
+        const std::string fingerprint = current_creds_fingerprint();
+        prune_locked(now, fingerprint);
+
+        std::array<std::uint8_t, 32> raw_bytes {};
+        std::string raw_token;
+        if (RAND_bytes(raw_bytes.data(), static_cast<int>(raw_bytes.size())) == 1) {
+          raw_token = util::hex(raw_bytes).to_string();
+        } else {
+          raw_token = crypto::rand_alphabet(64, "0123456789abcdef"sv);
+        }
+        const std::string token_hash = util::hex(crypto::hash(raw_token)).to_string();
+        const std::int64_t ttl = persistent ? PERSISTENT_SESSION_TTL_SECONDS : EPHEMERAL_SESSION_TTL_SECONDS;
+
+        sessions_.push_back(web_session_entry_t {
+          token_hash,
+          username,
+          fingerprint,
+          now,
+          now + ttl,
+          persistent,
+        });
+
+        while (sessions_.size() > MAX_WEB_SESSIONS) {
+          sessions_.erase(sessions_.begin());
+        }
+
+        persist_locked();
+        return raw_token;
+      }
+
+      bool validate_session(std::string_view raw_token) {
+        if (raw_token.size() != 64) {
+          return false;
+        }
+        const std::string fingerprint = current_creds_fingerprint();
+        if (fingerprint.empty()) {
+          return false;
+        }
+        const std::string token_hash = util::hex(crypto::hash(raw_token)).to_string();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensure_loaded_locked();
+
+        const std::int64_t now = unix_now_seconds();
+        const bool pruned = prune_locked(now, fingerprint);
+        bool valid = false;
+
+        for (const auto &entry : sessions_) {
+          if (constant_time_equals(entry.token_hash, token_hash) &&
+              boost::iequals(entry.username, config::sunshine.username) &&
+              constant_time_equals(entry.creds_fingerprint, fingerprint) &&
+              entry.expires_at > now) {
+            valid = true;
+            break;
+          }
+        }
+
+        if (pruned) {
+          persist_locked();
+        }
+        return valid;
+      }
+
+      void revoke_session(std::string_view raw_token) {
+        if (raw_token.empty()) {
+          return;
+        }
+        const std::string token_hash = util::hex(crypto::hash(raw_token)).to_string();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensure_loaded_locked();
+
+        const auto old_size = sessions_.size();
+        sessions_.erase(
+          std::remove_if(sessions_.begin(), sessions_.end(), [&](const web_session_entry_t &entry) {
+            return constant_time_equals(entry.token_hash, token_hash);
+          }),
+          sessions_.end()
+        );
+        if (sessions_.size() != old_size) {
+          persist_locked();
+        }
+      }
+
+      void clear_all() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensure_loaded_locked();
+        sessions_.clear();
+        persist_locked();
+      }
+
+      void reload_from_disk() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loaded_ = false;
+        sessions_.clear();
+        ensure_loaded_locked();
+      }
+
+    private:
+      bool prune_locked(std::int64_t now, const std::string &fingerprint) {
+        const auto old_size = sessions_.size();
+        sessions_.erase(
+          std::remove_if(sessions_.begin(), sessions_.end(), [&](const web_session_entry_t &entry) {
+            if (entry.token_hash.size() != 64 || entry.expires_at <= now) {
+              return true;
+            }
+            if (!fingerprint.empty() && !constant_time_equals(entry.creds_fingerprint, fingerprint)) {
+              return true;
+            }
+            return false;
+          }),
+          sessions_.end()
+        );
+        return sessions_.size() != old_size;
+      }
+
+      void ensure_loaded_locked() {
+        const fs::path target_path = session_store_path();
+        if (loaded_ && loaded_path_ == target_path) {
+          return;
+        }
+        loaded_ = true;
+        loaded_path_ = target_path;
+        sessions_.clear();
+
+        if (target_path.empty()) {
+          return;
+        }
+        std::error_code ec;
+        if (!fs::exists(target_path, ec) || ec) {
+          return;
+        }
+
+        try {
+          std::ifstream in(target_path);
+          if (!in) {
+            return;
+          }
+          const auto doc = nlohmann::json::parse(in);
+          if (!doc.is_object() || !doc.contains("sessions") || !doc["sessions"].is_array()) {
+            return;
+          }
+          for (const auto &item : doc["sessions"]) {
+            if (!item.is_object()) {
+              continue;
+            }
+            web_session_entry_t entry;
+            entry.token_hash = item.value("token_hash", std::string {});
+            entry.username = item.value("username", std::string {});
+            entry.creds_fingerprint = item.value("creds_fingerprint", std::string {});
+            entry.created_at = item.value("created_at", std::int64_t {0});
+            entry.expires_at = item.value("expires_at", std::int64_t {0});
+            entry.persistent = item.value("persistent", true);
+            if (entry.token_hash.size() == 64 && !entry.username.empty() && !entry.creds_fingerprint.empty()) {
+              sessions_.push_back(std::move(entry));
+            }
+          }
+          const std::int64_t now = unix_now_seconds();
+          const std::string fingerprint = current_creds_fingerprint();
+          if (prune_locked(now, fingerprint)) {
+            persist_locked();
+          }
+        } catch (const std::exception &e) {
+          BOOST_LOG(warning) << "Web UI: failed to load session store ["sv << target_path.string() << "]: "sv << e.what();
+        }
+      }
+
+      void persist_locked() {
+        if (loaded_path_.empty()) {
+          return;
+        }
+        try {
+          std::error_code ec;
+          const auto parent = loaded_path_.parent_path();
+          if (!parent.empty()) {
+            fs::create_directories(parent, ec);
+          }
+
+          nlohmann::json sessions_json = nlohmann::json::array();
+          for (const auto &entry : sessions_) {
+            if (!entry.persistent) {
+              continue;
+            }
+            sessions_json.push_back({
+              {"token_hash", entry.token_hash},
+              {"username", entry.username},
+              {"creds_fingerprint", entry.creds_fingerprint},
+              {"created_at", entry.created_at},
+              {"expires_at", entry.expires_at},
+              {"persistent", entry.persistent},
+            });
+          }
+
+          const nlohmann::json doc {
+            {"version", 1},
+            {"sessions", std::move(sessions_json)},
+          };
+
+          const fs::path tmp_path = loaded_path_.string() + ".tmp";
+          {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+              BOOST_LOG(warning) << "Web UI: failed to open session store temp file ["sv << tmp_path.string() << "]"sv;
+              return;
+            }
+            out << doc.dump(2);
+            out.flush();
+            if (!out.good()) {
+              BOOST_LOG(warning) << "Web UI: failed to write session store temp file ["sv << tmp_path.string() << "]"sv;
+              return;
+            }
+          }
+#ifndef _WIN32
+          ::chmod(tmp_path.c_str(), S_IRUSR | S_IWUSR);
+#endif
+          fs::rename(tmp_path, loaded_path_, ec);
+          if (ec) {
+            BOOST_LOG(warning) << "Web UI: failed to replace session store ["sv << loaded_path_.string() << "]: "sv << ec.message();
+            fs::remove(tmp_path, ec);
+          }
+        } catch (const std::exception &e) {
+          BOOST_LOG(warning) << "Web UI: failed to persist session store ["sv << loaded_path_.string() << "]: "sv << e.what();
+        }
+      }
+
+      std::mutex mutex_;
+      bool loaded_ = false;
+      fs::path loaded_path_;
+      std::vector<web_session_entry_t> sessions_;
+    };
+
+    class login_rate_limiter_t {
+    public:
+      bool is_rate_limited(const std::string &ip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        auto it = failures_.find(ip);
+        if (it == failures_.end()) {
+          return false;
+        }
+        prune_queue(it->second, now);
+        if (it->second.empty()) {
+          failures_.erase(it);
+          return false;
+        }
+        return it->second.size() >= LOGIN_RATE_LIMIT_MAX_FAILURES;
+      }
+
+      void record_failure(const std::string &ip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        if (failures_.size() >= LOGIN_RATE_LIMIT_MAX_TRACKED_IPS && failures_.find(ip) == failures_.end()) {
+          for (auto it = failures_.begin(); it != failures_.end();) {
+            prune_queue(it->second, now);
+            if (it->second.empty()) {
+              it = failures_.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          if (failures_.size() >= LOGIN_RATE_LIMIT_MAX_TRACKED_IPS) {
+            failures_.erase(failures_.begin());
+          }
+        }
+        auto &q = failures_[ip];
+        prune_queue(q, now);
+        q.push_back(now);
+      }
+
+      void record_success(const std::string &ip) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failures_.erase(ip);
+      }
+
+      void reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failures_.clear();
+      }
+
+    private:
+      static void prune_queue(
+        std::deque<std::chrono::steady_clock::time_point> &q,
+        std::chrono::steady_clock::time_point now
+      ) {
+        const auto cutoff = now - std::chrono::seconds(LOGIN_RATE_LIMIT_WINDOW_SECONDS);
+        while (!q.empty() && q.front() < cutoff) {
+          q.pop_front();
+        }
+      }
+
+      std::mutex mutex_;
+      std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> failures_;
+    };
+
+    web_session_store_t &web_session_store() {
+      static web_session_store_t store;
+      return store;
+    }
+
+    login_rate_limiter_t &login_rate_limiter() {
+      static login_rate_limiter_t limiter;
+      return limiter;
+    }
+  }  // namespace
+
+  std::filesystem::path session_store_path() {
+    if (config::sunshine.flags[config::flag::FRESH_STATE]) {
+      return {};
+    }
+    if (!config::sunshine.credentials_file.empty()) {
+      const fs::path creds_path(config::sunshine.credentials_file);
+      const fs::path parent = creds_path.parent_path();
+      if (!parent.empty()) {
+        return parent / "web_sessions.json";
+      }
+    }
+    const fs::path appdata = platf::appdata();
+    if (!appdata.empty()) {
+      return appdata / "web_sessions.json";
+    }
+    return {};
+  }
+
+  void clear_web_sessions() {
+    web_session_store().clear_all();
+  }
+
+  void reload_web_sessions() {
+    web_session_store().reload_from_disk();
+  }
+
+  void reset_login_rate_limits() {
+    login_rate_limiter().reset();
+  }
+
   /**
    * @brief Send a 401 Unauthorized response.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param include_basic_challenge Whether to send WWW-Authenticate: Basic header.
    */
-  void send_unauthorized(resp_https_t response, req_https_t request) {
+  void send_unauthorized(resp_https_t response, req_https_t request, bool include_basic_challenge = true) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
     BOOST_LOG(info) << "Web UI: ["sv << address << "] -- not authorized"sv;
 
@@ -258,12 +795,15 @@ namespace confighttp {
     tree["status"] = false;
     tree["error"] = "Unauthorized";
 
-    const SimpleWeb::CaseInsensitiveMultimap headers {
+    SimpleWeb::CaseInsensitiveMultimap headers {
       {"Content-Type", "application/json"},
-      {"WWW-Authenticate", R"(Basic realm="Sunshine Gamestream Host", charset="UTF-8")"},
+      {"Cache-Control", "no-store"},
       {"X-Frame-Options", "DENY"},
       {"Content-Security-Policy", "frame-ancestors 'none';"}
     };
+    if (include_basic_challenge) {
+      headers.emplace("WWW-Authenticate", R"(Basic realm="Sunshine Gamestream Host", charset="UTF-8")");
+    }
 
     response->write(code, tree.dump(), headers);
   }
@@ -276,9 +816,10 @@ namespace confighttp {
    */
   void send_redirect(resp_https_t response, req_https_t request, const char *path) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
-    BOOST_LOG(info) << "Web UI: ["sv << address << "] -- not authorized"sv;
+    BOOST_LOG(info) << "Web UI: ["sv << address << "] -- redirecting to "sv << path;
     const SimpleWeb::CaseInsensitiveMultimap headers {
       {"Location", path},
+      {"Cache-Control", "no-store"},
       {"X-Frame-Options", "DENY"},
       {"Content-Security-Policy", "frame-ancestors 'none';"}
     };
@@ -286,12 +827,45 @@ namespace confighttp {
   }
 
   /**
+   * @brief Check if a request carries valid Basic or Session Cookie credentials without sending any response.
+   */
+  bool is_request_authenticated(const req_https_t &request) {
+    if (config::sunshine.username.empty()) {
+      return false;
+    }
+
+    const auto auth = request->header.find("authorization");
+    if (auth != request->header.end()) {
+      const auto &rawAuth = auth->second;
+      if (!boost::istarts_with(rawAuth, "Basic "sv)) {
+        return false;
+      }
+      const auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
+      const auto index = authData.find(':');
+      if (index == std::string::npos || index + 1 >= authData.size()) {
+        return false;
+      }
+      return verify_user_credentials(
+        std::string_view(authData).substr(0, index),
+        std::string_view(authData).substr(index + 1)
+      );
+    }
+
+    if (const auto session_token = extract_cookie(request, SESSION_COOKIE_NAME)) {
+      return web_session_store().validate_session(*session_token);
+    }
+
+    return false;
+  }
+
+  /**
    * @brief Authenticate the user.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param allow_login_redirect Redirect browser navigation requests to /login instead of returning 401.
    * @return True if the user is authenticated, false otherwise.
    */
-  bool authenticate(resp_https_t response, req_https_t request) {
+  bool authenticate(resp_https_t response, req_https_t request, bool allow_login_redirect = false) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
     auto ip_type = net::from_address(address);
 
@@ -301,41 +875,31 @@ namespace confighttp {
       return false;
     }
 
-    // If credentials are shown, redirect the user to a /welcome page
+    // If credentials are not configured yet, redirect the user to /welcome
     if (config::sunshine.username.empty()) {
       send_redirect(response, request, "/welcome");
       return false;
     }
 
-    auto fg = util::fail_guard([&]() {
-      send_unauthorized(response, request);
-    });
-
-    auto auth = request->header.find("authorization");
-    if (auth == request->header.end()) {
+    const bool has_authorization_header = request->header.find("authorization") != request->header.end();
+    if (!is_request_authenticated(request)) {
+      if (allow_login_redirect && !has_authorization_header && is_browser_navigation(request)) {
+        const std::string login_url = build_login_redirect_location(request);
+        send_redirect(response, request, login_url.c_str());
+        return false;
+      }
+      const bool include_basic = has_authorization_header || !is_browser_fetch(request);
+      send_unauthorized(response, request, include_basic);
       return false;
     }
 
-    auto &rawAuth = auth->second;
-    if (!boost::istarts_with(rawAuth, "Basic "sv)) {
-      return false;
-    }
-    auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
-
-    const auto index = authData.find(':');
-    if (index == std::string::npos || index + 1 >= authData.size()) {
-      return false;
+    // Enforce same-origin checks on all state-changing HTTP methods to protect cookie-authenticated sessions against CSRF.
+    if (!boost::iequals(request->method, "GET") && !boost::iequals(request->method, "HEAD")) {
+      if (!check_same_origin(response, request)) {
+        return false;
+      }
     }
 
-    auto username = authData.substr(0, index);
-    auto password = authData.substr(index + 1);
-    auto hash = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
-
-    if (!boost::iequals(username, config::sunshine.username) || hash != config::sunshine.password) {
-      return false;
-    }
-
-    fg.disable();
     return true;
   }
 
@@ -444,7 +1008,7 @@ namespace confighttp {
    * @todo combine these functions into a single function that accepts the page, i.e "index", "pin", "apps"
    */
   void getIndexPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -459,7 +1023,7 @@ namespace confighttp {
   }
 
   void getPlayPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -474,7 +1038,7 @@ namespace confighttp {
   }
 
   void redirectPlayTrailingSlash(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -489,7 +1053,11 @@ namespace confighttp {
   }
 
   void getManifest(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
       return;
     }
 
@@ -782,7 +1350,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getPinPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -802,7 +1370,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getAppsPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -823,7 +1391,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getClientsPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -843,7 +1411,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getConfigPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -863,7 +1431,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getFeaturedPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -883,7 +1451,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getPasswordPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -898,11 +1466,175 @@ namespace confighttp {
   }
 
   /**
+   * @brief Get the login page.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   */
+  void getLoginPage(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+
+    print_req(request);
+    if (config::sunshine.username.empty()) {
+      send_redirect(response, request, "/welcome");
+      return;
+    }
+    if (is_request_authenticated(request)) {
+      std::string next = "/";
+      const auto query = request->parse_query_string();
+      if (const auto it = query.find("next"); it != query.end()) {
+        next = sanitize_next_path(it->second);
+      }
+      send_redirect(response, request, next.c_str());
+      return;
+    }
+
+    std::string content = file_handler::read_file(WEB_DIR "login.html");
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "text/html; charset=utf-8");
+    headers.emplace("Cache-Control", "no-store");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+    response->write(content, headers);
+  }
+
+  /**
+   * @brief Authenticate via JSON body and issue a persistent or session cookie.
+   */
+  void postLogin(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (config::sunshine.username.empty()) {
+      bad_request(response, request, "Credentials are not configured yet");
+      return;
+    }
+    if (login_rate_limiter().is_rate_limited(address)) {
+      nlohmann::json err {
+        {"status", false},
+        {"error", "Too many failed login attempts. Please try again later."},
+      };
+      SimpleWeb::CaseInsensitiveMultimap headers {
+        {"Content-Type", "application/json"},
+        {"Cache-Control", "no-store"},
+        {"X-Frame-Options", "DENY"},
+        {"Content-Security-Policy", "frame-ancestors 'none';"},
+      };
+      response->write(SimpleWeb::StatusCode::client_error_too_many_requests, err.dump(), headers);
+      return;
+    }
+
+    std::stringstream ss;
+    ss << request->content.rdbuf();
+    try {
+      const nlohmann::json body = nlohmann::json::parse(ss);
+      if (!body.is_object()) {
+        bad_request(response, request, "Invalid login payload");
+        return;
+      }
+      const std::string username = body.value("username", std::string {});
+      const std::string password = body.value("password", std::string {});
+      const bool remember_me = body.value("rememberMe", true);
+
+      if (!verify_user_credentials(username, password)) {
+        login_rate_limiter().record_failure(address);
+        BOOST_LOG(info) << "Web UI: ["sv << address << "] -- login failed"sv;
+        nlohmann::json err {
+          {"status", false},
+          {"error", "Invalid username or password"},
+        };
+        SimpleWeb::CaseInsensitiveMultimap headers {
+          {"Content-Type", "application/json"},
+          {"Cache-Control", "no-store"},
+          {"X-Frame-Options", "DENY"},
+          {"Content-Security-Policy", "frame-ancestors 'none';"},
+        };
+        response->write(SimpleWeb::StatusCode::client_error_unauthorized, err.dump(), headers);
+        return;
+      }
+
+      login_rate_limiter().record_success(address);
+      const std::string token = web_session_store().create_session(config::sunshine.username, remember_me);
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- login succeeded (rememberMe="sv << (remember_me ? "true"sv : "false"sv) << ")"sv;
+
+      nlohmann::json ok {
+        {"status", true},
+      };
+      SimpleWeb::CaseInsensitiveMultimap headers {
+        {"Content-Type", "application/json"},
+        {"Cache-Control", "no-store"},
+        {"Set-Cookie", make_session_set_cookie(token, remember_me)},
+        {"X-Frame-Options", "DENY"},
+        {"Content-Security-Policy", "frame-ancestors 'none';"},
+      };
+      response->write(SimpleWeb::StatusCode::success_ok, ok.dump(), headers);
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "PostLogin: "sv << e.what();
+      bad_request(response, request, "Invalid JSON payload");
+    }
+  }
+
+  /**
+   * @brief Revoke the current session cookie and clear it from the browser.
+   */
+  void postLogout(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+
+    if (const auto session_token = extract_cookie(request, SESSION_COOKIE_NAME)) {
+      web_session_store().revoke_session(*session_token);
+    }
+
+    nlohmann::json ok {
+      {"status", true},
+    };
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Cache-Control", "no-store"},
+      {"Set-Cookie", make_clear_session_set_cookie()},
+      {"X-Frame-Options", "DENY"},
+      {"Content-Security-Policy", "frame-ancestors 'none';"},
+    };
+    response->write(SimpleWeb::StatusCode::success_ok, ok.dump(), headers);
+  }
+
+  /**
    * @brief Get the welcome page.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
    */
   void getWelcomePage(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+
     print_req(request);
     if (!config::sunshine.username.empty()) {
       send_redirect(response, request, "/");
@@ -922,7 +1654,7 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getTroubleshootingPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
 
@@ -1952,10 +2684,22 @@ namespace confighttp {
    * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
    */
   void savePassword(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    const bool initial_setup = config::sunshine.username.empty();
+    if (initial_setup) {
+      auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+      auto ip_type = net::from_address(address);
+      if (ip_type > http::origin_web_ui_allowed) {
+        BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+        response->write(SimpleWeb::StatusCode::client_error_forbidden);
+        return;
+      }
+      if (!check_same_origin(response, request)) {
+        return;
+      }
+    } else if (!authenticate(response, request)) {
       return;
     }
-    if (!config::sunshine.username.empty() && !authenticate(response, request)) {
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -1981,12 +2725,13 @@ namespace confighttp {
         errors.emplace_back("Invalid Username");
       } else {
         auto hash = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
-        if (config::sunshine.username.empty() || (boost::iequals(username, config::sunshine.username) && hash == config::sunshine.password)) {
+        if (initial_setup || (boost::iequals(username, config::sunshine.username) && constant_time_equals(hash, config::sunshine.password))) {
           if (newPassword.empty() || newPassword != confirmPassword) {
             errors.emplace_back("Password Mismatch");
           } else {
             http::save_user_creds(config::sunshine.credentials_file, newUsername, newPassword);
             http::reload_user_creds(config::sunshine.credentials_file);
+            web_session_store().clear_all();
             output_tree["status"] = true;
           }
         } else {
@@ -2003,7 +2748,18 @@ namespace confighttp {
         return;
       }
 
-      send_response(response, output_tree);
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      headers.emplace("X-Frame-Options", "DENY");
+      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+      if (initial_setup) {
+        const std::string token = web_session_store().create_session(config::sunshine.username, true);
+        headers.emplace("Set-Cookie", make_session_set_cookie(token, true));
+      } else {
+        headers.emplace("Set-Cookie", make_clear_session_set_cookie());
+      }
+      response->write(output_tree.dump(), headers);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SavePassword: "sv << e.what();
       bad_request(response, request, e.what());
@@ -2669,8 +3425,11 @@ namespace confighttp {
     server.resource["^/config/?$"]["GET"] = getConfigPage;
     server.resource["^/featured/?$"]["GET"] = getFeaturedPage;
     server.resource["^/password/?$"]["GET"] = getPasswordPage;
+    server.resource["^/login/?$"]["GET"] = getLoginPage;
     server.resource["^/welcome/?$"]["GET"] = getWelcomePage;
     server.resource["^/troubleshooting/?$"]["GET"] = getTroubleshootingPage;
+    server.resource["^/api/login$"]["POST"] = postLogin;
+    server.resource["^/api/logout$"]["POST"] = postLogout;
     server.resource["^/api/pin$"]["POST"] = savePin;
     server.resource["^/api/apps$"]["GET"] = getApps;
     server.resource["^/api/logs$"]["GET"] = getLogs;

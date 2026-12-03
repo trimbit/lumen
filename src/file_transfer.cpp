@@ -26,6 +26,7 @@
 
 // local includes
 #include "config.h"
+#include "confighttp.h"
 #include "file_transfer.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -350,9 +351,10 @@ namespace file_transfer {
 
   bool transfer_service_t::is_blocked_dynamic_path(const fs::path &canonical_target) const {
     const fs::path appdata = platf::appdata();
-    const std::array<fs::path, 8> dynamic_paths {{
+    const std::array<fs::path, 9> dynamic_paths {{
       appdata,
       fs::path(config::sunshine.credentials_file),
+      confighttp::session_store_path(),
       fs::path(config::sunshine.config_file),
       fs::path(config::nvhttp.file_state),
       fs::path(config::nvhttp.pkey),

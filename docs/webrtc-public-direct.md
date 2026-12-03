@@ -3,7 +3,7 @@
 > **状态：核心传输层已落地，公网安全隔离与路由部署按需启用**
 > - ✅ **已落地**：后端可配置 `webrtc_ice_servers` / `webrtc_turn_username` / `webrtc_turn_password` / `webrtc_turn_secret`（Coturn HMAC-SHA1 动态临时凭据）/ `webrtc_port_range`；前端 `/play` 动态消费 `iceServers`、`Force Relay` 开关、ICE 路径类型（`LAN`/`P2P`/`Relay`）展示；以及 **RTCP REMB** 毫秒级带宽估计接入 ABR。
 > - ⏳ **规划留档（待有公网免 VPN 需求时再做）**：公网 `/play` 独立安全隔离入口、Trickle ICE 与路由器端端口映射落地。
-> - ⚠️ **安全警告（切勿直接裸奔公网）**：当前 `/play`、WebRTC 信令与完整管理后台（`/api/config`、`/api/apps`、`/api/pin`、`/api/files/*` 等）共用同一 HTTPS 端口（`:47990`）与同一套 Basic Auth 凭据。**在独立的公网安全隔离入口尚未落地前，严禁将 `:47990` 直接暴露到不受信任的公网**；如确需公网访问，请务必置于 VPN（Tailscale / WireGuard）之后，或在反向代理层严格限制仅放行 `/play` 及 `/api/webrtc/*` 并叠加独立强认证与限流。
+> - ⚠️ **安全警告（切勿直接裸奔公网）**：当前 `/play`、WebRTC 信令与完整管理后台（`/api/config`、`/api/apps`、`/api/pin`、`/api/files/*` 等）共用同一 HTTPS 端口（`:47990`）与同一套 Web UI 登录凭据（持久化 Session Cookie / Basic Auth）。**在独立的公网安全隔离入口尚未落地前，严禁将 `:47990` 直接暴露到不受信任的公网**；如确需公网访问，请务必置于 VPN（Tailscale / WireGuard）之后，或在反向代理层严格限制仅放行 `/play` 及 `/api/webrtc/*` 并叠加独立强认证与限流。
 
 ---
 

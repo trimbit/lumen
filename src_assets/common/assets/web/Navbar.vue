@@ -62,13 +62,21 @@
             <ThemeToggle/>
           </li>
         </ul>
+        <ul class="navbar-nav ms-auto mb-2 mb-lg-0">
+          <li class="nav-item">
+            <a class="nav-link" href="/login" @click.prevent="logout">
+              <LogOut :size="18" class="icon"></LogOut>
+              {{ $t('navbar.logout') }}
+            </a>
+          </li>
+        </ul>
       </div>
     </div>
   </nav>
 </template>
 
 <script>
-import { Home, MonitorPlay, Lock, Layers, Star, Settings, Shield, Info } from 'lucide-vue-next'
+import { Home, MonitorPlay, Lock, Layers, Star, Settings, Shield, Info, LogOut } from 'lucide-vue-next'
 import ThemeToggle from './ThemeToggle.vue'
 
 export default {
@@ -81,7 +89,21 @@ export default {
     Star,
     Settings,
     Shield,
-    Info
+    Info,
+    LogOut
+  },
+  methods: {
+    async logout() {
+      try {
+        await fetch('/api/logout', {
+          method: 'POST',
+          credentials: 'same-origin'
+        })
+      } catch (_) {
+        // Redirect to login page even if request fails
+      }
+      window.location.replace('/login')
+    }
   },
   mounted() {
     const path = document.location.pathname

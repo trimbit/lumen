@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="auto">
+
+<head>
+  <%- header %>
+  <style>
+    .login-shell {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem 1rem;
+    }
+
+    .login-card {
+      width: 100%;
+      max-width: 420px;
+    }
+
+    .login-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .login-brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+  </style>
+</head>
+
+<body id="app" v-cloak>
+  <main role="main" class="login-shell">
+    <div class="card shadow-sm login-card">
+      <div class="card-body p-4">
+        <div class="login-header mb-3">
+          <div class="login-brand">
+            <img src="/images/logo-sunshine-45.png" height="40" alt="">
+            <div>
+              <h1 class="h4 mb-0">{{ $t('login.title') }}</h1>
+              <div class="text-body-secondary small">{{ $t('login.subtitle') }}</div>
+            </div>
+          </div>
+          <ThemeToggle />
+        </div>
+
+        <form @submit.prevent="submit" method="post" action="/api/login">
+          <div class="mb-3">
+            <label for="usernameInput" class="form-label">{{ $t('_common.username') }}</label>
+            <input
+              type="text"
+              class="form-control"
+              id="usernameInput"
+              name="username"
+              autocomplete="username"
+              autofocus
+              required
+              v-model.trim="username"
+            />
+          </div>
+
+          <div class="mb-3">
+            <label for="passwordInput" class="form-label">{{ $t('_common.password') }}</label>
+            <input
+              type="password"
+              class="form-control"
+              id="passwordInput"
+              name="password"
+              autocomplete="current-password"
+              required
+              v-model="password"
+            />
+          </div>
+
+          <div class="form-check mb-3">
+            <input
+              class="form-check-input"
+              type="checkbox"
+              id="rememberMeInput"
+              v-model="rememberMe"
+            />
+            <label class="form-check-label" for="rememberMeInput">
+              {{ $t('login.remember_me') }}
+            </label>
+          </div>
+
+          <button type="submit" class="btn btn-primary w-100 mb-2" :disabled="loading">
+            {{ loading ? $t('login.signing_in') : $t('login.sign_in') }}
+          </button>
+
+          <div class="alert alert-danger mt-3 mb-0" role="alert" v-if="error">
+            <b>{{ $t('_common.error') }}</b> {{ error }}
+          </div>
+        </form>
+      </div>
+    </div>
+  </main>
+</body>
+
+<script type="module">
+  import { createApp } from "vue"
+  import ThemeToggle from './ThemeToggle.vue'
+  import { initApp } from './init'
+
+  function getSafeNextPath() {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('next') || '/';
+    if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.includes('\\')) {
+      return '/';
+    }
+    const pathOnly = raw.split('?')[0];
+    if (pathOnly === '/login' || pathOnly === '/login/' || pathOnly === '/welcome' || pathOnly === '/welcome/') {
+      return '/';
+    }
+    return raw;
+  }
+
+  const app = createApp({
+    components: {
+      ThemeToggle,
+    },
+    data() {
+      return {
+        username: "",
+        password: "",
+        rememberMe: true,
+        loading: false,
+        error: null,
+      };
+    },
+    methods: {
+      async submit() {
+        this.error = null;
+        this.loading = true;
+        try {
+          const response = await fetch("/api/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              username: this.username,
+              password: this.password,
+              rememberMe: this.rememberMe,
+            }),
+          });
+
+          if (response.ok) {
+            window.location.replace(getSafeNextPath());
+            return;
+          }
+
+          if (response.status === 401) {
+            this.error = this.$t('login.invalid_credentials');
+          } else if (response.status === 429) {
+            this.error = this.$t('login.too_many_attempts');
+          } else {
+            let detail = null;
+            try {
+              const payload = await response.json();
+              detail = payload?.error || null;
+            } catch (_) {
+              // ignore non-JSON body
+            }
+            this.error = detail || this.$t('login.failed');
+          }
+        } catch (_) {
+          this.error = this.$t('login.network_error');
+        } finally {
+          this.loading = false;
+        }
+      },
+    },
+  });
+
+  initApp(app);
+</script>
+
+</html>

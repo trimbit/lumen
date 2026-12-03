@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -19,6 +20,11 @@
 namespace confighttp {
   constexpr auto PORT_HTTPS = 1;
   void start();
+
+  /**
+   * @brief Return the path where persistent Web UI sessions are stored, or empty when FRESH_STATE is enabled.
+   */
+  std::filesystem::path session_store_path();
 
   /**
    * @brief Save an application with optional fields normalized before persistence.

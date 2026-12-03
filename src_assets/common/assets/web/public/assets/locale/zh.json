@@ -460,6 +460,7 @@
     "configuration": "配置",
     "featured": "精选应用",
     "home": "首页",
+    "logout": "退出登录",
     "password": "更改密码",
     "pin": "Pin 码",
     "play": "网页串流",
@@ -939,6 +940,17 @@
     "panel_opacity": "面板透明度",
     "panel_blur": "毛玻璃模糊",
     "off": "关"
+  },
+  "login": {
+    "title": "登录",
+    "subtitle": "Lumen 网页管理端",
+    "remember_me": "保持登录（30 天）",
+    "sign_in": "登录",
+    "signing_in": "正在登录...",
+    "invalid_credentials": "用户名或密码错误。",
+    "too_many_attempts": "登录失败次数过多，请稍后再试。",
+    "failed": "登录失败，请重试。",
+    "network_error": "无法连接到服务器，请检查网络连接。"
   },
   "welcome": {
     "confirm_password": "确认密码",
