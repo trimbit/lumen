@@ -4,6 +4,7 @@
  */
 
 #include "src/abr.h"
+#include "src/config.h"
 #include "src/rtsp.h"
 #include "src/stream.h"
 #include "src/webrtc_transport.h"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -305,6 +307,8 @@ TEST(WebRtcTransportTest, GenerateTurnRestCredentialsDeterministicHmacSha1) {
   const auto [user1, cred1] = webrtc::generate_turn_rest_credentials("my-shared-secret", 1700000000, 3600, "lumen");
   EXPECT_EQ(user1, "1700003600:lumen");
   EXPECT_EQ(cred1.size(), 28u);  // Base64 of 20-byte SHA-1 digest
+  // Known-answer RFC 2104 HMAC-SHA1("my-shared-secret", "1700003600:lumen")
+  EXPECT_EQ(cred1, "QpnxArA9gwUccwY8NgU8kWBSJho=");
 
   const auto [user2, cred2] = webrtc::generate_turn_rest_credentials("my-shared-secret", 1700000000, 3600, "lumen");
   EXPECT_EQ(user1, user2);
@@ -511,13 +515,153 @@ TEST(WebRtcTransportTest, NormalizeAudioSettingsClampsAndSnapsValues) {
   EXPECT_FALSE(low.vbr);
   EXPECT_FALSE(low.silence_suppression);
 
-  const auto high = webrtc::normalize_audio_settings(512, 60, true, false);
-  EXPECT_EQ(high.bitrate_kbps, 192);
-  EXPECT_EQ(high.packet_duration_ms, 40);
-  EXPECT_TRUE(high.vbr);
-  EXPECT_FALSE(high.silence_suppression);
+  // 40ms frames cap bitrate to 128 kbps to stay MTU-friendly under VBR + SRTP.
+  const auto high40 = webrtc::normalize_audio_settings(512, 60, true, false);
+  EXPECT_EQ(high40.bitrate_kbps, 128);
+  EXPECT_EQ(high40.packet_duration_ms, 40);
+  EXPECT_TRUE(high40.vbr);
+  EXPECT_FALSE(high40.silence_suppression);
+
+  const auto high20 = webrtc::normalize_audio_settings(512, 20, true, false);
+  EXPECT_EQ(high20.bitrate_kbps, 192);
+  EXPECT_EQ(high20.packet_duration_ms, 20);
+  EXPECT_TRUE(high20.vbr);
+  EXPECT_FALSE(high20.silence_suppression);
 
   const auto mid = webrtc::normalize_audio_settings(96, 15, false, true);
   EXPECT_EQ(mid.bitrate_kbps, 96);
   EXPECT_EQ(mid.packet_duration_ms, 20);
+}
+
+TEST(WebRtcTransportTest, RtxCacheEvictsOldestSlotAndHandlesWraparound) {
+  webrtc::rtx_cache_t cache(4, 30ms);
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+  const std::vector<std::uint16_t> seqs {65534, 65535, 0, 1};
+  for (std::uint16_t s : seqs) {
+    cache.store(s, make_rtp_packet(96, false, s, 90000u + s, 0x11223344u, {static_cast<std::uint8_t>(s & 0xFFu)}), t0);
+  }
+
+  std::uint16_t rtx_seq = 100;
+  bool missed = false;
+  for (std::uint16_t s : seqs) {
+    auto pkt = cache.build_rtx(s, 97, 0x55667788u, rtx_seq, true, missed, t0 + 1ms);
+    ASSERT_TRUE(pkt.has_value());
+    EXPECT_FALSE(missed);
+    EXPECT_EQ(read_u16_be(*pkt, 12), s);
+  }
+
+  // Storing seq 2 overwrites slot (2 % 4 == 2), evicting seq 65534 (65534 % 4 == 2).
+  cache.store(2, make_rtp_packet(96, true, 2, 90002u, 0x11223344u, {0xAA, 0xBB}), t0 + 2ms);
+
+  auto evicted = cache.build_rtx(65534, 97, 0x55667788u, rtx_seq, true, missed, t0 + 50ms);
+  EXPECT_FALSE(evicted.has_value());
+  EXPECT_TRUE(missed);
+
+  auto fresh = cache.build_rtx(2, 97, 0x55667788u, rtx_seq, true, missed, t0 + 50ms);
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_FALSE(missed);
+  EXPECT_EQ(read_u16_be(*fresh, 12), 2u);
+}
+
+TEST(WebRtcTransportTest, InspectOfferSdpLeavesOpusPtNegativeWhenMissing) {
+  const std::string no_opus_sdp =
+    "v=0\r\n"
+    "o=- 123456 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:0\r\n"
+    "a=recvonly\r\n"
+    "a=rtpmap:96 H264/90000\r\n"
+    "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+    "m=audio 9 UDP/TLS/RTP/SAVPF 0 9\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:1\r\n"
+    "a=recvonly\r\n"
+    "a=rtpmap:0 PCMU/8000\r\n"
+    "a=rtpmap:9 G722/8000\r\n";
+
+  const auto r1 = webrtc::inspect_offer_sdp(no_opus_sdp);
+  EXPECT_TRUE(r1.valid);
+  EXPECT_TRUE(r1.has_video);
+  EXPECT_EQ(r1.h264_pt, 96);
+  EXPECT_TRUE(r1.has_audio);
+  EXPECT_EQ(r1.opus_pt, -1);
+
+  const std::string with_opus_sdp =
+    "v=0\r\n"
+    "o=- 123456 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:0\r\n"
+    "a=recvonly\r\n"
+    "a=rtpmap:96 H264/90000\r\n"
+    "m=audio 9 UDP/TLS/RTP/SAVPF 109\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:1\r\n"
+    "a=recvonly\r\n"
+    "a=rtpmap:109 opus/48000/2\r\n";
+
+  const auto r2 = webrtc::inspect_offer_sdp(with_opus_sdp);
+  EXPECT_TRUE(r2.valid);
+  EXPECT_TRUE(r2.has_audio);
+  EXPECT_EQ(r2.opus_pt, 109);
+}
+
+TEST(WebRtcTransportTest, ParseControlStatsJsonToleratesNullAndWrongTypes) {
+  const std::string payload =
+    R"({"type":"stats","rttMs":null,"lossPct":"bad","jitterMs":1.5,"decodeMs":null,)"
+    R"("jitterBufferMs":4.2,"framesDropped":null,"freezeCount":"3","fps":60.0,)"
+    R"("bitrateMbps":12.5,"videoWidth":1920,"videoHeight":"1080","renderWidth":1920,)"
+    R"("renderHeight":1080,"dpr":null,"iceRoute":123})";
+
+  const auto parsed = webrtc::parse_control_stats_json(payload);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_DOUBLE_EQ(parsed->rtt_ms, 0.0);
+  EXPECT_DOUBLE_EQ(parsed->loss_pct, 0.0);
+  EXPECT_DOUBLE_EQ(parsed->jitter_ms, 1.5);
+  EXPECT_DOUBLE_EQ(parsed->decode_ms, 0.0);
+  EXPECT_DOUBLE_EQ(parsed->jitter_buffer_ms, 4.2);
+  EXPECT_EQ(parsed->frames_dropped, 0);
+  EXPECT_EQ(parsed->freeze_count, 0);
+  EXPECT_DOUBLE_EQ(parsed->fps, 60.0);
+  EXPECT_DOUBLE_EQ(parsed->rx_mbps, 12.5);
+  EXPECT_EQ(parsed->video_width, 1920);
+  EXPECT_EQ(parsed->video_height, 0);
+  EXPECT_EQ(parsed->render_width, 1920);
+  EXPECT_EQ(parsed->render_height, 1080);
+  EXPECT_DOUBLE_EQ(parsed->dpr, 1.0);
+  EXPECT_TRUE(parsed->ice_route.empty());
+
+  EXPECT_FALSE(webrtc::parse_control_stats_json("{broken").has_value());
+  EXPECT_FALSE(webrtc::parse_control_stats_json("[1,2,3]").has_value());
+  EXPECT_FALSE(webrtc::parse_control_stats_json("").has_value());
+}
+
+TEST(WebRtcTransportTest, VirtualDisplayScaleOverridesThreadSafeAccess) {
+  const std::string key = "webrtc-scale-concurrency-test";
+  config::erase_virtual_display_scale_override(key);
+
+  std::thread writer([&]() {
+    for (int i = 0; i < 200; ++i) {
+      config::set_virtual_display_scale_override(key, (i % 2 == 0) ? 1.5 : 2.0);
+      config::erase_virtual_display_scale_override(key);
+    }
+    config::set_virtual_display_scale_override(key, 1.75);
+  });
+  std::thread reader([&]() {
+    for (int i = 0; i < 200; ++i) {
+      const double v = config::virtual_display_scale_for_client(key);
+      EXPECT_GE(v, 1.0);
+      EXPECT_LE(v, 2.0);
+    }
+  });
+  writer.join();
+  reader.join();
+
+  EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client(key), 1.75);
+  config::erase_virtual_display_scale_override(key);
 }

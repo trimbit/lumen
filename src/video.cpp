@@ -1541,6 +1541,12 @@ namespace video {
     platf::set_thread_name("video::capture");
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
+    bool capture_cursor = true;
+    {
+      std::lock_guard lg {display_cursor_mutex};
+      capture_cursor = display_cursor;
+    }
+
     while (capture_ctx_queue->running()) {
       artificial_reinit = false;
 
@@ -1574,7 +1580,7 @@ namespace video {
 
         if (switch_cursor_event->peek()) {
           // Consume the event and trigger reinit to restart capture with new cursor setting
-          switch_cursor_event->pop();
+          capture_cursor = switch_cursor_event->pop();
           artificial_reinit = true;
           return false;
         }
@@ -1587,7 +1593,7 @@ namespace video {
         return true;
       };
 
-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &capture_cursor);
 
       if (artificial_reinit && status != platf::capture_e::error) {
         status = platf::capture_e::reinit;
@@ -2762,7 +2768,13 @@ namespace video {
         return true;
       };
 
-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+      bool capture_cursor = true;
+      {
+        std::lock_guard lg {display_cursor_mutex};
+        capture_cursor = display_cursor;
+      }
+
+      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &capture_cursor);
       switch (status) {
         case platf::capture_e::reinit:
         case platf::capture_e::error:

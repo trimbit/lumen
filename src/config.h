@@ -341,6 +341,14 @@ namespace config {
    */
   double virtual_display_scale_for_client(std::string_view unique_id, std::string_view client_uuid = {}, std::string_view client_name = {});
 
+  /**
+   * @brief Thread-safe setters/erasers for per-client virtual-display scale overrides.
+   */
+  void set_virtual_display_scale_override(std::string_view client_id, double scale);
+  void erase_virtual_display_scale_override(std::string_view client_id);
+  void clear_virtual_display_scale_overrides();
+  std::size_t virtual_display_scale_override_count();
+
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
   void save_show_cursor(bool show_cursor);

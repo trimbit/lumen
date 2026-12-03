@@ -34,6 +34,8 @@ namespace stream {
     int status_code = 200;
     std::string status_message;
     bool configured_display = false;
+    bool launched_app = false;
+    std::uint64_t pending_token = 0;
   };
 
   /**
@@ -57,8 +59,23 @@ namespace stream {
   host_session_prepare_result_t prepare_host_session(
     std::shared_ptr<rtsp_stream::launch_session_t> launch_session,
     int appid,
-    bool execute_app = true
+    bool execute_app = true,
+    bool track_pending_for_caller = false
   );
+
+  /**
+   * @brief Release a pending host preparation reservation and optionally roll back display/app state if idle.
+   */
+  void release_pending_host_session(
+    std::uint64_t pending_token,
+    bool revert_display_if_idle = false,
+    bool terminate_launched_app = false
+  );
+
+  /**
+   * @brief Clear all pending RTSP/host launch reservations (e.g. on explicit cancel).
+   */
+  void clear_pending_host_sessions();
 
   struct config_t {
     audio::config_t audio;

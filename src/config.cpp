@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -767,6 +768,10 @@ namespace config {
       input = temp;
     }
 
+    if (input.empty()) {
+      return;
+    }
+
     if (input.is_relative()) {
       input = appdata / input;
     }
@@ -974,8 +979,13 @@ namespace config {
     overrides[normalized_id] = *parsed;
   }
 
+  namespace {
+    std::mutex g_virtual_display_scale_overrides_mutex;
+  }  // namespace
+
   void virtual_display_scale_overrides_f(std::unordered_map<std::string, std::string> &vars,
                                          std::unordered_map<std::string, double> &overrides) {
+    std::unordered_map<std::string, double> parsed;
     // This compact form is convenient in the Web UI:
     //   virtual_display_scale_clients = client-a=1.25,client-b=1.5
     std::string list;
@@ -990,7 +1000,7 @@ namespace config {
           BOOST_LOG(warning) << "Invalid virtual_display_scale_clients entry [" << token
                              << "]; expected uniqueid=scale";
         } else {
-          add_virtual_display_scale_override(token.substr(0, assignment), token.substr(assignment + 1), overrides,
+          add_virtual_display_scale_override(token.substr(0, assignment), token.substr(assignment + 1), parsed,
                                              "virtual_display_scale_clients");
         }
         if (separator == std::string::npos) {
@@ -1011,12 +1021,51 @@ namespace config {
       }
 
       const auto client_id = it->first.substr(prefix.size());
-      add_virtual_display_scale_override(client_id, it->second, overrides, it->first);
+      add_virtual_display_scale_override(client_id, it->second, parsed, it->first);
       it = vars.erase(it);
+    }
+
+    if (!parsed.empty()) {
+      std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
+      for (auto &[k, v] : parsed) {
+        overrides[k] = v;
+      }
     }
   }
 
+  void set_virtual_display_scale_override(std::string_view client_id, double scale) {
+    if (!std::isfinite(scale) || scale < 1.0 || scale > 2.0) {
+      return;
+    }
+    const auto normalized_id = normalize_virtual_display_client_id(client_id);
+    if (normalized_id.empty()) {
+      return;
+    }
+    std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
+    video.virtual_display_scale_overrides[normalized_id] = scale;
+  }
+
+  void erase_virtual_display_scale_override(std::string_view client_id) {
+    const auto normalized_id = normalize_virtual_display_client_id(client_id);
+    if (normalized_id.empty()) {
+      return;
+    }
+    std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
+    video.virtual_display_scale_overrides.erase(normalized_id);
+  }
+
+  void clear_virtual_display_scale_overrides() {
+    std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
+    video.virtual_display_scale_overrides.clear();
+  }
+
+  std::size_t virtual_display_scale_override_count() {
+    std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
+    return video.virtual_display_scale_overrides.size();
+  }
+
   double virtual_display_scale_for_client(std::string_view unique_id, std::string_view client_uuid, std::string_view client_name) {
+    std::lock_guard lg {g_virtual_display_scale_overrides_mutex};
     auto check = [](std::string_view id) -> std::optional<double> {
       if (id.empty()) {
         return std::nullopt;
@@ -1354,7 +1403,7 @@ namespace config {
     virtual_display_scale_f(vars, video.virtual_display_scale);
     virtual_display_scale_overrides_f(vars, video.virtual_display_scale_overrides);
     BOOST_LOG(info) << "Virtual display UI scale: " << video.virtual_display_scale
-                    << ", per-client overrides: " << video.virtual_display_scale_overrides.size();
+                    << ", per-client overrides: " << virtual_display_scale_override_count();
     bool_f(vars, "show_cursor", video.show_cursor);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);

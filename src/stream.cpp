@@ -35,6 +35,9 @@ extern "C" {
 #include "mic_mixer.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef __APPLE__
+  #include "platform/macos/hdr_capture.h"
+#endif
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -504,6 +507,8 @@ namespace stream {
     std::atomic<int> current_total_bitrate_kbps {0};
     std::atomic<int> current_video_bitrate_kbps {0};
     double virtual_display_scale {1.0};
+    bool keep_alive_without_app {false};
+    bool control_registered {false};
     std::atomic<std::uint32_t> packets_sent_since_loss_stats {0};
     std::atomic<bool> client_abr_active {false};
 
@@ -1671,6 +1676,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool has_desktop_webrtc_session = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1713,6 +1719,9 @@ namespace stream {
           // the app terminates before they finish connecting.
           if (session->webrtc) {
             // WebRTC sessions manage their own control/input DataChannels.
+            if (session->keep_alive_without_app) {
+              has_desktop_webrtc_session = true;
+            }
           } else if (!session->control.peer) {
             has_session_awaiting_peer = true;
           } else {
@@ -1763,7 +1772,7 @@ namespace stream {
       }
 
       // Don't break until any pending sessions either expire or connect
-      if (proc::proc.running() == 0 && !has_session_awaiting_peer) {
+      if (proc::proc.running() == 0 && !has_session_awaiting_peer && !has_desktop_webrtc_session) {
         BOOST_LOG(info) << "Process terminated"sv;
         break;
       }
@@ -3343,24 +3352,33 @@ namespace stream {
       });
 
       BOOST_LOG(info) << "Waiting for video to end..."sv;
-      session.videoThread.join();
+      if (session.videoThread.joinable()) {
+        session.videoThread.join();
+      }
       BOOST_LOG(info) << "Waiting for audio to end..."sv;
-      session.audioThread.join();
-      BOOST_LOG(info) << "Waiting for control to end..."sv;
-      session.controlEnd.view();
+      if (session.audioThread.joinable()) {
+        session.audioThread.join();
+      }
+      const bool was_registered = session.control_registered;
+      session.control_registered = false;
+      if (was_registered) {
+        BOOST_LOG(info) << "Waiting for control to end..."sv;
+        session.controlEnd.view();
+      }
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(info) << "Resetting Input..."sv;
       input::reset(session.input);
+      session.input.reset();
 
       if (session.audio.mic_registered) {
-        const auto was_registered = release_mic_session(*session.broadcast_ref.get(), session.launch_session_id);
+        const auto was_mic_registered = release_mic_session(*session.broadcast_ref.get(), session.launch_session_id);
         session.audio.mic_registered = false;
         BOOST_LOG(debug) << "Microphone registration for session " << session.launch_session_id
-                         << (was_registered ? " released"sv : " was already absent"sv);
+                         << (was_mic_registered ? " released"sv : " was already absent"sv);
       }
 
       // If this is the last session, invoke the platform callbacks
-      if (--running_sessions == 0) {
+      if (was_registered && --running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -3394,7 +3412,15 @@ namespace stream {
 
       clipboard::bridge_t::instance().session_started(session.launch_session_id);
 
-      auto addr = boost::asio::ip::make_address(addr_string);
+      boost::system::error_code addr_ec;
+      auto addr = boost::asio::ip::make_address(addr_string, addr_ec);
+      if (addr_ec) {
+        BOOST_LOG(error) << "Invalid session remote address '"sv << addr_string << "': "sv << addr_ec.message();
+        clipboard::bridge_t::instance().session_stopped(session.launch_session_id);
+        session.broadcast_ref = {};
+        session.input.reset();
+        return -1;
+      }
       const auto normalized_addr = net::addr_to_normalized_string(addr);
       session.client_address = normalized_addr;
       session.client_key = !session.client_name.empty() ? session.client_name : normalized_addr;
@@ -3433,6 +3459,7 @@ namespace stream {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
         session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
         session.broadcast_ref->control_server._sessions->push_back(&session);
+        session.control_registered = true;
         session.state.store(state_e::RUNNING, std::memory_order_release);
       }
       {
@@ -3459,6 +3486,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_name = launch_session.client_name;
+      session->keep_alive_without_app = (launch_session.appid == 0);
 
       session->config = config;
       session->virtual_display_scale = config::virtual_display_scale_for_client(
@@ -3710,13 +3738,24 @@ namespace stream {
         return true;
       }
 
+#ifdef __APPLE__
+      const auto requested_range = platf::macos_hdr::dynamic_range_from_view(config::video.vt.capture_dynamic_range_macos);
+      const bool enable_hdr = platf::macos_hdr::virtual_display_should_enable_hdr({
+        .range = requested_range,
+        .platform_supports_hdr = platf::macos_platform_supports_hdr_capture(),
+        .session_requests_hdr = session.config.monitor.dynamicRange > 0,
+      });
+#else
+      const bool enable_hdr = session.config.monitor.dynamicRange > 0;
+#endif
+
       const bool vd_ok = display_device::resize_virtual_display(
         config::video,
         width,
         height,
         session.config.monitor.framerate,
         effective_scale,
-        session.config.monitor.dynamicRange > 0
+        enable_hdr
       );
       if (!vd_ok) {
         width_io = session.config.monitor.width;
@@ -3773,6 +3812,32 @@ namespace stream {
     }
   }  // namespace session
 
+  namespace {
+    std::mutex g_host_prepare_mutex;
+    std::uint64_t g_next_pending_host_token {1};
+    std::unordered_set<std::uint64_t> g_pending_host_tokens;
+    std::unordered_map<std::uint64_t, std::chrono::steady_clock::time_point> g_pending_rtsp_launches;
+    constexpr auto kRtspPendingLaunchTtl = 15s;
+
+    void prune_expired_rtsp_launches_locked(std::chrono::steady_clock::time_point now) {
+      for (auto it = g_pending_rtsp_launches.begin(); it != g_pending_rtsp_launches.end();) {
+        if (now >= it->second) {
+          it = g_pending_rtsp_launches.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
+    bool has_no_active_or_pending_sessions_locked(std::chrono::steady_clock::time_point now) {
+      prune_expired_rtsp_launches_locked(now);
+      return total_active_session_count() == 0 &&
+             session::running_sessions.load(std::memory_order_acquire) == 0 &&
+             g_pending_host_tokens.empty() &&
+             g_pending_rtsp_launches.empty();
+    }
+  }  // namespace
+
   int total_active_session_count() {
     return combined_session_count(rtsp_stream::session_count(), webrtc::session_count());
   }
@@ -3780,10 +3845,10 @@ namespace stream {
   host_session_prepare_result_t prepare_host_session(
     std::shared_ptr<rtsp_stream::launch_session_t> launch_session,
     int appid,
-    bool execute_app
+    bool execute_app,
+    bool track_pending_for_caller
   ) {
-    static std::mutex g_prepare_mutex;
-    std::lock_guard lg {g_prepare_mutex};
+    std::lock_guard lg {g_host_prepare_mutex};
 
     host_session_prepare_result_t result {};
     if (!launch_session) {
@@ -3792,11 +3857,16 @@ namespace stream {
       return result;
     }
 
-    const bool no_active_sessions = (total_active_session_count() == 0);
+    const auto now = std::chrono::steady_clock::now();
+    const bool no_active_sessions = has_no_active_or_pending_sessions_locked(now);
     bool revert_on_failure = false;
+    bool created_virtual_display = false;
     auto revert_guard = util::fail_guard([&]() {
       if (revert_on_failure) {
         display_device::revert_configuration();
+        if (created_virtual_display) {
+          platf::virtual_display_destroy();
+        }
       }
     });
 
@@ -3815,6 +3885,7 @@ namespace stream {
 
       // Create virtual display after encoder probing succeeds (macOS).
       display_device::create_virtual_display(config::video, *launch_session);
+      created_virtual_display = true;
     }
 
     if (execute_app && appid > 0) {
@@ -3824,11 +3895,48 @@ namespace stream {
         result.status_message = "Failed to start the specified application";
         return result;
       }
+      result.launched_app = true;
+    }
+
+    const std::uint64_t token = g_next_pending_host_token++;
+    if (track_pending_for_caller) {
+      g_pending_host_tokens.insert(token);
+    } else {
+      g_pending_rtsp_launches[token] = std::chrono::steady_clock::now() + kRtspPendingLaunchTtl;
     }
 
     revert_on_failure = false;
     result.ok = true;
     result.status_code = 200;
+    result.pending_token = token;
     return result;
+  }
+
+  void release_pending_host_session(
+    std::uint64_t pending_token,
+    bool revert_display_if_idle,
+    bool terminate_launched_app
+  ) {
+    std::lock_guard lg {g_host_prepare_mutex};
+    if (pending_token != 0) {
+      g_pending_host_tokens.erase(pending_token);
+      g_pending_rtsp_launches.erase(pending_token);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!has_no_active_or_pending_sessions_locked(now)) {
+      return;
+    }
+    if (terminate_launched_app && proc::proc.running() > 0) {
+      proc::proc.terminate();
+    }
+    if (revert_display_if_idle) {
+      display_device::revert_configuration();
+      platf::virtual_display_destroy();
+    }
+  }
+
+  void clear_pending_host_sessions() {
+    std::lock_guard lg {g_host_prepare_mutex};
+    g_pending_rtsp_launches.clear();
   }
 }  // namespace stream

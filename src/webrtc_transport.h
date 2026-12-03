@@ -92,6 +92,43 @@ namespace webrtc {
    */
   std::string strip_mdns_candidates(std::string_view sdp);
 
+  struct offer_inspect_result_t {
+    bool valid = false;
+    bool has_video = false;
+    bool has_audio = false;
+    int h265_pt = -1;
+    int h264_pt = -1;
+    int opus_pt = -1;
+  };
+
+  /**
+   * @brief Inspect an incoming SDP offer for negotiated video/audio payload types.
+   */
+  offer_inspect_result_t inspect_offer_sdp(std::string_view sdp);
+
+  struct control_stats_t {
+    double rtt_ms = 0.0;
+    double loss_pct = 0.0;
+    double jitter_ms = 0.0;
+    double decode_ms = 0.0;
+    double jitter_buffer_ms = 0.0;
+    int frames_dropped = 0;
+    int freeze_count = 0;
+    double fps = 0.0;
+    double rx_mbps = 0.0;
+    int video_width = 0;
+    int video_height = 0;
+    int render_width = 0;
+    int render_height = 0;
+    double dpr = 1.0;
+    std::string ice_route;
+  };
+
+  /**
+   * @brief Safely parse a DataChannel `"stats"` JSON payload, tolerating `null` or mistyped fields without throwing.
+   */
+  std::optional<control_stats_t> parse_control_stats_json(std::string_view text) noexcept;
+
   /**
    * @brief Validate that an HTTP Origin header matches the request Host for same-origin HTTPS requests.
    */

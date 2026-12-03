@@ -367,12 +367,9 @@ namespace nvhttp {
     // Populate client scale overrides into config
     for (const auto &dev : client_root.named_devices) {
       if (dev.scale >= 1.0 && dev.scale <= 2.0) {
-        const auto norm_uuid = config::normalize_virtual_display_client_id(dev.uuid);
-        const auto norm_name = config::normalize_virtual_display_client_id(dev.name);
-        const auto norm_uid = config::normalize_virtual_display_client_id(dev.unique_id);
-        if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides[norm_uuid] = dev.scale;
-        if (!norm_name.empty()) config::video.virtual_display_scale_overrides[norm_name] = dev.scale;
-        if (!norm_uid.empty()) config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
+        config::set_virtual_display_scale_override(dev.uuid, dev.scale);
+        config::set_virtual_display_scale_override(dev.name, dev.scale);
+        config::set_virtual_display_scale_override(dev.unique_id, dev.scale);
         BOOST_LOG(info) << "Loaded client scale override: "sv << dev.name << " ("sv << dev.uuid << ") -> "sv << dev.scale;
       }
     }
@@ -1003,18 +1000,14 @@ namespace nvhttp {
       if (named_cert.uuid == uuid) {
         named_cert.scale = scale;
 
-        const auto norm_uuid = config::normalize_virtual_display_client_id(named_cert.uuid);
-        const auto norm_name = config::normalize_virtual_display_client_id(named_cert.name);
-        const auto norm_uid = config::normalize_virtual_display_client_id(named_cert.unique_id);
-
         if (scale >= 1.0 && scale <= 2.0) {
-          if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides[norm_uuid] = scale;
-          if (!norm_name.empty()) config::video.virtual_display_scale_overrides[norm_name] = scale;
-          if (!norm_uid.empty()) config::video.virtual_display_scale_overrides[norm_uid] = scale;
+          config::set_virtual_display_scale_override(named_cert.uuid, scale);
+          config::set_virtual_display_scale_override(named_cert.name, scale);
+          config::set_virtual_display_scale_override(named_cert.unique_id, scale);
         } else {
-          if (!norm_uuid.empty()) config::video.virtual_display_scale_overrides.erase(norm_uuid);
-          if (!norm_name.empty()) config::video.virtual_display_scale_overrides.erase(norm_name);
-          if (!norm_uid.empty()) config::video.virtual_display_scale_overrides.erase(norm_uid);
+          config::erase_virtual_display_scale_override(named_cert.uuid);
+          config::erase_virtual_display_scale_override(named_cert.name);
+          config::erase_virtual_display_scale_override(named_cert.unique_id);
         }
 
         save_state();
@@ -1061,6 +1054,8 @@ namespace nvhttp {
 
     pt::ptree tree;
     bool revert_display_configuration {false};
+    bool launched_app {false};
+    std::uint64_t pending_host_token {0};
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
@@ -1072,8 +1067,8 @@ namespace nvhttp {
       response->write(data.str());
       response->close_connection_after_response = true;
 
-      if (revert_display_configuration) {
-        display_device::revert_configuration();
+      if (pending_host_token != 0 || revert_display_configuration) {
+        stream::release_pending_host_session(pending_host_token, revert_display_configuration, launched_app);
       }
     });
 
@@ -1129,10 +1124,7 @@ namespace nvhttp {
                   save_state();
                 }
                 if (dev.scale >= 1.0 && dev.scale <= 2.0) {
-                  const auto norm_uid = config::normalize_virtual_display_client_id(launch_session->unique_id);
-                  if (!norm_uid.empty()) {
-                    config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
-                  }
+                  config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
                 }
                 break;
               }
@@ -1151,10 +1143,7 @@ namespace nvhttp {
           launch_session->client_name = dev.name;
           launch_session->client_uuid = dev.uuid;
           if (dev.scale >= 1.0 && dev.scale <= 2.0) {
-            const auto norm_uid = config::normalize_virtual_display_client_id(launch_session->unique_id);
-            if (!norm_uid.empty()) {
-              config::video.virtual_display_scale_overrides[norm_uid] = dev.scale;
-            }
+            config::set_virtual_display_scale_override(launch_session->unique_id, dev.scale);
           }
           break;
         }
@@ -1180,6 +1169,8 @@ namespace nvhttp {
       return;
     }
     revert_display_configuration = prep.configured_display;
+    launched_app = prep.launched_app;
+    pending_host_token = prep.pending_token;
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
@@ -1197,12 +1188,16 @@ namespace nvhttp {
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
+    launched_app = false;
+    pending_host_token = 0;
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
+    bool revert_display_configuration {false};
+    std::uint64_t pending_host_token {0};
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
@@ -1213,6 +1208,10 @@ namespace nvhttp {
       pt::write_xml(data, tree);
       response->write(data.str());
       response->close_connection_after_response = true;
+
+      if (pending_host_token != 0 || revert_display_configuration) {
+        stream::release_pending_host_session(pending_host_token, revert_display_configuration, false);
+      }
     });
 
     auto current_appid = proc::proc.running();
@@ -1263,6 +1262,8 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_message", prep.status_message);
       return;
     }
+    revert_display_configuration = prep.configured_display;
+    pending_host_token = prep.pending_token;
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
@@ -1277,6 +1278,9 @@ namespace nvhttp {
     tree.put("root.resume", 1);
 
     rtsp_stream::launch_session_raise(launch_session);
+
+    revert_display_configuration = false;
+    pending_host_token = 0;
   }
 
   void cancel(resp_https_t response, req_https_t request) {
@@ -1296,6 +1300,7 @@ namespace nvhttp {
 
     rtsp_stream::terminate_sessions();
     webrtc::terminate_sessions();
+    stream::clear_pending_host_sessions();
 
     if (proc::proc.running() > 0) {
       proc::proc.terminate();

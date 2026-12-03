@@ -4,6 +4,9 @@
  */
 #pragma once
 
+// standard includes
+#include <mutex>
+
 // local includes
 #include "entry_handler.h"
 #include "thread_pool.h"
@@ -22,6 +25,11 @@ extern thread_pool_util::ThreadPool task_pool;
  * @brief A boolean flag to indicate whether the cursor should be displayed.
  */
 extern bool display_cursor;
+
+/**
+ * @brief Mutex serializing cross-thread updates to `display_cursor`.
+ */
+inline std::mutex display_cursor_mutex;
 
 #ifdef _WIN32
   // Declare global singleton used for NVIDIA control panel modifications

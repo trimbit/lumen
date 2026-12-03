@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -20,6 +21,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -346,7 +348,7 @@ namespace webrtc {
     struct offer_audio_info_t {
       bool present = false;
       std::string mid = "1";
-      int opus_pt = 111;
+      int opus_pt = -1;
       rtc::Description::Direction direction = rtc::Description::Direction::RecvOnly;
     };
 
@@ -526,7 +528,71 @@ namespace webrtc {
       std::shared_ptr<webrtc_session_sink_t> sink;
     };
 
-    std::mutex g_prepare_mutex;
+    std::string json_string_or(const nlohmann::json &obj, const char *key, std::string def = {}) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_string()) {
+        return def;
+      }
+      return it->get<std::string>();
+    }
+
+    int json_int_or(const nlohmann::json &obj, const char *key, int def = 0) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) {
+        return def;
+      }
+      if (it->is_number_integer()) {
+        const auto v = it->get<std::int64_t>();
+        return static_cast<int>(std::clamp<std::int64_t>(v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+      }
+      if (it->is_number_unsigned()) {
+        const auto v = it->get<std::uint64_t>();
+        return static_cast<int>(std::min<std::uint64_t>(v, static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
+      }
+      const double d = it->get<double>();
+      if (!std::isfinite(d)) {
+        return def;
+      }
+      return static_cast<int>(std::clamp(d, static_cast<double>(std::numeric_limits<int>::min()), static_cast<double>(std::numeric_limits<int>::max())));
+    }
+
+    double json_double_or(const nlohmann::json &obj, const char *key, double def = 0.0) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) {
+        return def;
+      }
+      const double d = it->get<double>();
+      return std::isfinite(d) ? d : def;
+    }
+
+    bool json_bool_or(const nlohmann::json &obj, const char *key, bool def = false) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_boolean()) {
+        return def;
+      }
+      return it->get<bool>();
+    }
+
+    control_stats_t parse_control_stats_object(const nlohmann::json &msg) {
+      control_stats_t stats {};
+      stats.rtt_ms = json_double_or(msg, "rttMs", 0.0);
+      stats.loss_pct = json_double_or(msg, "lossPct", 0.0);
+      stats.jitter_ms = json_double_or(msg, "jitterMs", 0.0);
+      stats.decode_ms = json_double_or(msg, "decodeMs", 0.0);
+      stats.jitter_buffer_ms = json_double_or(msg, "jitterBufferMs", 0.0);
+      stats.frames_dropped = json_int_or(msg, "framesDropped", 0);
+      stats.freeze_count = json_int_or(msg, "freezeCount", 0);
+      stats.fps = json_double_or(msg, "fps", 0.0);
+      stats.rx_mbps = json_double_or(msg, "bitrateMbps", 0.0);
+      stats.video_width = json_int_or(msg, "videoWidth", 0);
+      stats.video_height = json_int_or(msg, "videoHeight", 0);
+      stats.render_width = json_int_or(msg, "renderWidth", 0);
+      stats.render_height = json_int_or(msg, "renderHeight", 0);
+      stats.dpr = json_double_or(msg, "dpr", 1.0);
+      stats.ice_route = json_string_or(msg, "iceRoute", {});
+      return stats;
+    }
+
     std::mutex g_sessions_mutex;
     std::unordered_map<std::string, std::shared_ptr<managed_session_t>> g_sessions;
     int g_pending_sessions {0};
@@ -599,7 +665,8 @@ namespace webrtc {
               }
             } else if (pt == 206 && (fmt == 1 || fmt == 4) && pkt_len >= sizeof(rtc::RtcpFbHeader)) {
               // PLI (fmt=1) or FIR (fmt=4)
-              if (on_pli_) {
+              const auto *fb = reinterpret_cast<const rtc::RtcpFbHeader *>(msg->data() + offset);
+              if (fb->mediaSourceSSRC() == media_ssrc_ && on_pli_) {
                 on_pli_();
               }
             } else if (pt == 206 && fmt == 15 && on_remb_) {
@@ -651,6 +718,7 @@ namespace webrtc {
       explicit webrtc_session_sink_t(init_t cfg):
           cfg_ {std::move(cfg)},
           target_video_bitrate_kbps_ {std::max(1000, cfg_.initial_video_bitrate_kbps)},
+          configured_total_bitrate_kbps_ {std::max(dynamic_param::min_bitrate_kbps, cfg_.configured_total_bitrate_kbps)},
           video_rtp_config_ {std::make_shared<rtc::RtpPacketizationConfig>(
             cfg_.video_ssrc,
             cfg_.cname,
@@ -658,11 +726,11 @@ namespace webrtc {
             rtc::RtpPacketizer::VideoClockRate
           )},
           rtx_cache_ {512, 30ms},
-          enable_abr_ {cfg_.enable_abr} {
+          enable_abr_ {cfg_.enable_abr || config::stream.auto_bitrate} {
         video_rtp_config_->playoutDelayId = cfg_.playout_delay_ext_id;
         video_rtp_config_->playoutDelayMin = 0;
         video_rtp_config_->playoutDelayMax = 0;  // min=0/max=0 enables Chromium zero-latency render path
-        if (cfg_.mid_ext_id > 0 && !cfg_.video_mid.empty()) {
+        if (cfg_.mid_ext_id > 0 && !cfg_.video_mid.empty() && cfg_.video_mid.size() <= 16) {
           video_rtp_config_->midId = cfg_.mid_ext_id;
           video_rtp_config_->mid = cfg_.video_mid;
         }
@@ -685,6 +753,35 @@ namespace webrtc {
 
       ~webrtc_session_sink_t() override {
         close();
+      }
+
+      [[nodiscard]] bool has_peer_failed() const noexcept {
+        return peer_failed_.load(std::memory_order_acquire);
+      }
+
+      void start_connect_timeout() {
+        if (closed_.load(std::memory_order_acquire) || ever_connected_.load(std::memory_order_acquire)) {
+          return;
+        }
+        auto self_weak = weak_from_this();
+        std::lock_guard lg {connect_timeout_mutex_};
+        if (connect_timeout_task_id_) {
+          return;
+        }
+        connect_timeout_task_id_ = task_pool.pushDelayed([self_weak]() {
+          if (auto s = self_weak.lock()) {
+            {
+              std::lock_guard tlg {s->connect_timeout_mutex_};
+              s->connect_timeout_task_id_.reset();
+            }
+            if (!s->closed_.load(std::memory_order_acquire) &&
+                !s->ever_connected_.load(std::memory_order_acquire)) {
+              BOOST_LOG(warning) << "WebRTC ["sv << s->cfg_.session_id
+                                 << "]: PeerConnection failed to reach Connected within 30s, stopping session"sv;
+              schedule_async_stop(s->cfg_.session_id);
+            }
+          }
+        }, 30s).task_id;
       }
 
       void bind_stream_session(std::weak_ptr<stream::session_t> stream_session) {
@@ -781,6 +878,8 @@ namespace webrtc {
             }
             BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: PeerConnection state="sv << state;
             if (state == rtc::PeerConnection::State::Connected) {
+              self->ever_connected_.store(true, std::memory_order_release);
+              self->cancel_connect_timeout();
               const auto prev = self->disconnect_gen_.fetch_add(1, std::memory_order_acq_rel);
               if (prev > 0 && !self->closed_.load(std::memory_order_acquire)) {
                 BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: ICE recovered within grace period, requesting IDR"sv;
@@ -809,6 +908,8 @@ namespace webrtc {
               }
             } else if (state == rtc::PeerConnection::State::Failed ||
                        state == rtc::PeerConnection::State::Closed) {
+              self->peer_failed_.store(true, std::memory_order_release);
+              self->cancel_connect_timeout();
               if (!self->closed_.load(std::memory_order_acquire)) {
                 schedule_async_stop(self->cfg_.session_id);
               }
@@ -887,6 +988,10 @@ namespace webrtc {
 
         {
           std::lock_guard qlock {pacer_mutex_};
+          if (is_idr && backlog_exceeded && !pacer_queue_.empty()) {
+            pacer_queue_.clear();
+            queued_bytes_ = 0;
+          }
           for (auto &pkt : packets) {
             if (!pkt || pkt->size() < 12) {
               continue;
@@ -1012,6 +1117,7 @@ namespace webrtc {
 
         const bool external_close = !stopping_by_manager_.load(std::memory_order_acquire);
 
+        cancel_connect_timeout();
         video_open_.store(false, std::memory_order_release);
         audio_open_.store(false, std::memory_order_release);
 
@@ -1022,20 +1128,41 @@ namespace webrtc {
         }
 
         {
-          std::lock_guard lg {dc_mutex_};
-          if (control_dc_) {
-            try {
-              control_dc_->close();
-            } catch (...) {
-            }
-            control_dc_.reset();
+          std::lock_guard lg {resize_mutex_};
+          resize_stopping_ = true;
+          has_pending_resize_ = false;
+        }
+        resize_cv_.notify_all();
+        if (resize_thread_.joinable() && resize_thread_.get_id() != std::this_thread::get_id()) {
+          resize_thread_.join();
+        }
+
+        if (pc_) {
+          try {
+            pc_->resetCallbacks();
+          } catch (...) {
           }
-          if (motion_dc_) {
-            try {
-              motion_dc_->close();
-            } catch (...) {
-            }
-            motion_dc_.reset();
+        }
+
+        std::shared_ptr<rtc::DataChannel> old_control_dc;
+        std::shared_ptr<rtc::DataChannel> old_motion_dc;
+        {
+          std::lock_guard lg {dc_mutex_};
+          old_control_dc = std::move(control_dc_);
+          old_motion_dc = std::move(motion_dc_);
+        }
+        if (old_control_dc) {
+          try {
+            old_control_dc->resetCallbacks();
+            old_control_dc->close();
+          } catch (...) {
+          }
+        }
+        if (old_motion_dc) {
+          try {
+            old_motion_dc->resetCallbacks();
+            old_motion_dc->close();
+          } catch (...) {
           }
         }
 
@@ -1053,7 +1180,6 @@ namespace webrtc {
         }
         if (pc_) {
           try {
-            pc_->resetCallbacks();
             pc_->close();
           } catch (...) {
           }
@@ -1065,6 +1191,18 @@ namespace webrtc {
       }
 
     private:
+      void cancel_connect_timeout() {
+        std::optional<task_pool_util::TaskPool::task_id_t> id;
+        {
+          std::lock_guard lg {connect_timeout_mutex_};
+          id = connect_timeout_task_id_;
+          connect_timeout_task_id_.reset();
+        }
+        if (id) {
+          task_pool.cancel(*id);
+        }
+      }
+
       double effective_pacing_bps() const noexcept {
         const double target_bps = static_cast<double>(target_video_bitrate_kbps_.load(std::memory_order_relaxed)) * 1000.0;
         // Never trickle frames slower than 40 Mbps so even large IDR frames clear in <10ms
@@ -1110,9 +1248,25 @@ namespace webrtc {
 
         auto self_weak = weak_from_this();
         if (label == "control") {
+          std::shared_ptr<rtc::DataChannel> prev_dc;
           {
             std::lock_guard lg {dc_mutex_};
-            control_dc_ = dc;
+            if (closed_.load(std::memory_order_acquire)) {
+              try {
+                dc->resetCallbacks();
+                dc->close();
+              } catch (...) {
+              }
+              return;
+            }
+            prev_dc = std::exchange(control_dc_, dc);
+          }
+          if (prev_dc && prev_dc != dc) {
+            try {
+              prev_dc->resetCallbacks();
+              prev_dc->close();
+            } catch (...) {
+            }
           }
           dc->onMessage(
             [self_weak](rtc::binary data) {
@@ -1127,9 +1281,25 @@ namespace webrtc {
             }
           );
         } else if (label == "motion") {
+          std::shared_ptr<rtc::DataChannel> prev_dc;
           {
             std::lock_guard lg {dc_mutex_};
-            motion_dc_ = dc;
+            if (closed_.load(std::memory_order_acquire)) {
+              try {
+                dc->resetCallbacks();
+                dc->close();
+              } catch (...) {
+              }
+              return;
+            }
+            prev_dc = std::exchange(motion_dc_, dc);
+          }
+          if (prev_dc && prev_dc != dc) {
+            try {
+              prev_dc->resetCallbacks();
+              prev_dc->close();
+            } catch (...) {
+            }
           }
           dc->onMessage(
             [self_weak](rtc::binary data) {
@@ -1163,179 +1333,187 @@ namespace webrtc {
         if (closed_.load(std::memory_order_acquire) || text.empty()) {
           return;
         }
-        nlohmann::json msg;
         try {
-          msg = nlohmann::json::parse(text);
-        } catch (...) {
-          return;
-        }
-        if (!msg.is_object()) {
-          return;
-        }
-        const auto type = msg.value("type", std::string {});
-        if (type == "idr") {
-          request_idr_throttled();
-        } else if (type == "resize") {
-          const int req_w = msg.value("width", 0);
-          const int req_h = msg.value("height", 0);
-          std::optional<double> req_scale;
-          if (msg.contains("scale") && msg["scale"].is_number()) {
-            const double s = msg["scale"].get<double>();
-            if (std::isfinite(s) && s >= 1.0 && s <= 2.0) {
-              req_scale = s;
-            }
-          }
-          const bool has_dims = (req_w >= 640 && req_h >= 360);
-          if (has_dims || req_scale.has_value()) {
-            schedule_resize(has_dims ? req_w : 0, has_dims ? req_h : 0, req_scale);
-          }
-        } else if (type == "set_scale") {
-          if (msg.contains("scale") && msg["scale"].is_number()) {
-            const double req_scale = msg["scale"].get<double>();
-            if (std::isfinite(req_scale) && req_scale >= 1.0 && req_scale <= 2.0) {
-              schedule_resize(0, 0, req_scale);
-            }
-          }
-        } else if (type == "set_bitrate") {
-          const int req_kbps = std::clamp(msg.value("bitrateKbps", 0), 1000, 150000);
-          if (auto ss = lock_stream_session()) {
-            const auto key = stream::session::client_key(*ss);
-            const bool ok = stream::session::set_session_bitrate(key, req_kbps, false);
-            const int actual = stream::session::current_total_bitrate_kbps(*ss);
-            if (ok) {
-              BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live bitrate set to "sv << actual << " Kbps"sv;
-            }
-            send_control_json({
-              {"type", "bitrate"},
-              {"ok", ok},
-              {"bitrateKbps", actual},
-            });
-          }
-        } else if (type == "set_abr") {
-          const bool enabled = msg.value("enabled", false);
-          enable_abr_.store(enabled, std::memory_order_release);
-          BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live ABR="sv << (enabled ? "on"sv : "off"sv);
-          send_control_json({
-            {"type", "abr"},
-            {"enabled", enabled},
-          });
-        } else if (type == "switch_display") {
-          const int idx = msg.value("index", -1);
-          if (idx >= 0) {
-            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: switching display to index="sv << idx;
-            mail::man->event<int>(mail::switch_display)->raise(idx);
-            send_control_json({
-              {"type", "display_switched"},
-              {"index", idx},
-            });
-          }
-        } else if (type == "set_host_cursor") {
-          const bool show = msg.contains("enabled") ? msg.value("enabled", true) : !display_cursor;
-          display_cursor = show;
-          config::save_show_cursor(display_cursor);
-          mail::man->event<bool>(mail::switch_cursor)->raise(display_cursor);
-          BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host cursor="sv << (display_cursor ? "on"sv : "off"sv);
-          send_control_json({
-            {"type", "host_cursor"},
-            {"enabled", display_cursor},
-          });
-        } else if (type == "stats") {
-          auto ss = lock_stream_session();
-          if (!ss) {
+          nlohmann::json msg = nlohmann::json::parse(text);
+          if (!msg.is_object()) {
             return;
           }
-          const double rtt_ms = msg.value("rttMs", 0.0);
-          const double loss_pct = msg.value("lossPct", 0.0);
-          const double jitter_ms = msg.value("jitterMs", 0.0);
-          const double decode_ms = msg.value("decodeMs", 0.0);
-          const double jb_ms = msg.value("jitterBufferMs", 0.0);
-          const int dropped = msg.value("framesDropped", 0);
-          const int freezes = msg.value("freezeCount", 0);
-          const double fps = msg.value("fps", 0.0);
-          const double rx_mbps = msg.value("bitrateMbps", 0.0);
-          const int video_w = msg.value("videoWidth", 0);
-          const int video_h = msg.value("videoHeight", 0);
-          const int render_w = msg.value("renderWidth", 0);
-          const int render_h = msg.value("renderHeight", 0);
-          const double dpr = msg.value("dpr", 1.0);
-          const std::string ice_route = msg.value("iceRoute", std::string {});
-          const auto now = std::chrono::steady_clock::now();
-          int remb_cap_kbps = 0;
-          int last_remb_kbps = 0;
-          {
-            std::lock_guard lg {remb_mutex_};
-            remb_cap_kbps = remb_controller_.fresh_cap_kbps(now);
-            last_remb_kbps = remb_controller_.last_remb_kbps();
-          }
-          {
-            if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
-              last_stats_log_ = now;
-              BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << fps
-                              << " rx="sv << rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
-                              << "Kbps remb="sv << last_remb_kbps << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
-                              << "ms jb="sv << jb_ms << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%'
-                              << " drop="sv << dropped << " frz="sv << freezes
-                              << " ice="sv << (ice_route.empty() ? "unknown"sv : std::string_view(ice_route))
-                              << " vid="sv << video_w << 'x' << video_h
-                              << " ren="sv << render_w << 'x' << render_h << '@' << dpr << 'x';
+          const auto type = json_string_or(msg, "type");
+          if (type == "idr") {
+            request_idr_throttled();
+          } else if (type == "resize") {
+            const int req_w = json_int_or(msg, "width", 0);
+            const int req_h = json_int_or(msg, "height", 0);
+            std::optional<double> req_scale;
+            if (const auto it = msg.find("scale"); it != msg.end() && it->is_number()) {
+              const double s = it->get<double>();
+              if (std::isfinite(s) && s >= 1.0 && s <= 2.0) {
+                req_scale = s;
+              }
             }
-          }
-          if (enable_abr_.load(std::memory_order_relaxed) || config::stream.auto_bitrate) {
-            const auto key = stream::session::client_key(*ss);
-            const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
-            const auto action = abr::process_feedback(
-              key,
-              abr::network_feedback_t {
-                .packet_loss = loss_pct,
-                .rtt_ms = rtt_ms,
-                .decode_fps = fps,
-                .dropped_frames = 0,
-                .current_bitrate_kbps = cur_bitrate,
-                .remb_cap_kbps = remb_cap_kbps,
-              },
-              now
-            );
-            if (action.new_bitrate_kbps > 0) {
-              BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
-                              << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-              stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
+            const bool has_dims = (req_w >= 640 && req_h >= 360);
+            if (has_dims || req_scale.has_value()) {
+              schedule_resize(has_dims ? req_w : 0, has_dims ? req_h : 0, req_scale);
+            }
+          } else if (type == "set_scale") {
+            if (const auto it = msg.find("scale"); it != msg.end() && it->is_number()) {
+              const double req_scale = it->get<double>();
+              if (std::isfinite(req_scale) && req_scale >= 1.0 && req_scale <= 2.0) {
+                schedule_resize(0, 0, req_scale);
+              }
+            }
+          } else if (type == "set_bitrate") {
+            const int req_kbps = std::clamp(json_int_or(msg, "bitrateKbps", 0), 1000, 150000);
+            if (auto ss = lock_stream_session()) {
+              const auto key = stream::session::client_key(*ss);
+              const bool ok = stream::session::set_session_bitrate(key, req_kbps, false);
+              const int actual = stream::session::current_total_bitrate_kbps(*ss);
+              if (ok) {
+                configured_total_bitrate_kbps_.store(actual, std::memory_order_relaxed);
+                abr::update_current_bitrate(key, actual, config::video.max_bitrate);
+                BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live bitrate set to "sv << actual << " Kbps"sv;
+              }
               send_control_json({
                 {"type", "bitrate"},
-                {"ok", true},
-                {"bitrateKbps", action.new_bitrate_kbps},
-                {"reason", action.reason},
+                {"ok", ok},
+                {"bitrateKbps", actual},
               });
             }
+          } else if (type == "set_abr") {
+            const bool enabled = json_bool_or(msg, "enabled", false);
+            enable_abr_.store(enabled, std::memory_order_release);
+            if (auto ss = lock_stream_session()) {
+              const auto key = stream::session::client_key(*ss);
+              if (enabled) {
+                const int cur = stream::session::current_total_bitrate_kbps(*ss);
+                const int ceil_kbps = std::max(cur, configured_total_bitrate_kbps_.load(std::memory_order_relaxed));
+                abr::config_t abr_cfg;
+                abr_cfg.enabled = true;
+                abr_cfg.min_bitrate_kbps = std::min(2000, ceil_kbps);
+                abr_cfg.max_bitrate_kbps = ceil_kbps;
+                abr_cfg.mode = abr::mode_e::low_latency;
+                abr::enable(key, abr_cfg, cur, config::video.max_bitrate);
+              } else {
+                abr::disable(key);
+              }
+            }
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live ABR="sv << (enabled ? "on"sv : "off"sv);
+            send_control_json({
+              {"type", "abr"},
+              {"enabled", enabled},
+            });
+          } else if (type == "switch_display") {
+            const int idx = json_int_or(msg, "index", -1);
+            if (idx >= 0) {
+              BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: switching display to index="sv << idx;
+              mail::man->event<int>(mail::switch_display)->raise(idx);
+              send_control_json({
+                {"type", "display_switched"},
+                {"index", idx},
+              });
+            }
+          } else if (type == "set_host_cursor") {
+            bool show = true;
+            {
+              std::lock_guard lg {display_cursor_mutex};
+              show = msg.contains("enabled") ? json_bool_or(msg, "enabled", display_cursor) : !display_cursor;
+              display_cursor = show;
+            }
+            config::save_show_cursor(show);
+            mail::man->event<bool>(mail::switch_cursor)->raise(show);
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host cursor="sv << (show ? "on"sv : "off"sv);
+            send_control_json({
+              {"type", "host_cursor"},
+              {"enabled", show},
+            });
+          } else if (type == "stats") {
+            auto ss = lock_stream_session();
+            if (!ss) {
+              return;
+            }
+            const auto stats = parse_control_stats_object(msg);
+            const auto now = std::chrono::steady_clock::now();
+            int remb_cap_kbps = 0;
+            int last_remb_kbps = 0;
+            {
+              std::lock_guard lg {remb_mutex_};
+              remb_cap_kbps = remb_controller_.fresh_cap_kbps(now);
+              last_remb_kbps = remb_controller_.last_remb_kbps();
+            }
+            if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
+              last_stats_log_ = now;
+              BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << stats.fps
+                              << " rx="sv << stats.rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
+                              << "Kbps remb="sv << last_remb_kbps << "Kbps rtt="sv << stats.rtt_ms << "ms dec="sv << stats.decode_ms
+                              << "ms jb="sv << stats.jitter_buffer_ms << "ms jitter="sv << stats.jitter_ms << "ms loss="sv << stats.loss_pct << '%'
+                              << " drop="sv << stats.frames_dropped << " frz="sv << stats.freeze_count
+                              << " ice="sv << (stats.ice_route.empty() ? "unknown"sv : std::string_view(stats.ice_route))
+                              << " vid="sv << stats.video_width << 'x' << stats.video_height
+                              << " ren="sv << stats.render_width << 'x' << stats.render_height << '@' << stats.dpr << 'x';
+            }
+            if (enable_abr_.load(std::memory_order_acquire)) {
+              const auto key = stream::session::client_key(*ss);
+              const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+              const auto action = abr::process_feedback(
+                key,
+                abr::network_feedback_t {
+                  .packet_loss = stats.loss_pct,
+                  .rtt_ms = stats.rtt_ms,
+                  .decode_fps = stats.fps,
+                  .dropped_frames = 0,
+                  .current_bitrate_kbps = cur_bitrate,
+                  .remb_cap_kbps = remb_cap_kbps,
+                },
+                now
+              );
+              if (action.new_bitrate_kbps > 0) {
+                BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
+                                << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
+                stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false);
+                send_control_json({
+                  {"type", "bitrate"},
+                  {"ok", true},
+                  {"bitrateKbps", action.new_bitrate_kbps},
+                  {"reason", action.reason},
+                });
+              }
+            }
+          } else if (type == "clipboard_text") {
+            if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
+              return;
+            }
+            const auto content = json_string_or(msg, "text");
+            if (content.size() > clipboard::max_blob_bytes) {
+              return;
+            }
+            clipboard::item_t item;
+            item.text = clipboard::payload_t(content.begin(), content.end());
+            const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+            for (auto &frame : frames) {
+              clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+            }
+          } else if (type == "clipboard_png") {
+            if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
+              return;
+            }
+            const auto b64 = json_string_or(msg, "base64");
+            constexpr std::size_t kMaxBase64Bytes = ((clipboard::max_blob_bytes + 2) / 3) * 4 + 64;
+            if (b64.empty() || b64.size() > kMaxBase64Bytes) {
+              return;
+            }
+            auto decoded = base64_decode(b64);
+            if (!decoded || decoded->empty() || decoded->size() > clipboard::max_blob_bytes) {
+              return;
+            }
+            clipboard::item_t item;
+            item.png = std::move(*decoded);
+            const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+            for (auto &frame : frames) {
+              clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+            }
           }
-        } else if (type == "clipboard_text") {
-          if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
-            return;
-          }
-          const auto content = msg.value("text", std::string {});
-          if (content.size() > clipboard::max_blob_bytes) {
-            return;
-          }
-          clipboard::item_t item;
-          item.text = clipboard::payload_t(content.begin(), content.end());
-          const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
-          for (auto &frame : frames) {
-            clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
-          }
-        } else if (type == "clipboard_png") {
-          if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
-            return;
-          }
-          const auto b64 = msg.value("base64", std::string {});
-          auto decoded = base64_decode(b64);
-          if (!decoded || decoded->empty() || decoded->size() > clipboard::max_blob_bytes) {
-            return;
-          }
-          clipboard::item_t item;
-          item.png = std::move(*decoded);
-          const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
-          for (auto &frame : frames) {
-            clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
-          }
+        } catch (const std::exception &e) {
+          BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: control JSON error: "sv << e.what();
         }
       }
 
@@ -1603,7 +1781,13 @@ namespace webrtc {
       std::atomic<bool> stopping_by_manager_ {false};
       std::atomic<bool> video_open_ {false};
       std::atomic<bool> audio_open_ {false};
+      std::atomic<bool> peer_failed_ {false};
+      std::atomic<bool> ever_connected_ {false};
       std::atomic<int> target_video_bitrate_kbps_;
+      std::atomic<int> configured_total_bitrate_kbps_;
+
+      std::mutex connect_timeout_mutex_;
+      std::optional<task_pool_util::TaskPool::task_id_t> connect_timeout_task_id_;
 
       std::mutex session_ref_mutex_;
       std::weak_ptr<stream::session_t> stream_session_;
@@ -1621,10 +1805,66 @@ namespace webrtc {
       bool video_epoch_set_ = false;
       std::chrono::steady_clock::time_point video_epoch_ {};
 
+      void resize_loop() {
+        platf::set_thread_name("webrtc::resize");
+        while (true) {
+          int w = 0;
+          int h = 0;
+          double target_scale = 1.0;
+          {
+            std::unique_lock lk {resize_mutex_};
+            resize_cv_.wait(lk, [this]() {
+              return resize_stopping_ || closed_.load(std::memory_order_acquire) || has_pending_resize_;
+            });
+            if (resize_stopping_ || closed_.load(std::memory_order_acquire)) {
+              return;
+            }
+            w = pending_resize_w_;
+            h = pending_resize_h_;
+            target_scale = pending_resize_scale_.value_or(cfg_.scale);
+            pending_resize_w_ = 0;
+            pending_resize_h_ = 0;
+            pending_resize_scale_.reset();
+            has_pending_resize_ = false;
+          }
+          auto ss = lock_stream_session();
+          if (closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+          if (!ss) {
+            continue;
+          }
+          const bool ok = stream::session::resize_session(*ss, w, h, target_scale);
+          if (ok) {
+            std::lock_guard lg {resize_mutex_};
+            cfg_.scale = target_scale;
+          }
+          if (closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+          auto dc = get_control_dc();
+          if (dc && dc->isOpen()) {
+            nlohmann::json reply {
+              {"type", "resized"},
+              {"ok", ok},
+              {"width", w},
+              {"height", h},
+              {"scale", target_scale},
+            };
+            try {
+              dc->send(reply.dump());
+            } catch (...) {
+            }
+          }
+        }
+      }
+
       void schedule_resize(int width, int height, std::optional<double> scale = std::nullopt) {
-        bool spawn = false;
         {
           std::lock_guard lg {resize_mutex_};
+          if (resize_stopping_ || closed_.load(std::memory_order_acquire)) {
+            return;
+          }
           if (width > 0 && height > 0) {
             pending_resize_w_ = width;
             pending_resize_h_ = height;
@@ -1633,64 +1873,13 @@ namespace webrtc {
             pending_resize_scale_ = *scale;
           }
           has_pending_resize_ = true;
-          if (!resize_worker_running_) {
-            resize_worker_running_ = true;
-            spawn = true;
+          if (!resize_thread_.joinable()) {
+            resize_thread_ = std::thread([this]() {
+              resize_loop();
+            });
           }
         }
-        if (!spawn) {
-          return;
-        }
-        auto self = shared_from_this();
-        std::thread([self = std::move(self)]() {
-          platf::set_thread_name("webrtc::resize");
-          while (!self->closed_.load(std::memory_order_acquire)) {
-            int w = 0;
-            int h = 0;
-            double target_scale = 1.0;
-            {
-              std::lock_guard lg {self->resize_mutex_};
-              if (!self->has_pending_resize_) {
-                self->resize_worker_running_ = false;
-                return;
-              }
-              w = self->pending_resize_w_;
-              h = self->pending_resize_h_;
-              target_scale = self->pending_resize_scale_.value_or(self->cfg_.scale);
-              self->pending_resize_w_ = 0;
-              self->pending_resize_h_ = 0;
-              self->pending_resize_scale_.reset();
-              self->has_pending_resize_ = false;
-            }
-            auto ss = self->lock_stream_session();
-            if (!ss) {
-              std::lock_guard lg {self->resize_mutex_};
-              self->resize_worker_running_ = false;
-              return;
-            }
-            const bool ok = stream::session::resize_session(*ss, w, h, target_scale);
-            if (ok) {
-              std::lock_guard lg {self->resize_mutex_};
-              self->cfg_.scale = target_scale;
-            }
-            auto dc = self->get_control_dc();
-            if (dc && dc->isOpen()) {
-              nlohmann::json reply {
-                {"type", "resized"},
-                {"ok", ok},
-                {"width", w},
-                {"height", h},
-                {"scale", target_scale},
-              };
-              try {
-                dc->send(reply.dump());
-              } catch (...) {
-              }
-            }
-          }
-          std::lock_guard lg {self->resize_mutex_};
-          self->resize_worker_running_ = false;
-        }).detach();
+        resize_cv_.notify_one();
       }
 
       void handle_remb(std::uint64_t remb_bps) {
@@ -1705,9 +1894,10 @@ namespace webrtc {
 
         const auto now = std::chrono::steady_clock::now();
         const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+        const int configured_total = configured_total_bitrate_kbps_.load(std::memory_order_relaxed);
         const int host_max = (config::video.max_bitrate > 0) ?
-                               std::min(cfg_.configured_total_bitrate_kbps, config::video.max_bitrate) :
-                               cfg_.configured_total_bitrate_kbps;
+                               std::min(configured_total, config::video.max_bitrate) :
+                               configured_total;
         const int max_bitrate = std::max(dynamic_param::min_bitrate_kbps, std::max(host_max, cur_bitrate));
         const int min_bitrate = std::min(2000, max_bitrate);
 
@@ -1744,7 +1934,7 @@ namespace webrtc {
           );
         }
 
-        if (!enable_abr_.load(std::memory_order_relaxed) && !config::stream.auto_bitrate) {
+        if (!enable_abr_.load(std::memory_order_acquire)) {
           return;
         }
 
@@ -1775,11 +1965,13 @@ namespace webrtc {
       double last_send_rate_kbps_ = 0.0;
 
       std::mutex resize_mutex_;
+      std::condition_variable resize_cv_;
       int pending_resize_w_ {0};
       int pending_resize_h_ {0};
       std::optional<double> pending_resize_scale_;
       bool has_pending_resize_ {false};
-      bool resize_worker_running_ {false};
+      bool resize_stopping_ {false};
+      std::thread resize_thread_;
 
       std::mutex rtx_mutex_;
       rtx_cache_t rtx_cache_;
@@ -1819,12 +2011,6 @@ namespace webrtc {
     bool silence_suppression
   ) noexcept {
     audio_settings_t out {};
-    if (bitrate_kbps <= 0) {
-      out.bitrate_kbps = 64;
-    } else {
-      out.bitrate_kbps = std::clamp(bitrate_kbps, 24, 192);
-    }
-
     if (packet_duration_ms <= 0) {
       out.packet_duration_ms = 20;
     } else if (packet_duration_ms <= 10) {
@@ -1835,9 +2021,55 @@ namespace webrtc {
       out.packet_duration_ms = 40;
     }
 
+    // Keep 40ms Opus packets well within VPN/WebRTC MTU even with VBR peaks + RTP/SRTP overhead.
+    const int max_bitrate_kbps = (out.packet_duration_ms >= 40) ? 128 : 192;
+    if (bitrate_kbps <= 0) {
+      out.bitrate_kbps = 64;
+    } else {
+      out.bitrate_kbps = std::clamp(bitrate_kbps, 24, max_bitrate_kbps);
+    }
+
     out.vbr = vbr;
     out.silence_suppression = silence_suppression;
     return out;
+  }
+
+  offer_inspect_result_t inspect_offer_sdp(std::string_view sdp) {
+    offer_inspect_result_t out {};
+    if (sdp.empty()) {
+      return out;
+    }
+    try {
+      const std::string cleaned = strip_mdns_candidates(sdp);
+      rtc::Description desc(cleaned, rtc::Description::Type::Offer);
+      offer_video_info_t video_info {};
+      offer_audio_info_t audio_info {};
+      inspect_offer(desc, video_info, audio_info);
+      out.valid = true;
+      out.has_video = video_info.present;
+      out.has_audio = audio_info.present;
+      out.h265_pt = video_info.h265_pt;
+      out.h264_pt = video_info.h264_pt;
+      out.opus_pt = audio_info.opus_pt;
+    } catch (...) {
+      out.valid = false;
+    }
+    return out;
+  }
+
+  std::optional<control_stats_t> parse_control_stats_json(std::string_view text) noexcept {
+    if (text.empty()) {
+      return std::nullopt;
+    }
+    try {
+      const auto msg = nlohmann::json::parse(text);
+      if (!msg.is_object()) {
+        return std::nullopt;
+      }
+      return parse_control_stats_object(msg);
+    } catch (...) {
+      return std::nullopt;
+    }
   }
 
   audio_rtp_frame_t audio_rtp_clock_t::next(
@@ -2665,24 +2897,21 @@ namespace webrtc {
     if (scale >= 1.0 && scale <= 2.0) {
       scale_override_key = config::normalize_virtual_display_client_id(launch_session->unique_id);
       if (!scale_override_key.empty()) {
-        std::lock_guard lg {g_sessions_mutex};
-        config::video.virtual_display_scale_overrides[scale_override_key] = scale;
+        config::set_virtual_display_scale_override(scale_override_key, scale);
       }
     }
 
     auto cleanup_scale_guard = util::fail_guard([&]() {
       if (!scale_override_key.empty()) {
-        std::lock_guard lg {g_sessions_mutex};
-        config::video.virtual_display_scale_overrides.erase(scale_override_key);
+        config::erase_virtual_display_scale_override(scale_override_key);
       }
     });
 
     stream::host_session_prepare_result_t prep {};
     bool pending_reserved = false;
     {
-      std::lock_guard prep_lg {g_prepare_mutex};
       const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
-      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app);
+      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app, true);
       if (!prep.ok) {
         resp.status_code = prep.status_code;
         resp.error = prep.status_message;
@@ -2701,10 +2930,7 @@ namespace webrtc {
         --g_pending_sessions;
         pending_reserved = false;
       }
-      if (prep.configured_display && stream::total_active_session_count() == 0) {
-        display_device::revert_configuration();
-        platf::virtual_display_destroy();
-      }
+      stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
     });
 
     // Configure libdatachannel PeerConnection
@@ -2786,7 +3012,8 @@ namespace webrtc {
     const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
     const bool remb_negotiated = use_hevc ? video_info.h265_remb : video_info.h264_remb;
 
-    const bool enable_mic_track = audio_info.present &&
+    const bool has_opus = audio_info.present && audio_info.opus_pt >= 0;
+    const bool enable_mic_track = has_opus &&
                                   req.enable_mic &&
                                   config::audio.stream_mic &&
                                   (audio_info.direction == rtc::Description::Direction::SendRecv ||
@@ -2834,7 +3061,7 @@ namespace webrtc {
 
       video_track = pc->addTrack(video_desc);
 
-      if (audio_info.present) {
+      if (has_opus) {
         const auto audio_dir = enable_mic_track ?
                                  rtc::Description::Direction::SendRecv :
                                  rtc::Description::Direction::SendOnly;
@@ -2909,7 +3136,7 @@ namespace webrtc {
     sink_cfg.abs_send_time_ext_id = video_info.abs_send_time_ext_id;
     sink_cfg.mid_ext_id = video_info.mid_ext_id;
     sink_cfg.video_mid = video_info.mid;
-    sink_cfg.audio_pt = static_cast<std::uint8_t>(audio_info.opus_pt);
+    sink_cfg.audio_pt = has_opus ? static_cast<std::uint8_t>(audio_info.opus_pt) : 0u;
     sink_cfg.audio_ssrc = audio_ssrc;
     sink_cfg.cname = video_cname;
 
@@ -2941,6 +3168,7 @@ namespace webrtc {
       pc->setLocalDescription(rtc::Description::Type::Answer);
     } catch (const std::exception &e) {
       pc->onGatheringStateChange(nullptr);
+      sink->mark_stopping_by_manager();
       sink->close();
       resp.status_code = 500;
       resp.error = std::string("WebRTC SDP negotiation failed: ") + e.what();
@@ -2950,16 +3178,24 @@ namespace webrtc {
     {
       std::unique_lock lk {gather_state->mutex};
       gather_state->cv.wait_for(lk, 3s, [&]() {
-        return gather_state->done;
+        return gather_state->done || sink->has_peer_failed();
       });
     }
     pc->onGatheringStateChange(nullptr);
 
+    auto is_peer_failed = [&]() {
+      const auto st = pc->state();
+      return sink->has_peer_failed() ||
+             st == rtc::PeerConnection::State::Failed ||
+             st == rtc::PeerConnection::State::Closed;
+    };
+
     auto local_desc = pc->localDescription();
-    if (!local_desc) {
+    if (!local_desc || is_peer_failed()) {
+      sink->mark_stopping_by_manager();
       sink->close();
       resp.status_code = 500;
-      resp.error = "Failed to generate WebRTC SDP answer";
+      resp.error = !local_desc ? "Failed to generate WebRTC SDP answer" : "WebRTC PeerConnection failed during setup";
       return resp;
     }
 
@@ -2970,6 +3206,21 @@ namespace webrtc {
     managed->stream_session = stream_session;
     managed->sink = sink;
 
+    int start_rc = -1;
+    try {
+      start_rc = stream::session::start(*stream_session, remote_addr);
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "WebRTC ["sv << session_id << "]: stream::session::start threw: "sv << e.what();
+      start_rc = -1;
+    }
+    if (start_rc != 0) {
+      sink->mark_stopping_by_manager();
+      sink->close();
+      resp.status_code = 500;
+      resp.error = "Failed to start streaming session";
+      return resp;
+    }
+
     {
       std::lock_guard lg {g_sessions_mutex};
       g_sessions.emplace(session_id, managed);
@@ -2978,20 +3229,19 @@ namespace webrtc {
         pending_reserved = false;
       }
     }
-
-    if (stream::session::start(*stream_session, remote_addr) != 0) {
-      {
-        std::lock_guard lg {g_sessions_mutex};
-        g_sessions.erase(session_id);
-      }
-      sink->close();
-      resp.status_code = 500;
-      resp.error = "Failed to start streaming session";
-      return resp;
-    }
+    stream::release_pending_host_session(prep.pending_token, false, false);
 
     cleanup_host_guard.disable();
     cleanup_scale_guard.disable();
+
+    if (is_peer_failed()) {
+      stop_session(session_id);
+      resp.status_code = 500;
+      resp.error = "WebRTC PeerConnection failed during session startup";
+      return resp;
+    }
+
+    sink->start_connect_timeout();
 
     resp.ok = true;
     resp.status_code = 200;
@@ -3054,8 +3304,7 @@ namespace webrtc {
       stream::session::join(*managed->stream_session);
     }
     if (!managed->scale_override_key.empty()) {
-      std::lock_guard lg {g_sessions_mutex};
-      config::video.virtual_display_scale_overrides.erase(managed->scale_override_key);
+      config::erase_virtual_display_scale_override(managed->scale_override_key);
     }
     return true;
   }
