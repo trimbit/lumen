@@ -27,6 +27,8 @@
 // local includes
 #include "abr.h"
 #include "clipboard.h"
+#include "clipboard_file_offer.h"
+#include "clipboard_file_pull.h"
 #include "config.h"
 #include "display_device.h"
 #include "file_handler.h"
@@ -287,6 +289,34 @@ namespace nvhttp {
       return verification_error;
     }
     return is_unique_paired_client(certificate) ? nullptr : "Client certificate identity is duplicated or unknown";
+  }
+
+  std::string paired_client_uuid_from_request(const req_https_t &request) {
+    auto *sock = request ? request->get_socket() : nullptr;
+    if (!sock) {
+      return {};
+    }
+    SSL *ssl = sock->native_handle();
+    if (!ssl) {
+      return {};
+    }
+    crypto::x509_t x509 {
+#if OPENSSL_VERSION_MAJOR >= 3
+      SSL_get1_peer_certificate(ssl)
+#else
+      SSL_get_peer_certificate(ssl)
+#endif
+    };
+    if (!x509) {
+      return {};
+    }
+    std::lock_guard lock {client_auth_mutex()};
+    for (const auto &named_cert : client_root.named_devices) {
+      if (auto stored = crypto::x509(named_cert.cert); stored && X509_cmp(stored.get(), x509.get()) == 0) {
+        return named_cert.uuid;
+      }
+    }
+    return {};
   }
 
   void load_state() {
@@ -1832,6 +1862,10 @@ namespace nvhttp {
     https_server.resource["^/cancel$"]["GET"] = cancel;
     https_server.resource["^/api/v1/clipboard/blob$"]["POST"] = upload_clipboard_blob;
     https_server.resource["^/api/v1/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = get_clipboard_blob;
+    clipboard_file_offer::register_download_routes(https_server);
+    clipboard_file_pull::register_chunk_route(https_server, [](const req_https_t &req) {
+      return paired_client_uuid_from_request(req);
+    });
     https_server.resource["^/api/abr/capabilities$"]["GET"] = abr_capabilities;
     https_server.resource["^/api/abr$"]["POST"] = abr_configure;
     https_server.resource["^/api/abr/feedback$"]["POST"] = abr_feedback;
@@ -1878,6 +1912,8 @@ namespace nvhttp {
 
     https_server.stop();
     http_server.stop();
+    clipboard_file_offer::clear();
+    clipboard_file_pull::clear();
 
     ssl.join();
     tcp.join();

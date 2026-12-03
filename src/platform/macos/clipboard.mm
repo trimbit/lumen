@@ -3,7 +3,8 @@
  * @brief Bidirectional macOS pasteboard bridge for Foundation Sunshine clients.
  */
 #include "src/clipboard.h"
-
+#include "src/clipboard_file_offer.h"
+#include "src/clipboard_file_pull.h"
 #include "src/logging.h"
 
 #include <algorithm>
@@ -13,18 +14,21 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace clipboard {
   using namespace std::literals;
 
   namespace {
     constexpr auto poll_interval = std::chrono::milliseconds(500);
+    constexpr auto file_echo_ttl = std::chrono::seconds(5);
     constexpr std::size_t max_text_bytes = 1ULL * 1024 * 1024;
     constexpr std::uint8_t png_signature[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
 
@@ -33,13 +37,28 @@ namespace clipboard {
       payload_t bytes;
     };
 
+    struct stager_job_t {
+      session_id_t sid = 0;
+      clipboard_file_pull::inbound_offer_t offer;
+      std::uint64_t generation = 0;
+    };
+
     struct state_t {
       std::mutex mutex;
       std::condition_variable wake;
       std::deque<inbound_t> inbound;
+      std::deque<std::vector<std::string>> staged_files;
       std::thread worker;
       bool running = false;
       std::atomic_bool ready {false};
+
+      std::mutex stager_mutex;
+      std::condition_variable stager_wake;
+      std::optional<stager_job_t> pending_job;
+      std::uint64_t latest_generation = 0;
+      std::atomic_bool stager_cancel {false};
+      bool stager_running = false;
+      std::thread stager;
     } state;
 
     echo_cache_t echoes;
@@ -49,6 +68,56 @@ namespace clipboard {
       std::chrono::seconds(compound_ttl_seconds)
     );
     NSInteger last_change_count = -1;
+
+    struct file_echo_entry_t {
+      std::vector<std::string> normalized_paths;
+      std::chrono::steady_clock::time_point expires;
+    };
+    std::deque<file_echo_entry_t> file_echoes;
+
+    std::vector<std::string> normalize_path_set(const std::vector<std::string> &paths) {
+      std::vector<std::string> out;
+      out.reserve(paths.size());
+      for (const auto &p : paths) {
+        std::error_code ec;
+        const auto canonical = std::filesystem::weakly_canonical(std::filesystem::path(p), ec);
+        if (!ec && !canonical.empty()) {
+          const auto u8 = canonical.u8string();
+          out.emplace_back(reinterpret_cast<const char *>(u8.data()), u8.size());
+        } else {
+          out.push_back(p);
+        }
+      }
+      std::sort(out.begin(), out.end());
+      return out;
+    }
+
+    void remember_file_echo(const std::vector<std::string> &paths) {
+      const auto now = std::chrono::steady_clock::now();
+      std::erase_if(file_echoes, [now](const auto &entry) {
+        return entry.expires <= now;
+      });
+      if (file_echoes.size() >= 16) {
+        file_echoes.pop_front();
+      }
+      file_echoes.push_back({normalize_path_set(paths), now + file_echo_ttl});
+    }
+
+    bool suppress_file_echo(const std::vector<std::string> &paths) {
+      const auto now = std::chrono::steady_clock::now();
+      std::erase_if(file_echoes, [now](const auto &entry) {
+        return entry.expires <= now;
+      });
+      const auto normalized = normalize_path_set(paths);
+      const auto it = std::find_if(file_echoes.begin(), file_echoes.end(), [&](const auto &entry) {
+        return entry.normalized_paths == normalized;
+      });
+      if (it != file_echoes.end()) {
+        file_echoes.erase(it);
+        return true;
+      }
+      return false;
+    }
 
     bool looks_like_png(const payload_t &bytes) {
       return bytes.size() >= sizeof(png_signature) &&
@@ -112,6 +181,61 @@ namespace clipboard {
       return ok;
     }
 
+    bool write_file_urls_to_pasteboard(const std::vector<std::string> &paths) {
+      if (paths.empty()) {
+        return false;
+      }
+      NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:paths.size()];
+      for (const auto &p : paths) {
+        NSString *ns_path = [NSString stringWithUTF8String:p.c_str()];
+        if (!ns_path) {
+          return false;
+        }
+        NSURL *url = [NSURL fileURLWithPath:ns_path];
+        if (!url) {
+          return false;
+        }
+        [urls addObject:url];
+      }
+      NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+      [pasteboard clearContents];
+      if (![pasteboard writeObjects:urls]) {
+        last_change_count = pasteboard.changeCount;
+        return false;
+      }
+      remember_file_echo(paths);
+      last_change_count = pasteboard.changeCount;
+      return true;
+    }
+
+    std::optional<std::vector<std::string>> extract_pasteboard_file_paths(NSPasteboard *pasteboard) {
+      if (!pasteboard || ![pasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) {
+        return std::nullopt;
+      }
+      NSArray<NSURL *> *urls = [pasteboard readObjectsForClasses:@[[NSURL class]]
+                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+      std::vector<std::string> paths;
+      if (urls) {
+        paths.reserve(urls.count);
+        for (NSURL *url in urls) {
+          if (!url.isFileURL) {
+            continue;
+          }
+          // Finder may place file:///.file/id=... reference URLs on NSPasteboard; resolve to POSIX path.
+          NSURL *resolved = url.filePathURL ?: url;
+          NSString *ns_path = resolved.path;
+          if (!ns_path || ns_path.length == 0) {
+            continue;
+          }
+          const char *utf8 = ns_path.UTF8String;
+          if (utf8 && *utf8 != '\0') {
+            paths.emplace_back(utf8);
+          }
+        }
+      }
+      return paths;
+    }
+
     std::optional<payload_t> pasteboard_text(NSPasteboard *pasteboard) {
       NSString *text = [pasteboard stringForType:NSPasteboardTypeString];
       if (!text) {
@@ -147,7 +271,21 @@ namespace clipboard {
 
     void publish_local_change() {
       NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
-      if ([pasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) {
+      if (auto file_paths = extract_pasteboard_file_paths(pasteboard)) {
+        if (file_paths->empty() || suppress_file_echo(*file_paths)) {
+          return;
+        }
+        if (bridge_t::instance().session_count() == 0) {
+          return;
+        }
+        std::vector<std::uint8_t> frame;
+        const auto reg = clipboard_file_offer::build_clipboard_offer_frame(*file_paths, frame, "clipboard");
+        if (!reg.offer || frame.empty()) {
+          BOOST_LOG(warning) << "Clipboard file offer skipped: "sv << reg.error
+                             << (reg.detail.empty() ? ""s : " ("s + reg.detail + ")"s);
+          return;
+        }
+        bridge_t::instance().enqueue_outbound(broadcast_session, std::move(frame));
         return;
       }
 
@@ -201,6 +339,72 @@ namespace clipboard {
       }
     }
 
+    void stager_main() {
+      const auto staging_root = clipboard_file_pull::default_staging_root();
+      for (;;) {
+        stager_job_t job;
+        {
+          std::unique_lock lock(state.stager_mutex);
+          state.stager_wake.wait(lock, [] {
+            return !state.stager_running || state.pending_job.has_value();
+          });
+          if (!state.stager_running) {
+            break;
+          }
+          job = std::move(*state.pending_job);
+          state.pending_job.reset();
+          state.stager_cancel.store(false, std::memory_order_release);
+        }
+
+        const auto staged = clipboard_file_pull::stage_inbound_offer(
+          job.sid,
+          job.offer,
+          staging_root,
+          &state.stager_cancel
+        );
+        if (!staged.ok || staged.top_level_paths.empty()) {
+          if (staged.error != "cancelled") {
+            BOOST_LOG(warning) << "Inbound clipboard file offer failed ("sv << staged.error << ")"sv;
+          }
+          continue;
+        }
+
+        {
+          std::lock_guard lock(state.stager_mutex);
+          if (!state.stager_running || job.generation != state.latest_generation) {
+            continue;
+          }
+        }
+        {
+          std::lock_guard lock(state.mutex);
+          if (!state.running) {
+            continue;
+          }
+          state.staged_files.push_back(staged.top_level_paths);
+        }
+        state.wake.notify_one();
+      }
+    }
+
+    void enqueue_inbound_file_offer(session_id_t sid, const payload_t &payload) {
+      const std::string_view json_view(reinterpret_cast<const char *>(payload.data()), payload.size());
+      const auto parsed = clipboard_file_pull::parse_inbound_offer(json_view);
+      if (!parsed.offer) {
+        BOOST_LOG(warning) << "Discarding invalid inbound clipboard file offer ("sv << parsed.error << ")"sv;
+        return;
+      }
+
+      {
+        std::lock_guard lock(state.stager_mutex);
+        if (!state.stager_running) {
+          return;
+        }
+        state.pending_job = stager_job_t {sid, *parsed.offer, ++state.latest_generation};
+        state.stager_cancel.store(true, std::memory_order_release);
+      }
+      state.stager_wake.notify_one();
+    }
+
     void apply_inbound(const inbound_t &inbound) {
       std::string_view raw(reinterpret_cast<const char *>(inbound.bytes.data()), inbound.bytes.size());
       auto frame = decode_frame(raw);
@@ -209,6 +413,10 @@ namespace clipboard {
         return;
       }
       if (frame->kind == kind_e::file_offer) {
+        enqueue_inbound_file_offer(inbound.sid, frame->payload);
+        return;
+      }
+      if (frame->kind == kind_e::file_pull) {
         return;
       }
       if (frame->kind != kind_e::ref) {
@@ -242,20 +450,22 @@ namespace clipboard {
       @autoreleasepool {
         last_change_count = [NSPasteboard generalPasteboard].changeCount;
         state.ready.store(true, std::memory_order_release);
-        BOOST_LOG(info) << "macOS clipboard sync started (Foundation protocol, text + PNG)"sv;
+        BOOST_LOG(info) << "macOS clipboard sync started (Foundation protocol, text + PNG + files)"sv;
       }
 
       for (;;) {
         std::deque<inbound_t> inbound;
+        std::deque<std::vector<std::string>> staged_files;
         {
           std::unique_lock lock(state.mutex);
           state.wake.wait_for(lock, poll_interval, [] {
-            return !state.running || !state.inbound.empty();
+            return !state.running || !state.inbound.empty() || !state.staged_files.empty();
           });
           if (!state.running) {
             break;
           }
           inbound.swap(state.inbound);
+          staged_files.swap(state.staged_files);
         }
 
         @autoreleasepool {
@@ -267,6 +477,9 @@ namespace clipboard {
           for (const auto &message : inbound) {
             apply_inbound(message);
           }
+          for (const auto &paths : staged_files) {
+            write_file_urls_to_pasteboard(paths);
+          }
           compounds.sweep_expired();
         }
       }
@@ -274,8 +487,16 @@ namespace clipboard {
     }
   }  // namespace
 
-  void
-    start() {
+  void start() {
+    {
+      std::lock_guard stager_lock(state.stager_mutex);
+      if (!state.stager_running) {
+        state.stager_running = true;
+        state.stager_cancel.store(false, std::memory_order_release);
+        state.stager = std::thread(stager_main);
+      }
+    }
+
     std::lock_guard lock(state.mutex);
     if (state.running) {
       return;
@@ -294,31 +515,86 @@ namespace clipboard {
     });
     bridge_t::instance().set_session_stop_sink([](session_id_t sid) {
       compounds.erase_session(sid);
+      clipboard_file_pull::session_stopped(sid);
     });
     state.worker = std::thread(worker_main);
   }
 
-  void
-    stop() {
+  void stop() {
     bridge_t::instance().set_inbound_sink({});
     bridge_t::instance().set_session_stop_sink({});
     {
+      std::lock_guard stager_lock(state.stager_mutex);
+      state.stager_running = false;
+      state.pending_job.reset();
+      state.stager_cancel.store(true, std::memory_order_release);
+    }
+    state.stager_wake.notify_all();
+    clipboard_file_pull::clear();
+
+    {
       std::lock_guard lock(state.mutex);
-      if (!state.running) {
-        return;
+      if (state.running) {
+        state.running = false;
+        state.inbound.clear();
+        state.staged_files.clear();
       }
-      state.running = false;
-      state.inbound.clear();
     }
     state.wake.notify_one();
     if (state.worker.joinable()) {
       state.worker.join();
     }
+    if (state.stager.joinable()) {
+      state.stager.join();
+    }
     compounds.clear();
+    file_echoes.clear();
+    clipboard_file_offer::clear();
   }
 
-  bool
-    available() {
+  bool available() {
     return state.ready.load(std::memory_order_acquire);
   }
 }  // namespace clipboard
+
+#if defined(__APPLE__) && defined(SUNSHINE_TESTS)
+namespace clipboard_file_offer {
+  std::optional<std::vector<std::string>> test_extract_pasteboard_file_paths(
+    const std::vector<std::string> &paths,
+    bool use_file_reference_urls
+  ) {
+    @autoreleasepool {
+      NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+      if (!pb) {
+        return std::nullopt;
+      }
+      NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:paths.size()];
+      for (const auto &p : paths) {
+        NSString *ns_path = [NSString stringWithUTF8String:p.c_str()];
+        if (!ns_path) {
+          [pb releaseGlobally];
+          return std::nullopt;
+        }
+        NSURL *url = [NSURL fileURLWithPath:ns_path];
+        if (use_file_reference_urls) {
+          NSURL *ref = [url fileReferenceURL];
+          if (ref) {
+            url = ref;
+          }
+        }
+        if (url) {
+          [urls addObject:url];
+        }
+      }
+      [pb clearContents];
+      if (![pb writeObjects:urls]) {
+        [pb releaseGlobally];
+        return std::nullopt;
+      }
+      auto extracted = clipboard::extract_pasteboard_file_paths(pb);
+      [pb releaseGlobally];
+      return extracted;
+    }
+  }
+}  // namespace clipboard_file_offer
+#endif

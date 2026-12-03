@@ -35,6 +35,7 @@ namespace clipboard {
     png = 2,
     ref = 3,
     file_offer = 4,
+    file_pull = 5,
   };
 
   struct frame_t {

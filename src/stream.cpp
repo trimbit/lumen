@@ -27,6 +27,7 @@ extern "C" {
 // local includes
 #include "abr.h"
 #include "clipboard.h"
+#include "clipboard_file_pull.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -502,6 +503,7 @@ namespace stream {
     std::string client_name;
     std::string client_address;
     std::string client_key;
+    std::string client_uuid;
 
     video_fec::controller_t fec_controller;
     std::atomic<int> last_logged_fec_percentage {-1};
@@ -1707,6 +1709,7 @@ namespace stream {
 
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
             clipboard::bridge_t::instance().session_stopped(session->launch_session_id);
+            clipboard_file_pull::session_stopped(session->launch_session_id);
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
@@ -3342,6 +3345,8 @@ namespace stream {
       }
 
       session.shutdown_event->raise(true);
+      clipboard::bridge_t::instance().session_stopped(session.launch_session_id);
+      clipboard_file_pull::session_stopped(session.launch_session_id);
       if (session.webrtc) {
         session.webrtc->close();
       }
@@ -3507,6 +3512,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_name = launch_session.client_name;
+      session->client_uuid = launch_session.client_uuid;
       session->keep_alive_without_app = (launch_session.appid == 0);
 
       session->config = config;
@@ -3837,6 +3843,19 @@ namespace stream {
 
     std::string client_key(const session_t &session) {
       return session.client_key;
+    }
+
+    std::optional<std::string> session_client_uuid(std::uint64_t launch_session_id) {
+      std::lock_guard lg {g_active_sessions_mutex};
+      for (auto *session : g_active_sessions) {
+        if (!session || session->state.load(std::memory_order_acquire) != state_e::RUNNING) {
+          continue;
+        }
+        if (session->launch_session_id == launch_session_id && !session->client_uuid.empty()) {
+          return session->client_uuid;
+        }
+      }
+      return std::nullopt;
     }
 
     int current_total_bitrate_kbps(const session_t &session) {

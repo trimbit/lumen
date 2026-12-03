@@ -255,3 +255,27 @@ TEST(ClipboardBridge, RoutesInboundAndDrainsOutbound) {
   bridge.set_inbound_sink({});
   bridge.set_session_stop_sink({});
 }
+
+TEST(ClipboardProtocol, RoundTripsFileOfferAndPullFrames) {
+  const std::string offer_json = R"({"version":2,"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","type":"files","files":[{"path":"a.txt","size":5,"dir":false,"mtime":1700000000}]})";
+  const clipboard::payload_t offer_payload(offer_json.begin(), offer_json.end());
+  auto encoded_offer = clipboard::encode_frame(clipboard::kind_e::file_offer, 0, offer_payload);
+  ASSERT_FALSE(encoded_offer.empty());
+  auto decoded_offer = clipboard::decode_frame(
+    std::string_view(reinterpret_cast<const char *>(encoded_offer.data()), encoded_offer.size())
+  );
+  ASSERT_TRUE(decoded_offer.has_value());
+  EXPECT_EQ(decoded_offer->kind, clipboard::kind_e::file_offer);
+  EXPECT_EQ(decoded_offer->payload, offer_payload);
+
+  const std::string pull_json = R"({"ticket":"0123456789abcdef0123456789abcdef","id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","index":0,"offset":0,"length":4096})";
+  const clipboard::payload_t pull_payload(pull_json.begin(), pull_json.end());
+  auto encoded_pull = clipboard::encode_frame(clipboard::kind_e::file_pull, 0, pull_payload);
+  ASSERT_FALSE(encoded_pull.empty());
+  auto decoded_pull = clipboard::decode_frame(
+    std::string_view(reinterpret_cast<const char *>(encoded_pull.data()), encoded_pull.size())
+  );
+  ASSERT_TRUE(decoded_pull.has_value());
+  EXPECT_EQ(decoded_pull->kind, clipboard::kind_e::file_pull);
+  EXPECT_EQ(decoded_pull->payload, pull_payload);
+}

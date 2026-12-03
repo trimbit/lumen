@@ -135,6 +135,7 @@ namespace stream {
     void request_idr(session_t &session);
     bool resize_session(session_t &session, int &width_io, int &height_io, double &scale_io);
     std::string client_key(const session_t &session);
+    std::optional<std::string> session_client_uuid(std::uint64_t launch_session_id);
     int current_total_bitrate_kbps(const session_t &session);
     bool enqueue_webrtc_mic_packet(
       std::uint32_t session_id,

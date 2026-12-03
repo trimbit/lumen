@@ -42,7 +42,7 @@ namespace clipboard {
     }
 
     const auto raw_kind = static_cast<std::uint8_t>(bytes[1]);
-    if (raw_kind < static_cast<std::uint8_t>(kind_e::text) || raw_kind > static_cast<std::uint8_t>(kind_e::file_offer)) {
+    if (raw_kind < static_cast<std::uint8_t>(kind_e::text) || raw_kind > static_cast<std::uint8_t>(kind_e::file_pull)) {
       return std::nullopt;
     }
 
