@@ -136,11 +136,12 @@
         <button
           type="button"
           class="cb-tbtn"
-          :class="{ active: profileMenuOpen }"
-          @click="toggleProfileMenu"
+          :class="{ active: profileManagerOpen }"
+          @click="toggleProfileManager"
           :title="$t('play.custom_manage_profiles')"
         >
           <FolderCog :size="14" />
+          <span class="cb-tbtn-text">{{ $t('play.custom_profiles_btn') }}</span>
         </button>
       </div>
 
@@ -166,6 +167,7 @@
           :title="$t('play.custom_undo')"
         >
           <Undo2 :size="14" />
+          <span class="cb-tbtn-text">{{ $t('play.custom_undo_short') }}</span>
         </button>
 
         <button
@@ -192,7 +194,7 @@
           type="button"
           class="cb-tbtn"
           :class="{ active: state.snapToGrid }"
-          @click="state.snapToGrid = !state.snapToGrid"
+          @click="toggleSnapToGrid"
           :title="$t('play.custom_snap_grid')"
         >
           <Grid3x3 :size="14" />
@@ -212,10 +214,12 @@
         <button
           type="button"
           class="cb-tbtn"
+          :class="{ active: transferModal.open }"
           @click="openTransferModal('export')"
           :title="$t('play.custom_import_export')"
         >
           <ArrowDownUp :size="14" />
+          <span class="cb-tbtn-text">{{ $t('play.custom_import_export_short') }}</span>
         </button>
       </div>
 
@@ -231,69 +235,163 @@
             max="1"
             step="0.05"
             v-model.number="state.globalOpacity"
+            @pointerdown="prepareControlUndo"
+            @focus="prepareControlUndo"
+            @input="commitControlUndoIfPending"
+            @change="clearPendingControlUndo"
+            @blur="clearPendingControlUndo"
           />
         </label>
 
+        <button
+          type="button"
+          class="cb-tbtn cb-tbtn-cancel"
+          @click="cancelEditing"
+          :title="$t('play.custom_cancel_edit_hint')"
+        >
+          <X :size="14" />
+          <span>{{ $t('play.custom_cancel_edit') }}</span>
+        </button>
+
         <button type="button" class="cb-tbtn cb-tbtn-done" @click="finishEditing">
           <Check :size="14" />
-          <span>{{ $t('play.custom_done_lock') }}</span>
+          <span>{{ $t('play.custom_save_edit') }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Movable & Translucent Profile Manager Panel -->
+    <div
+      v-if="editing && profileManagerOpen"
+      ref="profileManagerRef"
+      class="cb-profile-manager"
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'profileManager' }"
+      :style="panelStyle('profileManager')"
+      @pointerdown.stop
+      @click.stop
+    >
+      <div
+        class="cb-ins-header cb-drag-header"
+        :title="$t('play.custom_drag_panel_hint')"
+        @pointerdown="onPanelPointerDown('profileManager', $event)"
+        @dblclick.stop="resetPanelPosition('profileManager')"
+      >
+        <span class="cb-ins-title">
+          <GripVertical :size="13" class="cb-drag-icon" />
+          <span>{{ $t('play.custom_manage_profiles') }}</span>
+        </span>
+        <button type="button" class="cb-tbtn" @click="profileManagerOpen = false">
+          <X :size="13" />
         </button>
       </div>
 
-      <!-- Profile Actions Dropdown -->
-      <div
-        v-if="profileMenuOpen"
-        class="cb-profile-popover"
-        :class="{ 'cb-profile-popover-up': isEditBarLow }"
-        @pointerdown.stop
-      >
-        <div class="cb-pop-row">
+      <div class="cb-pm-body">
+        <!-- Create Custom Profile -->
+        <div class="cb-pm-create">
           <input
             type="text"
-            class="cb-input"
-            v-model="renameBuffer"
-            :placeholder="$t('play.custom_profile_name')"
+            class="cb-input cb-pm-create-input"
+            v-model="newProfileName"
+            :placeholder="$t('play.custom_new_profile_placeholder')"
             maxlength="40"
-            @keydown.enter.prevent="commitProfileRename"
+            @keydown.enter.prevent="createBlankProfile"
           />
-          <button type="button" class="cb-tbtn" @click="commitProfileRename" :title="$t('play.custom_rename')">
-            <Check :size="13" />
+          <button type="button" class="cb-tbtn cb-tbtn-accent" @click="createBlankProfile">
+            <FilePlus2 :size="13" />
+            <span>{{ $t('play.custom_new_blank_short') }}</span>
+          </button>
+          <button type="button" class="cb-tbtn" @click="saveCurrentAsNewProfile" :title="$t('play.custom_save_as_profile_hint')">
+            <Copy :size="13" />
+            <span>{{ $t('play.custom_save_as_short') }}</span>
           </button>
         </div>
-        <div class="cb-pop-actions">
-          <label class="cb-pop-toggle">
-            <input type="checkbox" v-model="state.showFloatingBall" />
+
+        <!-- Profiles List -->
+        <div class="cb-pm-list">
+          <div
+            v-for="p in state.profiles"
+            :key="p.id"
+            class="cb-pm-item"
+            :class="{ active: p.id === state.activeProfileId }"
+            @click="renamingProfileId !== p.id && selectProfile(p.id)"
+          >
+            <template v-if="renamingProfileId === p.id">
+              <input
+                type="text"
+                class="cb-input cb-pm-rename-input"
+                v-model="renameBuffer"
+                maxlength="40"
+                @click.stop
+                @keydown.enter.prevent="commitProfileRename(p.id)"
+                @keydown.esc.prevent="cancelProfileRename"
+              />
+              <div class="cb-pm-item-actions" @click.stop>
+                <button type="button" class="cb-tbtn cb-tbtn-done" @click="commitProfileRename(p.id)" :title="$t('play.custom_rename')">
+                  <Check :size="12" />
+                </button>
+                <button type="button" class="cb-tbtn" @click="cancelProfileRename">
+                  <X :size="12" />
+                </button>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="cb-pm-item-main">
+                <div class="cb-pm-item-name">
+                  <Check v-if="p.id === state.activeProfileId" :size="12" class="cb-pm-active-icon" />
+                  <span class="cb-pm-name-text">{{ p.name }}</span>
+                </div>
+                <div class="cb-pm-item-meta">
+                  <span class="cb-pm-badge" :class="p.builtin ? 'cb-pm-badge-builtin' : 'cb-pm-badge-custom'">
+                    {{ p.builtin ? $t('play.custom_profile_builtin') : $t('play.custom_profile_custom') }}
+                  </span>
+                  <span>{{ $t('play.custom_profile_btn_count', { count: p.buttons.length }) }}</span>
+                </div>
+              </div>
+              <div class="cb-pm-item-actions" @click.stop>
+                <button type="button" class="cb-tbtn" @click="startProfileRename(p)" :title="$t('play.custom_rename')">
+                  <Pencil :size="12" />
+                </button>
+                <button type="button" class="cb-tbtn" @click="duplicateProfileById(p.id)" :title="$t('play.custom_duplicate_profile')">
+                  <Copy :size="12" />
+                </button>
+                <button type="button" class="cb-tbtn" @click="openTransferModal('export', p.id)" :title="$t('play.custom_export_json')">
+                  <Download :size="12" />
+                </button>
+                <button
+                  v-if="state.profiles.length > 1"
+                  type="button"
+                  class="cb-tbtn cb-tbtn-danger"
+                  @click="deleteProfileById(p.id)"
+                  :title="$t('play.custom_delete_profile')"
+                >
+                  <Trash2 :size="12" />
+                </button>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- Manager Footer -->
+        <div class="cb-pm-footer">
+          <label class="cb-pop-toggle cb-pm-toggle">
+            <input type="checkbox" :checked="state.showFloatingBall" @change="toggleShowFloatingBall($event.target.checked)" />
             <span>{{ $t('play.custom_show_fab') }}</span>
           </label>
-          <button type="button" class="cb-pop-item" @click="createBlankProfile">
-            <FilePlus2 :size="13" />
-            <span>{{ $t('play.custom_new_profile') }}</span>
-          </button>
-          <button type="button" class="cb-pop-item" @click="duplicateCurrentProfile">
-            <Copy :size="13" />
-            <span>{{ $t('play.custom_duplicate_profile') }}</span>
-          </button>
-          <button type="button" class="cb-pop-item" @click="openTransferModal('import')">
-            <Upload :size="13" />
-            <span>{{ $t('play.custom_import_json') }}</span>
-          </button>
-          <button type="button" class="cb-pop-item" @click="openTransferModal('export')">
-            <Download :size="13" />
-            <span>{{ $t('play.custom_export_json') }}</span>
-          </button>
-          <button type="button" class="cb-pop-item" @click="resetPresets">
-            <RotateCcw :size="13" />
-            <span>{{ $t('play.custom_reset_presets') }}</span>
-          </button>
-          <button
-            v-if="state.profiles.length > 1"
-            type="button"
-            class="cb-pop-item cb-pop-danger"
-            @click="deleteCurrentProfile"
-          >
-            <Trash2 :size="13" />
-            <span>{{ $t('play.custom_delete_profile') }}</span>
-          </button>
+          <div class="cb-pm-footer-btns">
+            <button type="button" class="cb-tbtn" @click="openTransferModal('import')">
+              <Upload :size="12" />
+              <span>{{ $t('play.custom_import_json') }}</span>
+            </button>
+            <button type="button" class="cb-tbtn" @click="openTransferModal('export', '__all__')">
+              <Download :size="12" />
+              <span>{{ $t('play.custom_export_all') }}</span>
+            </button>
+            <button type="button" class="cb-tbtn" @click="resetPresets">
+              <RotateCcw :size="12" />
+              <span>{{ $t('play.custom_reset_presets') }}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -568,7 +666,14 @@
         </button>
       </div>
 
-      <div class="cb-ins-body">
+      <div
+        class="cb-ins-body"
+        @focusin="prepareControlUndo"
+        @pointerdown="onInspectorBodyPointerDown"
+        @input="commitControlUndoIfPending"
+        @change="clearPendingControlUndo"
+        @focusout="clearPendingControlUndo"
+      >
         <!-- TAB 1: ACTION -->
         <template v-if="inspectorTab === 'action'">
           <div class="cb-ins-section">
@@ -722,7 +827,7 @@
                     {{ m.symbol }}
                   </button>
                 </div>
-                <select class="cb-select cb-macro-key" :value="step.vk" @change="step.vk = Number($event.target.value)">
+                <select class="cb-select cb-macro-key" :value="step.vk" @change="onSelectMacroStepVk(step, Number($event.target.value))">
                   <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
                     <option v-for="k in g.keys" :key="k.vk" :value="k.vk">{{ k.short }}</option>
                   </optgroup>
@@ -877,7 +982,7 @@
                 type="button"
                 class="cb-tone-dot"
                 :class="[`cb-dot-${tone}`, { active: singleSelectedButton.tone === tone }]"
-                @click="singleSelectedButton.tone = tone"
+                @click="setButtonTone(singleSelectedButton, tone)"
               ></button>
             </div>
           </div>
@@ -914,7 +1019,7 @@
                 v-if="singleSelectedButton.opacity !== null"
                 type="button"
                 class="cb-tbtn"
-                @click="singleSelectedButton.opacity = null"
+                @click="resetButtonOpacity(singleSelectedButton)"
                 :title="$t('play.custom_inherit')"
               >
                 <RotateCcw :size="11" />
@@ -932,7 +1037,7 @@
                 type="button"
                 class="cb-seg-btn"
                 :class="{ active: !singleSelectedButton.locked }"
-                @click="singleSelectedButton.locked = false"
+                @click="setButtonLocked(singleSelectedButton, false)"
               >
                 <Move :size="11" />
                 <span>{{ $t('play.custom_free_move') }}</span>
@@ -941,7 +1046,7 @@
                 type="button"
                 class="cb-seg-btn"
                 :class="{ active: singleSelectedButton.locked }"
-                @click="singleSelectedButton.locked = true"
+                @click="setButtonLocked(singleSelectedButton, true)"
               >
                 <Lock :size="11" />
                 <span>{{ $t('play.custom_fixed_lock') }}</span>
@@ -1001,9 +1106,44 @@
           </div>
         </template>
       </div>
+
+      <!-- Inspector Footer: Undo / Redo / Cancel / Apply -->
+      <div class="cb-ins-footer">
+        <div class="cb-ins-footer-group">
+          <button
+            type="button"
+            class="cb-tbtn"
+            :disabled="undoStack.length === 0"
+            @click="undo"
+            :title="$t('play.custom_undo')"
+          >
+            <Undo2 :size="12" />
+            <span>{{ $t('play.custom_undo_short') }}</span>
+          </button>
+          <button
+            type="button"
+            class="cb-tbtn"
+            :disabled="redoStack.length === 0"
+            @click="redo"
+            :title="$t('play.custom_redo')"
+          >
+            <Redo2 :size="12" />
+          </button>
+        </div>
+        <div class="cb-ins-footer-group">
+          <button type="button" class="cb-tbtn cb-tbtn-cancel" @click="cancelInspector">
+            <X :size="12" />
+            <span>{{ $t('play.custom_cancel_edit') }}</span>
+          </button>
+          <button type="button" class="cb-tbtn cb-tbtn-done" @click="confirmInspector">
+            <Check :size="12" />
+            <span>{{ openedViaQuickRightHold ? $t('play.custom_save_edit') : $t('play.custom_apply_btn') }}</span>
+          </button>
+        </div>
+      </div>
     </div>
 
-    <!-- JSON Import / Export Modal -->
+    <!-- JSON Import / Export Modal (Single Profile & All Profiles Bundle) -->
     <div v-if="transferModal.open" class="cb-modal-backdrop" @pointerdown.stop @click.stop="transferModal.open = false">
       <div
         ref="transferModalRef"
@@ -1023,60 +1163,150 @@
         >
           <span class="cb-ins-title">
             <GripVertical :size="13" class="cb-drag-icon" />
-            <span>{{ transferModal.mode === 'export' ? $t('play.custom_export_json') : $t('play.custom_import_json') }}</span>
+            <span>{{ $t('play.custom_import_export') }}</span>
           </span>
           <button type="button" class="cb-tbtn" @click="transferModal.open = false">
             <X :size="14" />
           </button>
         </div>
         <div class="cb-modal-body">
-          <div class="cb-seg mb-2">
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: transferModal.mode === 'export' }"
-              @click="openTransferModal('export')"
-            >
-              {{ $t('play.custom_export_json') }}
-            </button>
-            <button
-              type="button"
-              class="cb-seg-btn"
-              :class="{ active: transferModal.mode === 'import' }"
-              @click="openTransferModal('import')"
-            >
-              {{ $t('play.custom_import_json') }}
-            </button>
+          <div class="cb-modal-toolbar">
+            <div class="cb-seg">
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: transferModal.mode === 'export' }"
+                @click="switchTransferMode('export')"
+              >
+                <Download :size="12" />
+                <span>{{ $t('play.custom_export_json') }}</span>
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: transferModal.mode === 'import' }"
+                @click="switchTransferMode('import')"
+              >
+                <Upload :size="12" />
+                <span>{{ $t('play.custom_import_json') }}</span>
+              </button>
+            </div>
+
+            <div v-if="transferModal.mode === 'export'" class="cb-seg">
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: transferModal.exportScope === 'current' }"
+                @click="setExportScope('current')"
+              >
+                {{ $t('play.custom_export_current') }}
+              </button>
+              <button
+                type="button"
+                class="cb-seg-btn"
+                :class="{ active: transferModal.exportScope === 'all' }"
+                @click="setExportScope('all')"
+              >
+                {{ $t('play.custom_export_all') }}
+              </button>
+            </div>
           </div>
 
-          <textarea
-            class="cb-textarea"
-            v-model="transferModal.text"
-            :readonly="transferModal.mode === 'export'"
-            :placeholder="$t('play.custom_import_placeholder')"
-            rows="9"
-          ></textarea>
+          <div v-if="transferModal.mode === 'export'" class="cb-modal-summary">
+            {{ exportSummaryText }}
+          </div>
+
+          <div
+            class="cb-dropzone"
+            :class="{ 'cb-dropzone-over': transferModal.dragOver }"
+            @dragover.prevent="transferModal.mode === 'import' && (transferModal.dragOver = true)"
+            @dragleave="transferModal.dragOver = false"
+            @drop.prevent="onImportFileDrop"
+          >
+            <textarea
+              class="cb-textarea"
+              v-model="transferModal.text"
+              :readonly="transferModal.mode === 'export'"
+              :placeholder="$t('play.custom_import_placeholder')"
+              rows="8"
+            ></textarea>
+          </div>
+
+          <!-- Import live preview & options -->
+          <template v-if="transferModal.mode === 'import'">
+            <div v-if="importPreview.ok" class="cb-modal-preview">
+              {{ importPreview.summary }}
+            </div>
+            <div v-else-if="transferModal.text.trim()" class="cb-modal-error">
+              {{ importPreview.error }}
+            </div>
+
+            <div v-if="importPreview.ok && importPreview.profiles.length === 1" class="cb-import-options">
+              <div class="cb-ins-row">
+                <label class="cb-ins-label">{{ $t('play.custom_profile_name') }}</label>
+                <input
+                  type="text"
+                  class="cb-input"
+                  v-model="transferModal.importName"
+                  maxlength="40"
+                  :placeholder="importPreview.profiles[0].name"
+                />
+              </div>
+              <div class="cb-ins-row">
+                <span class="cb-ins-label">{{ $t('play.custom_import_strategy') }}</span>
+                <div class="cb-seg">
+                  <button
+                    type="button"
+                    class="cb-seg-btn"
+                    :class="{ active: transferModal.importStrategy === 'new' }"
+                    @click="transferModal.importStrategy = 'new'"
+                  >
+                    {{ $t('play.custom_import_as_new') }}
+                  </button>
+                  <button
+                    type="button"
+                    class="cb-seg-btn"
+                    :class="{ active: transferModal.importStrategy === 'replace' }"
+                    @click="transferModal.importStrategy = 'replace'"
+                  >
+                    {{ $t('play.custom_import_replace_current') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
 
           <div v-if="transferModal.error" class="cb-modal-error">{{ transferModal.error }}</div>
 
           <div class="cb-modal-footer">
             <template v-if="transferModal.mode === 'export'">
+              <button type="button" class="cb-tbtn" @click="transferModal.open = false">
+                {{ $t('play.custom_close') }}
+              </button>
               <button type="button" class="cb-tbtn cb-tbtn-accent" @click="copyExportJson">
                 <Copy :size="13" />
                 <span>{{ $t('play.custom_copy_json') }}</span>
               </button>
-              <button type="button" class="cb-tbtn" @click="downloadExportJson">
+              <button type="button" class="cb-tbtn cb-tbtn-done" @click="downloadExportJson">
                 <Download :size="13" />
                 <span>{{ $t('play.custom_download_json') }}</span>
               </button>
             </template>
             <template v-else>
-              <label class="cb-tbtn" style="margin: 0">
+              <label class="cb-tbtn" style="margin: 0; margin-right: auto">
                 <Upload :size="13" />
                 <span>{{ $t('play.custom_load_file') }}</span>
                 <input type="file" accept=".json,application/json" style="display: none" @change="onImportFileChange" />
               </label>
-              <button type="button" class="cb-tbtn cb-tbtn-done" @click="commitImportJson">
+              <button type="button" class="cb-tbtn" @click="transferModal.open = false">
+                {{ $t('play.custom_cancel_edit') }}
+              </button>
+              <button
+                type="button"
+                class="cb-tbtn cb-tbtn-done"
+                :disabled="!importPreview.ok"
+                @click="commitImportJson"
+              >
                 <Check :size="13" />
                 <span>{{ $t('play.custom_apply_import') }}</span>
               </button>
@@ -1089,7 +1319,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -1111,6 +1341,7 @@ import {
   Lock,
   Maximize,
   Move,
+  Pencil,
   Plus,
   Redo2,
   RotateCcw,
@@ -1143,12 +1374,14 @@ import {
   createButtonId,
   createNewButton,
   createProfileId,
+  exportAllProfilesJson,
   exportProfileJson,
   formatComboLabel,
   modifiersToMask,
-  parseImportedProfileJson,
+  parseImportedProfilesJson,
   sanitizeButton,
   sanitizeMacroStep,
+  sanitizeProfile,
   vkToShortLabel,
 } from './custom_buttons.js';
 
@@ -1176,9 +1409,16 @@ const props = defineProps({
 });
 
 const emit = defineEmits(['update:editing', 'client-action', 'update-kb-anchor', 'toast']);
+const instance = getCurrentInstance();
+
+function t(key, params) {
+  const fn = instance?.proxy?.$t;
+  return typeof fn === 'function' ? fn(key, params) : key;
+}
 
 const rootRef = ref(null);
 const editBarRef = ref(null);
+const profileManagerRef = ref(null);
 const paletteRef = ref(null);
 const quickBarRef = ref(null);
 const batchBarRef = ref(null);
@@ -1191,15 +1431,19 @@ const inspectorOpen = ref(false);
 const inspectorTab = ref('action');
 const paletteOpen = ref(false);
 const activePaletteGroup = ref(WIDGET_PALETTE_GROUPS[0].id);
-const profileMenuOpen = ref(false);
+const profileManagerOpen = ref(false);
+const newProfileName = ref('');
+const renamingProfileId = ref(null);
 const renameBuffer = ref('');
 const isRecordingKey = ref(false);
 const guideX = ref(null);
 const guideY = ref(null);
 const rightHoldingBtnId = ref(null);
+const openedViaQuickRightHold = ref(false);
 
 const panelPositions = reactive({
   editBar: null,
+  profileManager: null,
   palette: null,
   quickBar: null,
   batchBar: null,
@@ -1211,15 +1455,24 @@ let panelDragSession = null;
 
 let rightHoldState = null;
 let pendingInspectBtnId = null;
+let pendingOpenAction = null; // { kind: 'profiles' } | { kind: 'transfer', mode }
 
 const undoStack = ref([]);
 const redoStack = ref([]);
+let editSessionBaseline = null;
+let inspectorBaseline = null;
+let pendingControlUndoSnapshot = null;
 
 const transferModal = reactive({
   open: false,
-  mode: 'export',
+  mode: 'export', // 'export' | 'import'
+  exportScope: 'current', // 'current' | 'all'
+  exportProfileId: null,
   text: '',
   error: '',
+  dragOver: false,
+  importName: '',
+  importStrategy: 'new', // 'new' | 'replace'
 });
 
 // Runtime active state
@@ -1276,16 +1529,12 @@ const fabStyle = computed(() => {
   };
 });
 
-const isEditBarLow = computed(() => {
-  const pos = panelPositions.editBar;
-  if (!pos || typeof window === 'undefined') return false;
-  return pos.y > window.innerHeight * 0.62;
-});
-
 function getPanelElement(key) {
   switch (key) {
     case 'editBar':
       return editBarRef.value;
+    case 'profileManager':
+      return profileManagerRef.value;
     case 'palette':
       return paletteRef.value;
     case 'quickBar':
@@ -1333,7 +1582,7 @@ function clampAllPanelPositions() {
 }
 
 watch(
-  () => [props.editing, inspectorOpen.value, paletteOpen.value, transferModal.open, selectedIds.size],
+  () => [props.editing, profileManagerOpen.value, inspectorOpen.value, paletteOpen.value, transferModal.open, selectedIds.size],
   () => {
     nextTick(() => {
       clampAllPanelPositions();
@@ -1403,10 +1652,12 @@ function openButtonEditorDirectly(btn) {
   if (!btn) return;
   vibrateTap();
   if (props.editing) {
+    openedViaQuickRightHold.value = false;
     selectedIds.clear();
     selectedIds.add(btn.id);
-    profileMenuOpen.value = false;
+    profileManagerOpen.value = false;
     paletteOpen.value = false;
+    inspectorBaseline = snapshotEditState();
     inspectorOpen.value = true;
   } else {
     pendingInspectBtnId = btn.id;
@@ -1415,19 +1666,9 @@ function openButtonEditorDirectly(btn) {
 }
 
 watch(
-  () => activeProfile.value?.name,
-  (name) => {
-    renameBuffer.value = name || '';
-  },
-  { immediate: true }
-);
-
-watch(
   () => props.state.activeProfileId,
   () => {
     clearSelection();
-    undoStack.value = [];
-    redoStack.value = [];
   }
 );
 
@@ -1437,18 +1678,25 @@ watch(
     if (isEdit) {
       releaseAllVirtualInputs();
       props.state.collapsed = false;
-      profileMenuOpen.value = false;
+      profileManagerOpen.value = false;
+      renamingProfileId.value = null;
       paletteOpen.value = false;
       multiSelectMode.value = false;
-      renameBuffer.value = activeProfile.value?.name || '';
       undoStack.value = [];
       redoStack.value = [];
+      pendingControlUndoSnapshot = null;
+      editSessionBaseline = snapshotEditState();
+      inspectorBaseline = null;
+      openedViaQuickRightHold.value = false;
+
       if (pendingInspectBtnId) {
         const targetId = pendingInspectBtnId;
         pendingInspectBtnId = null;
         if (activeButtons.value.some((b) => b.id === targetId)) {
           selectedIds.clear();
           selectedIds.add(targetId);
+          inspectorBaseline = snapshotEditState();
+          openedViaQuickRightHold.value = true;
           inspectorOpen.value = true;
         } else {
           inspectorOpen.value = false;
@@ -1456,12 +1704,28 @@ watch(
       } else {
         inspectorOpen.value = false;
       }
+
+      if (pendingOpenAction) {
+        const act = pendingOpenAction;
+        pendingOpenAction = null;
+        if (act.kind === 'profiles') {
+          profileManagerOpen.value = true;
+        } else if (act.kind === 'transfer') {
+          openTransferModal(act.mode || 'export');
+        }
+      }
     } else {
       pendingInspectBtnId = null;
+      pendingOpenAction = null;
+      editSessionBaseline = null;
+      inspectorBaseline = null;
+      pendingControlUndoSnapshot = null;
+      openedViaQuickRightHold.value = false;
       clearRightHold();
       finishPanelDrag();
       clearSelection();
-      profileMenuOpen.value = false;
+      profileManagerOpen.value = false;
+      renamingProfileId.value = null;
       paletteOpen.value = false;
       inspectorOpen.value = false;
       multiSelectMode.value = false;
@@ -1484,33 +1748,75 @@ watch(
   }
 );
 
-function snapshotButtons() {
-  return activeButtons.value.map((b) => JSON.parse(JSON.stringify(b)));
+function snapshotEditState() {
+  return {
+    activeProfileId: props.state.activeProfileId,
+    globalOpacity: props.state.globalOpacity,
+    snapToGrid: Boolean(props.state.snapToGrid),
+    showFloatingBall: props.state.showFloatingBall !== false,
+    profiles: props.state.profiles.map((p) => sanitizeProfile(JSON.parse(JSON.stringify(p)))),
+  };
 }
 
-function pushUndoSnapshot() {
-  if (!activeProfile.value) return;
-  undoStack.value.push(snapshotButtons());
+function restoreEditState(snap) {
+  if (!snap) return;
+  const clonedProfiles = snap.profiles.map((p) => sanitizeProfile(JSON.parse(JSON.stringify(p))));
+  props.state.profiles.splice(0, props.state.profiles.length, ...clonedProfiles);
+  props.state.activeProfileId = clonedProfiles.some((p) => p.id === snap.activeProfileId)
+    ? snap.activeProfileId
+    : clonedProfiles[0]?.id || '';
+  props.state.globalOpacity = snap.globalOpacity;
+  props.state.snapToGrid = Boolean(snap.snapToGrid);
+  props.state.showFloatingBall = snap.showFloatingBall !== false;
+  pruneSelection();
+}
+
+function pushUndoSnapshot(explicitSnap = null) {
+  const snap = explicitSnap || snapshotEditState();
+  undoStack.value.push(snap);
   if (undoStack.value.length > MAX_UNDO_HISTORY) {
     undoStack.value.shift();
   }
   redoStack.value = [];
 }
 
+function prepareControlUndo() {
+  if (!props.editing) return;
+  if (!pendingControlUndoSnapshot) {
+    pendingControlUndoSnapshot = snapshotEditState();
+  }
+}
+
+function onInspectorBodyPointerDown(e) {
+  if (e.target instanceof Element && e.target.closest('input, textarea, select')) {
+    prepareControlUndo();
+  }
+}
+
+function commitControlUndoIfPending() {
+  if (!props.editing || !pendingControlUndoSnapshot) return;
+  pushUndoSnapshot(pendingControlUndoSnapshot);
+  pendingControlUndoSnapshot = null;
+}
+
+function clearPendingControlUndo() {
+  pendingControlUndoSnapshot = null;
+}
+
 function undo() {
-  if (!activeProfile.value || undoStack.value.length === 0) return;
-  redoStack.value.push(snapshotButtons());
+  if (undoStack.value.length === 0) return;
+  pendingControlUndoSnapshot = null;
+  redoStack.value.push(snapshotEditState());
   const prev = undoStack.value.pop();
-  activeProfile.value.buttons.splice(0, activeProfile.value.buttons.length, ...prev.map(sanitizeButton));
-  pruneSelection();
+  restoreEditState(prev);
 }
 
 function redo() {
-  if (!activeProfile.value || redoStack.value.length === 0) return;
-  undoStack.value.push(snapshotButtons());
+  if (redoStack.value.length === 0) return;
+  pendingControlUndoSnapshot = null;
+  undoStack.value.push(snapshotEditState());
   const next = redoStack.value.pop();
-  activeProfile.value.buttons.splice(0, activeProfile.value.buttons.length, ...next.map(sanitizeButton));
-  pruneSelection();
+  restoreEditState(next);
 }
 
 function pruneSelection() {
@@ -1902,7 +2208,8 @@ function onButtonPointerDown(btn, e) {
 
   if (props.editing) {
     e.preventDefault();
-    profileMenuOpen.value = false;
+    profileManagerOpen.value = false;
+    openedViaQuickRightHold.value = false;
 
     const addMode = multiSelectMode.value || e.shiftKey;
     if (addMode) {
@@ -2217,16 +2524,19 @@ function onButtonClick(btn) {
 
 function onButtonDblClick(btn) {
   if (!props.editing) return;
+  openedViaQuickRightHold.value = false;
   selectedIds.clear();
   selectedIds.add(btn.id);
   paletteOpen.value = false;
+  profileManagerOpen.value = false;
+  inspectorBaseline = snapshotEditState();
   inspectorOpen.value = true;
 }
 
 function onBackdropPointerDown() {
   if (!props.editing) return;
   clearSelection();
-  profileMenuOpen.value = false;
+  profileManagerOpen.value = false;
   paletteOpen.value = false;
 }
 
@@ -2337,23 +2647,79 @@ function onResizePointerUp(e) {
 
 // Edit toolbar actions
 function finishEditing() {
+  const hadEdits = undoStack.value.length > 0;
+  editSessionBaseline = null;
+  inspectorBaseline = null;
   emit('update:editing', false);
+  if (hadEdits) {
+    emit('toast', t('play.custom_edit_saved'));
+  }
 }
 
-function toggleProfileMenu() {
-  profileMenuOpen.value = !profileMenuOpen.value;
-  if (profileMenuOpen.value) paletteOpen.value = false;
+function cancelEditing() {
+  if (editSessionBaseline) {
+    restoreEditState(editSessionBaseline);
+    editSessionBaseline = null;
+  }
+  inspectorBaseline = null;
+  undoStack.value = [];
+  redoStack.value = [];
+  emit('update:editing', false);
+  emit('toast', t('play.custom_edit_cancelled'));
+}
+
+function cancelInspector() {
+  if (openedViaQuickRightHold.value) {
+    cancelEditing();
+    return;
+  }
+  if (inspectorBaseline) {
+    restoreEditState(inspectorBaseline);
+    inspectorBaseline = null;
+  }
+  inspectorOpen.value = false;
+}
+
+function confirmInspector() {
+  if (openedViaQuickRightHold.value) {
+    finishEditing();
+    return;
+  }
+  inspectorBaseline = null;
+  inspectorOpen.value = false;
+}
+
+function toggleSnapToGrid() {
+  pushUndoSnapshot();
+  props.state.snapToGrid = !props.state.snapToGrid;
+}
+
+function toggleShowFloatingBall(checked) {
+  pushUndoSnapshot();
+  props.state.showFloatingBall = Boolean(checked);
+}
+
+function toggleProfileManager() {
+  openedViaQuickRightHold.value = false;
+  profileManagerOpen.value = !profileManagerOpen.value;
+  renamingProfileId.value = null;
+  if (profileManagerOpen.value) {
+    paletteOpen.value = false;
+    inspectorOpen.value = false;
+  }
 }
 
 function togglePalette() {
+  openedViaQuickRightHold.value = false;
   paletteOpen.value = !paletteOpen.value;
   if (paletteOpen.value) {
-    profileMenuOpen.value = false;
+    profileManagerOpen.value = false;
     inspectorOpen.value = false;
   }
 }
 
 function toggleMultiSelectMode() {
+  openedViaQuickRightHold.value = false;
   multiSelectMode.value = !multiSelectMode.value;
   if (!multiSelectMode.value && selectedIds.size > 1) {
     const first = selectedIds.values().next().value;
@@ -2363,12 +2729,18 @@ function toggleMultiSelectMode() {
 }
 
 function openInspector() {
+  openedViaQuickRightHold.value = false;
   paletteOpen.value = false;
+  profileManagerOpen.value = false;
+  inspectorBaseline = snapshotEditState();
   inspectorOpen.value = true;
 }
 
 function selectProfile(id) {
+  if (props.state.activeProfileId === id) return;
   if (props.state.profiles.some((p) => p.id === id)) {
+    openedViaQuickRightHold.value = false;
+    pushUndoSnapshot();
     props.state.activeProfileId = id;
     clearSelection();
   }
@@ -2722,35 +3094,81 @@ function onRecordKeyDown(e) {
   }
 }
 
+function onSelectMacroStepVk(step, vk) {
+  pushUndoSnapshot();
+  step.vk = vk;
+}
+
+function setButtonTone(btn, tone) {
+  if (btn.tone === tone) return;
+  pushUndoSnapshot();
+  btn.tone = tone;
+}
+
+function resetButtonOpacity(btn) {
+  if (btn.opacity === null) return;
+  pushUndoSnapshot();
+  btn.opacity = null;
+}
+
+function setButtonLocked(btn, locked) {
+  if (Boolean(btn.locked) === Boolean(locked)) return;
+  pushUndoSnapshot();
+  btn.locked = Boolean(locked);
+}
+
 // Profile management
-function commitProfileRename() {
-  if (!activeProfile.value) return;
-  const trimmed = renameBuffer.value.trim();
-  if (trimmed) {
-    activeProfile.value.name = trimmed.slice(0, 40);
-    profileMenuOpen.value = false;
+function startProfileRename(profile) {
+  renamingProfileId.value = profile.id;
+  renameBuffer.value = profile.name || '';
+}
+
+function cancelProfileRename() {
+  renamingProfileId.value = null;
+  renameBuffer.value = '';
+}
+
+function commitProfileRename(profileId) {
+  const target = props.state.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    cancelProfileRename();
+    return;
   }
+  const trimmed = renameBuffer.value.trim().slice(0, 40);
+  if (trimmed && trimmed !== target.name) {
+    pushUndoSnapshot();
+    target.name = trimmed;
+  }
+  cancelProfileRename();
 }
 
 function createBlankProfile() {
+  openedViaQuickRightHold.value = false;
+  pushUndoSnapshot();
+  const customName = newProfileName.value.trim().slice(0, 40);
   const p = {
     id: createProfileId(),
-    name: `Custom ${props.state.profiles.length + 1}`,
+    name: customName || t('play.custom_default_profile_name', { n: props.state.profiles.length + 1 }),
     builtin: false,
     buttons: [],
   };
   props.state.profiles.push(p);
   props.state.activeProfileId = p.id;
+  newProfileName.value = '';
   clearSelection();
-  profileMenuOpen.value = false;
+  profileManagerOpen.value = false;
   paletteOpen.value = true;
+  emit('toast', t('play.custom_profile_created', { name: p.name }));
 }
 
-function duplicateCurrentProfile() {
+function saveCurrentAsNewProfile() {
   if (!activeProfile.value) return;
+  openedViaQuickRightHold.value = false;
+  pushUndoSnapshot();
+  const customName = newProfileName.value.trim().slice(0, 40);
   const copy = {
     id: createProfileId(),
-    name: `${activeProfile.value.name} (Copy)`.slice(0, 40),
+    name: customName || `${activeProfile.value.name} (${t('play.custom_copy_suffix')})`.slice(0, 40),
     builtin: false,
     buttons: activeProfile.value.buttons.map((b) =>
       sanitizeButton({ ...JSON.parse(JSON.stringify(b)), id: createButtonId() })
@@ -2758,22 +3176,49 @@ function duplicateCurrentProfile() {
   };
   props.state.profiles.push(copy);
   props.state.activeProfileId = copy.id;
+  newProfileName.value = '';
   clearSelection();
-  profileMenuOpen.value = false;
+  emit('toast', t('play.custom_profile_created', { name: copy.name }));
 }
 
-function deleteCurrentProfile() {
-  if (props.state.profiles.length <= 1 || !activeProfile.value) return;
-  const idx = props.state.profiles.findIndex((p) => p.id === activeProfile.value.id);
-  if (idx >= 0) {
-    props.state.profiles.splice(idx, 1);
+function duplicateProfileById(profileId) {
+  const src = props.state.profiles.find((p) => p.id === profileId);
+  if (!src) return;
+  openedViaQuickRightHold.value = false;
+  pushUndoSnapshot();
+  const copy = {
+    id: createProfileId(),
+    name: `${src.name} (${t('play.custom_copy_suffix')})`.slice(0, 40),
+    builtin: false,
+    buttons: src.buttons.map((b) =>
+      sanitizeButton({ ...JSON.parse(JSON.stringify(b)), id: createButtonId() })
+    ),
+  };
+  props.state.profiles.push(copy);
+  props.state.activeProfileId = copy.id;
+  clearSelection();
+  emit('toast', t('play.custom_profile_created', { name: copy.name }));
+}
+
+function deleteProfileById(profileId) {
+  if (props.state.profiles.length <= 1) return;
+  const idx = props.state.profiles.findIndex((p) => p.id === profileId);
+  if (idx < 0) return;
+  openedViaQuickRightHold.value = false;
+  pushUndoSnapshot();
+  props.state.profiles.splice(idx, 1);
+  if (!props.state.profiles.some((p) => p.id === props.state.activeProfileId)) {
     props.state.activeProfileId = props.state.profiles[0].id;
-    clearSelection();
-    profileMenuOpen.value = false;
   }
+  if (renamingProfileId.value === profileId) {
+    cancelProfileRename();
+  }
+  clearSelection();
 }
 
 function resetPresets() {
+  openedViaQuickRightHold.value = false;
+  pushUndoSnapshot();
   const builtins = createBuiltinProfiles();
   const customOnly = props.state.profiles.filter((p) => !p.builtin);
   props.state.profiles.splice(0, props.state.profiles.length, ...builtins, ...customOnly);
@@ -2781,35 +3226,141 @@ function resetPresets() {
     props.state.activeProfileId = builtins[0].id;
   }
   clearSelection();
-  profileMenuOpen.value = false;
-  emit('toast', 'Presets restored');
+  emit('toast', t('play.custom_presets_restored'));
 }
 
-// JSON Import / Export
-function openTransferModal(mode) {
-  profileMenuOpen.value = false;
+// JSON Import / Export (Single Profile + All Profiles Bundle)
+function refreshExportText() {
+  if (transferModal.exportScope === 'all') {
+    transferModal.text = exportAllProfilesJson(props.state);
+    return;
+  }
+  const target =
+    props.state.profiles.find((p) => p.id === transferModal.exportProfileId) || activeProfile.value;
+  transferModal.text = target ? exportProfileJson(target) : '';
+}
+
+const exportSummaryText = computed(() => {
+  if (transferModal.exportScope === 'all') {
+    const totalBtns = props.state.profiles.reduce((sum, p) => sum + (p.buttons?.length || 0), 0);
+    return t('play.custom_export_all_summary', {
+      profiles: props.state.profiles.length,
+      buttons: totalBtns,
+    });
+  }
+  const target =
+    props.state.profiles.find((p) => p.id === transferModal.exportProfileId) || activeProfile.value;
+  if (!target) return '';
+  return t('play.custom_export_single_summary', {
+    name: target.name,
+    buttons: target.buttons?.length || 0,
+  });
+});
+
+const importPreview = computed(() => {
+  if (transferModal.mode !== 'import') {
+    return { ok: false, profiles: [], summary: '', error: '' };
+  }
+  const raw = transferModal.text.trim();
+  if (!raw) {
+    return { ok: false, profiles: [], summary: '', error: '' };
+  }
+  try {
+    const parsed = parseImportedProfilesJson(raw);
+    const totalBtns = parsed.profiles.reduce((sum, p) => sum + p.buttons.length, 0);
+    const summary =
+      parsed.profiles.length === 1
+        ? t('play.custom_import_preview_single', {
+            name: parsed.profiles[0].name,
+            buttons: totalBtns,
+          })
+        : t('play.custom_import_preview_multi', {
+            profiles: parsed.profiles.length,
+            buttons: totalBtns,
+          });
+    return { ok: true, profiles: parsed.profiles, globalOpacity: parsed.globalOpacity, summary, error: '' };
+  } catch (err) {
+    return { ok: false, profiles: [], summary: '', error: err?.message || 'Invalid JSON' };
+  }
+});
+
+watch(
+  () => importPreview.value,
+  (preview) => {
+    if (transferModal.mode === 'import' && preview.ok && preview.profiles.length === 1) {
+      if (!transferModal.importName) {
+        transferModal.importName = preview.profiles[0].name;
+      }
+    }
+  }
+);
+
+function openTransferModal(mode = 'export', targetId = null) {
+  openedViaQuickRightHold.value = false;
+  profileManagerOpen.value = false;
   paletteOpen.value = false;
   transferModal.open = true;
   transferModal.mode = mode;
   transferModal.error = '';
-  if (mode === 'export' && activeProfile.value) {
-    transferModal.text = exportProfileJson(activeProfile.value);
+  transferModal.dragOver = false;
+  transferModal.importName = '';
+  transferModal.importStrategy = 'new';
+
+  if (mode === 'export') {
+    if (targetId === '__all__') {
+      transferModal.exportScope = 'all';
+      transferModal.exportProfileId = null;
+    } else {
+      transferModal.exportScope = 'current';
+      transferModal.exportProfileId = targetId || activeProfile.value?.id || null;
+    }
+    refreshExportText();
   } else {
     transferModal.text = '';
   }
 }
 
+function switchTransferMode(mode) {
+  transferModal.mode = mode;
+  transferModal.error = '';
+  transferModal.dragOver = false;
+  if (mode === 'export') {
+    if (!transferModal.exportProfileId) {
+      transferModal.exportProfileId = activeProfile.value?.id || null;
+    }
+    refreshExportText();
+  } else {
+    transferModal.text = '';
+    transferModal.importName = '';
+    transferModal.importStrategy = 'new';
+  }
+}
+
+function setExportScope(scope) {
+  transferModal.exportScope = scope;
+  if (scope === 'current' && !transferModal.exportProfileId) {
+    transferModal.exportProfileId = activeProfile.value?.id || null;
+  }
+  refreshExportText();
+}
+
 async function copyExportJson() {
   try {
     await navigator.clipboard.writeText(transferModal.text);
-    emit('toast', 'Layout JSON copied');
+    emit('toast', t('play.custom_json_copied'));
   } catch (_) {
     transferModal.error = 'Clipboard write unavailable';
   }
 }
 
 function downloadExportJson() {
-  const safeName = (activeProfile.value?.name || 'lumen-layout').replace(/[^\w\u4e00-\u9fa5-]+/g, '_');
+  let baseName = 'lumen-layouts-all';
+  if (transferModal.exportScope === 'current') {
+    const target =
+      props.state.profiles.find((p) => p.id === transferModal.exportProfileId) || activeProfile.value;
+    baseName = target?.name || 'lumen-layout';
+  }
+  const safeName = baseName.replace(/[^\w\u4e00-\u9fa5-]+/g, '_');
   const blob = new Blob([transferModal.text], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2819,26 +3370,66 @@ function downloadExportJson() {
   URL.revokeObjectURL(url);
 }
 
-function onImportFileChange(e) {
-  const file = e.target.files?.[0];
+function loadImportFile(file) {
   if (!file) return;
   const reader = new FileReader();
   reader.onload = () => {
+    transferModal.importName = '';
     transferModal.text = String(reader.result || '');
     transferModal.error = '';
   };
   reader.readAsText(file);
+}
+
+function onImportFileChange(e) {
+  const file = e.target.files?.[0];
+  loadImportFile(file);
   e.target.value = '';
+}
+
+function onImportFileDrop(e) {
+  transferModal.dragOver = false;
+  if (transferModal.mode !== 'import') return;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    loadImportFile(file);
+  }
 }
 
 function commitImportJson() {
   try {
-    const imported = parseImportedProfileJson(transferModal.text);
-    props.state.profiles.push(imported);
-    props.state.activeProfileId = imported.id;
-    clearSelection();
-    transferModal.open = false;
-    emit('toast', `Imported: ${imported.name}`);
+    const parsed = parseImportedProfilesJson(transferModal.text);
+    pushUndoSnapshot();
+    if (parsed.profiles.length === 1) {
+      const single = parsed.profiles[0];
+      const finalName = transferModal.importName.trim().slice(0, 40) || single.name;
+      if (transferModal.importStrategy === 'replace' && activeProfile.value) {
+        activeProfile.value.name = finalName;
+        activeProfile.value.buttons.splice(
+          0,
+          activeProfile.value.buttons.length,
+          ...single.buttons.map((b) => sanitizeButton({ ...b, id: createButtonId() }))
+        );
+      } else {
+        const added = sanitizeProfile({ ...single, name: finalName, id: createProfileId(), builtin: false });
+        props.state.profiles.push(added);
+        props.state.activeProfileId = added.id;
+      }
+      clearSelection();
+      transferModal.open = false;
+      emit('toast', t('play.custom_imported_single', { name: finalName }));
+    } else {
+      const addedList = parsed.profiles.map((p) =>
+        sanitizeProfile({ ...p, id: createProfileId(), builtin: false })
+      );
+      props.state.profiles.push(...addedList);
+      if (addedList[0]) {
+        props.state.activeProfileId = addedList[0].id;
+      }
+      clearSelection();
+      transferModal.open = false;
+      emit('toast', t('play.custom_imported_multi', { count: addedList.length }));
+    }
   } catch (err) {
     transferModal.error = err?.message || 'Invalid JSON';
   }
@@ -2870,10 +3461,11 @@ function onEditKeyDown(e) {
   }
   if (e.code === 'Escape') {
     if (transferModal.open) transferModal.open = false;
+    else if (profileManagerOpen.value) profileManagerOpen.value = false;
     else if (paletteOpen.value) paletteOpen.value = false;
-    else if (inspectorOpen.value) inspectorOpen.value = false;
+    else if (inspectorOpen.value) cancelInspector();
     else if (selectedIds.size > 0) clearSelection();
-    else finishEditing();
+    else cancelEditing();
     return;
   }
   if (selectedIds.size > 0) {
@@ -2970,9 +3562,32 @@ function containsNode(node) {
   return Boolean(rootRef.value && node instanceof Node && rootRef.value.contains(node));
 }
 
+function openProfileManager() {
+  if (props.editing) {
+    profileManagerOpen.value = true;
+    paletteOpen.value = false;
+    inspectorOpen.value = false;
+    transferModal.open = false;
+  } else {
+    pendingOpenAction = { kind: 'profiles' };
+    emit('update:editing', true);
+  }
+}
+
+function openTransferDialog(mode = 'export') {
+  if (props.editing) {
+    openTransferModal(mode);
+  } else {
+    pendingOpenAction = { kind: 'transfer', mode };
+    emit('update:editing', true);
+  }
+}
+
 defineExpose({
   containsNode,
   releaseAllVirtualInputs,
+  openProfileManager,
+  openTransferDialog,
 });
 </script>
 
@@ -3395,6 +4010,18 @@ defineExpose({
   color: #ffffff;
 }
 
+.cb-tbtn-cancel {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(203, 213, 225, 0.28);
+  color: #e2e8f0;
+}
+
+.cb-tbtn-cancel:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(252, 165, 165, 0.55);
+  color: #ffffff;
+}
+
 .cb-tbtn-danger {
   color: #fca5a5;
 }
@@ -3449,43 +4076,177 @@ defineExpose({
   width: 62px;
 }
 
-/* Profile Popover */
-.cb-profile-popover {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 8px;
-  width: 235px;
-  padding: 10px;
-  border-radius: 12px;
-  background: rgba(15, 23, 42, 0.76);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  z-index: 1068;
-  cursor: default !important;
-}
-
-.cb-profile-popover-up {
-  top: auto;
-  bottom: calc(100% + 8px);
-}
-
-.cb-pop-row {
+/* Movable & Translucent Profile Manager Panel */
+.cb-profile-manager {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100vw - 20px));
+  max-height: min(520px, calc(100vh - 120px));
   display: flex;
-  gap: 5px;
-  margin-bottom: 8px;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.74);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52);
+  color: #f8fafc;
+  z-index: 1068;
+  overflow: hidden;
+  transition: opacity 140ms ease, border-color 140ms ease;
 }
 
-.cb-pop-row .cb-input {
+.cb-pm-body {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.cb-pm-create {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.cb-pm-create-input {
+  flex: 1;
+  min-width: 130px;
+}
+
+.cb-pm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 250px;
+  overflow-y: auto;
+}
+
+.cb-pm-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  cursor: pointer !important;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cb-pm-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.cb-pm-item.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(125, 211, 252, 0.65);
+}
+
+.cb-pm-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cb-pm-item-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.cb-pm-active-icon {
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+
+.cb-pm-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-pm-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.cb-pm-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.cb-pm-badge-custom {
+  background: rgba(59, 130, 246, 0.25);
+  color: #93c5fd;
+}
+
+.cb-pm-badge-builtin {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+
+.cb-pm-rename-input {
   flex: 1;
   min-width: 0;
 }
 
-.cb-pop-actions {
+.cb-pm-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.cb-pm-footer {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.cb-pm-toggle {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding: 2px 2px;
+}
+
+.cb-pm-footer-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cb-ins-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(2, 6, 23, 0.22);
+}
+
+.cb-ins-footer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .cb-pop-toggle {
@@ -3975,6 +4736,55 @@ defineExpose({
 
 .cb-modal-body {
   padding: 12px;
+}
+
+.cb-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.cb-modal-summary {
+  font-size: 11px;
+  color: #93c5fd;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.25);
+}
+
+.cb-dropzone {
+  border-radius: 9px;
+  transition: box-shadow 120ms ease;
+}
+
+.cb-dropzone-over {
+  box-shadow: 0 0 0 2px #38bdf8;
+}
+
+.cb-modal-preview {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(22, 163, 74, 0.18);
+  border: 1px solid rgba(134, 239, 172, 0.38);
+  color: #bbf7d0;
+  font-size: 11px;
+}
+
+.cb-import-options {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .cb-textarea {

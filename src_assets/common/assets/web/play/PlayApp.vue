@@ -1017,6 +1017,14 @@
                 {{ p.name }}
               </button>
             </div>
+            <div class="play-drawer-chips mt-2">
+              <button type="button" class="play-chip" @click="openCustomProfileManagerFromDrawer">
+                {{ $t('play.custom_manage_profiles') }}
+              </button>
+              <button type="button" class="play-chip" @click="openCustomTransferFromDrawer('import')">
+                {{ $t('play.custom_import_export_short') }}
+              </button>
+            </div>
             <div v-if="customButtonsState.enabled" class="play-drawer-row mt-2">
               <span>{{ $t('play.custom_global_opacity') }}: <strong>{{ Math.round(customButtonsState.globalOpacity * 100) }}%</strong></span>
               <input
@@ -2600,6 +2608,20 @@ function openCustomButtonsEditFromDrawer() {
   customButtonsState.enabled = true;
   drawerOpen.value = false;
   customButtonsEditing.value = true;
+}
+
+async function openCustomProfileManagerFromDrawer() {
+  customButtonsState.enabled = true;
+  drawerOpen.value = false;
+  await nextTick();
+  customOverlayRef.value?.openProfileManager?.();
+}
+
+async function openCustomTransferFromDrawer(mode = 'export') {
+  customButtonsState.enabled = true;
+  drawerOpen.value = false;
+  await nextTick();
+  customOverlayRef.value?.openTransferDialog?.(mode);
 }
 
 function selectCustomProfile(profileId) {

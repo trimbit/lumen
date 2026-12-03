@@ -548,6 +548,7 @@ export function exportProfileJson(profile) {
   return JSON.stringify(
     {
       schema: 'lumen.customButtons.profile.v1',
+      exportedAt: new Date().toISOString(),
       profile: {
         name: clean.name,
         buttons: clean.buttons,
@@ -558,34 +559,89 @@ export function exportProfileJson(profile) {
   );
 }
 
-export function parseImportedProfileJson(jsonText) {
-  const parsed = JSON.parse(String(jsonText || '').trim());
+export function exportAllProfilesJson(state) {
+  const profiles = Array.isArray(state?.profiles)
+    ? state.profiles.map((p) => {
+        const clean = sanitizeProfile(p);
+        return {
+          name: clean.name,
+          builtin: clean.builtin,
+          buttons: clean.buttons,
+        };
+      })
+    : [];
+  return JSON.stringify(
+    {
+      schema: 'lumen.customButtons.bundle.v1',
+      exportedAt: new Date().toISOString(),
+      globalOpacity:
+        typeof state?.globalOpacity === 'number'
+          ? Math.round(clamp(state.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100
+          : 0.85,
+      profiles,
+    },
+    null,
+    2
+  );
+}
+
+export function parseImportedProfilesJson(jsonText) {
+  const rawText = String(jsonText || '').trim();
+  if (!rawText) {
+    throw new Error('JSON content is empty');
+  }
+  const parsed = JSON.parse(rawText);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Invalid JSON format');
   }
 
-  let candidate = null;
-  if (parsed.profile && Array.isArray(parsed.profile.buttons)) {
-    candidate = parsed.profile;
+  let candidates = [];
+  let isBundle = false;
+  let globalOpacity = null;
+
+  if (Array.isArray(parsed)) {
+    // Raw button array
+    candidates = [{ name: 'Imported Layout', buttons: parsed }];
+  } else if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+    candidates = parsed.profiles.filter((p) => p && Array.isArray(p.buttons));
+    isBundle = candidates.length > 1 || parsed.schema === 'lumen.customButtons.bundle.v1';
+    if (typeof parsed.globalOpacity === 'number' && Number.isFinite(parsed.globalOpacity)) {
+      globalOpacity = Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100;
+    }
+  } else if (parsed.profile && Array.isArray(parsed.profile.buttons)) {
+    candidates = [parsed.profile];
   } else if (Array.isArray(parsed.buttons)) {
-    candidate = parsed;
-  } else if (Array.isArray(parsed.profiles) && parsed.profiles[0]?.buttons) {
-    candidate = parsed.profiles[0];
+    candidates = [parsed];
   }
 
-  if (!candidate) {
+  if (candidates.length === 0) {
     throw new Error('No button layout found in JSON');
   }
 
-  return sanitizeProfile({
-    id: createProfileId(),
-    name: candidate.name || 'Imported Layout',
-    builtin: false,
-    buttons: candidate.buttons.map((b) => ({
-      ...b,
-      id: createButtonId(),
-    })),
-  });
+  const profiles = candidates.map((candidate, idx) =>
+    sanitizeProfile({
+      id: createProfileId(),
+      name:
+        typeof candidate.name === 'string' && candidate.name.trim()
+          ? candidate.name.trim()
+          : `Imported Layout${candidates.length > 1 ? ` ${idx + 1}` : ''}`,
+      builtin: false,
+      buttons: candidate.buttons.map((b) => ({
+        ...b,
+        id: createButtonId(),
+      })),
+    })
+  );
+
+  return {
+    profiles,
+    isBundle,
+    globalOpacity,
+  };
+}
+
+export function parseImportedProfileJson(jsonText) {
+  return parseImportedProfilesJson(jsonText).profiles[0];
 }
 
 export function createNewButton(overrides = {}) {
