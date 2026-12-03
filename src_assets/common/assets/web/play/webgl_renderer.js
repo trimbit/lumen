@@ -123,12 +123,93 @@ export class WebGlVideoRenderer {
     this.texture = null;
     this.uniforms = {};
     this.running = false;
+    this.contextLost = false;
+    this.contextLostTimer = null;
+    this.consecutiveRenderErrors = 0;
     this.vfcHandle = null;
     this.rafHandle = null;
     this.resizeObserver = null;
     this.contextLostHandler = null;
+    this.contextRestoredHandler = null;
+    this.windowResizeHandler = null;
+    this.videoResizeHandler = null;
+    this.layoutDirty = true;
+    this.lastVideoWidth = 0;
+    this.lastVideoHeight = 0;
+    this.lastDpr = 0;
+    this.lastStyle = { left: '', top: '', width: '', height: '' };
     this.lastRenderWidth = 0;
     this.lastRenderHeight = 0;
+  }
+
+  _initGlResources(gl) {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return { ok: false, reason: 'WebGL2 shader error' };
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      return { ok: false, reason: 'WebGL2 program error' };
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.warn('[play] WebGL program link failed:', gl.getProgramInfoLog(program));
+      gl.deleteProgram(program);
+      return { ok: false, reason: 'WebGL2 link error' };
+    }
+
+    const tex = gl.createTexture();
+    if (!tex) {
+      gl.deleteProgram(program);
+      return { ok: false, reason: 'WebGL2 texture error' };
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    this.program = program;
+    this.texture = tex;
+    this.uniforms = {
+      uTex: gl.getUniformLocation(program, 'uTex'),
+      uTexSize: gl.getUniformLocation(program, 'uTexSize'),
+      uOutSize: gl.getUniformLocation(program, 'uOutSize'),
+      uSharpness: gl.getUniformLocation(program, 'uSharpness'),
+    };
+    return { ok: true };
+  }
+
+  _cancelPendingFrame() {
+    if (this.vfcHandle !== null) {
+      if (this.videoEl && typeof this.videoEl.cancelVideoFrameCallback === 'function') {
+        try {
+          this.videoEl.cancelVideoFrameCallback(this.vfcHandle);
+        } catch (_) {}
+      }
+      this.vfcHandle = null;
+    }
+    if (this.rafHandle !== null) {
+      cancelAnimationFrame(this.rafHandle);
+      this.rafHandle = null;
+    }
+  }
+
+  _clearContextLostTimer() {
+    if (this.contextLostTimer !== null) {
+      clearTimeout(this.contextLostTimer);
+      this.contextLostTimer = null;
+    }
   }
 
   start() {
@@ -149,62 +230,83 @@ export class WebGlVideoRenderer {
       return false;
     }
 
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
-    if (!vs || !fs) {
-      if (vs) gl.deleteShader(vs);
-      if (fs) gl.deleteShader(fs);
-      this.onFallback('WebGL2 shader error');
+    const init = this._initGlResources(gl);
+    if (!init.ok) {
+      this.onFallback(init.reason);
       return false;
     }
-
-    const program = gl.createProgram();
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      console.warn('[play] WebGL program link failed:', gl.getProgramInfoLog(program));
-      gl.deleteProgram(program);
-      this.onFallback('WebGL2 link error');
-      return false;
-    }
-
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
     this.gl = gl;
-    this.program = program;
-    this.texture = tex;
-    this.uniforms = {
-      uTex: gl.getUniformLocation(program, 'uTex'),
-      uTexSize: gl.getUniformLocation(program, 'uTexSize'),
-      uOutSize: gl.getUniformLocation(program, 'uOutSize'),
-      uSharpness: gl.getUniformLocation(program, 'uSharpness'),
-    };
+    this.contextLost = false;
+    this.consecutiveRenderErrors = 0;
+    this.layoutDirty = true;
+    this.lastVideoWidth = 0;
+    this.lastVideoHeight = 0;
+    this.lastDpr = 0;
+    this.lastStyle = { left: '', top: '', width: '', height: '' };
 
     this.contextLostHandler = (e) => {
       e.preventDefault();
-      this.stop();
-      this.onFallback('WebGL2 context lost');
+      this.contextLost = true;
+      this._cancelPendingFrame();
+      this.program = null;
+      this.texture = null;
+      this.uniforms = {};
+      this._clearContextLostTimer();
+      this.contextLostTimer = setTimeout(() => {
+        this.contextLostTimer = null;
+        if (this.running && this.contextLost) {
+          this.stop();
+          this.onFallback('WebGL2 context lost');
+        }
+      }, 3000);
+    };
+    this.contextRestoredHandler = () => {
+      this._clearContextLostTimer();
+      if (!this.running || !this.gl) return;
+      const restored = this._initGlResources(this.gl);
+      if (!restored.ok) {
+        this.stop();
+        this.onFallback('WebGL2 context restore failed');
+        return;
+      }
+      this.contextLost = false;
+      this.consecutiveRenderErrors = 0;
+      this.layoutDirty = true;
+      this.syncSize(true);
+      this.renderOnce();
+      this._scheduleNextFrame();
     };
     this.canvasEl.addEventListener('webglcontextlost', this.contextLostHandler);
+    this.canvasEl.addEventListener('webglcontextrestored', this.contextRestoredHandler);
+
+    this.windowResizeHandler = () => {
+      this.layoutDirty = true;
+      this.syncSize(true);
+      this.renderOnce();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', this.windowResizeHandler);
+    }
+
+    this.videoResizeHandler = () => {
+      this.layoutDirty = true;
+      this.syncSize(true);
+      this.renderOnce();
+    };
+    this.videoEl.addEventListener('resize', this.videoResizeHandler);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        this.syncSize();
+        this.layoutDirty = true;
+        this.syncSize(true);
         this.renderOnce();
       });
       this.resizeObserver.observe(this.videoEl);
     }
 
     this.running = true;
-    this.syncSize();
+    this.syncSize(true);
     this._scheduleNextFrame();
     return true;
   }
@@ -214,11 +316,23 @@ export class WebGlVideoRenderer {
     this.renderOnce();
   }
 
-  syncSize() {
+  syncSize(force = false) {
     if (!this.canvasEl || !this.videoEl) return;
+    const vw = this.videoEl.videoWidth || 0;
+    const vh = this.videoEl.videoHeight || 0;
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+
+    if (
+      !force &&
+      !this.layoutDirty &&
+      vw === this.lastVideoWidth &&
+      vh === this.lastVideoHeight &&
+      dpr === this.lastDpr
+    ) {
+      return;
+    }
+
     const rect = this.videoEl.getBoundingClientRect();
-    const vw = this.videoEl.videoWidth;
-    const vh = this.videoEl.videoHeight;
     if (!rect.width || !rect.height) return;
 
     let contentW = rect.width;
@@ -239,15 +353,28 @@ export class WebGlVideoRenderer {
     }
 
     const parentRect = this.canvasEl.offsetParent?.getBoundingClientRect() || { left: 0, top: 0 };
-    const cssLeft = rect.left - parentRect.left + offsetX;
-    const cssTop = rect.top - parentRect.top + offsetY;
+    const cssLeft = `${rect.left - parentRect.left + offsetX}px`;
+    const cssTop = `${rect.top - parentRect.top + offsetY}px`;
+    const cssW = `${contentW}px`;
+    const cssH = `${contentH}px`;
 
-    this.canvasEl.style.left = `${cssLeft}px`;
-    this.canvasEl.style.top = `${cssTop}px`;
-    this.canvasEl.style.width = `${contentW}px`;
-    this.canvasEl.style.height = `${contentH}px`;
+    if (this.lastStyle.left !== cssLeft) {
+      this.canvasEl.style.left = cssLeft;
+      this.lastStyle.left = cssLeft;
+    }
+    if (this.lastStyle.top !== cssTop) {
+      this.canvasEl.style.top = cssTop;
+      this.lastStyle.top = cssTop;
+    }
+    if (this.lastStyle.width !== cssW) {
+      this.canvasEl.style.width = cssW;
+      this.lastStyle.width = cssW;
+    }
+    if (this.lastStyle.height !== cssH) {
+      this.canvasEl.style.height = cssH;
+      this.lastStyle.height = cssH;
+    }
 
-    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
     const physW = Math.max(1, Math.round(contentW * dpr));
     const physH = Math.max(1, Math.round(contentH * dpr));
     if (this.canvasEl.width !== physW || this.canvasEl.height !== physH) {
@@ -256,6 +383,10 @@ export class WebGlVideoRenderer {
     }
     this.lastRenderWidth = physW;
     this.lastRenderHeight = physH;
+    this.lastVideoWidth = vw;
+    this.lastVideoHeight = vh;
+    this.lastDpr = dpr;
+    this.layoutDirty = false;
   }
 
   getRenderDimensions() {
@@ -266,33 +397,54 @@ export class WebGlVideoRenderer {
   }
 
   renderOnce() {
-    if (!this.running || !this.gl || !this.videoEl || !this.canvasEl) return;
+    if (!this.running || this.contextLost || !this.gl || !this.program || !this.texture || !this.videoEl || !this.canvasEl) {
+      return;
+    }
     const vw = this.videoEl.videoWidth;
     const vh = this.videoEl.videoHeight;
     if (!vw || !vh || this.videoEl.readyState < 2) return;
 
-    this.syncSize();
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+    if (
+      this.layoutDirty ||
+      vw !== this.lastVideoWidth ||
+      vh !== this.lastVideoHeight ||
+      dpr !== this.lastDpr
+    ) {
+      this.syncSize(false);
+    }
+
     const gl = this.gl;
     const outW = this.canvasEl.width;
     const outH = this.canvasEl.height;
     if (!outW || !outH) return;
 
-    gl.viewport(0, 0, outW, outH);
-    gl.useProgram(this.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.videoEl);
+    try {
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.videoEl);
 
-    gl.uniform1i(this.uniforms.uTex, 0);
-    gl.uniform2f(this.uniforms.uTexSize, vw, vh);
-    gl.uniform2f(this.uniforms.uOutSize, outW, outH);
-    gl.uniform1f(this.uniforms.uSharpness, this.sharpness);
+      gl.uniform1i(this.uniforms.uTex, 0);
+      gl.uniform2f(this.uniforms.uTexSize, vw, vh);
+      gl.uniform2f(this.uniforms.uOutSize, outW, outH);
+      gl.uniform1f(this.uniforms.uSharpness, this.sharpness);
 
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      this.consecutiveRenderErrors = 0;
+    } catch (err) {
+      this.consecutiveRenderErrors += 1;
+      console.warn('[play] WebGL2 frame render failed:', err);
+      if (this.consecutiveRenderErrors >= 3) {
+        this.stop();
+        this.onFallback('WebGL2 render error');
+      }
+    }
   }
 
   _scheduleNextFrame() {
-    if (!this.running || !this.videoEl) return;
+    if (!this.running || this.contextLost || !this.videoEl) return;
     if (typeof this.videoEl.requestVideoFrameCallback === 'function') {
       this.vfcHandle = this.videoEl.requestVideoFrameCallback(() => {
         this.vfcHandle = null;
@@ -310,23 +462,28 @@ export class WebGlVideoRenderer {
 
   stop() {
     this.running = false;
-    if (this.vfcHandle !== null && this.videoEl && typeof this.videoEl.cancelVideoFrameCallback === 'function') {
-      try {
-        this.videoEl.cancelVideoFrameCallback(this.vfcHandle);
-      } catch (_) {}
-      this.vfcHandle = null;
-    }
-    if (this.rafHandle !== null) {
-      cancelAnimationFrame(this.rafHandle);
-      this.rafHandle = null;
-    }
+    this.contextLost = false;
+    this._clearContextLostTimer();
+    this._cancelPendingFrame();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    if (this.windowResizeHandler && typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.windowResizeHandler);
+      this.windowResizeHandler = null;
+    }
+    if (this.videoEl && this.videoResizeHandler) {
+      this.videoEl.removeEventListener('resize', this.videoResizeHandler);
+      this.videoResizeHandler = null;
+    }
     if (this.canvasEl && this.contextLostHandler) {
       this.canvasEl.removeEventListener('webglcontextlost', this.contextLostHandler);
       this.contextLostHandler = null;
+    }
+    if (this.canvasEl && this.contextRestoredHandler) {
+      this.canvasEl.removeEventListener('webglcontextrestored', this.contextRestoredHandler);
+      this.contextRestoredHandler = null;
     }
     if (this.gl) {
       if (this.texture) {
@@ -339,6 +496,12 @@ export class WebGlVideoRenderer {
       }
       this.gl = null;
     }
+    this.uniforms = {};
+    this.layoutDirty = true;
+    this.lastVideoWidth = 0;
+    this.lastVideoHeight = 0;
+    this.lastDpr = 0;
+    this.lastStyle = { left: '', top: '', width: '', height: '' };
     this.lastRenderWidth = 0;
     this.lastRenderHeight = 0;
   }

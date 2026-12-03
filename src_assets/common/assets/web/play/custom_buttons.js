@@ -10,6 +10,9 @@
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
+export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
+export const MAX_PROFILES_COUNT = 30;
+export const MAX_BUTTONS_PER_PROFILE = 80;
 
 export const MODIFIER_OPTIONS = Object.freeze([
   { vk: 0x5b, mask: MODIFIER.META, symbol: '⌘', name: 'Cmd / Win' },
@@ -284,62 +287,68 @@ function clamp(v, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
 export function sanitizeMacroStep(raw = {}) {
+  const src = isPlainObject(raw) ? raw : {};
   const validKinds = ['key', 'combo', 'text', 'delay'];
-  const kind = validKinds.includes(raw.kind) ? raw.kind : 'combo';
-  const modifiers = Array.isArray(raw.modifiers)
+  const kind = validKinds.includes(src.kind) ? src.kind : 'combo';
+  const modifiers = Array.isArray(src.modifiers)
     ? Array.from(
         new Set(
-          raw.modifiers
-            .map((m) => Number(m))
+          src.modifiers
+            .map((m) => Math.round(Number(m)))
             .filter((m) => MODIFIER_OPTIONS.some((o) => o.vk === m))
         )
       )
     : [];
   return {
     kind,
-    vk: clamp(raw.vk, 0, 0xff, kind === 'key' ? 0x0d : 0x43),
+    vk: Math.round(clamp(src.vk, 0, 0xff, kind === 'key' ? 0x0d : 0x43)),
     modifiers,
-    text: typeof raw.text === 'string' ? raw.text.slice(0, 128) : '',
-    delayMs: Math.round(clamp(raw.delayMs, 10, 3000, 80)),
+    text: typeof src.text === 'string' ? src.text.slice(0, 128) : '',
+    delayMs: Math.round(clamp(src.delayMs, 10, 3000, 80)),
   };
 }
 
 export function sanitizeButton(raw = {}) {
+  const src = isPlainObject(raw) ? raw : {};
   const validTypes = ['key', 'combo', 'mouse', 'scroll', 'text', 'macro', 'action'];
-  const type = validTypes.includes(raw.type) ? raw.type : 'key';
-  const trigger = TRIGGER_OPTIONS.includes(raw.trigger)
-    ? raw.trigger
+  const type = validTypes.includes(src.type) ? src.type : 'key';
+  const trigger = TRIGGER_OPTIONS.includes(src.trigger)
+    ? src.trigger
     : 'tap';
-  const shape = SHAPE_OPTIONS.includes(raw.shape) ? raw.shape : 'rounded';
-  const tone = TONE_OPTIONS.includes(raw.tone) ? raw.tone : 'default';
+  const shape = SHAPE_OPTIONS.includes(src.shape) ? src.shape : 'rounded';
+  const tone = TONE_OPTIONS.includes(src.tone) ? src.tone : 'default';
 
-  const modifiers = Array.isArray(raw.modifiers)
+  const modifiers = Array.isArray(src.modifiers)
     ? Array.from(
         new Set(
-          raw.modifiers
-            .map((m) => Number(m))
+          src.modifiers
+            .map((m) => Math.round(Number(m)))
             .filter((m) => MODIFIER_OPTIONS.some((o) => o.vk === m))
         )
       )
     : [];
 
-  const vk = clamp(raw.vk, 0, 0xff, type === 'key' ? 0x1b : 0);
-  const mouseButton = clamp(raw.mouseButton, 1, 5, MOUSE_BUTTON.LEFT);
-  const scrollDir = ['up', 'down', 'left', 'right'].includes(raw.scrollDir) ? raw.scrollDir : 'down';
-  const scrollStep = clamp(raw.scrollStep, 1, 12, 3);
-  const text = typeof raw.text === 'string' ? raw.text.slice(0, 256) : '';
-  const action = CLIENT_ACTION_OPTIONS.some((a) => a.value === raw.action)
-    ? raw.action
+  const vk = Math.round(clamp(src.vk, 0, 0xff, type === 'key' ? 0x1b : 0));
+  const mouseButton = Math.round(clamp(src.mouseButton, 1, 5, MOUSE_BUTTON.LEFT));
+  const scrollDir = ['up', 'down', 'left', 'right'].includes(src.scrollDir) ? src.scrollDir : 'down';
+  const scrollStep = Math.round(clamp(src.scrollStep, 1, 12, 3));
+  const text = typeof src.text === 'string' ? src.text.slice(0, 256) : '';
+  const action = CLIENT_ACTION_OPTIONS.some((a) => a.value === src.action)
+    ? src.action
     : 'soft_keyboard';
-  const macroSteps = Array.isArray(raw.macroSteps)
-    ? raw.macroSteps.slice(0, 16).map(sanitizeMacroStep)
+  const macroSteps = Array.isArray(src.macroSteps)
+    ? src.macroSteps.filter(isPlainObject).slice(0, 16).map(sanitizeMacroStep)
     : [];
-  const autoTapMs = Math.round(clamp(raw.autoTapMs, 40, 1500, 120));
+  const autoTapMs = Math.round(clamp(src.autoTapMs, 40, 1500, 120));
 
   const label =
-    typeof raw.label === 'string' && raw.label.trim().length > 0
-      ? raw.label.trim().slice(0, 24)
+    typeof src.label === 'string' && src.label.trim().length > 0
+      ? src.label.trim().slice(0, 24)
       : type === 'combo'
         ? formatComboLabel(modifiers, vk)
         : type === 'key'
@@ -355,12 +364,12 @@ export function sanitizeButton(raw = {}) {
                   : CLIENT_ACTION_OPTIONS.find((a) => a.value === action)?.defaultLabel || 'Act';
 
   const borderRadius =
-    raw.borderRadius === null || raw.borderRadius === undefined || raw.borderRadius === ''
+    src.borderRadius === null || src.borderRadius === undefined || src.borderRadius === ''
       ? null
-      : Math.round(clamp(raw.borderRadius, 0, 50, 10));
+      : Math.round(clamp(src.borderRadius, 0, 50, 10));
 
   return {
-    id: typeof raw.id === 'string' && raw.id ? raw.id : createButtonId(),
+    id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createButtonId(),
     label,
     type,
     trigger,
@@ -373,20 +382,20 @@ export function sanitizeButton(raw = {}) {
     macroSteps,
     autoTapMs,
     action,
-    xPct: Math.round(clamp(raw.xPct, 2, 98, 50) * 10) / 10,
-    yPct: Math.round(clamp(raw.yPct, 6, 96, 50) * 10) / 10,
-    width: Math.round(clamp(raw.width, 32, 180, 54)),
-    height: Math.round(clamp(raw.height, 28, 120, 42)),
+    xPct: Math.round(clamp(src.xPct, 2, 98, 50) * 10) / 10,
+    yPct: Math.round(clamp(src.yPct, 6, 96, 50) * 10) / 10,
+    width: Math.round(clamp(src.width, 32, 180, 54)),
+    height: Math.round(clamp(src.height, 28, 120, 42)),
     shape,
     borderRadius,
-    borderWidth: Math.round(clamp(raw.borderWidth, 0, 3, 1)),
+    borderWidth: Math.round(clamp(src.borderWidth, 0, 3, 1)),
     tone,
     opacity:
-      raw.opacity === null || raw.opacity === undefined || raw.opacity === ''
+      src.opacity === null || src.opacity === undefined || src.opacity === ''
         ? null
-        : Math.round(clamp(raw.opacity, 0.2, 1.0, 0.85) * 100) / 100,
-    fontSize: Math.round(clamp(raw.fontSize, 10, 22, 13)),
-    locked: Boolean(raw.locked),
+        : Math.round(clamp(src.opacity, 0.2, 1.0, 0.85) * 100) / 100,
+    fontSize: Math.round(clamp(src.fontSize, 10, 22, 13)),
+    locked: Boolean(src.locked),
   };
 }
 
@@ -472,11 +481,25 @@ export function createDefaultCustomButtonsState() {
 }
 
 export function sanitizeProfile(raw = {}) {
-  const buttons = Array.isArray(raw.buttons) ? raw.buttons.map(sanitizeButton) : [];
+  const src = isPlainObject(raw) ? raw : {};
+  const seenIds = new Set();
+  const buttons = Array.isArray(src.buttons)
+    ? src.buttons
+        .filter(isPlainObject)
+        .slice(0, MAX_BUTTONS_PER_PROFILE)
+        .map((b) => {
+          const clean = sanitizeButton(b);
+          while (seenIds.has(clean.id)) {
+            clean.id = createButtonId();
+          }
+          seenIds.add(clean.id);
+          return clean;
+        })
+    : [];
   return {
-    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : createProfileId(),
-    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 40) : 'Custom Layout',
-    builtin: Boolean(raw.builtin),
+    id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createProfileId(),
+    name: typeof src.name === 'string' && src.name.trim() ? src.name.trim().slice(0, 40) : 'Custom Layout',
+    builtin: Boolean(src.builtin),
     buttons,
   };
 }
@@ -487,18 +510,29 @@ export function loadCustomButtonsState() {
     const raw = localStorage.getItem(CUSTOM_BUTTONS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return fallback;
+    if (!isPlainObject(parsed)) return fallback;
 
+    const validProfiles = Array.isArray(parsed.profiles)
+      ? parsed.profiles.filter(isPlainObject).slice(0, MAX_PROFILES_COUNT)
+      : [];
+    const seenProfileIds = new Set();
     const profiles =
-      Array.isArray(parsed.profiles) && parsed.profiles.length > 0
-        ? parsed.profiles.map(sanitizeProfile)
+      validProfiles.length > 0
+        ? validProfiles.map((p) => {
+            const clean = sanitizeProfile(p);
+            while (seenProfileIds.has(clean.id)) {
+              clean.id = createProfileId();
+            }
+            seenProfileIds.add(clean.id);
+            return clean;
+          })
         : fallback.profiles;
 
     const activeProfileId = profiles.some((p) => p.id === parsed.activeProfileId)
       ? parsed.activeProfileId
       : profiles[0].id;
 
-    const fabPos = parsed.fabPos && typeof parsed.fabPos === 'object'
+    const fabPos = isPlainObject(parsed.fabPos)
       ? {
           xPct: Math.round(clamp(parsed.fabPos.xPct, 3, 97, 95) * 10) / 10,
           yPct: Math.round(clamp(parsed.fabPos.yPct, 8, 94, 32) * 10) / 10,
@@ -523,21 +557,24 @@ export function loadCustomButtonsState() {
 
 export function saveCustomButtonsState(state) {
   try {
+    const src = isPlainObject(state) ? state : createDefaultCustomButtonsState();
     const payload = {
       version: 1,
-      enabled: Boolean(state.enabled),
-      collapsed: Boolean(state.collapsed),
-      showFloatingBall: state.showFloatingBall !== false,
-      fabPos: state.fabPos
+      enabled: Boolean(src.enabled),
+      collapsed: Boolean(src.collapsed),
+      showFloatingBall: src.showFloatingBall !== false,
+      fabPos: isPlainObject(src.fabPos)
         ? {
-            xPct: clamp(state.fabPos.xPct, 3, 97, 95),
-            yPct: clamp(state.fabPos.yPct, 8, 94, 32),
+            xPct: clamp(src.fabPos.xPct, 3, 97, 95),
+            yPct: clamp(src.fabPos.yPct, 8, 94, 32),
           }
         : { xPct: 95, yPct: 32 },
-      globalOpacity: state.globalOpacity,
-      snapToGrid: Boolean(state.snapToGrid),
-      activeProfileId: state.activeProfileId,
-      profiles: state.profiles.map(sanitizeProfile),
+      globalOpacity: Math.round(clamp(src.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100,
+      snapToGrid: Boolean(src.snapToGrid),
+      activeProfileId: src.activeProfileId,
+      profiles: Array.isArray(src.profiles)
+        ? src.profiles.filter(isPlainObject).slice(0, MAX_PROFILES_COUNT).map(sanitizeProfile)
+        : createBuiltinProfiles(),
     };
     localStorage.setItem(CUSTOM_BUTTONS_STORAGE_KEY, JSON.stringify(payload));
   } catch (_) {}
@@ -590,6 +627,11 @@ export function parseImportedProfilesJson(jsonText) {
   if (!rawText) {
     throw new Error('JSON content is empty');
   }
+  const byteLength =
+    typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(rawText).byteLength : rawText.length * 2;
+  if (byteLength > MAX_IMPORT_JSON_BYTES) {
+    throw new Error(`JSON content exceeds maximum size (${Math.round(MAX_IMPORT_JSON_BYTES / 1024)} KB)`);
+  }
   const parsed = JSON.parse(rawText);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Invalid JSON format');
@@ -603,12 +645,12 @@ export function parseImportedProfilesJson(jsonText) {
     // Raw button array
     candidates = [{ name: 'Imported Layout', buttons: parsed }];
   } else if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
-    candidates = parsed.profiles.filter((p) => p && Array.isArray(p.buttons));
+    candidates = parsed.profiles.filter((p) => isPlainObject(p) && Array.isArray(p.buttons));
     isBundle = candidates.length > 1 || parsed.schema === 'lumen.customButtons.bundle.v1';
     if (typeof parsed.globalOpacity === 'number' && Number.isFinite(parsed.globalOpacity)) {
       globalOpacity = Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100;
     }
-  } else if (parsed.profile && Array.isArray(parsed.profile.buttons)) {
+  } else if (isPlainObject(parsed.profile) && Array.isArray(parsed.profile.buttons)) {
     candidates = [parsed.profile];
   } else if (Array.isArray(parsed.buttons)) {
     candidates = [parsed];
@@ -618,18 +660,22 @@ export function parseImportedProfilesJson(jsonText) {
     throw new Error('No button layout found in JSON');
   }
 
-  const profiles = candidates.map((candidate, idx) =>
+  const boundedCandidates = candidates.slice(0, MAX_PROFILES_COUNT);
+  const profiles = boundedCandidates.map((candidate, idx) =>
     sanitizeProfile({
       id: createProfileId(),
       name:
         typeof candidate.name === 'string' && candidate.name.trim()
           ? candidate.name.trim()
-          : `Imported Layout${candidates.length > 1 ? ` ${idx + 1}` : ''}`,
+          : `Imported Layout${boundedCandidates.length > 1 ? ` ${idx + 1}` : ''}`,
       builtin: false,
-      buttons: candidate.buttons.map((b) => ({
-        ...b,
-        id: createButtonId(),
-      })),
+      buttons: candidate.buttons
+        .filter(isPlainObject)
+        .slice(0, MAX_BUTTONS_PER_PROFILE)
+        .map((b) => ({
+          ...b,
+          id: createButtonId(),
+        })),
     })
   );
 

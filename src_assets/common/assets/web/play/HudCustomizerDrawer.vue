@@ -287,7 +287,7 @@
             type="button"
             class="hc-chip"
             :class="{ active: config.backdropBlur }"
-            @click="config.backdropBlur = !config.backdropBlur"
+            @click="toggleBackdropBlur"
           >
             {{ $t('play.hud_backdrop_blur') }}
           </button>
@@ -506,6 +506,14 @@ function setPanelBlur(px) {
   const next = Math.max(PANEL_BLUR_MIN, Math.min(PANEL_BLUR_MAX, Math.round(px)));
   props.config.panelBlur = next;
   props.config.backdropBlur = next > 0;
+}
+
+function toggleBackdropBlur() {
+  const next = !props.config.backdropBlur;
+  props.config.backdropBlur = next;
+  if (next && (!Number.isFinite(props.config.panelBlur) || props.config.panelBlur <= 0)) {
+    props.config.panelBlur = 16;
+  }
 }
 
 const BUTTON_MAP = Object.fromEntries(HUD_BUTTON_ITEMS.map((item) => [item.id, item]));

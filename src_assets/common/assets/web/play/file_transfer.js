@@ -12,8 +12,11 @@ async function parseJsonResponse(res) {
   } catch {
     data = null;
   }
-  if (!res.ok || (data && data.status === false)) {
-    const err = new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok || !data || typeof data !== 'object' || data.status === false) {
+    const err = new Error(
+      (data && typeof data === 'object' && data.error) ||
+        (!res.ok ? `HTTP ${res.status}` : `Invalid JSON response (HTTP ${res.status})`)
+    );
     err.status = res.status;
     throw err;
   }
@@ -56,6 +59,7 @@ export async function abortUploadSession(uploadId) {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uploadId }),
+      keepalive: true,
     });
   } catch {
     // Best-effort cleanup
@@ -92,6 +96,10 @@ export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE
     throw err;
   }
 
+  if (signal?.aborted) {
+    throw new DOMException('Upload cancelled', 'AbortError');
+  }
+
   let uploadId = '';
   try {
     const initRes = await fetch('/api/files/upload/init', {
@@ -106,7 +114,13 @@ export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE
       signal,
     });
     const initData = await parseJsonResponse(initRes);
+    if (typeof initData.uploadId !== 'string' || !initData.uploadId) {
+      throw new Error('Invalid upload session response: missing uploadId');
+    }
     uploadId = initData.uploadId;
+    if (signal?.aborted) {
+      throw new DOMException('Upload cancelled', 'AbortError');
+    }
     const chunkSize = Math.max(
       256 * 1024,
       Math.min(Number(initData.chunkSize) || DEFAULT_CHUNK_SIZE_BYTES, 8 * 1024 * 1024)
@@ -173,7 +187,8 @@ export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE
 }
 
 export function formatFileSize(bytes) {
-  const n = Number(bytes) || 0;
+  const raw = Number(bytes);
+  const n = Number.isFinite(raw) && raw > 0 ? raw : 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;

@@ -11,6 +11,7 @@
         drawerClass,
       ]"
       role="dialog"
+      tabindex="-1"
       :aria-label="title || undefined"
       @mousedown="onMouseDown"
       @keydown="onKeyDown"
@@ -54,14 +55,14 @@
 </template>
 
 <script setup>
-import { ref } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import { X } from 'lucide-vue-next';
 
 defineOptions({
   inheritAttrs: false,
 });
 
-defineProps({
+const props = defineProps({
   open: {
     type: Boolean,
     default: false,
@@ -109,11 +110,38 @@ function onMouseDown(e) {
 
 function onKeyDown(e) {
   e.stopPropagation();
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !e.isComposing) {
     e.preventDefault();
     emit('close');
   }
 }
+
+function onWindowKeyDown(e) {
+  if (!props.open || e.key !== 'Escape' || e.isComposing) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  emit('close');
+}
+
+function detachEscapeListener() {
+  window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      window.addEventListener('keydown', onWindowKeyDown, { capture: true });
+    } else {
+      detachEscapeListener();
+    }
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  detachEscapeListener();
+});
 
 function containsNode(node) {
   return Boolean(rootRef.value && node instanceof Node && rootRef.value.contains(node));
@@ -164,7 +192,7 @@ defineExpose({
 }
 
 .play-shell-drawer-pre {
-  top: 72px;
+  top: max(72px, calc(env(safe-area-inset-top) + 64px));
 }
 
 .play-shell-drawer-header {

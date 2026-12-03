@@ -83,13 +83,16 @@ export default {
     Shield,
     Info
   },
-  created() {
-    console.log("Header mounted!")
-  },
   mounted() {
-    let el = document.querySelector("a[href='" + document.location.pathname + "']") ||
-             document.querySelector("a[href='." + document.location.pathname + "']");
-    if (el) el.classList.add("active")
+    const path = document.location.pathname
+    const links = this.$el?.querySelectorAll?.('a.nav-link[href]') || []
+    for (const el of links) {
+      const href = el.getAttribute('href')
+      if (href === path || href === '.' + path) {
+        el.classList.add('active')
+        break
+      }
+    }
   }
 }
 </script>

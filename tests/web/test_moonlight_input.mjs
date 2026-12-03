@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAGIC,
+  TOUCH_EVENT,
+  PEN_TOOL_TYPE,
+  PEN_BUTTON,
+  LI_ROT_UNKNOWN,
+  LI_TILT_UNKNOWN,
   MODIFIER,
   KEY_FLAG,
   MOUSE_BUTTON,
@@ -18,6 +23,8 @@ import {
   encodeMouseButtonPacket,
   encodeScrollPacket,
   encodeHScrollPacket,
+  encodeTouchPacket,
+  encodePenPacket,
   encodeUtf8TextPacket,
   encodeUtf8TextPackets,
   encodeControllerArrivalPacket,
@@ -49,6 +56,8 @@ function simulateValidateInputPacket(pkt) {
     [MAGIC.KEY_DOWN]: 14,
     [MAGIC.KEY_UP]: 14,
     [MAGIC.MULTI_CONTROLLER_GEN5]: 34,
+    [MAGIC.SS_TOUCH]: 36,
+    [MAGIC.SS_PEN]: 36,
     [MAGIC.SS_CONTROLLER_ARRIVAL]: 16,
   };
 
@@ -258,4 +267,78 @@ test('KeyboardEvent.code, modifier, mouse button, and Gamepad state helpers work
   assert.equal(gpState.leftStickY, 32767); // inverted from -1.0
   assert.equal(gpState.rightStickX, -16384);
   assert.equal(gpState.rightStickY, -32768); // inverted from +1.0
+});
+
+test('SS_TOUCH_PACKET layout matches Input.h and src/input.cpp', () => {
+  const pkt = encodeTouchPacket({
+    eventType: TOUCH_EVENT.DOWN,
+    pointerId: 42,
+    x: 0.25,
+    y: 0.75,
+    pressure: 0.6,
+    contactAreaMajor: 0.1,
+    contactAreaMinor: 0.05,
+    rotation: 135,
+  });
+  const { view, declaredSize, magic } = simulateValidateInputPacket(pkt);
+  assert.equal(pkt.byteLength, 36);
+  assert.equal(declaredSize, 32);
+  assert.equal(magic, MAGIC.SS_TOUCH);
+  assert.equal(view.getUint8(8), TOUCH_EVENT.DOWN);
+  assert.equal(view.getUint8(9), 0);
+  assert.equal(view.getUint16(10, true), 135);
+  assert.equal(view.getUint32(12, true), 42);
+  assert.ok(Math.abs(view.getFloat32(16, true) - 0.25) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(20, true) - 0.75) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(24, true) - 0.6) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(28, true) - 0.1) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(32, true) - 0.05) < 1e-6);
+
+  const clamped = encodeTouchPacket({
+    eventType: TOUCH_EVENT.CANCEL_ALL,
+    x: -1,
+    y: 2,
+    pressure: Number.NaN,
+  });
+  const pc = simulateValidateInputPacket(clamped);
+  assert.equal(pc.view.getUint16(10, true), LI_ROT_UNKNOWN);
+  assert.equal(pc.view.getFloat32(16, true), 0);
+  assert.equal(pc.view.getFloat32(20, true), 1);
+  assert.equal(pc.view.getFloat32(24, true), 0);
+});
+
+test('SS_PEN_PACKET layout matches Input.h and src/input.cpp', () => {
+  const pkt = encodePenPacket({
+    eventType: TOUCH_EVENT.MOVE,
+    toolType: PEN_TOOL_TYPE.ERASER,
+    penButtons: PEN_BUTTON.PRIMARY | PEN_BUTTON.SECONDARY,
+    x: 0.5,
+    y: 0.4,
+    pressure: 0.85,
+    rotation: 270,
+    tilt: 35,
+    contactAreaMajor: 0.02,
+    contactAreaMinor: 0.01,
+  });
+  const { view, declaredSize, magic } = simulateValidateInputPacket(pkt);
+  assert.equal(pkt.byteLength, 36);
+  assert.equal(declaredSize, 32);
+  assert.equal(magic, MAGIC.SS_PEN);
+  assert.equal(view.getUint8(8), TOUCH_EVENT.MOVE);
+  assert.equal(view.getUint8(9), PEN_TOOL_TYPE.ERASER);
+  assert.equal(view.getUint8(10), PEN_BUTTON.PRIMARY | PEN_BUTTON.SECONDARY);
+  assert.equal(view.getUint8(11), 0);
+  assert.ok(Math.abs(view.getFloat32(12, true) - 0.5) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(16, true) - 0.4) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(20, true) - 0.85) < 1e-6);
+  assert.equal(view.getUint16(24, true), 270);
+  assert.equal(view.getUint8(26), 35);
+  assert.equal(view.getUint8(27), 0);
+  assert.ok(Math.abs(view.getFloat32(28, true) - 0.02) < 1e-6);
+  assert.ok(Math.abs(view.getFloat32(32, true) - 0.01) < 1e-6);
+
+  const defaults = encodePenPacket({ eventType: TOUCH_EVENT.HOVER_LEAVE });
+  const pd = simulateValidateInputPacket(defaults);
+  assert.equal(pd.view.getUint16(24, true), LI_ROT_UNKNOWN);
+  assert.equal(pd.view.getUint8(26), LI_TILT_UNKNOWN);
 });

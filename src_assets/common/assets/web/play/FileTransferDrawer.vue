@@ -179,7 +179,7 @@
       <div class="ft-path-row">
         <button
           type="button"
-          class="ft-icon-btn"
+          class="play-ui-icon-btn"
           :disabled="!parentPath || loading"
           @click="navigateTo(parentPath)"
           :title="$t('play.ft_parent_dir')"
@@ -308,7 +308,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import PlayDrawer from './PlayDrawer.vue';
 import {
@@ -332,6 +332,7 @@ import {
   Search,
   Settings,
   Upload,
+  X,
 } from 'lucide-vue-next';
 import {
   MAX_FILE_SIZE_BYTES,
@@ -385,6 +386,7 @@ let drawerDragDepth = 0;
 let nextQueueId = 1;
 const queue = reactive([]);
 let workerRunning = false;
+let navSeq = 0;
 
 const activeCount = computed(() =>
   queue.filter((item) => item.status === 'uploading' || item.status === 'queued').length
@@ -461,10 +463,12 @@ function isDocFile(name) {
 }
 
 async function navigateTo(targetPath = '') {
+  const seq = ++navSeq;
   loading.value = true;
   errorMsg.value = '';
   try {
     const data = await listFiles(targetPath, { includeHidden: showHidden.value });
+    if (seq !== navSeq) return;
     rootPath.value = data.root || '';
     currentPath.value = data.path || '';
     relPath.value = data.relPath || '';
@@ -485,9 +489,12 @@ async function navigateTo(targetPath = '') {
     entries.value = Array.isArray(data.entries) ? data.entries : [];
     searchQuery.value = '';
   } catch (err) {
+    if (seq !== navSeq) return;
     errorMsg.value = err?.message || t('play.ft_load_failed');
   } finally {
-    loading.value = false;
+    if (seq === navSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -613,6 +620,7 @@ function enqueueFiles(fileList, targetDir = '') {
 
   const resolvedDir = targetDir || (props.open ? currentPath.value : '') || '';
   let added = 0;
+  let firstQueuedName = '';
 
   for (const file of arr) {
     const item = reactive({
@@ -636,12 +644,17 @@ function enqueueFiles(fileList, targetDir = '') {
       });
     } else {
       added += 1;
+      if (!firstQueuedName) {
+        firstQueuedName = file.name;
+      }
     }
     queue.unshift(item);
   }
 
-  if (queue.length > 30) {
-    queue.splice(30);
+  for (let i = queue.length - 1; i >= 0 && queue.length > 30; i -= 1) {
+    if (queue[i].status !== 'uploading' && queue[i].status !== 'queued') {
+      queue.splice(i, 1);
+    }
   }
 
   if (added > 0) {
@@ -649,7 +662,7 @@ function enqueueFiles(fileList, targetDir = '') {
       emit(
         'toast',
         added === 1
-          ? t('play.ft_toast_uploading_one', { name: arr[0].name })
+          ? t('play.ft_toast_uploading_one', { name: firstQueuedName })
           : t('play.ft_toast_uploading_many', { count: added })
       );
     }
@@ -754,6 +767,17 @@ watch(
     }
   }
 );
+
+onBeforeUnmount(() => {
+  navSeq += 1;
+  for (const item of queue) {
+    if (item.status === 'queued') {
+      item.status = 'cancelled';
+    } else if (item.status === 'uploading') {
+      item.controller?.abort();
+    }
+  }
+});
 
 defineExpose({
   enqueueFiles,

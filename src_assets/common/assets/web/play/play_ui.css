@@ -79,7 +79,7 @@
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
 .play-shell-drawer input[type='range'],
 .play-shell-drawer .form-range,
-.cb-root input[type='range'] {
+.cb-layer input[type='range'] {
   accent-color: var(--play-accent);
 }
 

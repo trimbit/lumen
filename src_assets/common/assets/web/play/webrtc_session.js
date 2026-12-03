@@ -12,6 +12,15 @@ const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 3000;
 const STATS_INTERVAL_MS = 500;
 const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
+const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
+const DEFAULT_MAX_SCTP_MESSAGE_SIZE = 256 * 1024;
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  if (utf8Encoder) return utf8Encoder.encode(str).byteLength;
+  return str.length * 2;
+}
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -34,12 +43,6 @@ function preferVideoCodec(transceiver, requestedCodec) {
   if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
 
   const codecKey = requestedCodec || 'auto';
-  const targetMime =
-    codecKey === 'hevc'
-      ? ['video/h265', 'video/hevc']
-      : codecKey === 'h264'
-        ? ['video/h264']
-        : ['video/h265', 'video/hevc', 'video/h264'];
 
   const hevcCodecs = [];
   const h264Codecs = [];
@@ -69,7 +72,7 @@ function preferVideoCodec(transceiver, requestedCodec) {
     preferred = [...hevcCodecs, ...h264Codecs];
   }
 
-  if (preferred.length === 0 || targetMime.length === 0) return;
+  if (preferred.length === 0) return;
 
   try {
     transceiver.setCodecPreferences([...preferred, ...rtx, ...rest]);
@@ -125,9 +128,48 @@ export class WebRtcStreamSession {
     this.sessionId = null;
     this.negotiated = null;
     this.statsTimer = null;
+    this.statsInFlight = false;
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.closed = false;
+  }
+
+  async _notifyServerStop(sessionId, { beacon = false } = {}) {
+    if (!sessionId) return;
+    const body = JSON.stringify({ sessionId });
+    if (beacon) {
+      let sent = false;
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          const blob = new Blob([body], { type: 'application/json' });
+          sent = navigator.sendBeacon('/api/webrtc/stop', blob);
+        } catch (_) {
+          sent = false;
+        }
+      }
+      if (!sent) {
+        try {
+          fetch('/api/webrtc/stop', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_) {}
+      }
+      return;
+    }
+    try {
+      await fetch('/api/webrtc/stop', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+    } catch (_) {
+      // Best-effort teardown notification
+    }
   }
 
   async connect(options, videoEl) {
@@ -208,7 +250,7 @@ export class WebRtcStreamSession {
     let micActive = false;
     if (options.enableMic && navigator.mediaDevices?.getUserMedia) {
       try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
+        const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -216,45 +258,89 @@ export class WebRtcStreamSession {
           },
           video: false,
         });
+        if (this.closed || this.pc !== pc) {
+          for (const track of stream.getTracks()) {
+            try {
+              track.stop();
+            } catch (_) {}
+          }
+          return null;
+        }
+        this.micStream = stream;
         const micTrack = this.micStream.getAudioTracks()[0];
         if (micTrack) {
           pc.addTransceiver(micTrack, { direction: 'sendrecv', streams: [this.micStream] });
           micActive = true;
         }
       } catch (err) {
+        if (this.closed || this.pc !== pc) {
+          return null;
+        }
         console.warn('[play] Microphone unavailable, falling back to recvonly audio:', err);
         this.callbacks.onWarning?.('Microphone permission denied or unavailable; continuing without mic.');
       }
+    }
+    if (this.closed || this.pc !== pc) {
+      return null;
     }
     if (!micActive) {
       pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
     // 3. Create DataChannels BEFORE createOffer()
-    this.controlChannel = pc.createDataChannel('control', { ordered: true });
-    this.controlChannel.binaryType = 'arraybuffer';
-    this.controlChannel.onopen = () => {
+    const controlChannel = pc.createDataChannel('control', { ordered: true });
+    this.controlChannel = controlChannel;
+    controlChannel.binaryType = 'arraybuffer';
+    controlChannel.onopen = () => {
+      if (this.closed || this.controlChannel !== controlChannel) return;
       this.callbacks.onChannelReady?.('control');
     };
-    this.controlChannel.onmessage = (event) => {
+    controlChannel.onmessage = (event) => {
+      if (this.closed || this.controlChannel !== controlChannel) return;
       this._handleControlMessage(event.data);
     };
+    controlChannel.onerror = (event) => {
+      if (this.closed || this.controlChannel !== controlChannel) return;
+      console.warn('[play] Control DataChannel error:', event);
+    };
+    controlChannel.onclose = () => {
+      if (this.closed || this.controlChannel !== controlChannel) return;
+      console.warn('[play] Control DataChannel closed unexpectedly');
+      this.callbacks.onChannelClose?.('control');
+    };
 
-    this.motionChannel = pc.createDataChannel('motion', {
+    const motionChannel = pc.createDataChannel('motion', {
       ordered: false,
       maxRetransmits: 0,
     });
-    this.motionChannel.binaryType = 'arraybuffer';
-    this.motionChannel.onopen = () => {
+    this.motionChannel = motionChannel;
+    motionChannel.binaryType = 'arraybuffer';
+    motionChannel.onopen = () => {
+      if (this.closed || this.motionChannel !== motionChannel) return;
       this.callbacks.onChannelReady?.('motion');
+    };
+    motionChannel.onerror = (event) => {
+      if (this.closed || this.motionChannel !== motionChannel) return;
+      console.warn('[play] Motion DataChannel error:', event);
+    };
+    motionChannel.onclose = () => {
+      if (this.closed || this.motionChannel !== motionChannel) return;
+      console.warn('[play] Motion DataChannel closed unexpectedly');
+      this.callbacks.onChannelClose?.('motion');
     };
 
     // 4. Create offer and wait briefly for local ICE candidate gathering
     const offer = await pc.createOffer();
+    if (this.closed || this.pc !== pc) {
+      return null;
+    }
     await pc.setLocalDescription(offer);
+    if (this.closed || this.pc !== pc) {
+      return null;
+    }
     await waitForIceGathering(pc, iceServers.length > 0 ? ICE_GATHER_TIMEOUT_EXTERNAL_MS : ICE_GATHER_TIMEOUT_MS);
 
-    if (this.closed) {
+    if (this.closed || this.pc !== pc) {
       return null;
     }
 
@@ -292,6 +378,18 @@ export class WebRtcStreamSession {
       body: JSON.stringify(payload),
     });
 
+    if (this.closed || this.pc !== pc) {
+      if (res.ok) {
+        try {
+          const orphan = await res.json();
+          if (orphan?.sessionId) {
+            await this._notifyServerStop(orphan.sessionId);
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
     if (!res.ok) {
       let detail = `Signaling failed (${res.status})`;
       try {
@@ -305,6 +403,12 @@ export class WebRtcStreamSession {
     }
 
     const answer = await res.json();
+    if (this.closed || this.pc !== pc) {
+      if (answer?.sessionId) {
+        await this._notifyServerStop(answer.sessionId);
+      }
+      return null;
+    }
     if (!answer?.sdp || !answer?.sessionId) {
       await this.disconnect({ notifyServer: false });
       throw new Error('Invalid signaling answer from host');
@@ -313,10 +417,19 @@ export class WebRtcStreamSession {
     this.sessionId = answer.sessionId;
     this.negotiated = answer.negotiated || null;
 
-    await pc.setRemoteDescription({
-      type: answer.type || 'answer',
-      sdp: answer.sdp,
-    });
+    try {
+      await pc.setRemoteDescription({
+        type: answer.type || 'answer',
+        sdp: answer.sdp,
+      });
+    } catch (err) {
+      await this.disconnect({ notifyServer: true });
+      throw err;
+    }
+
+    if (this.closed || this.pc !== pc) {
+      return null;
+    }
 
     this._startStatsLoop();
     return {
@@ -366,12 +479,21 @@ export class WebRtcStreamSession {
     }
   }
 
+  _maxControlMessageBytes() {
+    const raw = this.pc?.sctp?.maxMessageSize;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw;
+    }
+    return DEFAULT_MAX_SCTP_MESSAGE_SIZE;
+  }
+
   sendControlBinary(bytes) {
     if (!this.controlChannel || this.controlChannel.readyState !== 'open') return false;
     try {
       this.controlChannel.send(bytes);
       return true;
-    } catch (_) {
+    } catch (err) {
+      console.warn('[play] Failed to send control binary packet:', err);
       return false;
     }
   }
@@ -389,10 +511,33 @@ export class WebRtcStreamSession {
 
   sendControlJson(obj) {
     if (!this.controlChannel || this.controlChannel.readyState !== 'open') return false;
+    let payload;
     try {
-      this.controlChannel.send(JSON.stringify(obj));
+      payload = JSON.stringify(obj);
+    } catch (err) {
+      console.warn('[play] Failed to serialize control JSON:', err);
+      return false;
+    }
+    const byteLen = utf8ByteLength(payload);
+    const maxBytes = this._maxControlMessageBytes();
+    if (byteLen > maxBytes) {
+      console.warn(
+        `[play] Control JSON (${obj?.type || 'unknown'}) exceeds SCTP maxMessageSize (${byteLen} > ${maxBytes} bytes); message dropped.`
+      );
+      return false;
+    }
+    const buffered = this.controlChannel.bufferedAmount || 0;
+    if (buffered > CONTROL_BUFFER_HIGH_WATER || buffered + byteLen > CONTROL_BUFFER_HIGH_WATER * 2) {
+      console.warn(
+        `[play] Control DataChannel backpressure high (${buffered} bytes buffered); dropping ${obj?.type || 'unknown'} message.`
+      );
+      return false;
+    }
+    try {
+      this.controlChannel.send(payload);
       return true;
-    } catch (_) {
+    } catch (err) {
+      console.warn(`[play] Failed to send control JSON (${obj?.type || 'unknown'}):`, err);
       return false;
     }
   }
@@ -444,10 +589,12 @@ export class WebRtcStreamSession {
   }
 
   sendClipboardText(text) {
+    if (typeof text !== 'string') return false;
     return this.sendControlJson({ type: 'clipboard_text', text });
   }
 
   sendClipboardPng(base64) {
+    if (typeof base64 !== 'string' || base64.length === 0) return false;
     return this.sendControlJson({ type: 'clipboard_png', base64 });
   }
 
@@ -467,27 +614,42 @@ export class WebRtcStreamSession {
 
   async _pollStats() {
     const pc = this.pc;
-    if (!pc || this.closed) return;
+    if (!pc || this.closed || this.statsInFlight) return;
 
+    this.statsInFlight = true;
     let report;
     try {
       report = await pc.getStats();
     } catch (_) {
+      this.statsInFlight = false;
       return;
     }
 
-    let videoInbound = null;
-    let selectedPair = null;
+    try {
+      if (this.closed || this.pc !== pc) return;
 
-    report.forEach((stat) => {
-      if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
-        videoInbound = stat;
-      } else if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) {
-        if (!selectedPair || stat.selected) {
-          selectedPair = stat;
+      let videoInbound = null;
+      let selectedPair = null;
+      let transportSelectedPairId = null;
+
+      report.forEach((stat) => {
+        if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+          videoInbound = stat;
+        } else if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+          transportSelectedPairId = stat.selectedCandidatePairId;
+        } else if (stat.type === 'candidate-pair' && (stat.nominated || stat.state === 'succeeded')) {
+          if (!selectedPair || stat.selected) {
+            selectedPair = stat;
+          }
+        }
+      });
+
+      if (transportSelectedPairId) {
+        const transportPair = report.get(transportSelectedPairId);
+        if (transportPair) {
+          selectedPair = transportPair;
         }
       }
-    });
 
     const now = performance.now();
     const rttMs = selectedPair?.currentRoundTripTime != null
@@ -618,8 +780,11 @@ export class WebRtcStreamSession {
       iceProtocol,
     };
 
-    this.callbacks.onStats?.(summary);
-    this.sendControlJson({ type: 'stats', ...summary });
+      this.callbacks.onStats?.(summary);
+      this.sendControlJson({ type: 'stats', ...summary });
+    } finally {
+      this.statsInFlight = false;
+    }
   }
 
   _updateJitterBufferTarget(lossPct, rttMs, now) {
@@ -673,12 +838,19 @@ export class WebRtcStreamSession {
 
     if (this.controlChannel) {
       try {
+        this.controlChannel.onopen = null;
+        this.controlChannel.onmessage = null;
+        this.controlChannel.onerror = null;
+        this.controlChannel.onclose = null;
         this.controlChannel.close();
       } catch (_) {}
       this.controlChannel = null;
     }
     if (this.motionChannel) {
       try {
+        this.motionChannel.onopen = null;
+        this.motionChannel.onerror = null;
+        this.motionChannel.onclose = null;
         this.motionChannel.close();
       } catch (_) {}
       this.motionChannel = null;
@@ -702,36 +874,10 @@ export class WebRtcStreamSession {
       this.videoEl.srcObject = null;
     }
     this.remoteStream = null;
+    this.statsInFlight = false;
 
     if (notifyServer && sid) {
-      const body = JSON.stringify({ sessionId: sid });
-      if (beacon) {
-        try {
-          fetch('/api/webrtc/stop', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body,
-            keepalive: true,
-          }).catch(() => {});
-        } catch (_) {
-          if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-            const blob = new Blob([body], { type: 'application/json' });
-            navigator.sendBeacon('/api/webrtc/stop', blob);
-          }
-        }
-      } else {
-        try {
-          await fetch('/api/webrtc/stop', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body,
-          });
-        } catch (_) {
-          // Best-effort teardown notification
-        }
-      }
+      await this._notifyServerStop(sid, { beacon });
     }
   }
 }

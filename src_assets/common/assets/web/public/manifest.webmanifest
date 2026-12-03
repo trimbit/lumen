@@ -17,7 +17,13 @@
     },
     {
       "src": "/images/sunshine-playing.png",
-      "sizes": "512x512",
+      "sizes": "238x247",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/images/sunshine-playing-45.png",
+      "sizes": "45x45",
       "type": "image/png",
       "purpose": "any"
     },

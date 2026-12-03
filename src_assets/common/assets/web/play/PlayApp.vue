@@ -1,5 +1,5 @@
 <template>
-  <div class="play-root" :style="playThemeVars">
+  <div ref="playRootRef" class="play-root" :style="playThemeVars">
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
       <Navbar />
@@ -253,6 +253,12 @@
                     <option :value="0.35">{{ $t('play.sharpness_light') }}</option>
                     <option :value="0.55">{{ $t('play.sharpness_medium') }}</option>
                     <option :value="0.75">{{ $t('play.sharpness_strong') }}</option>
+                    <option
+                      v-if="![0, 0.35, 0.55, 0.75].includes(form.sharpness)"
+                      :value="form.sharpness"
+                    >
+                      {{ Math.round(form.sharpness * 100) }}%
+                    </option>
                   </select>
                 </div>
 
@@ -1354,6 +1360,11 @@
       @reset-position="resetHudPosition"
       @reset-defaults="resetHudConfig"
     />
+
+    <!-- Pre-connect shared toast (in-stream toasts render anchored to the movable HUD) -->
+    <div v-if="!isStreaming && hudToast" class="play-global-toast" role="status" aria-live="polite">
+      {{ hudToast }}
+    </div>
   </div>
 </template>
 
@@ -1493,7 +1504,7 @@ const DEFAULT_FORM = {
   enableGamepad: true,
   swapGamepadButtons: false,
   enableClipboard: true,
-  hudMode: 'expanded',
+  hudMode: isCoarsePointer ? 'collapsed' : 'expanded',
 };
 
 const form = reactive({ ...DEFAULT_FORM });
@@ -1608,6 +1619,7 @@ function setHudState(nextState) {
   hudState.value = nextState;
   if (nextState !== 'expanded') {
     hudKeysOpen.value = false;
+    releaseStickyModsOnly();
   }
   nextTick(() => {
     clampHudPosition();
@@ -1628,6 +1640,7 @@ function detachHudDragListeners() {
 }
 
 function onHudPointerDown(e, isIconMode) {
+  if (hudDragSession) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (!isIconMode && e.target instanceof Element && e.target.closest('button, input, select, textarea, a')) {
     return;
@@ -1755,6 +1768,7 @@ const stats = reactive({
   iceProtocol: '',
 });
 
+const playRootRef = ref(null);
 const stageRef = ref(null);
 const videoRef = ref(null);
 const canvasRef = ref(null);
@@ -1795,6 +1809,7 @@ let clipboardPermissionStatus = null;
 let pasteToken = 0;
 let pendingPaste = null;
 let userInitiatedDisconnect = false;
+let isUnmounted = false;
 
 const apps = computed(() => serverConfig.apps || []);
 const availableCodecs = computed(() => serverConfig.codecs || ['h264']);
@@ -1907,7 +1922,14 @@ function loadSavedSettings() {
     if (typeof saved.forceRelay === 'boolean') form.forceRelay = saved.forceRelay;
     if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
     if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
-    if ([0, 0.35, 0.55, 0.75].includes(saved.sharpness)) form.sharpness = saved.sharpness;
+    if (
+      typeof saved.sharpness === 'number' &&
+      Number.isFinite(saved.sharpness) &&
+      saved.sharpness >= 0 &&
+      saved.sharpness <= 0.75
+    ) {
+      form.sharpness = Math.round(saved.sharpness * 20) / 20;
+    }
     if (['fit', 'native'].includes(saved.scaleMode)) form.scaleMode = saved.scaleMode;
     if ([0, 1024, 1150, 1200, 1392].includes(saved.packetsize)) form.packetsize = saved.packetsize;
     if (['ultra', 'balanced'].includes(saved.jitterMode)) form.jitterMode = saved.jitterMode;
@@ -2455,11 +2477,20 @@ function onWindowBlur() {
 }
 
 async function acquireWakeLock() {
-  if (!form.keepAwake || !navigator.wakeLock?.request) return;
+  if (!form.keepAwake || !isStreaming.value || isUnmounted || !navigator.wakeLock?.request) return;
   try {
-    wakeLockSentinel = await navigator.wakeLock.request('screen');
-    wakeLockSentinel.addEventListener('release', () => {
-      wakeLockSentinel = null;
+    const sentinel = await navigator.wakeLock.request('screen');
+    if (!isStreaming.value || !form.keepAwake || isUnmounted) {
+      try {
+        await sentinel.release();
+      } catch (_) {}
+      return;
+    }
+    wakeLockSentinel = sentinel;
+    sentinel.addEventListener('release', () => {
+      if (wakeLockSentinel === sentinel) {
+        wakeLockSentinel = null;
+      }
     });
   } catch (_) {}
 }
@@ -2497,7 +2528,7 @@ async function startStream() {
         connectionLost.value = false;
       } else if ((state === 'failed' || state === 'closed') && isStreaming.value && !userInitiatedDisconnect) {
         connectionLost.value = true;
-        inputHandler?.releaseAllInputs();
+        releaseAllSessionInputs();
       }
     },
     onStats: (s) => {
@@ -2631,6 +2662,8 @@ async function startStream() {
       }
     }
 
+    if (isUnmounted || session !== newSession) return;
+
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
     liveBitrateMbps.value = bitrateMbps;
     const result = await newSession.connect(
@@ -2660,7 +2693,12 @@ async function startStream() {
       videoRef.value
     );
 
-    if (!result) return;
+    if (!result || isUnmounted || session !== newSession) {
+      if (result && (isUnmounted || session !== newSession)) {
+        await newSession.disconnect({ beacon: false, notifyServer: true }).catch(() => {});
+      }
+      return;
+    }
     negotiated.value = result.negotiated;
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
@@ -2671,7 +2709,7 @@ async function startStream() {
     hudState.value =
       form.hudMode === 'icon'
         ? 'icon'
-        : isCoarsePointer || form.hudMode === 'collapsed'
+        : form.hudMode === 'collapsed'
           ? 'compact'
           : 'expanded';
     hudKeysOpen.value = false;
@@ -2680,6 +2718,7 @@ async function startStream() {
     }
 
     await nextTick();
+    if (isUnmounted || session !== newSession || !isStreaming.value) return;
     clampHudPosition();
     stageRef.value?.focus();
     startRendererIfNeeded();
@@ -2725,8 +2764,10 @@ async function startStream() {
       navigator.keyboard.lock().catch(() => {});
     }
   } catch (err) {
-    errorMsg.value = err?.message || 'Failed to establish WebRTC session';
-    await cleanupLocalSession({ notifyServer: false });
+    if (session === newSession && !isUnmounted) {
+      errorMsg.value = err?.message || 'Failed to establish WebRTC session';
+      await cleanupLocalSession({ notifyServer: false });
+    }
   } finally {
     connecting.value = false;
   }
@@ -2820,7 +2861,7 @@ function setActiveDrawer(next, { restoreFocus = true } = {}) {
   const prev = activeDrawer.value;
   if (prev === next) return;
   activeDrawer.value = next;
-  inputHandler?.releaseAllInputs();
+  releaseAllSessionInputs();
   if (next === null && restoreFocus) {
     restoreStageFocusAfterDrawerClose();
   }
@@ -2978,6 +3019,34 @@ function toggleTouchMode() {
 
 function holdMouse(btn, down) {
   inputHandler?.setMouseButton(btn, down);
+}
+
+const STICKY_MOD_VKS = {
+  cmd: 0x5b,
+  ctrl: 0xa2,
+  alt: 0xa4,
+  shift: 0xa0,
+};
+
+function resetStickyMods() {
+  stickyMods.cmd = false;
+  stickyMods.ctrl = false;
+  stickyMods.alt = false;
+  stickyMods.shift = false;
+}
+
+function releaseStickyModsOnly() {
+  for (const [name, vk] of Object.entries(STICKY_MOD_VKS)) {
+    if (stickyMods[name]) {
+      stickyMods[name] = false;
+      inputHandler?.setVirtualModifier(vk, false);
+    }
+  }
+}
+
+function releaseAllSessionInputs() {
+  inputHandler?.releaseAllInputs();
+  resetStickyMods();
 }
 
 function toggleStickyMod(name, vk) {
@@ -3140,8 +3209,8 @@ function updateKeyboardLift(allowFallback = false) {
   const layoutH = window.innerHeight;
   const vvH = vv ? vv.height : layoutH;
   const vvTop = vv ? vv.offsetTop : 0;
-  const fullH = Math.max(baselineViewportHeight, layoutH, vvH);
-  const measuredKb = Math.max(0, fullH - vvH - vvTop);
+  const fullH = Math.max(baselineViewportHeight, layoutH, vvH + vvTop);
+  const measuredKb = Math.max(0, fullH - (vvH + vvTop));
 
   if (!form.keyboardLift) {
     keyboardLiftY.value = 0;
@@ -3157,7 +3226,7 @@ function updateKeyboardLift(allowFallback = false) {
     effectiveKbH = Math.round(fullH * 0.36);
   }
 
-  const visibleBottom = vv && measuredKb >= 80 ? Math.round(vvH) : Math.max(80, fullH - effectiveKbH);
+  const visibleBottom = vv && measuredKb >= 80 ? Math.round(vvTop + vvH) : Math.max(80, fullH - effectiveKbH);
   const safeBottom = Math.max(80, visibleBottom - 10);
   const anchorY = Number.isFinite(keyboardAnchorY) ? keyboardAnchorY : Math.round(fullH * 0.5);
 
@@ -3172,7 +3241,14 @@ function updateKeyboardLift(allowFallback = false) {
 
 function onVisualViewportChange() {
   const vv = typeof window !== 'undefined' ? window.visualViewport : null;
-  if (!softKeyboardOpen.value && vv && vv.height > 0) {
+  const widthChanged = Math.abs(window.innerWidth - windowSize.width) > 40;
+  if (widthChanged) {
+    windowSize.width = window.innerWidth;
+    windowSize.height = window.innerHeight;
+    windowSize.dpr = window.devicePixelRatio || 1;
+    baselineViewportHeight = Math.max(window.innerHeight, Math.round(vv?.height || 0));
+    clampHudPosition();
+  } else if (!softKeyboardOpen.value && vv && vv.height > 0) {
     baselineViewportHeight = Math.max(window.innerHeight, Math.round(vv.height));
   }
   updateKeyboardLift(false);
@@ -3377,10 +3453,11 @@ async function disconnectStream() {
 }
 
 async function toggleFullscreen() {
-  if (!stageRef.value) return;
+  const targetEl = playRootRef.value || stageRef.value;
+  if (!targetEl) return;
   try {
     if (!document.fullscreenElement) {
-      await stageRef.value.requestFullscreen();
+      await targetEl.requestFullscreen();
       if (form.captureShortcuts !== 'never' && navigator.keyboard?.lock) {
         navigator.keyboard.lock().catch(() => {});
       }
@@ -3428,7 +3505,7 @@ function onFullscreenChange() {
       navigator.keyboard.lock().catch(() => {});
     }
   } else {
-    inputHandler?.releaseAllInputs();
+    releaseAllSessionInputs();
     if (navigator.keyboard?.unlock) {
       try {
         navigator.keyboard.unlock();
@@ -3439,6 +3516,18 @@ function onFullscreenChange() {
 
 function onResize() {
   if (softKeyboardOpen.value) {
+    const widthChanged = Math.abs(window.innerWidth - windowSize.width) > 40;
+    if (widthChanged) {
+      windowSize.width = window.innerWidth;
+      windowSize.height = window.innerHeight;
+      windowSize.dpr = window.devicePixelRatio || 1;
+      baselineViewportHeight = Math.max(window.innerHeight, Math.round(window.visualViewport?.height || 0));
+      clampHudPosition();
+      if (webglRenderer) {
+        webglRenderer.syncSize();
+        webglRenderer.renderOnce();
+      }
+    }
     updateKeyboardLift(false);
     return;
   }
@@ -3506,6 +3595,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   cancelPendingPaste();
   if (clipboardPermissionStatus) {
     clipboardPermissionStatus.onchange = null;
@@ -3558,11 +3648,14 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
+.play-root:fullscreen {
+  background: #000;
+}
+
 .play-stage {
   position: fixed;
   inset: 0;
   background: #000;
-  z-index: 1050;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3861,6 +3954,24 @@ onBeforeUnmount(() => {
   color: #f8fafc;
   font-size: 12px;
   border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.play-global-toast {
+  position: fixed;
+  top: max(14px, calc(env(safe-area-inset-top) + 10px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--play-z-modal);
+  pointer-events: none;
+  padding: 6px 14px;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-surface-bar-solid);
+  color: var(--play-text);
+  font-size: 12px;
+  border: 1px solid var(--play-border-strong);
+  box-shadow: var(--play-shadow-bar);
+  max-width: calc(100vw - 24px);
+  text-align: center;
 }
 
 .play-hud-warn {

@@ -175,8 +175,18 @@ export class StreamInputHandler {
       this.options.mouseMode = patch.mouseMode;
     }
     if (typeof patch.reverseScroll === 'boolean') this.options.reverseScroll = patch.reverseScroll;
-    if (typeof patch.swapCtrlMeta === 'boolean') this.options.swapCtrlMeta = patch.swapCtrlMeta;
-    if (typeof patch.swapMouseButtons === 'boolean') this.options.swapMouseButtons = patch.swapMouseButtons;
+    if (typeof patch.swapCtrlMeta === 'boolean' && patch.swapCtrlMeta !== this.options.swapCtrlMeta) {
+      this.releaseKeyboardInputs();
+      this.options.swapCtrlMeta = patch.swapCtrlMeta;
+    }
+    if (typeof patch.swapMouseButtons === 'boolean' && patch.swapMouseButtons !== this.options.swapMouseButtons) {
+      for (const btn of this.pressedMouseButtons) {
+        this.session.sendControlBinary(encodeMouseButtonPacket(btn, false));
+      }
+      this.pressedMouseButtons.clear();
+      this.stageLeftHeld = false;
+      this.options.swapMouseButtons = patch.swapMouseButtons;
+    }
     if (patch.touchMode === 'ios' || patch.touchMode === 'direct' || patch.touchMode === 'trackpad') {
       if (this.options.touchMode !== patch.touchMode) {
         this._cancelAllHostTouches();
@@ -279,8 +289,17 @@ export class StreamInputHandler {
     this._onPointerLeave = (e) => this._handlePenPointerLeave(e);
     this._onPointerLockChange = () => this._handlePointerLockChange();
     this._onBlur = () => this.releaseAllInputs();
+    this._onFocus = () => {
+      if (this.attached && !document.hidden && this.gamepadSlots.size > 0) {
+        this._startGamepadLoop();
+      }
+    };
     this._onVisibilityChange = () => {
-      if (document.hidden) this.releaseAllInputs();
+      if (document.hidden) {
+        this.releaseAllInputs();
+      } else if (this.attached && this.gamepadSlots.size > 0 && document.hasFocus?.() !== false) {
+        this._startGamepadLoop();
+      }
     };
     this._onGamepadConnected = (e) => this._handleGamepadConnected(e);
     this._onGamepadDisconnected = (e) => this._handleGamepadDisconnected(e);
@@ -294,6 +313,7 @@ export class StreamInputHandler {
     window.addEventListener('keyup', this._onKeyUp, { capture: true });
     window.addEventListener('compositionend', this._onCompositionEnd);
     window.addEventListener('blur', this._onBlur);
+    window.addEventListener('focus', this._onFocus);
     document.addEventListener('visibilitychange', this._onVisibilityChange);
     document.addEventListener('pointerlockchange', this._onPointerLockChange);
 
@@ -333,6 +353,7 @@ export class StreamInputHandler {
     window.removeEventListener('keyup', this._onKeyUp, { capture: true });
     window.removeEventListener('compositionend', this._onCompositionEnd);
     window.removeEventListener('blur', this._onBlur);
+    window.removeEventListener('focus', this._onFocus);
     document.removeEventListener('visibilitychange', this._onVisibilityChange);
     document.removeEventListener('pointerlockchange', this._onPointerLockChange);
 
@@ -428,10 +449,25 @@ export class StreamInputHandler {
       this.session.sendControlBinary(encodeMouseButtonPacket(btn, false));
     }
     this.pressedMouseButtons.clear();
+    this._clearLongPress();
     this._cancelPendingTap();
     this._clearIosVisualLongPress();
     this._cancelAllHostTouches();
     this._cancelActivePen();
+    this._releaseAllGamepadInputs();
+    this._stopGamepadLoop();
+    this.activeTouchMode = null;
+    this.longPressFired = false;
+    this.singleTouchStart = null;
+    this.lastSingleTouch = null;
+    this.singleTouchMoved = false;
+    this.lastTwoFingerCenter = null;
+    this.twoFingerStartCenter = null;
+    this.twoFingerMoved = false;
+    this.twoFingerPinching = false;
+    this.threeFingerStartCenter = null;
+    this.lastThreeFingerCenter = null;
+    this.threeFingerMoved = false;
     this.trackpadDragging = false;
     this.trackpadDragMoved = false;
     this.threeFingerDragging = false;
@@ -593,7 +629,7 @@ export class StreamInputHandler {
     const vx = Math.tan(Math.max(-89, Math.min(89, tx)) * degToRad);
     const vy = Math.tan(Math.max(-89, Math.min(89, ty)) * degToRad);
     const tilt = Math.max(0, Math.min(90, Math.round((Math.atan(Math.hypot(vx, vy)) * 180) / Math.PI)));
-    const rotation = Math.round(((Math.atan2(vy, vx) * 180) / Math.PI + 360) % 360);
+    const rotation = Math.round(((Math.atan2(vy, vx) * 180) / Math.PI + 360) % 360) % 360;
     return { tilt, rotation };
   }
 
@@ -606,10 +642,18 @@ export class StreamInputHandler {
     if ((e.buttons & 2) !== 0) penButtons |= PEN_BUTTON.PRIMARY;
     if ((e.buttons & 4) !== 0) penButtons |= PEN_BUTTON.SECONDARY;
     const { tilt, rotation } = this._extractPenTiltAndRotation(e);
-    const pressure =
-      eventType === TOUCH_EVENT.DOWN || eventType === TOUCH_EVENT.MOVE
-        ? Math.max(0.01, Math.min(1, Number(e.pressure) || 0.5))
-        : 0;
+    let pressure = 0;
+    if (eventType === TOUCH_EVENT.DOWN || eventType === TOUCH_EVENT.MOVE) {
+      const rawPressure =
+        typeof e.pressure === 'number' && Number.isFinite(e.pressure) ? e.pressure : null;
+      if (rawPressure === null) {
+        pressure = 0.5;
+      } else if (rawPressure === 0) {
+        pressure = 0.01;
+      } else {
+        pressure = Math.max(0.01, Math.min(1, rawPressure));
+      }
+    }
     this.session.sendControlBinary(
       encodePenPacket({
         eventType,
@@ -629,9 +673,16 @@ export class StreamInputHandler {
     if (this.isHudElement(e.target)) return;
     e.preventDefault();
     this.lastTouchTime = performance.now();
+    this._clearLongPress();
+    this._cancelPendingTap();
+    this._releaseStageLeftIfHeld();
+    this.activeTouchMode = null;
     this._cancelAllHostTouches();
     this.activePenPointerId = e.pointerId;
     this.penInProximity = true;
+    try {
+      this.targetEl?.setPointerCapture?.(e.pointerId);
+    } catch (_) {}
     this.onTouchAnchor?.({ x: e.clientX, y: e.clientY });
     this._sendPenFromPointerEvent(e, TOUCH_EVENT.DOWN);
   }
@@ -655,6 +706,11 @@ export class StreamInputHandler {
     if (this.activePenPointerId !== e.pointerId) return;
     this.activePenPointerId = null;
     this.lastTouchTime = performance.now();
+    try {
+      if (this.targetEl?.hasPointerCapture?.(e.pointerId)) {
+        this.targetEl.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
     this._sendPenFromPointerEvent(
       e,
       e.type === 'pointercancel' ? TOUCH_EVENT.CANCEL : TOUCH_EVENT.UP
@@ -726,7 +782,6 @@ export class StreamInputHandler {
   }
 
   _handleMouseUp(e) {
-    if (performance.now() - this.lastTouchTime < 500) return;
     const btn = this._mapMouseButton(e.button);
     if (!btn || !this.pressedMouseButtons.has(btn)) return;
 
@@ -914,6 +969,9 @@ export class StreamInputHandler {
           touches[0].clientX - touches[1].clientX,
           touches[0].clientY - touches[1].clientY
         );
+        if (!this.twoFingerPinching && Math.abs(dist - this.twoFingerStartDist) >= 14) {
+          this.twoFingerPinching = true;
+        }
         const dx = cx - this.lastTwoFingerCenter.x;
         const dy = cy - this.lastTwoFingerCenter.y;
         const scaleFactor = this.lastTwoFingerDist > 10 ? dist / this.lastTwoFingerDist : 1;
@@ -979,8 +1037,9 @@ export class StreamInputHandler {
 
   _handleIosTouchEnd(e, touches, now) {
     this._clearIosVisualLongPress();
+    const isCancel = e.type === 'touchcancel';
     if (this.iosLocalPinchActive) {
-      if (touches.length === 0) {
+      if (touches.length === 0 || isCancel) {
         this.iosLocalPinchActive = false;
         this.twoFingerPinching = false;
         this.lastTwoFingerCenter = null;
@@ -990,6 +1049,7 @@ export class StreamInputHandler {
     }
 
     if (
+      !isCancel &&
       this.iosThreeFingerActive &&
       !this.threeFingerMoved &&
       now - this.threeFingerStartTime <= 380 &&
@@ -1001,7 +1061,7 @@ export class StreamInputHandler {
       return;
     }
 
-    const evtType = e.type === 'touchcancel' ? TOUCH_EVENT.CANCEL : TOUCH_EVENT.UP;
+    const evtType = isCancel ? TOUCH_EVENT.CANCEL : TOUCH_EVENT.UP;
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       if (!this.nativeTouchIds.has(t.identifier)) continue;
@@ -1287,9 +1347,14 @@ export class StreamInputHandler {
       this._handleIosTouchEnd(e, touches, now);
       return;
     }
-    if (touches.length === 0) {
+    const isCancel = e.type === 'touchcancel';
+    if (touches.length === 0 || isCancel) {
       let emitSecondDoubleClick = false;
-      if (this.activeTouchMode === 'trackpad') {
+      if (isCancel) {
+        this._cancelPendingTap();
+        this.trackpadDragging = false;
+        this.trackpadDragMoved = false;
+      } else if (this.activeTouchMode === 'trackpad') {
         if (this.trackpadDragging) {
           if (!this.trackpadDragMoved && now - this.singleTouchStartTime <= 280) {
             emitSecondDoubleClick = true;
@@ -1412,6 +1477,27 @@ export class StreamInputHandler {
     );
     if (this.gamepadSlots.size === 0) {
       this._stopGamepadLoop();
+    }
+  }
+
+  _releaseAllGamepadInputs() {
+    if (this.gamepadSlots.size === 0) return;
+    const mask = this._activeGamepadMask();
+    for (const info of this.gamepadSlots.values()) {
+      info.lastSig = '';
+      this.session.sendControlBinary(
+        encodeMultiControllerPacket({
+          controllerNumber: info.slot,
+          activeGamepadMask: mask,
+          buttonFlags: 0,
+          leftTrigger: 0,
+          rightTrigger: 0,
+          leftStickX: 0,
+          leftStickY: 0,
+          rightStickX: 0,
+          rightStickY: 0,
+        })
+      );
     }
   }
 

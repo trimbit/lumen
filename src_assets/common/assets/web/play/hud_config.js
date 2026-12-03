@@ -125,15 +125,25 @@ export function buildPlayThemeVars(config) {
   const textTint = rgbToHex(mixRgb(rgb, white, lum > 0.65 ? 0.15 : 0.46));
   const hoverColor = rgbToHex(mixRgb(rgb, lum > 0.44 ? black : white, 0.12));
 
-  const baseAlpha = clamp(Number(config?.panelOpacity ?? 0.82), PANEL_OPACITY_MIN, PANEL_OPACITY_MAX);
+  const rawPanelOpacity = Number(config?.panelOpacity);
+  const baseAlpha = clamp(
+    Number.isFinite(rawPanelOpacity) ? rawPanelOpacity : 0.82,
+    PANEL_OPACITY_MIN,
+    PANEL_OPACITY_MAX
+  );
   const drawerAlpha = Number(baseAlpha.toFixed(2));
   const panelAlpha = Number(clamp(baseAlpha * 0.92, 0.2, 0.98).toFixed(2));
   const barAlpha = Number(clamp(baseAlpha * 0.86, 0.18, 0.96).toFixed(2));
   const modalAlpha = Number(clamp(Math.max(baseAlpha, baseAlpha + 0.06), 0.3, 0.98).toFixed(2));
 
+  const rawPanelBlur = Number(config?.panelBlur);
   const blurPx = config?.backdropBlur === false
     ? 0
-    : clamp(Math.round(Number(config?.panelBlur ?? 16)), PANEL_BLUR_MIN, PANEL_BLUR_MAX);
+    : clamp(
+        Math.round(Number.isFinite(rawPanelBlur) ? rawPanelBlur : 16),
+        PANEL_BLUR_MIN,
+        PANEL_BLUR_MAX
+      );
   const barBlurPx = Math.round(blurPx * 0.75);
   const panelBlurPx = Math.round(blurPx * 0.9);
   const subtleBlurPx = Math.round(blurPx * 0.45);
@@ -420,11 +430,11 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
   target.scale = next.scale;
   target.opacity = next.opacity;
   target.hoverOpaque = next.hoverOpaque;
-  target.backdropBlur = next.backdropBlur;
   target.showGrip = next.showGrip;
   target.showStatusDot = next.showStatusDot;
   target.showBitrateTarget = next.showBitrateTarget;
   if (includeTheme) {
+    target.backdropBlur = next.backdropBlur;
     target.panelOpacity = next.panelOpacity;
     target.panelBlur = next.panelBlur;
     target.accentTheme = next.accentTheme;

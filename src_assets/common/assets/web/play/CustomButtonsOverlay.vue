@@ -3,11 +3,15 @@
     v-if="visible"
     ref="rootRef"
     class="cb-layer"
-    :class="{ 'cb-layer-editing': editing }"
     @mousedown="onLayerMouseDown"
     @contextmenu.prevent
-    @pointerdown="onBackdropPointerDown"
   >
+    <!-- Edit Mode Backdrop Grid (isolated below HUD & floating panels so .cb-layer needs no stacking context) -->
+    <div
+      v-if="editing"
+      class="cb-edit-backdrop"
+      @pointerdown.stop="onBackdropPointerDown"
+    ></div>
     <!-- Alignment Guide Lines (VoidLink-style snapping feedback during drag) -->
     <div
       v-if="editing && guideX !== null"
@@ -632,7 +636,7 @@
           >
             <Trash2 :size="13" />
           </button>
-          <button type="button" class="cb-tbtn" @click="inspectorOpen = false">
+          <button type="button" class="cb-tbtn" @click="closeInspector">
             <X :size="13" />
           </button>
         </div>
@@ -1397,6 +1401,7 @@ const ACTION_TYPES = [
 
 const MAX_UNDO_HISTORY = 40;
 const RIGHT_HOLD_EDIT_MS = 380;
+const MAX_IMPORT_FILE_BYTES = 1024 * 1024;
 
 const props = defineProps({
   session: { type: Object, default: null },
@@ -1460,7 +1465,7 @@ let pendingOpenAction = null; // { kind: 'profiles' } | { kind: 'transfer', mode
 const undoStack = ref([]);
 const redoStack = ref([]);
 let editSessionBaseline = null;
-let inspectorBaseline = null;
+let inspectorSession = null; // { baseline, undoLen }
 let pendingControlUndoSnapshot = null;
 
 const transferModal = reactive({
@@ -1648,6 +1653,22 @@ function clearRightHold() {
   rightHoldingBtnId.value = null;
 }
 
+function beginInspectorSession() {
+  inspectorSession = {
+    baseline: snapshotEditState(),
+    undoLen: undoStack.value.length,
+  };
+}
+
+function clearInspectorSession() {
+  inspectorSession = null;
+}
+
+function closeInspector() {
+  clearInspectorSession();
+  inspectorOpen.value = false;
+}
+
 function openButtonEditorDirectly(btn) {
   if (!btn) return;
   vibrateTap();
@@ -1657,7 +1678,7 @@ function openButtonEditorDirectly(btn) {
     selectedIds.add(btn.id);
     profileManagerOpen.value = false;
     paletteOpen.value = false;
-    inspectorBaseline = snapshotEditState();
+    beginInspectorSession();
     inspectorOpen.value = true;
   } else {
     pendingInspectBtnId = btn.id;
@@ -1686,7 +1707,7 @@ watch(
       redoStack.value = [];
       pendingControlUndoSnapshot = null;
       editSessionBaseline = snapshotEditState();
-      inspectorBaseline = null;
+      clearInspectorSession();
       openedViaQuickRightHold.value = false;
 
       if (pendingInspectBtnId) {
@@ -1695,7 +1716,7 @@ watch(
         if (activeButtons.value.some((b) => b.id === targetId)) {
           selectedIds.clear();
           selectedIds.add(targetId);
-          inspectorBaseline = snapshotEditState();
+          beginInspectorSession();
           openedViaQuickRightHold.value = true;
           inspectorOpen.value = true;
         } else {
@@ -1718,7 +1739,7 @@ watch(
       pendingInspectBtnId = null;
       pendingOpenAction = null;
       editSessionBaseline = null;
-      inspectorBaseline = null;
+      clearInspectorSession();
       pendingControlUndoSnapshot = null;
       openedViaQuickRightHold.value = false;
       clearRightHold();
@@ -1743,6 +1764,15 @@ watch(
   () => props.isStreaming,
   (streaming) => {
     if (!streaming) {
+      releaseAllVirtualInputs();
+    }
+  }
+);
+
+watch(
+  () => props.state.collapsed,
+  (collapsed) => {
+    if (collapsed) {
       releaseAllVirtualInputs();
     }
   }
@@ -1780,21 +1810,23 @@ function pushUndoSnapshot(explicitSnap = null) {
   redoStack.value = [];
 }
 
-function prepareControlUndo() {
+function prepareControlUndo(e) {
   if (!props.editing) return;
+  if (e?.target instanceof Element && e.target.closest('select')) return;
   if (!pendingControlUndoSnapshot) {
     pendingControlUndoSnapshot = snapshotEditState();
   }
 }
 
 function onInspectorBodyPointerDown(e) {
-  if (e.target instanceof Element && e.target.closest('input, textarea, select')) {
-    prepareControlUndo();
+  if (e.target instanceof Element && e.target.closest('input, textarea')) {
+    prepareControlUndo(e);
   }
 }
 
-function commitControlUndoIfPending() {
+function commitControlUndoIfPending(e) {
   if (!props.editing || !pendingControlUndoSnapshot) return;
+  if (e?.target instanceof Element && e.target.closest('select')) return;
   pushUndoSnapshot(pendingControlUndoSnapshot);
   pendingControlUndoSnapshot = null;
 }
@@ -1824,12 +1856,14 @@ function pruneSelection() {
   for (const id of Array.from(selectedIds)) {
     if (!valid.has(id)) selectedIds.delete(id);
   }
-  if (selectedIds.size !== 1) inspectorOpen.value = false;
+  if (selectedIds.size !== 1) {
+    closeInspector();
+  }
 }
 
 function clearSelection() {
   selectedIds.clear();
-  inspectorOpen.value = false;
+  closeInspector();
 }
 
 function isButtonActiveVisual(btn) {
@@ -2363,11 +2397,14 @@ function finishRuntimeDrag(btn, pointerId, cancelled = false) {
     return;
   }
 
-  if (cancelled || rd.isAction) return;
-
   if (rd.holdLatched) {
     triggerButtonUp(pointerId);
-  } else if (btn.trigger === 'hold') {
+    return;
+  }
+
+  if (cancelled || rd.isAction) return;
+
+  if (btn.trigger === 'hold') {
     // Quick tap on a movable hold button -> send a crisp single pulse
     vibrateTap();
     fireSinglePulse(btn);
@@ -2529,7 +2566,7 @@ function onButtonDblClick(btn) {
   selectedIds.add(btn.id);
   paletteOpen.value = false;
   profileManagerOpen.value = false;
-  inspectorBaseline = snapshotEditState();
+  beginInspectorSession();
   inspectorOpen.value = true;
 }
 
@@ -2649,7 +2686,7 @@ function onResizePointerUp(e) {
 function finishEditing() {
   const hadEdits = undoStack.value.length > 0;
   editSessionBaseline = null;
-  inspectorBaseline = null;
+  clearInspectorSession();
   emit('update:editing', false);
   if (hadEdits) {
     emit('toast', t('play.custom_edit_saved'));
@@ -2661,7 +2698,7 @@ function cancelEditing() {
     restoreEditState(editSessionBaseline);
     editSessionBaseline = null;
   }
-  inspectorBaseline = null;
+  clearInspectorSession();
   undoStack.value = [];
   redoStack.value = [];
   emit('update:editing', false);
@@ -2673,9 +2710,15 @@ function cancelInspector() {
     cancelEditing();
     return;
   }
-  if (inspectorBaseline) {
-    restoreEditState(inspectorBaseline);
-    inspectorBaseline = null;
+  if (inspectorSession) {
+    const { baseline, undoLen } = inspectorSession;
+    clearInspectorSession();
+    pendingControlUndoSnapshot = null;
+    restoreEditState(baseline);
+    if (undoStack.value.length > undoLen) {
+      undoStack.value.length = undoLen;
+    }
+    redoStack.value = [];
   }
   inspectorOpen.value = false;
 }
@@ -2685,8 +2728,7 @@ function confirmInspector() {
     finishEditing();
     return;
   }
-  inspectorBaseline = null;
-  inspectorOpen.value = false;
+  closeInspector();
 }
 
 function toggleSnapToGrid() {
@@ -2705,7 +2747,7 @@ function toggleProfileManager() {
   renamingProfileId.value = null;
   if (profileManagerOpen.value) {
     paletteOpen.value = false;
-    inspectorOpen.value = false;
+    closeInspector();
   }
 }
 
@@ -2714,7 +2756,7 @@ function togglePalette() {
   paletteOpen.value = !paletteOpen.value;
   if (paletteOpen.value) {
     profileManagerOpen.value = false;
-    inspectorOpen.value = false;
+    closeInspector();
   }
 }
 
@@ -2732,7 +2774,7 @@ function openInspector() {
   openedViaQuickRightHold.value = false;
   paletteOpen.value = false;
   profileManagerOpen.value = false;
-  inspectorBaseline = snapshotEditState();
+  beginInspectorSession();
   inspectorOpen.value = true;
 }
 
@@ -2763,6 +2805,8 @@ function addButtonFromTemplate(tpl) {
 }
 
 function addBlankCustomButton() {
+  if (!activeProfile.value) return;
+  beginInspectorSession();
   addButtonFromTemplate({
     label: 'Key',
     type: 'key',
@@ -2920,10 +2964,10 @@ function supportsTriggerMode(type) {
 }
 
 function triggerModeLabel(trigger) {
-  if (trigger === 'hold') return '按住';
-  if (trigger === 'toggle') return '切换锁';
-  if (trigger === 'autotap') return '连发';
-  return '轻触';
+  if (trigger === 'hold') return t('play.custom_trigger_hold');
+  if (trigger === 'toggle') return t('play.custom_trigger_toggle');
+  if (trigger === 'autotap') return t('play.custom_trigger_autotap');
+  return t('play.custom_trigger_tap');
 }
 
 function cycleTriggerMode(btn) {
@@ -3033,6 +3077,7 @@ function removeMacroStep(btn, idx) {
 }
 
 function toggleStepMod(step, modVk) {
+  pushUndoSnapshot();
   const idx = step.modifiers.indexOf(modVk);
   if (idx >= 0) step.modifiers.splice(idx, 1);
   else step.modifiers.push(modVk);
@@ -3040,7 +3085,10 @@ function toggleStepMod(step, modVk) {
 
 function appendSymbol(btn, sym) {
   const cur = String(btn.label || '');
-  btn.label = (cur.length >= 10 ? sym : cur + sym).slice(0, 24);
+  const next = (cur.length >= 10 ? sym : cur + sym).slice(0, 24);
+  if (next === cur) return;
+  pushUndoSnapshot();
+  btn.label = next;
 }
 
 function setShapePreset(btn, shape) {
@@ -3089,8 +3137,11 @@ function onRecordKeyDown(e) {
     isRecordingKey.value = false;
     e.target?.blur?.();
   } else if (mods.length > 0) {
-    btn.modifiers = mods;
-    btn.label = formatComboLabel(btn.modifiers, btn.vk);
+    if (JSON.stringify(btn.modifiers) !== JSON.stringify(mods)) {
+      pushUndoSnapshot();
+      btn.modifiers = mods;
+      btn.label = formatComboLabel(btn.modifiers, btn.vk);
+    }
   }
 }
 
@@ -3372,11 +3423,18 @@ function downloadExportJson() {
 
 function loadImportFile(file) {
   if (!file) return;
+  if (file.size > MAX_IMPORT_FILE_BYTES) {
+    transferModal.error = 'Import file too large (max 1 MB)';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     transferModal.importName = '';
     transferModal.text = String(reader.result || '');
     transferModal.error = '';
+  };
+  reader.onerror = () => {
+    transferModal.error = 'Failed to read import file';
   };
   reader.readAsText(file);
 }
@@ -3400,11 +3458,15 @@ function commitImportJson() {
   try {
     const parsed = parseImportedProfilesJson(transferModal.text);
     pushUndoSnapshot();
+    if (typeof parsed.globalOpacity === 'number' && Number.isFinite(parsed.globalOpacity)) {
+      props.state.globalOpacity = Math.round(Math.max(0.25, Math.min(1.0, parsed.globalOpacity)) * 100) / 100;
+    }
     if (parsed.profiles.length === 1) {
       const single = parsed.profiles[0];
       const finalName = transferModal.importName.trim().slice(0, 40) || single.name;
       if (transferModal.importStrategy === 'replace' && activeProfile.value) {
         activeProfile.value.name = finalName;
+        activeProfile.value.builtin = false;
         activeProfile.value.buttons.splice(
           0,
           activeProfile.value.buttons.length,
@@ -3566,7 +3628,7 @@ function openProfileManager() {
   if (props.editing) {
     profileManagerOpen.value = true;
     paletteOpen.value = false;
-    inspectorOpen.value = false;
+    closeInspector();
     transferModal.open = false;
   } else {
     pendingOpenAction = { kind: 'profiles' };
@@ -3595,13 +3657,15 @@ defineExpose({
 .cb-layer {
   position: fixed;
   inset: 0;
-  z-index: 1058;
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
 }
 
-.cb-layer-editing {
+.cb-edit-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--play-z-perf);
   pointer-events: auto;
   background-color: rgba(2, 6, 23, 0.22);
   background-image:
@@ -3615,7 +3679,7 @@ defineExpose({
 .cb-guide {
   position: fixed;
   pointer-events: none;
-  z-index: 1059;
+  z-index: var(--play-z-guide);
   background: rgba(56, 189, 248, 0.85);
   box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
 }
@@ -4259,33 +4323,6 @@ defineExpose({
   cursor: pointer !important;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   margin-bottom: 3px;
-}
-
-.cb-pop-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 8px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: #e2e8f0;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer !important;
-}
-
-.cb-pop-item:hover {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-.cb-pop-danger {
-  color: #fca5a5;
-}
-
-.cb-pop-danger:hover {
-  background: rgba(220, 38, 38, 0.35);
 }
 
 /* Quick Widget Palette Drawer */
