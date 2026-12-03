@@ -21,8 +21,36 @@ export const MAGIC = Object.freeze({
   MULTI_CONTROLLER_GEN5: 0x0000000c,
   UTF8_TEXT: 0x00000017,
   SS_HSCROLL: 0x55000001,
+  SS_TOUCH: 0x55000002,
+  SS_PEN: 0x55000003,
   SS_CONTROLLER_ARRIVAL: 0x55000004,
 });
+
+export const TOUCH_EVENT = Object.freeze({
+  HOVER: 0x00,
+  DOWN: 0x01,
+  UP: 0x02,
+  MOVE: 0x03,
+  CANCEL: 0x04,
+  BUTTON_ONLY: 0x05,
+  HOVER_LEAVE: 0x06,
+  CANCEL_ALL: 0x07,
+});
+
+export const PEN_TOOL_TYPE = Object.freeze({
+  UNKNOWN: 0x00,
+  PEN: 0x01,
+  ERASER: 0x02,
+});
+
+export const PEN_BUTTON = Object.freeze({
+  PRIMARY: 0x01,
+  SECONDARY: 0x02,
+  TERTIARY: 0x04,
+});
+
+export const LI_ROT_UNKNOWN = 0xffff;
+export const LI_TILT_UNKNOWN = 0xff;
 
 export const MODIFIER = Object.freeze({
   SHIFT: 0x01,
@@ -394,6 +422,94 @@ export function encodeHScrollPacket(scrollAmount) {
   const amt = clampInt(scrollAmount, -32768, 32767);
   const { view, bytes } = createPacket(10, MAGIC.SS_HSCROLL);
   view.setInt16(8, amt, false);
+  return bytes;
+}
+
+function clampUnitFloat(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  if (n < 0) return 0;
+  if (n > 1) return 1;
+  return n;
+}
+
+/**
+ * Encode SS_TOUCH_PACKET (36 bytes, header.size = 32 BE).
+ * Matches third-party/moonlight-common-c/src/Input.h (#pragma pack(1)):
+ *   offset  8    : uint8   eventType
+ *   offset  9    : uint8   zero
+ *   offset 10..11: uint16  rotation (LE, 0..359 or 0xFFFF)
+ *   offset 12..15: uint32  pointerId (LE)
+ *   offset 16..19: float32 x (LE, 0..1)
+ *   offset 20..23: float32 y (LE, 0..1)
+ *   offset 24..27: float32 pressureOrDistance (LE, 0..1)
+ *   offset 28..31: float32 contactAreaMajor (LE, 0..1)
+ *   offset 32..35: float32 contactAreaMinor (LE, 0..1)
+ */
+export function encodeTouchPacket({
+  eventType,
+  pointerId = 0,
+  x = 0,
+  y = 0,
+  pressure = 0,
+  contactAreaMajor = 0,
+  contactAreaMinor = 0,
+  rotation = LI_ROT_UNKNOWN,
+}) {
+  const { view, bytes } = createPacket(36, MAGIC.SS_TOUCH);
+  view.setUint8(8, eventType & 0xff);
+  view.setUint8(9, 0);
+  view.setUint16(10, rotation & 0xffff, true);
+  view.setUint32(12, pointerId >>> 0, true);
+  view.setFloat32(16, clampUnitFloat(x), true);
+  view.setFloat32(20, clampUnitFloat(y), true);
+  view.setFloat32(24, clampUnitFloat(pressure), true);
+  view.setFloat32(28, clampUnitFloat(contactAreaMajor), true);
+  view.setFloat32(32, clampUnitFloat(contactAreaMinor), true);
+  return bytes;
+}
+
+/**
+ * Encode SS_PEN_PACKET (36 bytes, header.size = 32 BE).
+ * Matches third-party/moonlight-common-c/src/Input.h (#pragma pack(1)):
+ *   offset  8    : uint8   eventType
+ *   offset  9    : uint8   toolType
+ *   offset 10    : uint8   penButtons
+ *   offset 11    : uint8   zero
+ *   offset 12..15: float32 x (LE, 0..1)
+ *   offset 16..19: float32 y (LE, 0..1)
+ *   offset 20..23: float32 pressureOrDistance (LE, 0..1)
+ *   offset 24..25: uint16  rotation (LE, 0..359 or 0xFFFF)
+ *   offset 26    : uint8   tilt (0..90 or 0xFF)
+ *   offset 27    : uint8   zero2
+ *   offset 28..31: float32 contactAreaMajor (LE, 0..1)
+ *   offset 32..35: float32 contactAreaMinor (LE, 0..1)
+ */
+export function encodePenPacket({
+  eventType,
+  toolType = PEN_TOOL_TYPE.PEN,
+  penButtons = 0,
+  x = 0,
+  y = 0,
+  pressure = 0,
+  rotation = LI_ROT_UNKNOWN,
+  tilt = LI_TILT_UNKNOWN,
+  contactAreaMajor = 0,
+  contactAreaMinor = 0,
+}) {
+  const { view, bytes } = createPacket(36, MAGIC.SS_PEN);
+  view.setUint8(8, eventType & 0xff);
+  view.setUint8(9, toolType & 0xff);
+  view.setUint8(10, penButtons & 0xff);
+  view.setUint8(11, 0);
+  view.setFloat32(12, clampUnitFloat(x), true);
+  view.setFloat32(16, clampUnitFloat(y), true);
+  view.setFloat32(20, clampUnitFloat(pressure), true);
+  view.setUint16(24, rotation & 0xffff, true);
+  view.setUint8(26, tilt & 0xff);
+  view.setUint8(27, 0);
+  view.setFloat32(28, clampUnitFloat(contactAreaMajor), true);
+  view.setFloat32(32, clampUnitFloat(contactAreaMinor), true);
   return bytes;
 }
 

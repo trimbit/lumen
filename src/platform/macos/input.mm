@@ -33,6 +33,7 @@
 #include "src/platform/macos/gamepad.h"
 #include "src/platform/macos/hid_gamepad.h"
 #include "src/platform/macos/keyboard_input.h"
+#include "src/platform/macos/touch_input.h"
 #include "src/platform/macos/unicode_input.h"
 
 // Maximum number of gamepads supported
@@ -1077,14 +1078,436 @@ const KeyCodeMap kKeyCodesMap[] = {
     post_sunshine_scroll(input, 0, scroll_pixels(static_cast<macos_input_t *>(input.get()), high_res_distance));
   }
 
+  namespace {
+
+    std::int64_t steady_now_ms() {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()
+      )
+        .count();
+    }
+
+    CGDirectDisplayID active_stream_display_id(const macos_input_t *host) {
+      const auto vd_id = virtual_display_get_id();
+      if (vd_id && !is_screen_locked()) {
+        return static_cast<CGDirectDisplayID>(vd_id);
+      }
+      return host ? host->display : CGMainDisplayID();
+    }
+
+    CGPoint map_normalized_to_display_point(const macos_input_t *host, float norm_x, float norm_y) {
+      const auto display = active_stream_display_id(host);
+      const CGRect bounds = CGDisplayBounds(display);
+      const double cx = std::clamp(static_cast<double>(norm_x), 0.0, 1.0);
+      const double cy = std::clamp(static_cast<double>(norm_y), 0.0, 1.0);
+      const double px = bounds.origin.x + cx * bounds.size.width;
+      const double py = bounds.origin.y + cy * bounds.size.height;
+      return CGPoint {
+        std::clamp(px, static_cast<double>(bounds.origin.x), static_cast<double>(bounds.origin.x + bounds.size.width - 1.0)),
+        std::clamp(py, static_cast<double>(bounds.origin.y), static_cast<double>(bounds.origin.y + bounds.size.height - 1.0)),
+      };
+    }
+
+    bool cf_string_equals(CFTypeRef val, CFStringRef expected) {
+      return val != nullptr && CFGetTypeID(val) == CFStringGetTypeID() &&
+             CFStringCompare(static_cast<CFStringRef>(val), expected, 0) == kCFCompareEqualTo;
+    }
+
+    bool is_direct_drag_target_at(CGPoint point) {
+      if (!AXIsProcessTrusted()) {
+        return false;
+      }
+
+      AXUIElementRef sys = AXUIElementCreateSystemWide();
+      if (!sys) {
+        return false;
+      }
+
+      AXUIElementRef elem = nullptr;
+      const AXError err = AXUIElementCopyElementAtPosition(
+        sys,
+        static_cast<float>(point.x),
+        static_cast<float>(point.y),
+        &elem
+      );
+      CFRelease(sys);
+      if (err != kAXErrorSuccess || !elem) {
+        return false;
+      }
+
+      bool is_drag = false;
+      CFTypeRef role = nullptr;
+      CFTypeRef subrole = nullptr;
+      AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &role);
+      AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute, &subrole);
+
+      if (cf_string_equals(role, CFSTR("AXSlider")) ||
+          cf_string_equals(role, CFSTR("AXValueIndicator")) ||
+          cf_string_equals(role, CFSTR("AXScrollBar")) ||
+          cf_string_equals(role, CFSTR("AXGrowArea")) ||
+          cf_string_equals(role, CFSTR("AXSplitter")) ||
+          cf_string_equals(role, CFSTR("AXColorWell")) ||
+          cf_string_equals(role, CFSTR("AXHandle"))) {
+        is_drag = true;
+      } else if (cf_string_equals(subrole, CFSTR("AXCloseButton")) ||
+                 cf_string_equals(subrole, CFSTR("AXMinimizeButton")) ||
+                 cf_string_equals(subrole, CFSTR("AXZoomButton")) ||
+                 cf_string_equals(subrole, CFSTR("AXFullScreenButton")) ||
+                 cf_string_equals(role, CFSTR("AXButton")) ||
+                 cf_string_equals(role, CFSTR("AXCheckBox")) ||
+                 cf_string_equals(role, CFSTR("AXRadioButton")) ||
+                 cf_string_equals(role, CFSTR("AXPopUpButton")) ||
+                 cf_string_equals(role, CFSTR("AXMenuButton")) ||
+                 cf_string_equals(role, CFSTR("AXLink")) ||
+                 cf_string_equals(role, CFSTR("AXTextField")) ||
+                 cf_string_equals(role, CFSTR("AXTextArea"))) {
+        is_drag = false;
+      } else if (cf_string_equals(role, CFSTR("AXWindow")) ||
+                 cf_string_equals(role, CFSTR("AXToolbar")) ||
+                 cf_string_equals(role, CFSTR("AXTitleBar")) ||
+                 cf_string_equals(role, CFSTR("AXStaticText"))) {
+        AXUIElementRef win = nullptr;
+        if (cf_string_equals(role, CFSTR("AXWindow"))) {
+          win = elem;
+          CFRetain(win);
+        } else {
+          CFTypeRef win_val = nullptr;
+          if (AXUIElementCopyAttributeValue(elem, kAXWindowAttribute, &win_val) == kAXErrorSuccess &&
+              win_val && CFGetTypeID(win_val) == AXUIElementGetTypeID()) {
+            win = static_cast<AXUIElementRef>(win_val);
+          } else if (win_val) {
+            CFRelease(win_val);
+          }
+        }
+
+        if (win) {
+          CFTypeRef pos_val = nullptr;
+          CFTypeRef size_val = nullptr;
+          CGPoint win_pos {};
+          CGSize win_size {};
+          if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pos_val) == kAXErrorSuccess &&
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &size_val) == kAXErrorSuccess &&
+              pos_val && size_val &&
+              CFGetTypeID(pos_val) == AXValueGetTypeID() &&
+              CFGetTypeID(size_val) == AXValueGetTypeID() &&
+              AXValueGetValue(static_cast<AXValueRef>(pos_val), static_cast<AXValueType>(kAXValueCGPointType), &win_pos) &&
+              AXValueGetValue(static_cast<AXValueRef>(size_val), static_cast<AXValueType>(kAXValueCGSizeType), &win_size)) {
+            constexpr double kTitlebarHeight = 32.0;
+            constexpr double kResizeBorder = 6.0;
+            const bool in_titlebar = (point.y >= win_pos.y && point.y <= win_pos.y + kTitlebarHeight);
+            const bool on_border =
+              (std::abs(point.x - win_pos.x) <= kResizeBorder) ||
+              (std::abs(point.x - (win_pos.x + win_size.width)) <= kResizeBorder) ||
+              (std::abs(point.y - (win_pos.y + win_size.height)) <= kResizeBorder);
+            if (in_titlebar || on_border) {
+              is_drag = true;
+            }
+          }
+          if (pos_val) {
+            CFRelease(pos_val);
+          }
+          if (size_val) {
+            CFRelease(size_val);
+          }
+          CFRelease(win);
+        }
+      }
+
+      if (role) {
+        CFRelease(role);
+      }
+      if (subrole) {
+        CFRelease(subrole);
+      }
+      CFRelease(elem);
+      return is_drag;
+    }
+
+    struct macos_touch_client_state_t {
+      macos_input_t *host {};
+      CGEventSourceRef source {};
+      macos::touch_engine_t engine {};
+      std::mutex mutex;
+      dispatch_queue_t queue {};
+      dispatch_source_t timer {};
+      bool timer_running {false};
+      bool alive {true};
+
+      CGPoint cursor_loc {};
+      bool has_cursor_loc {false};
+
+      bool pen_in_proximity {false};
+      bool pen_down {false};
+      bool pen_right_down {false};
+      std::uint8_t pen_tool_type {0};
+      CGPoint pen_loc {};
+      bool has_pen_loc {false};
+    };
+
+    void post_touch_mouse(
+      macos_touch_client_state_t &st,
+      CGMouseButton button,
+      CGEventType type,
+      CGPoint location,
+      int click_count
+    ) {
+      if (!st.source) {
+        return;
+      }
+      const CGPoint prev = st.has_cursor_loc ? st.cursor_loc : location;
+      st.cursor_loc = location;
+      st.has_cursor_loc = true;
+
+      CGEventRef event = CGEventCreateMouseEvent(st.source, type, location, button);
+      if (!event) {
+        return;
+      }
+      CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count);
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaX, location.x - prev.x);
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaY, location.y - prev.y);
+      CGEventPost(kCGHIDEventTap, event);
+      CFRelease(event);
+      CGWarpMouseCursorPosition(location);
+    }
+
+    void post_phased_scroll(
+      macos_touch_client_state_t &st,
+      std::int32_t wheelY,
+      std::int32_t wheelX,
+      std::uint32_t scroll_phase_val,
+      std::uint32_t momentum_phase_val
+    ) {
+      if (!st.source) {
+        return;
+      }
+      if (wheelY == 0 && wheelX == 0 && scroll_phase_val == 0 && momentum_phase_val == 0) {
+        return;
+      }
+
+      CGEventRef event = CGEventCreateScrollWheelEvent(st.source, kCGScrollEventUnitPixel, 2, wheelY, wheelX);
+      if (!event) {
+        return;
+      }
+      if (st.has_cursor_loc) {
+        CGEventSetLocation(event, st.cursor_loc);
+      }
+      CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1);
+      CGEventSetIntegerValueField(event, kCGScrollWheelEventScrollPhase, static_cast<int64_t>(scroll_phase_val));
+      CGEventSetIntegerValueField(event, kCGScrollWheelEventMomentumPhase, static_cast<int64_t>(momentum_phase_val));
+      CGEventPost(kCGHIDEventTap, event);
+      CFRelease(event);
+    }
+
+    void dispatch_touch_actions(macos_touch_client_state_t &st, const std::vector<macos::touch_action_t> &actions) {
+      for (const auto &action : actions) {
+        switch (action.type) {
+          case macos::touch_action_type_e::move_cursor: {
+            const CGPoint pt {action.x, action.y};
+            const CGEventType type = st.engine.is_left_button_held() ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+            post_touch_mouse(st, kCGMouseButtonLeft, type, pt, 0);
+            break;
+          }
+          case macos::touch_action_type_e::mouse_button: {
+            const CGMouseButton btn = (action.button == macos::touch_mouse_button_e::right)
+                                        ? kCGMouseButtonRight
+                                        : kCGMouseButtonLeft;
+            CGEventType type = kCGEventLeftMouseDown;
+            if (btn == kCGMouseButtonRight) {
+              type = action.button_down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+            } else {
+              type = action.button_down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+            }
+            const CGPoint loc = st.has_cursor_loc ? st.cursor_loc : CGPoint {0.0, 0.0};
+            post_touch_mouse(st, btn, type, loc, action.click_count);
+            break;
+          }
+          case macos::touch_action_type_e::scroll: {
+            post_phased_scroll(st, action.scroll_dy, action.scroll_dx, action.phase, action.momentum);
+            break;
+          }
+        }
+      }
+    }
+
+    void sync_touch_timer_locked(macos_touch_client_state_t &st) {
+      if (!st.timer) {
+        return;
+      }
+      const bool want = st.alive && st.engine.needs_timer();
+      if (want && !st.timer_running) {
+        dispatch_source_set_timer(
+          st.timer,
+          dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
+          8 * NSEC_PER_MSEC,
+          2 * NSEC_PER_MSEC
+        );
+        dispatch_resume(st.timer);
+        st.timer_running = true;
+      } else if (!want && st.timer_running) {
+        dispatch_suspend(st.timer);
+        st.timer_running = false;
+      }
+    }
+
+    void post_pen_proximity(macos_touch_client_state_t &st, bool entering, std::uint8_t tool_type) {
+      if (!st.source) {
+        return;
+      }
+      CGEventRef event = CGEventCreate(st.source);
+      if (!event) {
+        return;
+      }
+      CGEventSetType(event, kCGEventTabletProximity);
+      if (st.has_pen_loc) {
+        CGEventSetLocation(event, st.pen_loc);
+      }
+      constexpr int64_t kPointerTypePen = 1;
+      constexpr int64_t kPointerTypeEraser = 3;
+      const int64_t ptr_type = (tool_type == LI_TOOL_TYPE_ERASER) ? kPointerTypeEraser : kPointerTypePen;
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventVendorID, 0x05AC);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventTabletID, 1);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventPointerID, 1);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventDeviceID, 1);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventSystemTabletID, 1);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventPointerType, ptr_type);
+      CGEventSetIntegerValueField(event, kCGTabletProximityEventEnterProximity, entering ? 1 : 0);
+      CGEventPost(kCGHIDEventTap, event);
+      CFRelease(event);
+    }
+
+    void post_pen_mouse_event(
+      macos_touch_client_state_t &st,
+      CGMouseButton button,
+      CGEventType type,
+      CGPoint location,
+      int click_count,
+      float pressure,
+      std::uint8_t tilt,
+      std::uint16_t rotation
+    ) {
+      if (!st.source) {
+        return;
+      }
+      const CGPoint prev = st.has_pen_loc ? st.pen_loc : location;
+      st.pen_loc = location;
+      st.has_pen_loc = true;
+      st.cursor_loc = location;
+      st.has_cursor_loc = true;
+
+      CGEventRef event = CGEventCreateMouseEvent(st.source, type, location, button);
+      if (!event) {
+        return;
+      }
+      CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count);
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaX, location.x - prev.x);
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaY, location.y - prev.y);
+      CGEventSetIntegerValueField(event, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+      CGEventSetIntegerValueField(event, kCGTabletEventDeviceID, 1);
+      CGEventSetDoubleValueField(event, kCGTabletEventPointPressure, std::clamp(static_cast<double>(pressure), 0.0, 1.0));
+      const auto tilt_axes = macos::pen_tilt_to_axes(tilt, rotation);
+      if (tilt_axes.valid) {
+        CGEventSetDoubleValueField(event, kCGTabletEventTiltX, tilt_axes.tilt_x);
+        CGEventSetDoubleValueField(event, kCGTabletEventTiltY, tilt_axes.tilt_y);
+      }
+      if (rotation != LI_ROT_UNKNOWN) {
+        CGEventSetDoubleValueField(event, kCGTabletEventRotation, static_cast<double>(rotation % 360));
+      }
+      CGEventPost(kCGHIDEventTap, event);
+      CFRelease(event);
+      CGWarpMouseCursorPosition(location);
+    }
+
+    class macos_client_input_t final: public client_input_t {
+    public:
+      explicit macos_client_input_t(macos_input_t *host):
+          state {std::make_shared<macos_touch_client_state_t>()} {
+        state->host = host;
+        state->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        state->queue = dispatch_queue_create("com.lumen.macos.touch_input", DISPATCH_QUEUE_SERIAL);
+        state->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, state->queue);
+
+        std::weak_ptr<macos_touch_client_state_t> weak_state = state;
+        dispatch_source_set_event_handler(state->timer, ^{
+          auto locked = weak_state.lock();
+          if (!locked) {
+            return;
+          }
+          std::lock_guard guard {locked->mutex};
+          if (!locked->alive) {
+            return;
+          }
+          auto actions = locked->engine.on_tick(steady_now_ms());
+          if (!actions.empty()) {
+            dispatch_touch_actions(*locked, actions);
+          }
+          sync_touch_timer_locked(*locked);
+        });
+      }
+
+      ~macos_client_input_t() override {
+        dispatch_source_t timer_to_release = nullptr;
+        dispatch_queue_t queue_to_release = nullptr;
+        CGEventSourceRef source_to_release = nullptr;
+        {
+          std::lock_guard guard {state->mutex};
+          state->alive = false;
+          auto actions = state->engine.reset();
+          if (!actions.empty()) {
+            dispatch_touch_actions(*state, actions);
+          }
+          if (state->pen_down) {
+            state->pen_down = false;
+            post_pen_mouse_event(*state, kCGMouseButtonLeft, kCGEventLeftMouseUp, state->pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+          }
+          if (state->pen_right_down) {
+            state->pen_right_down = false;
+            post_pen_mouse_event(*state, kCGMouseButtonRight, kCGEventRightMouseUp, state->pen_loc, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+          }
+          if (state->pen_in_proximity) {
+            state->pen_in_proximity = false;
+            post_pen_proximity(*state, false, state->pen_tool_type);
+          }
+
+          if (state->timer) {
+            // macOS libdispatch requires resuming a suspended source before cancellation/release.
+            if (!state->timer_running) {
+              dispatch_resume(state->timer);
+              state->timer_running = true;
+            }
+            dispatch_source_cancel(state->timer);
+            timer_to_release = state->timer;
+            state->timer = nullptr;
+            state->timer_running = false;
+          }
+          queue_to_release = state->queue;
+          state->queue = nullptr;
+          source_to_release = state->source;
+          state->source = nullptr;
+          state->host = nullptr;
+        }
+        if (timer_to_release) {
+          dispatch_release(timer_to_release);
+        }
+        if (queue_to_release) {
+          dispatch_release(queue_to_release);
+        }
+        if (source_to_release) {
+          CFRelease(source_to_release);
+        }
+      }
+
+      std::shared_ptr<macos_touch_client_state_t> state;
+    };
+
+  }  // namespace
+
   /**
    * @brief Allocates a context to store per-client input data.
    * @param input The global input context.
    * @return A unique pointer to a per-client input data context.
    */
   std::unique_ptr<client_input_t> allocate_client_input_context(input_t &input) {
-    // Unused
-    return nullptr;
+    return std::make_unique<macos_client_input_t>(static_cast<macos_input_t *>(input.get()));
   }
 
   /**
@@ -1094,7 +1517,37 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param touch The touch event.
    */
   void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
-    // Unimplemented feature - platform_caps::pen_touch
+    (void) touch_port;
+    auto *client = static_cast<macos_client_input_t *>(input);
+    if (!client || !client->state) {
+      return;
+    }
+
+    wake_display_if_asleep();
+
+    std::lock_guard guard {client->state->mutex};
+    if (!client->state->alive) {
+      return;
+    }
+
+    const CGPoint pt = map_normalized_to_display_point(client->state->host, touch.x, touch.y);
+    bool direct_drag_hit = false;
+    if (touch.eventType == LI_TOUCH_EVENT_DOWN && client->state->engine.active_pointer_count() == 0) {
+      direct_drag_hit = is_direct_drag_target_at(pt);
+    }
+
+    auto actions = client->state->engine.on_touch(
+      touch.eventType,
+      touch.pointerId,
+      pt.x,
+      pt.y,
+      steady_now_ms(),
+      direct_drag_hit
+    );
+    if (!actions.empty()) {
+      dispatch_touch_actions(*client->state, actions);
+    }
+    sync_touch_timer_locked(*client->state);
   }
 
   /**
@@ -1104,7 +1557,109 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @param pen The pen event.
    */
   void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
-    // Unimplemented feature - platform_caps::pen_touch
+    (void) touch_port;
+    auto *client = static_cast<macos_client_input_t *>(input);
+    if (!client || !client->state) {
+      return;
+    }
+
+    wake_display_if_asleep();
+
+    std::lock_guard guard {client->state->mutex};
+    auto &st = *client->state;
+    if (!st.alive) {
+      return;
+    }
+
+    const bool want_right = (pen.penButtons & (LI_PEN_BUTTON_PRIMARY | LI_PEN_BUTTON_SECONDARY)) != 0;
+    const CGPoint pt = (pen.eventType == LI_TOUCH_EVENT_BUTTON_ONLY && st.has_pen_loc)
+                         ? st.pen_loc
+                         : map_normalized_to_display_point(st.host, pen.x, pen.y);
+
+    const auto ensure_proximity = [&]() {
+      const std::uint8_t tool = (pen.toolType == LI_TOOL_TYPE_ERASER) ? LI_TOOL_TYPE_ERASER : LI_TOOL_TYPE_PEN;
+      if (!st.pen_in_proximity || st.pen_tool_type != tool) {
+        if (st.pen_in_proximity) {
+          post_pen_proximity(st, false, st.pen_tool_type);
+        }
+        st.pen_tool_type = tool;
+        st.pen_in_proximity = true;
+        st.pen_loc = pt;
+        st.has_pen_loc = true;
+        post_pen_proximity(st, true, tool);
+      }
+    };
+
+    switch (pen.eventType) {
+      case LI_TOUCH_EVENT_HOVER: {
+        ensure_proximity();
+        post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventMouseMoved, pt, 0, 0.0f, pen.tilt, pen.rotation);
+        break;
+      }
+      case LI_TOUCH_EVENT_DOWN: {
+        ensure_proximity();
+        if (want_right) {
+          st.pen_right_down = true;
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+        } else {
+          st.pen_down = true;
+          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseDown, pt, 1, pen.pressureOrDistance, pen.tilt, pen.rotation);
+        }
+        break;
+      }
+      case LI_TOUCH_EVENT_MOVE: {
+        ensure_proximity();
+        if (st.pen_right_down) {
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseDragged, pt, 0, pen.pressureOrDistance, pen.tilt, pen.rotation);
+        } else if (st.pen_down) {
+          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseDragged, pt, 0, pen.pressureOrDistance, pen.tilt, pen.rotation);
+        } else {
+          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventMouseMoved, pt, 0, 0.0f, pen.tilt, pen.rotation);
+        }
+        break;
+      }
+      case LI_TOUCH_EVENT_UP: {
+        if (st.pen_down) {
+          st.pen_down = false;
+          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseUp, pt, 1, 0.0f, pen.tilt, pen.rotation);
+        }
+        if (st.pen_right_down) {
+          st.pen_right_down = false;
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseUp, pt, 1, 0.0f, pen.tilt, pen.rotation);
+        }
+        break;
+      }
+      case LI_TOUCH_EVENT_BUTTON_ONLY: {
+        ensure_proximity();
+        if (want_right && !st.pen_right_down) {
+          st.pen_right_down = true;
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseDown, pt, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+        } else if (!want_right && st.pen_right_down) {
+          st.pen_right_down = false;
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseUp, pt, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+        }
+        break;
+      }
+      case LI_TOUCH_EVENT_HOVER_LEAVE:
+      case LI_TOUCH_EVENT_CANCEL:
+      case LI_TOUCH_EVENT_CANCEL_ALL: {
+        if (st.pen_down) {
+          st.pen_down = false;
+          post_pen_mouse_event(st, kCGMouseButtonLeft, kCGEventLeftMouseUp, pt, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+        }
+        if (st.pen_right_down) {
+          st.pen_right_down = false;
+          post_pen_mouse_event(st, kCGMouseButtonRight, kCGEventRightMouseUp, pt, 1, 0.0f, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN);
+        }
+        if (st.pen_in_proximity) {
+          st.pen_in_proximity = false;
+          post_pen_proximity(st, false, st.pen_tool_type);
+        }
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   /**
@@ -1263,7 +1818,10 @@ const KeyCodeMap kKeyCodesMap[] = {
    * @return Capability flags.
    */
   platform_caps::caps_t get_capabilities() {
-    // We support gamepad via keyboard/mouse emulation
-    return platform_caps::controller_touch;
+    platform_caps::caps_t caps = platform_caps::controller_touch;
+    if (config::input.native_pen_touch) {
+      caps |= platform_caps::pen_touch;
+    }
+    return caps;
   }
 }  // namespace platf

@@ -314,6 +314,7 @@
                 <div class="col-md-4">
                   <label for="play-touch-mode" class="form-label">{{ $t('play.touch_mode') }}</label>
                   <select id="play-touch-mode" class="form-select" v-model="form.touchMode" :disabled="connecting">
+                    <option value="ios">{{ $t('play.touch_ios') }}</option>
                     <option value="direct">{{ $t('play.touch_direct') }}</option>
                     <option value="trackpad">{{ $t('play.touch_trackpad') }}</option>
                   </select>
@@ -445,6 +446,17 @@
         ></canvas>
       </div>
 
+      <!-- Subtle fingertip feedback ripples for iOS native touch mode -->
+      <div class="play-touch-ripples" aria-hidden="true">
+        <span
+          v-for="r in touchRipples"
+          :key="r.id"
+          class="play-touch-ripple"
+          :class="`play-touch-ripple-${r.kind}`"
+          :style="{ left: `${r.x}px`, top: `${r.y}px` }"
+        ></span>
+      </div>
+
       <!-- Collapsible minimal top HUD pill -->
       <div ref="hudRef" class="play-hud-wrapper" @mousedown.prevent>
         <div v-if="hudCollapsed" key="hud-collapsed" class="play-hud-pill play-hud-pill-compact">
@@ -454,6 +466,24 @@
             {{ stats.bitrateMbps.toFixed(1) }}<span class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
           </span>
           <span class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
+          <button
+            v-if="viewport.scale > 1.02"
+            type="button"
+            class="play-hud-btn play-hud-btn-text active"
+            @click="resetViewportZoom"
+            :title="$t('play.reset_zoom')"
+          >
+            {{ viewport.scale.toFixed(1) }}×↺
+          </button>
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: softKeyboardOpen }"
+            @click="toggleSoftKeyboard()"
+            :title="$t('play.custom_act_soft_keyboard')"
+          >
+            <Keyboard :size="14" />
+          </button>
           <button
             type="button"
             class="play-hud-btn"
@@ -542,26 +572,44 @@
 
           <button
             type="button"
+            class="play-hud-btn play-hud-btn-text"
+            :class="{ active: form.touchMode === 'ios' || form.touchMode === 'trackpad' }"
+            @click="toggleTouchMode"
+            :title="$t('play.touch_mode') + ': ' + form.touchMode"
+          >
+            {{ form.touchMode === 'ios' ? '📱' : (form.touchMode === 'trackpad' ? '🖱' : '👆') }}
+          </button>
+
+          <button
+            v-if="viewport.scale > 1.02"
+            type="button"
+            class="play-hud-btn play-hud-btn-text active"
+            @click="resetViewportZoom"
+            :title="$t('play.reset_zoom')"
+          >
+            {{ viewport.scale.toFixed(1) }}×↺
+          </button>
+
+          <button
+            type="button"
             class="play-hud-btn"
-            :class="{ active: showMobileBar && mobileBarExpanded }"
-            @click="toggleMobileBar"
-            :title="$t('play.mobile_toolbar')"
+            :class="{ active: softKeyboardOpen }"
+            @click="toggleSoftKeyboard()"
+            :title="$t('play.custom_act_soft_keyboard')"
           >
             <Keyboard :size="15" />
           </button>
 
           <button
             type="button"
-            class="play-hud-btn"
-            :class="{ active: drawerOpen }"
-            @click="toggleDrawer"
-            :title="$t('play.quick_settings')"
+            class="play-hud-btn play-hud-btn-text"
+            :class="{ active: hudKeysOpen }"
+            @click="hudKeysOpen = !hudKeysOpen"
+            :title="$t('play.mobile_toolbar')"
           >
-            <SlidersHorizontal :size="15" />
+            ⌘
           </button>
 
-          <button
-            type="button"
           <button
             type="button"
             class="play-hud-btn"
@@ -583,6 +631,18 @@
             <Pencil :size="14" />
           </button>
 
+          <button
+            type="button"
+            class="play-hud-btn"
+            :class="{ active: drawerOpen }"
+            @click="toggleDrawer"
+            :title="$t('play.quick_settings')"
+          >
+            <SlidersHorizontal :size="15" />
+          </button>
+
+          <button
+            type="button"
             class="play-hud-btn"
             @click="requestIdr"
             :title="$t('play.request_idr')"
@@ -607,6 +667,37 @@
           >
             <PhoneOff :size="15" />
           </button>
+        </div>
+
+        <div v-if="!hudCollapsed && hudKeysOpen" class="play-hud-vkeys-bar">
+          <button
+            type="button"
+            class="play-mbtn"
+            @pointerdown.prevent="holdMouse(1, true)"
+            @pointerup.prevent="holdMouse(1, false)"
+            @pointercancel.prevent="holdMouse(1, false)"
+          >
+            L
+          </button>
+          <button
+            type="button"
+            class="play-mbtn"
+            @pointerdown.prevent="holdMouse(3, true)"
+            @pointerup.prevent="holdMouse(3, false)"
+            @pointercancel.prevent="holdMouse(3, false)"
+          >
+            R
+          </button>
+          <span class="play-mbar-sep"></span>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="toggleStickyMod('cmd', 0x5b)">⌘</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="toggleStickyMod('ctrl', 0xa2)">⌃</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="toggleStickyMod('alt', 0xa4)">⌥</button>
+          <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="toggleStickyMod('shift', 0xa0)">⇧</button>
+          <span class="play-mbar-sep"></span>
+          <button type="button" class="play-mbtn" @click="tapKey(0x1b)">Esc</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x09)">Tab</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x08)">⌫</button>
+          <button type="button" class="play-mbtn" @click="tapKey(0x0d)">↵</button>
         </div>
 
         <div v-if="connectionState === 'disconnected' && !connectionLost" class="play-hud-warn">
@@ -773,6 +864,14 @@
               <button
                 type="button"
                 class="play-chip"
+                :class="{ active: form.touchMode === 'ios' }"
+                @click="form.touchMode = 'ios'"
+              >
+                {{ $t('play.touch_ios') }}
+              </button>
+              <button
+                type="button"
+                class="play-chip"
                 :class="{ active: form.touchMode === 'trackpad' }"
                 @click="form.touchMode = 'trackpad'"
               >
@@ -813,26 +912,6 @@
             </div>
           </div>
 
-          <!-- macOS Shortcuts -->
-          <div class="play-drawer-section">
-            <div class="play-drawer-chips">
-              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x20, 0x08)">⌘ Space</button>
-              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
-              <button type="button" class="play-chip" @click="tapKey(0x1b)">Esc</button>
-              <button type="button" class="play-chip" @click="tapKey(0x09)">Tab</button>
-            </div>
-          </div>
-
-          <div class="play-drawer-hint">
-            Ctrl+Alt+Shift + Q(Quit) · S(Stats) · Z(Lock) · X(Full) · M(Mouse) · D(Menu)
-          </div>
-        </div>
-      </div>
-
-      <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
-      <input
-        ref="softKeyboardRef"
-        type="text"
           <!-- Custom On-Screen Buttons -->
           <div class="play-drawer-section">
             <div class="play-drawer-row">
@@ -881,6 +960,26 @@
             </div>
           </div>
 
+          <!-- macOS Shortcuts -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-chips">
+              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x20, 0x08)">⌘ Space</button>
+              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
+              <button type="button" class="play-chip" @click="tapKey(0x1b)">Esc</button>
+              <button type="button" class="play-chip" @click="tapKey(0x09)">Tab</button>
+            </div>
+          </div>
+
+          <div class="play-drawer-hint">
+            Ctrl+Alt+Shift + Q(Quit) · S(Stats) · Z(Lock) · X(Full) · M(Mouse) · D(Menu)
+          </div>
+        </div>
+      </div>
+
+      <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
+      <input
+        ref="softKeyboardRef"
+        type="text"
         class="play-soft-kb-proxy"
         autocomplete="off"
         autocorrect="off"
@@ -897,70 +996,20 @@
         @keydown="onSoftKbKeyDown"
       />
 
-      <!-- Mobile Mouse & Virtual Key Bar (compact corner pill by default; expands only when toggled) -->
-      <div
-        v-if="showMobileBar"
-        ref="mobileBarRef"
-        class="play-mobile-bar-wrap"
-        :class="{ 'play-mobile-bar-corner': !mobileBarExpanded }"
-        :style="mobileBarStyle"
-        @mousedown.prevent
-      >
-        <div v-if="!mobileBarExpanded" class="play-mobile-fab-group">
-          <button v-if="viewport.scale > 1.02" type="button" class="play-mbtn play-mbtn-fab active" @click="resetViewportZoom">
-            {{ viewport.scale.toFixed(1) }}×↺
-          </button>
-          <button
-            type="button"
-            class="play-mbtn play-mbtn-fab"
-            @click="mobileBarExpanded = true"
-            :title="$t('play.mobile_toolbar')"
-          >
-            <Keyboard :size="14" />
-          </button>
-        </div>
-
-        <div v-else class="play-mobile-bar">
-          <button type="button" class="play-mbtn" :class="{ active: form.touchMode === 'trackpad' }" @click="toggleTouchMode" :title="form.touchMode">
-            {{ form.touchMode === 'trackpad' ? '🖱' : '👆' }}
-          </button>
-          <button v-if="viewport.scale > 1.02" type="button" class="play-mbtn active" @click="resetViewportZoom">
-            {{ viewport.scale.toFixed(1) }}×↺
-          </button>
-          <button
-            type="button"
-            class="play-mbtn"
-            @pointerdown.prevent="holdMouse(1, true)"
-            @pointerup.prevent="holdMouse(1, false)"
-            @pointercancel.prevent="holdMouse(1, false)"
-          >
-            L
-          </button>
-          <button
-            type="button"
-            class="play-mbtn"
-            @pointerdown.prevent="holdMouse(3, true)"
-            @pointerup.prevent="holdMouse(3, false)"
-            @pointercancel.prevent="holdMouse(3, false)"
-          >
-            R
-          </button>
-          <span class="play-mbar-sep"></span>
-          <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="toggleStickyMod('cmd', 0x5b)">⌘</button>
-          <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="toggleStickyMod('ctrl', 0xa2)">⌃</button>
-          <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="toggleStickyMod('alt', 0xa4)">⌥</button>
-          <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="toggleStickyMod('shift', 0xa0)">⇧</button>
-          <span class="play-mbar-sep"></span>
-          <button type="button" class="play-mbtn" @click="tapKey(0x1b)">Esc</button>
-          <button type="button" class="play-mbtn" @click="tapKey(0x09)">Tab</button>
-          <button type="button" class="play-mbtn" @click="tapKey(0x08)">⌫</button>
-          <button type="button" class="play-mbtn" @click="tapKey(0x0d)">↵</button>
-          <button type="button" class="play-mbtn" :class="{ active: softKeyboardOpen }" @click="toggleSoftKeyboard">⌨</button>
-          <button type="button" class="play-mbtn play-mbtn-fold" @click="collapseMobileBar" :title="$t('play.collapse_hud')">
-            <ChevronDown :size="13" />
-          </button>
-        </div>
-      </div>
+      <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
+      <CustomButtonsOverlay
+        ref="customOverlayRef"
+        :session="activeSession"
+        :state="customButtonsState"
+        v-model:editing="customButtonsEditing"
+        :visible="customButtonsState.enabled || customButtonsEditing"
+        :is-streaming="isStreaming"
+        :soft-keyboard-open="softKeyboardOpen"
+        :keyboard-lift-y="keyboardLiftY"
+        @client-action="handleCustomClientAction"
+        @update-kb-anchor="handleCustomKbAnchorUpdate"
+        @toast="showHudToast"
+      />
 
       <!-- Reconnect Overlay on Unexpected Disconnect -->
       <div v-if="connectionLost" ref="reconnectRef" class="play-reconnect-backdrop">
@@ -982,33 +1031,6 @@
   </div>
 </template>
 
-      <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
-      <CustomButtonsOverlay
-        ref="customOverlayRef"
-        :session="activeSession"
-        :state="customButtonsState"
-        v-model:editing="customButtonsEditing"
-        :visible="customButtonsState.enabled || customButtonsEditing"
-        :is-streaming="isStreaming"
-        :soft-keyboard-open="softKeyboardOpen"
-        :keyboard-lift-y="keyboardLiftY"
-        @client-action="handleCustomClientAction"
-        @update-kb-anchor="handleCustomKbAnchorUpdate"
-        @toast="showHudToast"
-      />
-
-      <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
-      <CustomButtonsOverlay
-        ref="customOverlayRef"
-        :session="activeSession"
-        :state="customButtonsState"
-        v-model:editing="customButtonsEditing"
-        :visible="customButtonsState.enabled || customButtonsEditing"
-        :is-streaming="isStreaming"
-        @client-action="handleCustomClientAction"
-        @toast="showHudToast"
-      />
-
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import {
@@ -1016,6 +1038,7 @@ import {
   ChevronUp,
   ClipboardCopy,
   Keyboard,
+  LayoutGrid,
   Maximize2,
   Mic,
   MicOff,
@@ -1023,6 +1046,7 @@ import {
   Monitor,
   MonitorPlay,
   MousePointer2,
+  Pencil,
   PhoneOff,
   Play,
   RefreshCw,
@@ -1034,9 +1058,10 @@ import {
   X,
 } from 'lucide-vue-next';
 import Navbar from '../Navbar.vue';
+import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
+import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
 import { StreamInputHandler } from './input_handler.js';
-  LayoutGrid,
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const STORAGE_KEY = 'lumen.play.settings.v1';
@@ -1044,7 +1069,6 @@ const STORAGE_KEY = 'lumen.play.settings.v1';
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
 const serverConfig = reactive({
-  Pencil,
   apps: [],
   codecs: ['hevc', 'h264'],
   displays: [],
@@ -1056,8 +1080,6 @@ const serverConfig = reactive({
 });
 
 const HIDPI_SCALE_OPTIONS = [
-import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
-import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
   { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
   { value: 1.25, label: '1.25×', preLabel: '1.25×' },
   { value: 1.333333, label: '1.33×', preLabel: '1.33× (4:3 Retina)' },
@@ -1105,7 +1127,7 @@ const DEFAULT_FORM = {
   mouseMode: 'desktop',
   hideLocalCursor: true,
   captureShortcuts: 'fullscreen',
-  touchMode: isCoarsePointer ? 'trackpad' : 'direct',
+  touchMode: isCoarsePointer ? 'ios' : 'direct',
   trackpadSensitivity: 1.5,
   keyboardLift: true,
   swapCtrlMeta: false,
@@ -1128,14 +1150,27 @@ const reconnecting = ref(false);
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudCollapsed = ref(false);
+const touchRipples = ref([]);
+let nextTouchRippleId = 1;
+
+function pushTouchRipple(fb) {
+  if (!fb || !Number.isFinite(fb.x) || !Number.isFinite(fb.y)) return;
+  const id = nextTouchRippleId++;
+  const kind = fb.kind === 'longpress' ? 'longpress' : 'down';
+  touchRipples.value.push({ id, x: fb.x, y: fb.y, kind });
+  if (touchRipples.value.length > 6) {
+    touchRipples.value.shift();
+  }
+  setTimeout(() => {
+    touchRipples.value = touchRipples.value.filter((r) => r.id !== id);
+  }, kind === 'longpress' ? 520 : 340);
+}
 const hudToast = ref('');
 const drawerOpen = ref(false);
 const showPerfOverlay = ref(false);
-const showMobileBar = ref(isCoarsePointer);
-const mobileBarExpanded = ref(false);
+const hudKeysOpen = ref(false);
 const softKeyboardOpen = ref(false);
 const keyboardLiftY = ref(0);
-const keyboardInset = ref(0);
 const isPinchingViewport = ref(false);
 const viewport = reactive({ scale: 1, panX: 0, panY: 0 });
 const liveBitrateMbps = ref(20);
@@ -1181,8 +1216,11 @@ const videoRef = ref(null);
 const canvasRef = ref(null);
 const hudRef = ref(null);
 const drawerRef = ref(null);
-const mobileBarRef = ref(null);
+const customOverlayRef = ref(null);
 const reconnectRef = ref(null);
+const customButtonsState = reactive(loadCustomButtonsState());
+const customButtonsEditing = ref(false);
+const activeSession = shallowRef(null);
 const softKeyboardRef = ref(null);
 
 let softKbComposing = false;
@@ -1217,11 +1255,7 @@ const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
     return {};
   }
-const customOverlayRef = ref(null);
   const vw = stats.videoWidth || negotiated.value?.width || 0;
-const customButtonsState = reactive(loadCustomButtonsState());
-const customButtonsEditing = ref(false);
-const activeSession = shallowRef(null);
   const vh = stats.videoHeight || negotiated.value?.height || 0;
   if (!vw || !vh) return {};
   const dpr = Number(windowSize.dpr) || 1;
@@ -1243,13 +1277,6 @@ const viewportStyle = computed(() => {
   return {
     transform: `translate3d(${tx}px, ${ty}px, 0) scale(${sc})`,
     transformOrigin: '50% 50%',
-  };
-});
-
-const mobileBarStyle = computed(() => {
-  if (keyboardInset.value <= 0) return {};
-  return {
-    bottom: `${Math.round(keyboardInset.value + 10)}px`,
   };
 });
 
@@ -1337,7 +1364,7 @@ function loadSavedSettings() {
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
     if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
-    if (['direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
+    if (['ios', 'direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
     if (typeof saved.trackpadSensitivity === 'number' && saved.trackpadSensitivity >= 0.6 && saved.trackpadSensitivity <= 3.0) {
       form.trackpadSensitivity = saved.trackpadSensitivity;
     }
@@ -1448,7 +1475,7 @@ function isHudElement(el) {
   return Boolean(
     (hudRef.value && hudRef.value.contains(el)) ||
       (drawerRef.value && drawerRef.value.contains(el)) ||
-      (mobileBarRef.value && mobileBarRef.value.contains(el)) ||
+      (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
       (reconnectRef.value && reconnectRef.value.contains(el))
   );
 }
@@ -1484,7 +1511,6 @@ async function handleIncomingClipboardText(text) {
     } catch (_) {
       // Browser may block async clipboard write when document lacks focus
     }
-      (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
   }
 }
 
@@ -1740,6 +1766,7 @@ async function startStream() {
     },
   });
   session = newSession;
+  activeSession.value = newSession;
 
   try {
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
@@ -1773,9 +1800,8 @@ async function startStream() {
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
     hudCollapsed.value = isCoarsePointer || form.hudMode === 'collapsed';
-    mobileBarExpanded.value = false;
+    hudKeysOpen.value = false;
     if (form.keepAwake) {
-  activeSession.value = newSession;
       acquireWakeLock();
     }
 
@@ -1800,6 +1826,7 @@ async function startStream() {
           lastTouchAnchorY = pt.y;
         }
       },
+      onTouchFeedback: pushTouchRipple,
       onViewportGesture: handleViewportGesture,
       getViewportScale: () => viewport.scale,
       options: {
@@ -1981,29 +2008,15 @@ function toggleHostCursor() {
 }
 
 function toggleTouchMode() {
-  form.touchMode = form.touchMode === 'trackpad' ? 'direct' : 'trackpad';
-  showHudToast(form.touchMode === 'trackpad' ? 'Mouse / Trackpad Mode' : 'Direct Touch Mode');
-}
-
-function toggleMobileBar() {
-  if (!showMobileBar.value) {
-    showMobileBar.value = true;
-    mobileBarExpanded.value = true;
+  if (form.touchMode === 'ios') {
+    form.touchMode = 'trackpad';
+    showHudToast('Mouse / Trackpad Mode');
+  } else if (form.touchMode === 'trackpad') {
+    form.touchMode = 'direct';
+    showHudToast('Direct Click / Drag Mode');
   } else {
-    mobileBarExpanded.value = !mobileBarExpanded.value;
-    if (!mobileBarExpanded.value && !isCoarsePointer) {
-      showMobileBar.value = false;
-    }
-  }
-}
-
-function collapseMobileBar() {
-  mobileBarExpanded.value = false;
-  if (softKeyboardOpen.value) {
-    softKeyboardRef.value?.blur();
-  }
-  if (!isCoarsePointer) {
-    showMobileBar.value = false;
+    form.touchMode = 'ios';
+    showHudToast('iOS Native Touch Mode');
   }
 }
 
@@ -2024,50 +2037,6 @@ function sendMacCombo(modVks, keyVk, mask) {
   inputHandler?.sendKeyCombo(modVks, keyVk, mask);
 }
 
-function clampViewportPan(scale, panX, panY) {
-  const w = window.innerWidth || 1;
-  const h = baselineViewportHeight || window.innerHeight || 1;
-  const maxX = Math.max(0, (w * (scale - 1)) / 2);
-  const maxY = Math.max(0, (h * (scale - 1)) / 2);
-  return {
-    panX: Math.max(-maxX, Math.min(maxX, panX)),
-    panY: Math.max(-maxY, Math.min(maxY, panY)),
-  };
-}
-
-function handleViewportGesture({ scaleFactor = 1, panDx = 0, panDy = 0, cx = 0, cy = 0 }) {
-  isPinchingViewport.value = true;
-  clearTimeout(pinchResetTimer);
-  pinchResetTimer = setTimeout(() => {
-    isPinchingViewport.value = false;
-  }, 160);
-
-  const prevScale = viewport.scale;
-  const nextScale = Math.max(1.0, Math.min(4.0, prevScale * scaleFactor));
-  if (nextScale <= 1.02) {
-    viewport.scale = 1;
-    viewport.panX = 0;
-    viewport.panY = 0;
-    return;
-  }
-
-  const centerX = (window.innerWidth || 1) / 2;
-  const centerY = (baselineViewportHeight || window.innerHeight || 1) / 2;
-  const ratio = nextScale / prevScale;
-  const relX = cx - centerX;
-  const relY = cy - centerY;
-  const rawPanX = relX - (relX - viewport.panX) * ratio + panDx;
-  const rawPanY = relY - (relY - viewport.panY) * ratio + panDy;
-  const clamped = clampViewportPan(nextScale, rawPanX, rawPanY);
-  viewport.scale = nextScale;
-  viewport.panX = clamped.panX;
-  viewport.panY = clamped.panY;
-}
-
-function resetViewportZoom() {
-  viewport.scale = 1;
-  viewport.panX = 0;
-  viewport.panY = 0;
 watch(
   customButtonsState,
   () => {
@@ -2143,27 +2112,66 @@ function handleCustomClientAction(payload) {
   }
 }
 
+function clampViewportPan(scale, panX, panY) {
+  const w = window.innerWidth || 1;
+  const h = baselineViewportHeight || window.innerHeight || 1;
+  const maxX = Math.max(0, (w * (scale - 1)) / 2);
+  const maxY = Math.max(0, (h * (scale - 1)) / 2);
+  return {
+    panX: Math.max(-maxX, Math.min(maxX, panX)),
+    panY: Math.max(-maxY, Math.min(maxY, panY)),
+  };
+}
+
+function handleViewportGesture({ scaleFactor = 1, panDx = 0, panDy = 0, cx = 0, cy = 0 }) {
+  isPinchingViewport.value = true;
+  clearTimeout(pinchResetTimer);
+  pinchResetTimer = setTimeout(() => {
+    isPinchingViewport.value = false;
+  }, 160);
+
+  const prevScale = viewport.scale;
+  const nextScale = Math.max(1.0, Math.min(4.0, prevScale * scaleFactor));
+  if (nextScale <= 1.02) {
+    viewport.scale = 1;
+    viewport.panX = 0;
+    viewport.panY = 0;
+    return;
+  }
+
+  const centerX = (window.innerWidth || 1) / 2;
+  const centerY = (baselineViewportHeight || window.innerHeight || 1) / 2;
+  const ratio = nextScale / prevScale;
+  const relX = cx - centerX;
+  const relY = cy - centerY;
+  const rawPanX = relX - (relX - viewport.panX) * ratio + panDx;
+  const rawPanY = relY - (relY - viewport.panY) * ratio + panDy;
+  const clamped = clampViewportPan(nextScale, rawPanX, rawPanY);
+  viewport.scale = nextScale;
+  viewport.panX = clamped.panX;
+  viewport.panY = clamped.panY;
+}
+
+function resetViewportZoom() {
+  viewport.scale = 1;
+  viewport.panX = 0;
+  viewport.panY = 0;
   showHudToast('Zoom: 1.0×');
 }
 
 function updateKeyboardLift(allowFallback = false) {
   clearTimeout(kbFallbackTimer);
   if (!softKeyboardOpen.value || !isStreaming.value) {
-    keyboardInset.value = 0;
     keyboardLiftY.value = 0;
     return;
   }
 
   const vv = typeof window !== 'undefined' ? window.visualViewport : null;
-  const vvH = vv ? vv.height : window.innerHeight;
+  const layoutH = window.innerHeight;
+  const vvH = vv ? vv.height : layoutH;
   const vvTop = vv ? vv.offsetTop : 0;
-  const fullH = Math.max(baselineViewportHeight, window.innerHeight, vvH);
+  const fullH = Math.max(baselineViewportHeight, layoutH, vvH);
   const measuredKb = Math.max(0, fullH - vvH - vvTop);
-
-  // Distinguish iOS Safari (window.innerHeight stays full, visualViewport shrinks)
-  // vs Android Chrome (layout viewport shrinks directly with keyboard).
-  const layoutShrunk = fullH - window.innerHeight >= 80;
-  keyboardInset.value = !layoutShrunk && measuredKb >= 80 ? measuredKb : 0;
 
   if (!form.keyboardLift) {
     keyboardLiftY.value = 0;
@@ -2176,16 +2184,16 @@ function updateKeyboardLift(allowFallback = false) {
       kbFallbackTimer = setTimeout(() => updateKeyboardLift(true), 260);
       return;
     }
-    effectiveKbH = Math.round(fullH * 0.4);
+    effectiveKbH = Math.round(fullH * 0.36);
   }
 
-  const barH = showMobileBar.value && mobileBarExpanded.value ? 38 : 8;
-  const safeBottom = Math.max(110, fullH - effectiveKbH - barH - 24);
-  const anchorY = Number.isFinite(keyboardAnchorY) ? keyboardAnchorY : Math.round(fullH * 0.65);
+  const visibleBottom = vv && measuredKb >= 80 ? Math.round(vvH) : Math.max(80, fullH - effectiveKbH);
+  const safeBottom = Math.max(80, visibleBottom - 10);
+  const anchorY = Number.isFinite(keyboardAnchorY) ? keyboardAnchorY : Math.round(fullH * 0.5);
 
   if (anchorY > safeBottom) {
     const needed = anchorY - safeBottom;
-    const maxLift = Math.max(effectiveKbH + barH, fullH - 110);
+    const maxLift = Math.max(0, effectiveKbH);
     keyboardLiftY.value = -Math.min(needed, maxLift);
   } else {
     keyboardLiftY.value = 0;
@@ -2221,7 +2229,8 @@ function toggleSoftKeyboard(anchor = null) {
   if (!softKeyboardOpen.value) {
     baselineViewportHeight = Math.max(window.innerHeight, Math.round(vvH));
   }
-  keyboardAnchorY = anchor && Number.isFinite(anchor.y) ? anchor.y : lastTouchAnchorY;
+  const hasValidAnchor = anchor && !(anchor instanceof Event) && Number.isFinite(anchor.y);
+  keyboardAnchorY = hasValidAnchor ? anchor.y : lastTouchAnchorY;
   resetSoftKbSentinel();
   el.focus({ preventScroll: true });
 }
@@ -2237,7 +2246,6 @@ function onSoftKbBlur() {
   softKeyboardOpen.value = false;
   softKbComposing = false;
   clearTimeout(kbFallbackTimer);
-  keyboardInset.value = 0;
   keyboardLiftY.value = 0;
 }
 
@@ -2332,9 +2340,12 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
     inputHandler.detach();
     inputHandler = null;
   }
+  customButtonsEditing.value = false;
+  customOverlayRef.value?.releaseAllVirtualInputs();
   if (session) {
     const active = session;
     session = null;
+    activeSession.value = null;
     await active.disconnect({ beacon, notifyServer });
   }
   if (document.fullscreenElement) {
@@ -2350,12 +2361,12 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   isStreaming.value = false;
   connectionLost.value = false;
   drawerOpen.value = false;
+  hudKeysOpen.value = false;
   softKeyboardOpen.value = false;
   softKeyboardRef.value?.blur();
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
   keyboardLiftY.value = 0;
-  keyboardInset.value = 0;
   viewport.scale = 1;
   viewport.panX = 0;
   viewport.panY = 0;
@@ -2376,12 +2387,9 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   stats.lossPct = 0;
   stats.jitterMs = 0;
   stats.jitterBufferMs = 0;
-  customButtonsEditing.value = false;
-  customOverlayRef.value?.releaseAllVirtualInputs();
   stats.framesDropped = 0;
   stats.nackCount = 0;
   stats.pliCount = 0;
-    activeSession.value = null;
   stats.freezeCount = 0;
   stats.videoWidth = 0;
   stats.videoHeight = 0;
@@ -2482,10 +2490,12 @@ function onPageUnload() {
   releaseWakeLock();
   stopRenderer();
   if (session) {
+    customOverlayRef.value?.releaseAllVirtualInputs();
     inputHandler?.detach();
     inputHandler = null;
     session.disconnect({ beacon: true, notifyServer: true });
     session = null;
+    activeSession.value = null;
   }
 }
 
@@ -2526,12 +2536,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .play-setup-container {
   max-width: 860px;
-    customOverlayRef.value?.releaseAllVirtualInputs();
 }
 
 .play-section-title {
   font-size: 0.78rem;
-    activeSession.value = null;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -2896,55 +2904,15 @@ onBeforeUnmount(() => {
   line-height: 1.4;
 }
 
-.play-mobile-bar-wrap {
-  position: fixed;
-  left: 50%;
-  bottom: max(6px, env(safe-area-inset-bottom));
-  transform: translateX(-50%);
-  z-index: 1062;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  max-width: calc(100vw - 12px);
+.play-hud-vkeys-bar {
+  pointer-events: auto;
   cursor: default !important;
-}
-
-.play-mobile-bar-corner {
-  left: auto;
-  right: max(8px, env(safe-area-inset-right));
-  transform: none;
-}
-
-.play-mobile-fab-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-}
-
-.play-mbtn-fab {
-  height: 28px;
-  min-width: 28px;
-  padding: 0 7px !important;
-  border-radius: 999px !important;
-  background: rgba(15, 23, 42, 0.5) !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-  opacity: 0.55;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-}
-
-.play-mbtn-fab:active,
-.play-mbtn-fab:hover {
-  opacity: 0.95;
-}
-
-.play-mobile-bar {
-  display: flex;
-  align-items: center;
   gap: 3px;
-  padding: 3px 5px;
+  padding: 3px 6px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.72);
+  background: rgba(15, 23, 42, 0.78);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -2954,7 +2922,7 @@ onBeforeUnmount(() => {
   max-width: calc(100vw - 12px);
 }
 
-.play-mobile-bar::-webkit-scrollbar {
+.play-hud-vkeys-bar::-webkit-scrollbar {
   display: none;
 }
 
@@ -2972,7 +2940,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-width: 26px;
-  height: 25px;
+  height: 24px;
   padding: 0 6px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -2988,11 +2956,6 @@ onBeforeUnmount(() => {
   background: rgba(59, 130, 246, 0.85);
   border-color: rgba(147, 197, 253, 0.7);
   color: #ffffff;
-}
-
-.play-mbtn-fold {
-  background: rgba(255, 255, 255, 0.04);
-  color: rgba(248, 250, 252, 0.7);
 }
 
 .play-reconnect-backdrop {
@@ -3043,6 +3006,11 @@ onBeforeUnmount(() => {
     height: 24px;
     flex-shrink: 0;
   }
+  .play-hud-btn-text {
+    width: auto;
+    min-width: 24px;
+    padding: 0 6px;
+  }
   .play-hud-stats {
     gap: 6px;
   }
@@ -3058,6 +3026,67 @@ onBeforeUnmount(() => {
   }
   to {
     transform: rotate(360deg);
+  }
+}
+
+.play-touch-ripples {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 25;
+  overflow: hidden;
+}
+
+.play-touch-ripple {
+  position: fixed;
+  width: 34px;
+  height: 34px;
+  margin-left: -17px;
+  margin-top: -17px;
+  border-radius: 50%;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.play-touch-ripple-down {
+  border: 1.5px solid rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.14);
+  animation: play-ripple-down 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.play-touch-ripple-longpress {
+  width: 54px;
+  height: 54px;
+  margin-left: -27px;
+  margin-top: -27px;
+  border: 2px solid rgba(10, 132, 255, 0.9);
+  background: rgba(10, 132, 255, 0.18);
+  animation: play-ripple-longpress 0.48s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes play-ripple-down {
+  from {
+    transform: scale(0.55);
+    opacity: 0.78;
+  }
+  to {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes play-ripple-longpress {
+  0% {
+    transform: scale(0.65);
+    opacity: 0.95;
+  }
+  55% {
+    transform: scale(1.12);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
   }
 }
 </style>
