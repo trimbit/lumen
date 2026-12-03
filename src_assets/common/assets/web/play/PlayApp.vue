@@ -912,17 +912,20 @@
       </div>
 
       <!-- Moonlight V+ Style In-Stream Quick Settings Drawer -->
-      <div v-if="drawerOpen" ref="drawerRef" class="play-drawer" @mousedown="onDrawerMouseDown">
-        <div class="play-drawer-header">
-          <span>{{ $t('play.quick_settings') }}</span>
-          <button type="button" class="play-hud-btn" @click="toggleDrawer">
-            <X :size="15" />
-          </button>
-        </div>
+      <PlayDrawer
+        ref="drawerRef"
+        :open="drawerOpen"
+        :streaming="isStreaming"
+        size="sm"
+        :title="$t('play.quick_settings')"
+        @close="closeDrawer"
+      >
+        <template #icon>
+          <SlidersHorizontal :size="15" />
+        </template>
 
-        <div class="play-drawer-body">
-          <!-- Audio & Mic -->
-          <div class="play-drawer-section">
+        <!-- Audio & Mic -->
+        <div class="play-drawer-section">
             <div class="play-drawer-row">
               <span>{{ $t('play.volume') }}: <strong>{{ form.volume }}%</strong></span>
               <div class="d-flex gap-1">
@@ -1252,8 +1255,7 @@
           <div class="play-drawer-hint">
             Ctrl+Alt+Shift + Q(Quit) · S(Stats) · Z(Lock) · X(Full) · M(Mouse) · D(Menu)
           </div>
-        </div>
-      </div>
+      </PlayDrawer>
 
       <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
       <input
@@ -1372,12 +1374,13 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-vue-next';
+import './play_ui.css';
 import Navbar from '../Navbar.vue';
 import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
 import FileTransferDrawer from './FileTransferDrawer.vue';
 import HudCustomizerDrawer from './HudCustomizerDrawer.vue';
+import PlayDrawer from './PlayDrawer.vue';
 import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
 import {
   HUD_OPACITY_MAX,
@@ -1679,9 +1682,10 @@ function pushTouchRipple(fb) {
   }, kind === 'longpress' ? 520 : 340);
 }
 const hudToast = ref('');
-const drawerOpen = ref(false);
-const fileDrawerOpen = ref(false);
-const hudCustomizerOpen = ref(false);
+const activeDrawer = ref(null); // null | 'settings' | 'files' | 'hud'
+const drawerOpen = computed(() => activeDrawer.value === 'settings');
+const fileDrawerOpen = computed(() => activeDrawer.value === 'files');
+const hudCustomizerOpen = computed(() => activeDrawer.value === 'hud');
 const activeFileUploads = ref(0);
 const fileDefaultDirLabel = ref('~/Downloads/lumen/webplay');
 const stageDragActive = ref(false);
@@ -2016,7 +2020,7 @@ function isHudElement(el) {
   if (!(el instanceof Node)) return false;
   return Boolean(
     (hudRef.value && hudRef.value.contains(el)) ||
-      (drawerRef.value && drawerRef.value.contains(el)) ||
+      (drawerRef.value && drawerRef.value.containsNode?.(el)) ||
       (fileDrawerRef.value && fileDrawerRef.value.containsNode?.(el)) ||
       (hudCustomizerRef.value && hudCustomizerRef.value.containsNode?.(el)) ||
       (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
@@ -2644,7 +2648,7 @@ async function startStream() {
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
     isStreaming.value = true;
-    hudCustomizerOpen.value = false;
+    closeActiveDrawer('hud', { restoreFocus: false });
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
     hudState.value =
@@ -2787,77 +2791,60 @@ function toggleMicMute() {
   showHudToast(micMuted.value ? 'Mic Muted' : 'Mic Live');
 }
 
-function onDrawerMouseDown(e) {
-  if (e.target instanceof Element && e.target.closest('button')) {
-    e.preventDefault();
+function restoreStageFocusAfterDrawerClose() {
+  if (!isStreaming.value) return;
+  if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
+    document.activeElement.blur();
   }
+  stageRef.value?.focus({ preventScroll: true });
+}
+
+function setActiveDrawer(next, { restoreFocus = true } = {}) {
+  const prev = activeDrawer.value;
+  if (prev === next) return;
+  activeDrawer.value = next;
+  inputHandler?.releaseAllInputs();
+  if (next === null && restoreFocus) {
+    restoreStageFocusAfterDrawerClose();
+  }
+}
+
+function toggleActiveDrawer(name) {
+  setActiveDrawer(activeDrawer.value === name ? null : name);
+}
+
+function closeActiveDrawer(onlyName = null, opts = {}) {
+  if (activeDrawer.value === null) return;
+  if (onlyName && activeDrawer.value !== onlyName) return;
+  setActiveDrawer(null, opts);
 }
 
 function toggleDrawer() {
-  drawerOpen.value = !drawerOpen.value;
-  if (drawerOpen.value) {
-    fileDrawerOpen.value = false;
-    hudCustomizerOpen.value = false;
-  }
-  inputHandler?.releaseAllInputs();
-  if (!drawerOpen.value) {
-    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    stageRef.value?.focus({ preventScroll: true });
-  }
+  toggleActiveDrawer('settings');
+}
+
+function closeDrawer() {
+  closeActiveDrawer('settings');
 }
 
 function toggleFileDrawer() {
-  fileDrawerOpen.value = !fileDrawerOpen.value;
-  if (fileDrawerOpen.value) {
-    drawerOpen.value = false;
-    hudCustomizerOpen.value = false;
-  }
-  inputHandler?.releaseAllInputs();
-  if (!fileDrawerOpen.value && isStreaming.value) {
-    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    stageRef.value?.focus({ preventScroll: true });
-  }
+  toggleActiveDrawer('files');
 }
 
 function openHudCustomizer() {
-  hudCustomizerOpen.value = true;
-  drawerOpen.value = false;
-  fileDrawerOpen.value = false;
-  inputHandler?.releaseAllInputs();
+  setActiveDrawer('hud');
 }
 
 function toggleHudCustomizer() {
-  if (hudCustomizerOpen.value) {
-    closeHudCustomizer();
-  } else {
-    openHudCustomizer();
-  }
+  toggleActiveDrawer('hud');
 }
 
 function closeHudCustomizer() {
-  if (!hudCustomizerOpen.value) return;
-  hudCustomizerOpen.value = false;
-  if (isStreaming.value) {
-    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    stageRef.value?.focus({ preventScroll: true });
-  }
+  closeActiveDrawer('hud');
 }
 
 function closeFileDrawer() {
-  if (!fileDrawerOpen.value) return;
-  fileDrawerOpen.value = false;
-  if (isStreaming.value) {
-    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    stageRef.value?.focus({ preventScroll: true });
-  }
+  closeActiveDrawer('files');
 }
 
 function hasDraggedFilesEvent(e) {
@@ -3008,7 +2995,7 @@ function toggleCustomButtons() {
 function toggleCustomButtonsEdit() {
   if (!customButtonsEditing.value) {
     customButtonsState.enabled = true;
-    drawerOpen.value = false;
+    closeActiveDrawer(null, { restoreFocus: false });
     customButtonsEditing.value = true;
   } else {
     customButtonsEditing.value = false;
@@ -3017,20 +3004,20 @@ function toggleCustomButtonsEdit() {
 
 function openCustomButtonsEditFromDrawer() {
   customButtonsState.enabled = true;
-  drawerOpen.value = false;
+  closeActiveDrawer(null, { restoreFocus: false });
   customButtonsEditing.value = true;
 }
 
 async function openCustomProfileManagerFromDrawer() {
   customButtonsState.enabled = true;
-  drawerOpen.value = false;
+  closeActiveDrawer(null, { restoreFocus: false });
   await nextTick();
   customOverlayRef.value?.openProfileManager?.();
 }
 
 async function openCustomTransferFromDrawer(mode = 'export') {
   customButtonsState.enabled = true;
-  drawerOpen.value = false;
+  closeActiveDrawer(null, { restoreFocus: false });
   await nextTick();
   customOverlayRef.value?.openTransferDialog?.(mode);
 }
@@ -3328,8 +3315,9 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   }
   isStreaming.value = false;
   connectionLost.value = false;
-  drawerOpen.value = false;
-  hudCustomizerOpen.value = false;
+  if (activeDrawer.value !== 'files') {
+    activeDrawer.value = null;
+  }
   hudKeysOpen.value = false;
   softKeyboardOpen.value = false;
   softKeyboardRef.value?.blur();
@@ -3611,7 +3599,7 @@ onBeforeUnmount(() => {
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 1060;
+  z-index: var(--play-z-hud);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3635,13 +3623,13 @@ onBeforeUnmount(() => {
   width: calc(34px * var(--hud-scale, 1));
   height: calc(34px * var(--hud-scale, 1));
   padding: 0;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(15, 23, 42, 0.62);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  color: #f8fafc;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  border-radius: var(--play-radius-pill);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  color: var(--play-text);
+  box-shadow: var(--play-shadow-bar);
   opacity: var(--hud-opacity, 0.95);
   cursor: pointer !important;
   transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
@@ -3653,8 +3641,8 @@ onBeforeUnmount(() => {
 }
 
 .play-hud-icon-btn:hover {
-  background: rgba(15, 23, 42, 0.84);
-  border-color: rgba(125, 211, 252, 0.55);
+  background: var(--play-surface-bar-solid);
+  border-color: var(--play-border-accent);
 }
 
 .play-hud-wrapper.play-hud-hover-opaque .play-hud-icon-btn:hover,
@@ -3667,13 +3655,13 @@ onBeforeUnmount(() => {
 .play-hud-wrapper.play-hud-no-blur .play-hud-vkeys-bar {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  background: rgba(15, 23, 42, 0.92);
+  background: var(--play-surface-bar-solid);
 }
 
 .play-hud-icon-btn.play-hud-dragging {
   opacity: 0.95;
   cursor: grabbing !important;
-  border-color: rgba(56, 189, 248, 0.8);
+  border-color: var(--play-border-accent-strong);
 }
 
 .play-hud-icon-dot {
@@ -3718,14 +3706,14 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: calc(6px * var(--hud-scale, 1));
   padding: calc(5px * var(--hud-scale, 1)) calc(10px * var(--hud-scale, 1));
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  border: 1px solid var(--play-border);
+  color: var(--play-text);
   font-size: calc(12px * var(--hud-scale, 1));
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--play-shadow-bar);
   opacity: var(--hud-opacity, 0.95);
   transition: opacity 150ms ease, border-color 140ms ease;
 }
@@ -3733,7 +3721,7 @@ onBeforeUnmount(() => {
 .play-hud-pill.play-hud-dragging,
 .play-hud-pill.play-hud-dragging .play-hud-grip {
   cursor: grabbing !important;
-  border-color: rgba(56, 189, 248, 0.6);
+  border-color: var(--play-border-accent-strong);
   opacity: 0.96;
 }
 
@@ -3870,65 +3858,26 @@ onBeforeUnmount(() => {
 
 .play-perf-overlay {
   position: fixed;
-  top: 56px;
-  left: 12px;
-  z-index: 1058;
+  top: max(56px, calc(env(safe-area-inset-top) + 48px));
+  left: max(12px, env(safe-area-inset-left));
+  z-index: var(--play-z-perf);
   pointer-events: none;
   padding: 8px 12px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: #e2e8f0;
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  border: 1px solid var(--play-border);
+  color: var(--play-text-secondary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
 
-.play-drawer {
-  position: fixed;
-  top: 56px;
-  right: 12px;
-  bottom: 12px;
-  width: min(330px, calc(100vw - 24px));
-  z-index: 1065;
-  display: flex;
-  flex-direction: column;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.9);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
-  cursor: default !important;
-  overflow: hidden;
-}
-
-.play-drawer-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  font-size: 13px;
-  font-weight: 600;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-}
-
-.play-drawer-body {
-  padding: 10px 12px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  font-size: 12px;
-}
-
 .play-drawer-section {
   padding-bottom: 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--play-border-subtle);
 }
 
 .play-drawer-row {
@@ -3941,7 +3890,7 @@ onBeforeUnmount(() => {
 
 .play-drawer-label {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--play-text-muted);
   margin-bottom: 6px;
 }
 
@@ -3956,33 +3905,33 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-control);
+  color: var(--play-text);
   font-size: 11px;
   cursor: pointer !important;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .play-chip:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--play-surface-control-hover);
 }
 
 .play-chip.active {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.7);
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
   color: #ffffff;
 }
 
 .play-chip-danger {
-  background: rgba(220, 38, 38, 0.75);
-  border-color: rgba(248, 113, 113, 0.65);
+  background: var(--play-danger-bg);
+  border-color: var(--play-danger-border);
   color: #ffffff;
 }
 
 .play-chip-danger:hover {
-  background: rgba(239, 68, 68, 0.9);
+  background: var(--play-danger-hover);
 }
 
 .play-chip:disabled {
@@ -4023,11 +3972,11 @@ onBeforeUnmount(() => {
   gap: 3px;
   padding: 3px 6px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  border: 1px solid var(--play-border);
+  box-shadow: var(--play-shadow-bar);
   overflow-x: auto;
   scrollbar-width: none;
   max-width: calc(100vw - 12px);
@@ -4040,7 +3989,7 @@ onBeforeUnmount(() => {
 .play-mbar-sep {
   width: 1px;
   height: 14px;
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--play-border-strong);
   flex-shrink: 0;
   margin: 0 1px;
 }
@@ -4053,10 +4002,10 @@ onBeforeUnmount(() => {
   min-width: 26px;
   height: 24px;
   padding: 0 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
+  border-radius: var(--play-radius-sm);
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text);
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
@@ -4064,17 +4013,18 @@ onBeforeUnmount(() => {
 }
 
 .play-mbtn.active {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.7);
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
   color: #ffffff;
 }
 
 .play-reconnect-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1070;
-  background: rgba(2, 6, 23, 0.72);
-  backdrop-filter: blur(6px);
+  z-index: var(--play-z-reconnect);
+  background: var(--play-surface-backdrop);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4084,12 +4034,12 @@ onBeforeUnmount(() => {
 .play-reconnect-card {
   width: min(360px, calc(100vw - 32px));
   padding: 20px;
-  border-radius: 16px;
-  background: rgba(15, 23, 42, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-modal);
+  border: 1px solid var(--play-border-strong);
+  color: var(--play-text);
   text-align: center;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+  box-shadow: var(--play-shadow-drawer);
 }
 
 @media (max-width: 768px) {
@@ -4229,13 +4179,13 @@ onBeforeUnmount(() => {
 .play-drop-overlay {
   position: fixed;
   inset: 0;
-  z-index: 1055;
+  z-index: var(--play-z-drop);
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(10, 14, 24, 0.72);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: var(--play-surface-backdrop);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
   pointer-events: none;
 }
 
@@ -4245,11 +4195,11 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 28px 40px;
-  border-radius: 16px;
-  border: 2px dashed rgba(96, 165, 250, 0.85);
-  background: rgba(20, 26, 40, 0.88);
-  color: #eff6ff;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  border-radius: var(--play-radius-panel);
+  border: 2px dashed var(--play-border-accent-strong);
+  background: var(--play-surface-drawer);
+  color: var(--play-text);
+  box-shadow: var(--play-shadow-drawer);
 }
 
 .play-drop-title {

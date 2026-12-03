@@ -1,41 +1,28 @@
 <template>
-  <div
-    v-if="open"
-    ref="rootRef"
-    class="hc-drawer"
-    :class="{ 'hc-drawer-pre': !streaming }"
-    @mousedown="onMouseDown"
-    @keydown.stop
-    @keyup.stop
+  <PlayDrawer
+    ref="drawerRef"
+    :open="open"
+    :streaming="streaming"
+    size="md"
+    :title="$t('play.hud_customize_title')"
+    @close="emit('close')"
   >
-    <div class="hc-header">
-      <div class="hc-title-group">
-        <SlidersHorizontal :size="15" />
-        <span class="hc-title">{{ $t('play.hud_customize_title') }}</span>
-      </div>
-      <div class="hc-header-actions">
-        <button
-          type="button"
-          class="hc-icon-btn"
-          @click="resetAll"
-          :title="$t('play.reset_defaults')"
-        >
-          <RotateCcw :size="14" />
-        </button>
-        <button
-          type="button"
-          class="hc-icon-btn"
-          @click="emit('close')"
-          :title="$t('play.close')"
-        >
-          <X :size="15" />
-        </button>
-      </div>
-    </div>
+    <template #icon>
+      <SlidersHorizontal :size="15" />
+    </template>
+    <template #header-actions>
+      <button
+        type="button"
+        class="play-ui-icon-btn"
+        @click="resetAll"
+        :title="$t('play.reset_defaults')"
+      >
+        <RotateCcw :size="14" />
+      </button>
+    </template>
 
-    <div class="hc-body">
-      <!-- Live preview strip when customizing before connecting -->
-      <div v-if="!streaming" class="hc-preview-stage">
+    <!-- Live preview strip when customizing before connecting -->
+    <div v-if="!streaming" class="hc-preview-stage">
         <div class="hc-preview-caption">{{ $t('play.hud_preview') }}</div>
         <div class="hc-preview-scroll">
           <div
@@ -331,12 +318,12 @@
         </div>
         <div class="hc-hint">{{ $t('play.hud_fixed_buttons_hint') }}</div>
       </div>
-    </div>
-  </div>
+  </PlayDrawer>
 </template>
 
 <script setup>
 import { computed, ref } from 'vue';
+import PlayDrawer from './PlayDrawer.vue';
 import {
   Activity,
   ArrowDown,
@@ -357,7 +344,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Volume2,
-  X,
 } from 'lucide-vue-next';
 import {
   HUD_BUTTON_ITEMS,
@@ -399,7 +385,7 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'set-hud-state', 'reset-position', 'reset-defaults']);
 
-const rootRef = ref(null);
+const drawerRef = ref(null);
 
 const SCALE_SHORTCUTS = [0.85, 1.0, 1.15];
 const OPACITY_SHORTCUTS = [0.45, 0.75, 0.95];
@@ -460,12 +446,8 @@ function resetAll() {
   emit('reset-defaults');
 }
 
-function onMouseDown(e) {
-  e.stopPropagation();
-}
-
 function containsNode(node) {
-  return Boolean(rootRef.value && node instanceof Node && rootRef.value.contains(node));
+  return Boolean(drawerRef.value?.containsNode(node));
 }
 
 defineExpose({
@@ -474,87 +456,13 @@ defineExpose({
 </script>
 
 <style scoped>
-.hc-drawer {
-  position: fixed;
-  top: 56px;
-  right: 12px;
-  bottom: 12px;
-  width: min(370px, calc(100vw - 24px));
-  z-index: 1068;
-  display: flex;
-  flex-direction: column;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.94);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.58);
-  cursor: default !important;
-  overflow: hidden;
-}
-
-.hc-drawer-pre {
-  top: 72px;
-}
-
-.hc-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-  flex-shrink: 0;
-}
-
-.hc-title-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.hc-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.hc-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 999px;
-  border: none;
-  background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
-  cursor: pointer !important;
-  transition: background-color 140ms ease;
-}
-
-.hc-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-.hc-body {
-  padding: 10px 12px 14px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  font-size: 12px;
-}
-
 .hc-preview-stage {
   border-radius: 10px;
   padding: 8px 10px 12px;
   background: radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.26), transparent 55%),
     radial-gradient(circle at 80% 80%, rgba(99, 102, 241, 0.24), transparent 55%),
     #0b1120;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid var(--play-border);
 }
 
 .hc-preview-caption {
@@ -667,7 +575,7 @@ defineExpose({
 
 .hc-section {
   padding-bottom: 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--play-border-subtle);
 }
 
 .hc-section-last {
@@ -686,7 +594,7 @@ defineExpose({
 .hc-section-title {
   font-size: 11px;
   font-weight: 600;
-  color: #94a3b8;
+  color: var(--play-text-muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
@@ -707,7 +615,7 @@ defineExpose({
 }
 
 .hc-link-btn:hover {
-  color: #93c5fd;
+  color: var(--play-accent-text);
   text-decoration: underline;
 }
 
@@ -731,23 +639,23 @@ defineExpose({
 
 .hc-mini-chip {
   padding: 2px 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #cbd5e1;
+  border-radius: var(--play-radius-sm);
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text-secondary);
   font-size: 10px;
   cursor: pointer !important;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .hc-mini-chip:hover {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--play-surface-control-hover);
 }
 
 .hc-mini-chip.active {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.7);
-  color: #fff;
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: #ffffff;
 }
 
 .hc-chips {
@@ -761,22 +669,22 @@ defineExpose({
   align-items: center;
   justify-content: center;
   padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-control);
+  color: var(--play-text);
   font-size: 11px;
   cursor: pointer !important;
   transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
 
 .hc-chip:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--play-surface-control-hover);
 }
 
 .hc-chip.active {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.7);
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
   color: #ffffff;
 }
 

@@ -1,77 +1,69 @@
 <template>
-  <div
-    v-if="open"
-    ref="rootRef"
-    class="ft-drawer"
-    :class="{ 'ft-drawer-drop-active': drawerDragActive }"
-    @mousedown="onMouseDown"
-    @keydown.stop
-    @keyup.stop
+  <PlayDrawer
+    ref="drawerRef"
+    :open="open"
+    :streaming="streaming"
+    size="lg"
+    :title="$t('play.file_transfer')"
+    :body-padding="false"
+    body-class="ft-body-shell"
+    :drawer-class="{ 'ft-drawer-drop-active': drawerDragActive }"
+    @close="emit('close')"
     @dragenter.prevent.stop="onDragEnter"
     @dragover.prevent.stop="onDragOver"
     @dragleave.prevent.stop="onDragLeave"
     @drop.prevent.stop="onDrop"
   >
-    <div class="ft-header">
-      <div class="ft-title-group">
-        <FolderUp :size="16" />
-        <span class="ft-title">{{ $t('play.file_transfer') }}</span>
-      </div>
-      <div class="ft-header-actions">
-        <button
-          type="button"
-          class="ft-btn ft-btn-primary"
-          @click="triggerFilePicker"
-          :title="$t('play.ft_upload_hint')"
-        >
-          <Upload :size="13" />
-          <span>{{ $t('play.ft_upload') }}</span>
-        </button>
-        <button
-          type="button"
-          class="ft-icon-btn"
-          :class="{ active: dirConfigOpen }"
-          @click="toggleDirConfig"
-          :title="$t('play.ft_default_dir_settings')"
-        >
-          <Settings :size="14" />
-        </button>
-        <button
-          type="button"
-          class="ft-icon-btn"
-          :class="{ active: showHidden }"
-          @click="toggleHidden"
-          :title="$t('play.ft_toggle_hidden')"
-        >
-          <Eye v-if="showHidden" :size="14" />
-          <EyeOff v-else :size="14" />
-        </button>
-        <button
-          type="button"
-          class="ft-icon-btn"
-          :disabled="loading"
-          @click="refresh"
-          :title="$t('play.ft_refresh')"
-        >
-          <RefreshCw :size="14" :class="{ 'ft-spin': loading }" />
-        </button>
-        <button
-          type="button"
-          class="ft-icon-btn"
-          @click="emit('close')"
-          :title="$t('play.close')"
-        >
-          <X :size="15" />
-        </button>
-      </div>
-      <input
-        ref="fileInputRef"
-        type="file"
-        multiple
-        class="d-none"
-        @change="onFileInputChange"
-      />
-    </div>
+    <template #icon>
+      <FolderUp :size="15" />
+    </template>
+    <template #header-actions>
+      <button
+        type="button"
+        class="ft-btn ft-btn-primary"
+        @click="triggerFilePicker"
+        :title="$t('play.ft_upload_hint')"
+      >
+        <Upload :size="13" />
+        <span>{{ $t('play.ft_upload') }}</span>
+      </button>
+      <button
+        type="button"
+        class="play-ui-icon-btn"
+        :class="{ active: dirConfigOpen }"
+        @click="toggleDirConfig"
+        :title="$t('play.ft_default_dir_settings')"
+      >
+        <Settings :size="14" />
+      </button>
+      <button
+        type="button"
+        class="play-ui-icon-btn"
+        :class="{ active: showHidden }"
+        @click="toggleHidden"
+        :title="$t('play.ft_toggle_hidden')"
+      >
+        <Eye v-if="showHidden" :size="14" />
+        <EyeOff v-else :size="14" />
+      </button>
+      <button
+        type="button"
+        class="play-ui-icon-btn"
+        :disabled="loading"
+        @click="refresh"
+        :title="$t('play.ft_refresh')"
+      >
+        <RefreshCw :size="14" :class="{ 'ft-spin': loading }" />
+      </button>
+    </template>
+
+    <input
+      ref="fileInputRef"
+      type="file"
+      multiple
+      class="d-none"
+      @change="onFileInputChange"
+    />
 
     <!-- Custom Default Directory Panel -->
     <div v-if="dirConfigOpen" class="ft-dir-config">
@@ -110,7 +102,7 @@
     </div>
 
     <!-- Upload Queue Strip -->
-    <div v-if="queue.length > 0" class="ft-queue">
+    <div v-if="queue.length > 0" class="ft-queue play-ui-scroll">
       <div class="ft-queue-header">
         <span>
           {{ $t('play.ft_queue') }}
@@ -250,7 +242,7 @@
     </div>
 
     <!-- Entries List -->
-    <div class="ft-list">
+    <div class="ft-list play-ui-scroll">
       <div v-if="loading && entries.length === 0" class="ft-empty">
         {{ $t('play.ft_loading') }}
       </div>
@@ -298,22 +290,27 @@
     </div>
 
     <!-- Footer Hint -->
-    <div class="ft-footer">
-      {{ $t('play.ft_footer_hint', { maxMb: Math.round(maxFileSize / (1024 * 1024)) }) }}
-    </div>
+    <template #footer>
+      <div class="ft-footer-text">
+        {{ $t('play.ft_footer_hint', { maxMb: Math.round(maxFileSize / (1024 * 1024)) }) }}
+      </div>
+    </template>
 
     <!-- Drawer Drop Overlay -->
-    <div v-if="drawerDragActive" class="ft-drop-mask">
-      <Upload :size="26" />
-      <div class="ft-drop-mask-text">{{ $t('play.ft_drop_here') }}</div>
-      <div class="ft-drop-mask-sub">{{ displayTargetDir }}</div>
-    </div>
-  </div>
+    <template #overlay>
+      <div v-if="drawerDragActive" class="ft-drop-mask">
+        <Upload :size="26" />
+        <div class="ft-drop-mask-text">{{ $t('play.ft_drop_here') }}</div>
+        <div class="ft-drop-mask-sub">{{ displayTargetDir }}</div>
+      </div>
+    </template>
+  </PlayDrawer>
 </template>
 
 <script setup>
 import { computed, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import PlayDrawer from './PlayDrawer.vue';
 import {
   AlertCircle,
   ArrowUp,
@@ -335,7 +332,6 @@ import {
   Search,
   Settings,
   Upload,
-  X,
 } from 'lucide-vue-next';
 import {
   MAX_FILE_SIZE_BYTES,
@@ -362,7 +358,7 @@ const emit = defineEmits(['close', 'toast', 'queue-change', 'default-dir-change'
 
 const { t, locale } = useI18n();
 
-const rootRef = ref(null);
+const drawerRef = ref(null);
 const fileInputRef = ref(null);
 
 const loading = ref(false);
@@ -574,12 +570,6 @@ function onEntryClick(entry) {
   document.body.removeChild(a);
 }
 
-function onMouseDown(e) {
-  if (e.target instanceof Element && e.target.closest('button')) {
-    e.preventDefault();
-  }
-}
-
 function hasDraggedFiles(e) {
   const types = e.dataTransfer?.types;
   if (!types) return false;
@@ -750,8 +740,7 @@ function clearFinished() {
 }
 
 function containsNode(node) {
-  if (!(node instanceof Node)) return false;
-  return Boolean(rootRef.value && rootRef.value.contains(node));
+  return Boolean(drawerRef.value?.containsNode(node));
 }
 
 watch(
@@ -774,103 +763,36 @@ defineExpose({
 </script>
 
 <style scoped>
-.ft-drawer {
-  position: fixed;
-  top: 56px;
-  right: 12px;
-  bottom: 12px;
-  width: min(410px, calc(100vw - 24px));
-  z-index: 1065;
-  display: flex;
-  flex-direction: column;
-  background: rgba(20, 22, 27, 0.94);
-  color: #f3f4f6;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 14px;
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.52);
+:deep(.ft-drawer-drop-active) {
+  border-color: var(--play-border-accent-strong);
+}
+
+:deep(.ft-body-shell) {
   overflow: hidden;
-  user-select: none;
   font-size: 13px;
-}
-
-.ft-drawer-drop-active {
-  border-color: rgba(96, 165, 250, 0.85);
-}
-
-.ft-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 11px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.ft-title-group {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.ft-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 5px;
 }
 
 .ft-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 8px;
+  border: 1px solid var(--play-border-strong);
+  border-radius: var(--play-radius-control);
   padding: 4px 10px;
   font-size: 12px;
   font-weight: 500;
-  cursor: pointer;
+  cursor: pointer !important;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .ft-btn-primary {
-  background: #2563eb;
-  border-color: #3b82f6;
-  color: #fff;
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: #ffffff;
 }
 
 .ft-btn-primary:hover {
   background: #1d4ed8;
-}
-
-.ft-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.06);
-  color: #e5e7eb;
-  cursor: pointer;
-}
-
-.ft-icon-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.ft-icon-btn.active {
-  background: rgba(59, 130, 246, 0.25);
-  border-color: rgba(96, 165, 250, 0.55);
-  color: #93c5fd;
-}
-
-.ft-icon-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
 }
 
 .ft-mini-btn {
@@ -1276,11 +1198,7 @@ defineExpose({
   color: #6b7280;
 }
 
-.ft-footer {
-  padding: 7px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 11px;
-  color: #9ca3af;
+.ft-footer-text {
   text-align: center;
 }
 
@@ -1288,9 +1206,9 @@ defineExpose({
   position: absolute;
   inset: 0;
   z-index: 10;
-  background: rgba(15, 23, 42, 0.88);
-  border: 2px dashed rgba(96, 165, 250, 0.85);
-  border-radius: 14px;
+  background: var(--play-surface-drawer);
+  border: 2px dashed var(--play-border-accent-strong);
+  border-radius: var(--play-radius-drawer);
   display: flex;
   flex-direction: column;
   align-items: center;

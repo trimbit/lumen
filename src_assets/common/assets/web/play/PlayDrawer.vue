@@ -1,0 +1,224 @@
+<template>
+  <Transition name="play-drawer-slide">
+    <aside
+      v-if="open"
+      ref="rootRef"
+      v-bind="$attrs"
+      class="play-shell-drawer"
+      :class="[
+        `play-shell-drawer-${size}`,
+        { 'play-shell-drawer-pre': !streaming },
+        drawerClass,
+      ]"
+      role="dialog"
+      :aria-label="title || undefined"
+      @mousedown="onMouseDown"
+      @keydown="onKeyDown"
+      @keyup.stop
+    >
+      <header class="play-shell-drawer-header">
+        <div class="play-shell-drawer-title">
+          <slot name="icon" />
+          <slot name="title">
+            <span class="play-shell-drawer-title-text">{{ title }}</span>
+          </slot>
+        </div>
+        <div class="play-shell-drawer-actions">
+          <slot name="header-actions" />
+          <button
+            type="button"
+            class="play-ui-icon-btn"
+            :title="closeTitle || $t('play.close')"
+            :aria-label="closeTitle || $t('play.close')"
+            @click="emit('close')"
+          >
+            <X :size="15" />
+          </button>
+        </div>
+      </header>
+
+      <div
+        class="play-shell-drawer-body play-ui-scroll"
+        :class="[{ 'play-shell-drawer-body-padded': bodyPadding }, bodyClass]"
+      >
+        <slot />
+      </div>
+
+      <footer v-if="$slots.footer" class="play-shell-drawer-footer">
+        <slot name="footer" />
+      </footer>
+
+      <slot name="overlay" />
+    </aside>
+  </Transition>
+</template>
+
+<script setup>
+import { ref } from 'vue';
+import { X } from 'lucide-vue-next';
+
+defineOptions({
+  inheritAttrs: false,
+});
+
+defineProps({
+  open: {
+    type: Boolean,
+    default: false,
+  },
+  title: {
+    type: String,
+    default: '',
+  },
+  streaming: {
+    type: Boolean,
+    default: true,
+  },
+  size: {
+    type: String,
+    default: 'md',
+    validator: (v) => ['sm', 'md', 'lg'].includes(v),
+  },
+  closeTitle: {
+    type: String,
+    default: '',
+  },
+  bodyPadding: {
+    type: Boolean,
+    default: true,
+  },
+  bodyClass: {
+    type: [String, Object, Array],
+    default: '',
+  },
+  drawerClass: {
+    type: [String, Object, Array],
+    default: '',
+  },
+});
+
+const emit = defineEmits(['close']);
+const rootRef = ref(null);
+
+function onMouseDown(e) {
+  e.stopPropagation();
+  if (e.target instanceof Element && e.target.closest('button')) {
+    e.preventDefault();
+  }
+}
+
+function onKeyDown(e) {
+  e.stopPropagation();
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    emit('close');
+  }
+}
+
+function containsNode(node) {
+  return Boolean(rootRef.value && node instanceof Node && rootRef.value.contains(node));
+}
+
+function getEl() {
+  return rootRef.value;
+}
+
+defineExpose({
+  containsNode,
+  getEl,
+});
+</script>
+
+<style scoped>
+.play-shell-drawer {
+  position: fixed;
+  top: max(56px, calc(env(safe-area-inset-top) + 48px));
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  width: var(--play-drawer-width-md);
+  z-index: var(--play-z-drawer);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--play-radius-drawer);
+  background: var(--play-surface-drawer);
+  backdrop-filter: var(--play-blur-drawer);
+  -webkit-backdrop-filter: var(--play-blur-drawer);
+  border: 1px solid var(--play-border-strong);
+  color: var(--play-text);
+  box-shadow: var(--play-shadow-drawer);
+  cursor: default !important;
+  overflow: hidden;
+  user-select: none;
+}
+
+.play-shell-drawer-sm {
+  width: var(--play-drawer-width-sm);
+}
+
+.play-shell-drawer-md {
+  width: var(--play-drawer-width-md);
+}
+
+.play-shell-drawer-lg {
+  width: var(--play-drawer-width-lg);
+}
+
+.play-shell-drawer-pre {
+  top: 72px;
+}
+
+.play-shell-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--play-border);
+  flex-shrink: 0;
+}
+
+.play-shell-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--play-text);
+}
+
+.play-shell-drawer-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.play-shell-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.play-shell-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  font-size: 12px;
+}
+
+.play-shell-drawer-body-padded {
+  padding: 10px 12px 14px;
+  gap: 12px;
+}
+
+.play-shell-drawer-footer {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border-top: 1px solid var(--play-border-subtle);
+  font-size: 11px;
+  color: var(--play-text-muted);
+}
+</style>

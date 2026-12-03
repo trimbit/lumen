@@ -285,7 +285,7 @@
         </button>
       </div>
 
-      <div class="cb-pm-body">
+      <div class="cb-pm-body play-ui-scroll">
         <!-- Create Custom Profile -->
         <div class="cb-pm-create">
           <input
@@ -307,7 +307,7 @@
         </div>
 
         <!-- Profiles List -->
-        <div class="cb-pm-list">
+        <div class="cb-pm-list play-ui-scroll">
           <div
             v-for="p in state.profiles"
             :key="p.id"
@@ -440,7 +440,7 @@
         </button>
       </div>
 
-      <div class="cb-palette-grid">
+      <div class="cb-palette-grid play-ui-scroll">
         <button
           v-for="(tpl, idx) in currentPaletteItems"
           :key="`${activePaletteGroup}_${idx}`"
@@ -667,7 +667,7 @@
       </div>
 
       <div
-        class="cb-ins-body"
+        class="cb-ins-body play-ui-scroll"
         @focusin="prepareControlUndo"
         @pointerdown="onInspectorBodyPointerDown"
         @input="commitControlUndoIfPending"
@@ -3839,7 +3839,7 @@ defineExpose({
   transform: translate(-50%, -50%);
   pointer-events: auto;
   touch-action: none;
-  z-index: 1061;
+  z-index: var(--play-z-fab);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3847,30 +3847,30 @@ defineExpose({
   min-width: 30px;
   height: 30px;
   padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(15, 23, 42, 0.52);
-  color: rgba(248, 250, 252, 0.85);
+  border-radius: var(--play-radius-pill);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-bar);
+  color: var(--play-text);
   font-size: 11px;
   font-weight: 700;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-  opacity: 0.58;
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  box-shadow: var(--play-shadow-bar);
+  opacity: 0.68;
   cursor: grab !important;
-  transition: opacity 150ms ease, background-color 150ms ease;
+  transition: opacity 150ms ease, background-color 150ms ease, border-color 140ms ease;
 }
 
 .cb-fab:hover,
 .cb-fab:active {
-  opacity: 0.96;
+  opacity: 0.98;
 }
 
 .cb-fab-collapsed {
-  background: rgba(37, 99, 235, 0.72);
-  border-color: rgba(147, 197, 253, 0.55);
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
   color: #ffffff;
-  opacity: 0.82;
+  opacity: 0.86;
 }
 
 .cb-fab-count {
@@ -3883,7 +3883,7 @@ defineExpose({
   top: max(46px, calc(env(safe-area-inset-top) + 42px));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 1066;
+  z-index: var(--play-z-floating);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -3891,13 +3891,13 @@ defineExpose({
   gap: 5px;
   padding: 5px 9px;
   max-width: calc(100vw - 16px);
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.68);
-  border: 1px solid rgba(56, 189, 248, 0.38);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-  color: #f8fafc;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-bar);
+  border: 1px solid var(--play-border-accent);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  box-shadow: var(--play-shadow-panel);
+  color: var(--play-text);
   font-size: 12px;
   touch-action: none;
   cursor: grab !important;
@@ -4086,14 +4086,14 @@ defineExpose({
   max-height: min(520px, calc(100vh - 120px));
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.74);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52);
-  color: #f8fafc;
-  z-index: 1068;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-panel);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  border: 1px solid var(--play-border-accent);
+  box-shadow: var(--play-shadow-panel);
+  color: var(--play-text);
+  z-index: var(--play-z-floating-high);
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4298,14 +4298,14 @@ defineExpose({
   max-height: min(320px, calc(100vh - 150px));
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
-  color: #f8fafc;
-  z-index: 1067;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-panel);
+  border: 1px solid var(--play-border-accent);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  box-shadow: var(--play-shadow-panel);
+  color: var(--play-text);
+  z-index: var(--play-z-palette);
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4359,14 +4359,14 @@ defineExpose({
   bottom: max(14px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 1065;
+  z-index: var(--play-z-drawer);
   padding: 5px 12px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.62);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #cbd5e1;
+  border-radius: var(--play-radius-pill);
+  background: var(--play-surface-bar);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  border: 1px solid var(--play-border);
+  color: var(--play-text-secondary);
   font-size: 11px;
   white-space: nowrap;
   max-width: calc(100vw - 24px);
@@ -4379,7 +4379,7 @@ defineExpose({
   bottom: max(14px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 1066;
+  z-index: var(--play-z-floating);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4387,13 +4387,13 @@ defineExpose({
   gap: 5px;
   padding: 6px 10px;
   max-width: calc(100vw - 16px);
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.68);
-  border: 1px solid rgba(56, 189, 248, 0.38);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
-  color: #f8fafc;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-bar);
+  border: 1px solid var(--play-border-accent);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  box-shadow: var(--play-shadow-panel);
+  color: var(--play-text);
   touch-action: none;
   cursor: grab !important;
   transition: opacity 140ms ease, border-color 140ms ease;
@@ -4420,14 +4420,14 @@ defineExpose({
   max-height: min(560px, calc(100vh - 120px));
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
-  color: #f8fafc;
-  z-index: 1066;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-panel);
+  border: 1px solid var(--play-border-strong);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  box-shadow: var(--play-shadow-panel);
+  color: var(--play-text);
+  z-index: var(--play-z-floating);
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
@@ -4708,10 +4708,10 @@ defineExpose({
 .cb-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1072;
-  background: rgba(2, 6, 23, 0.42);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  z-index: var(--play-z-modal);
+  background: var(--play-surface-backdrop);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4719,13 +4719,13 @@ defineExpose({
 
 .cb-modal {
   width: min(440px, calc(100vw - 24px));
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.76);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #f8fafc;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.54);
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-modal);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  border: 1px solid var(--play-border-strong);
+  color: var(--play-text);
+  box-shadow: var(--play-shadow-drawer);
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
