@@ -524,7 +524,8 @@ namespace config {
     true,  // show_cursor
 
     0,  // max_bitrate
-    0  // minimum_fps_target (0 = staged ramp-down to 0.25fps)
+    0,  // minimum_fps_target (0 = staged ramp-down to 0.25fps)
+    64 * 1024  // video_pacing_threshold (bytes; protect small-queue paths from large frame bursts)
   };
 
   audio_t audio {
@@ -1429,6 +1430,7 @@ namespace config {
 
     int_f(vars, "max_bitrate", video.max_bitrate);
     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
+    int_between_f(vars, "video_pacing_threshold", video.video_pacing_threshold, {0, 16 * 1024 * 1024});
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);

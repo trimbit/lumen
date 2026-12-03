@@ -45,6 +45,7 @@ extern "C" {
 #include "thread_safe.h"
 #include "utility.h"
 #include "video_fec.h"
+#include "video_pacing.h"
 #include "webrtc_transport.h"
 
 #define IDX_START_A 0
@@ -514,6 +515,7 @@ namespace stream {
 
     std::chrono::steady_clock::time_point started_at {};
     std::uint64_t measured_video_bytes {0};
+    int last_measured_video_kbps {0};
     std::chrono::steady_clock::time_point measured_video_window_start {};
     std::mutex loss_fallback_mutex;
     std::chrono::steady_clock::time_point last_loss_signal_at {};
@@ -2610,7 +2612,7 @@ namespace stream {
       return;
     }
 
-    auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
+    streaming::video_pacer_t video_pacer;
 
     while (auto packet = packets->pop()) {
       if (shutdown_event->peek()) {
@@ -2653,6 +2655,8 @@ namespace stream {
         );
         continue;
       }
+
+      const std::size_t encoded_bytes = payload.size();
 
       video_short_frame_header_t frame_header = {};
       frame_header.headerType = 0x01;  // Short header type
@@ -2750,9 +2754,6 @@ namespace stream {
       }
 
       try {
-        // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
-        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
-
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
         // appear in "Other I/O" and begin waiting for interrupts.
@@ -2763,11 +2764,31 @@ namespace stream {
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
 
-        // Don't ignore the last ratecontrol group of the previous frame
-        auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
+        const int active_video_kbps = session->current_video_bitrate_kbps.load(std::memory_order_relaxed);
+        const int configured_kbps = active_video_kbps > 0 ? active_video_kbps : session->config.monitor.bitrate;
+        const auto frame_interval = streaming::video_frame_interval(session->config.monitor.framerate);
+        const auto planned_layout = video_fec::plan(
+          frame_data_shards,
+          static_cast<unsigned>(std::max(0, fecPercentage)),
+          static_cast<unsigned>(std::max(0, session->config.minRequiredFecPackets))
+        );
+        const std::size_t wire_bytes = planned_layout
+                                         ? streaming::video_pacing_wire_bytes(*planned_layout, blocksize)
+                                         : frame_data_shards * blocksize;
+        const auto pacing = video_pacer.begin_frame(
+          std::chrono::steady_clock::now(),
+          packets->peek(),
+          streaming::should_pace_video_frame(
+            packet->is_idr(),
+            encoded_bytes,
+            static_cast<std::size_t>(std::max(0, config::video.video_pacing_threshold))
+          ),
+          streaming::video_pacing_rate_bps(session->last_measured_video_kbps, configured_kbps),
+          wire_bytes,
+          frame_interval
+        );
 
         size_t ratecontrol_frame_packets_sent = 0;
-        size_t ratecontrol_group_packets_sent = 0;
 
         auto blockIndex = 0;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
@@ -2817,7 +2838,7 @@ namespace stream {
           // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
           bool frame_is_dupe = false;
           if (!packet->frame_timestamp) {
-            packet->frame_timestamp = ratecontrol_next_frame_start;
+            packet->frame_timestamp = pacing.start;
             frame_is_dupe = true;
           }
           using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
@@ -2865,18 +2886,12 @@ namespace stream {
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
-                  ratecontrol_frame_packets_sent == 0) {
-                auto due = ratecontrol_frame_start +
-                           std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                             ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
-
-                auto now = std::chrono::steady_clock::now();
+              if (pacing.paced) {
+                const auto due = video_pacer.due(pacing, ratecontrol_frame_packets_sent, blocksize);
+                const auto now = std::chrono::steady_clock::now();
                 if (now < due) {
                   timer->sleep_for(due - now);
                 }
-
-                ratecontrol_group_packets_sent = 0;
               }
 
               size_t current_batch_size = x - next_shard_to_send + 1;
@@ -2923,16 +2938,10 @@ namespace stream {
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
 
-              ratecontrol_group_packets_sent += current_batch_size;
               ratecontrol_frame_packets_sent += current_batch_size;
               next_shard_to_send = x + 1;
             }
           }
-
-          // remember this in case the next frame comes immediately
-          ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                         std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                                           ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
 
           frame_network_latency_logger.second_point_now_and_log();
 
@@ -2947,6 +2956,7 @@ namespace stream {
           session->packets_sent_since_loss_stats.fetch_add(static_cast<std::uint32_t>(shards.size()), std::memory_order_relaxed);
         });
 
+        video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
         session->video.lowseq = lowseq;
 
         const auto measured_now = std::chrono::steady_clock::now();
@@ -2960,6 +2970,7 @@ namespace stream {
         if (elapsed_ms >= 3000) {
           const double mbps = (static_cast<double>(session->measured_video_bytes) * 8.0) /
                               (static_cast<double>(elapsed_ms) * 1000.0);
+          session->last_measured_video_kbps = static_cast<int>(mbps * 1000.0 + 0.5);
           BOOST_LOG(debug) << std::format(
             "Measured video output for {}: {:.2f} Mbps (target_video={} Kbps, target_total={} Kbps, fec={}%)",
             session->client_key,

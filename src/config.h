@@ -184,6 +184,7 @@ namespace config {
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
     double minimum_fps_target;  ///< Deep-idle minimum framerate (0 = staged ramp-down: active hold -> 5 FPS after 2s -> 0.25 FPS after 10s). Range 0-1000.
+    int video_pacing_threshold;  ///< Minimum encoded frame size in bytes for UDP video pacing (0 disables pacing).
   };
 
   struct audio_t {

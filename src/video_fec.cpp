@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 
@@ -12,6 +13,12 @@
 
 namespace video_fec {
   namespace {
+    constexpr unsigned max_wire_percentage = 255;
+    constexpr std::uint32_t sequence_half_range = 0x80000000U;
+    constexpr std::int64_t feedback_timeout_ms = 3000;
+    constexpr std::int64_t premature_release_ms = 4000;
+    constexpr std::int64_t release_backoff_maximum_ms = 160000;
+
     /**
      * @brief Exact binomial upper tail P(X > k) for X ~ Binomial(n, p) computed in log-space.
      */
@@ -39,83 +46,79 @@ namespace video_fec {
       }
       return std::clamp(sum, 0.0, 1.0);
     }
-
-    struct block_layout_t {
-      std::size_t block_count;
-      std::size_t block_data;
-      std::size_t parity;
-    };
-
-    std::optional<block_layout_t> compute_block_layout(std::size_t data_shards, unsigned pct, unsigned min_parity) {
-      if (data_shards == 0) {
-        return std::nullopt;
-      }
-      if (pct == 0) {
-        const std::size_t block_count = std::min<std::size_t>(
-          max_blocks,
-          std::max<std::size_t>(1, (data_shards + max_rs_shards - 1) / max_rs_shards)
-        );
-        const std::size_t block_data = (data_shards + block_count - 1) / block_count;
-        if (block_data > max_rs_shards) {
-          return std::nullopt;
-        }
-        return block_layout_t {block_count, block_data, 0};
-      }
-
-      const std::size_t max_data_per_block = (max_rs_shards * 100) / (100 + pct);
-      if (max_data_per_block == 0) {
-        return std::nullopt;
-      }
-      const std::size_t block_count = (data_shards + max_data_per_block - 1) / max_data_per_block;
-      if (block_count == 0 || block_count > max_blocks) {
-        return std::nullopt;
-      }
-      const std::size_t block_data = (data_shards + block_count - 1) / block_count;
-      const std::size_t parity = std::max<std::size_t>(min_parity, (block_data * pct + 99) / 100);
-      if (block_data + parity > max_rs_shards) {
-        return std::nullopt;
-      }
-      return block_layout_t {block_count, block_data, parity};
-    }
   }  // namespace
 
-  std::optional<int> parse_preference(std::string_view text) {
+  std::optional<int> parse_preference(std::string_view text) noexcept {
     if (text.empty()) {
       return std::nullopt;
     }
-
-    bool negative = false;
-    std::size_t idx = 0;
-    if (text[0] == '-') {
-      negative = true;
-      idx = 1;
-      if (idx >= text.size()) {
-        return std::nullopt;
-      }
-    }
-
     int value = 0;
-    for (; idx < text.size(); ++idx) {
-      const char ch = text[idx];
-      if (ch < '0' || ch > '9') {
-        return std::nullopt;
-      }
-      const int digit = ch - '0';
-      if (value > (std::numeric_limits<int>::max() - digit) / 10) {
-        return std::nullopt;
-      }
-      value = value * 10 + digit;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc() || result.ptr != text.data() + text.size() ||
+        value < host_preference || value > static_cast<int>(max_client_percentage)) {
+      return std::nullopt;
     }
+    return value;
+  }
 
-    if (negative) {
-      value = -value;
+  std::optional<block_t> plan_block(std::size_t data, unsigned percentage, unsigned minimum_parity) {
+    if (!data || data > max_data_shards_per_block ||
+        percentage > max_wire_percentage || minimum_parity > max_rs_shards) {
+      return std::nullopt;
     }
+    if (!percentage) {
+      return block_t {static_cast<std::uint16_t>(data), 0, 0};
+    }
+    auto ratio = percentage;
+    auto parity = (data * ratio + 99) / 100;
+    if (parity < minimum_parity) {
+      ratio = static_cast<unsigned>(100 * (minimum_parity - 1) / data + 1);
+      parity = (data * ratio + 99) / 100;
+    }
+    if (ratio > max_wire_percentage || data + parity > max_rs_shards) {
+      return std::nullopt;
+    }
+    return block_t {
+      static_cast<std::uint16_t>(data),
+      static_cast<std::uint16_t>(parity),
+      static_cast<std::uint8_t>(ratio)
+    };
+  }
 
-    if (value == host_preference || value == automatic_preference ||
-        (value >= 0 && value <= static_cast<int>(max_client_percentage))) {
-      return value;
+  std::optional<frame_t> plan(std::size_t data, unsigned percentage, unsigned minimum_parity) {
+    if (!data || data > max_data_shards_per_frame ||
+        percentage > max_wire_percentage || minimum_parity > max_rs_shards) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    if (percentage) {
+      for (std::size_t count = 1; count <= max_blocks; ++count) {
+        if (data < count || data > count * max_rs_shards) {
+          continue;
+        }
+        frame_t frame;
+        frame.count = count;
+        bool valid = true;
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto block_data = data / count + (i < data % count);
+          const auto block = plan_block(block_data, percentage, minimum_parity);
+          if (!block) {
+            valid = false;
+            break;
+          }
+          frame.blocks[i] = *block;
+        }
+        if (valid) {
+          return frame;
+        }
+      }
+    }
+    frame_t frame;
+    frame.skipped = percentage != 0;
+    frame.count = std::min(max_blocks, (data + max_rs_shards - 1) / max_rs_shards);
+    for (std::size_t i = 0; i < frame.count; ++i) {
+      frame.blocks[i].data = static_cast<std::uint16_t>(data / frame.count + (i < data % frame.count));
+    }
+    return frame;
   }
 
   unsigned select_percentage(double loss, std::size_t data_shards, unsigned min_parity, unsigned max_percentage) {
@@ -124,64 +127,67 @@ namespace video_fec {
     }
 
     const double clamped_loss = std::clamp(loss, 0.0, 0.99);
-    const unsigned cap = std::min(max_percentage, 255u);
+    const unsigned cap = std::min(max_percentage, max_wire_percentage);
 
-    unsigned highest_valid = 0;
-    for (unsigned pct = 0; pct <= cap; ++pct) {
-      const auto layout = compute_block_layout(data_shards, pct, min_parity);
-      if (!layout) {
+    unsigned best = 0;
+    for (unsigned ratio = 1; ratio <= cap; ++ratio) {
+      const auto frame = plan(data_shards, ratio, min_parity);
+      if (!frame || frame->skipped) {
         continue;
       }
-      highest_valid = pct;
-
-      const int n = static_cast<int>(layout->block_data + layout->parity);
-      const int k = static_cast<int>(layout->parity);
-      const double block_failure = binomial_upper_tail(n, k, clamped_loss);
-      const double target = frame_failure_target / static_cast<double>(layout->block_count);
-      if (block_failure <= target) {
-        return pct;
+      best = ratio;
+      bool sufficient = true;
+      for (std::size_t i = 0; i < frame->count; ++i) {
+        const auto &block = frame->blocks[i];
+        const double failure = binomial_upper_tail(
+          static_cast<int>(block.data + block.parity),
+          static_cast<int>(block.parity),
+          clamped_loss
+        );
+        if (failure > frame_failure_target / static_cast<double>(frame->count)) {
+          sufficient = false;
+          break;
+        }
+      }
+      if (sufficient) {
+        return ratio;
       }
     }
 
-    return highest_valid;
-  }
-
-  void loss_window_t::prune_before(std::int64_t cutoff_ms) const {
-    while (!buckets_.empty() && buckets_.front().timestamp_ms < cutoff_ms) {
-      buckets_.pop_front();
-    }
+    return best;
   }
 
   void loss_window_t::record(std::uint32_t data, std::uint32_t missing, std::int64_t now_ms) {
     if (data == 0 || now_ms < 0) {
       return;
     }
-    const std::int64_t cutoff = now_ms > duration_ms ? now_ms - duration_ms : 0;
-    prune_before(cutoff);
-    buckets_.push_back(bucket_t {now_ms, data, std::min(missing, data)});
+    const auto second = now_ms / 1000;
+    auto &bucket = buckets_[static_cast<std::size_t>(second) % buckets_.size()];
+    if (bucket.second != second) {
+      bucket = {second, 0, 0};
+    }
+    bucket.data += data;
+    bucket.missing += std::min(missing, data);
   }
 
   std::optional<double> loss_window_t::estimate(std::int64_t now_ms) const {
     if (now_ms < 0) {
       return std::nullopt;
     }
-    const std::int64_t cutoff = now_ms > duration_ms ? now_ms - duration_ms : 0;
-    prune_before(cutoff);
-
-    std::uint64_t total_data = 0;
-    std::uint64_t total_missing = 0;
+    const auto second = now_ms / 1000;
+    std::optional<double> result;
     for (const auto &bucket : buckets_) {
-      total_data += bucket.data;
-      total_missing += bucket.missing;
+      if (bucket.data && bucket.second >= 0 && bucket.second <= second &&
+          second - bucket.second < static_cast<std::int64_t>(buckets_.size())) {
+        const double rate = std::clamp(static_cast<double>(bucket.missing) / static_cast<double>(bucket.data), 0.0, 1.0);
+        result = std::max(result.value_or(0.0), rate);
+      }
     }
-    if (total_data == 0) {
-      return std::nullopt;
-    }
-    return std::clamp(static_cast<double>(total_missing) / static_cast<double>(total_data), 0.0, 1.0);
+    return result;
   }
 
   void loss_window_t::clear() {
-    buckets_.clear();
+    buckets_ = {};
   }
 
   void controller_t::configure(
@@ -193,16 +199,24 @@ namespace video_fec {
     bool allow_loss_stats_fallback,
     std::int64_t now_ms
   ) {
+    (void) now_ms;
     std::lock_guard lg {mutex_};
     mode_ = mode;
     fixed_percentage_ = std::min(fixed_pct, max_client_percentage);
-    host_default_percentage_ = std::min(host_default_pct, 255u);
+    host_default_percentage_ = std::min(host_default_pct, max_wire_percentage);
     host_automatic_ = host_automatic;
     fec_summary_negotiated_ = fec_summary_negotiated;
     allow_loss_stats_fallback_ = allow_loss_stats_fallback;
-    resume_since_ms_ = std::max<std::int64_t>(0, now_ms);
-    last_sequence_.reset();
+    last_sequence_ = 0;
+    last_report_ms_ = -1;
+    resume_since_ms_ = -1;
     loss_window_.clear();
+    clean_since_ms_ = -1;
+    released_ms_ = -1;
+    decay_at_ms_ = -1;
+    release_delay_ms_ = 0;
+    epoch_loss_ = 0.0;
+    released_loss_ = 0.0;
   }
 
   bool controller_t::set_runtime_preference(int value) {
@@ -229,18 +243,19 @@ namespace video_fec {
     }
 
     std::lock_guard lg {mutex_};
-    if (last_sequence_) {
-      const auto delta = static_cast<std::int32_t>(sequence - *last_sequence_);
-      if (delta <= 0) {
-        return false;
-      }
-      if (delta != 1) {
-        // Avoid mixing windows across missing summary reports.
-        loss_window_.clear();
-      }
+    const auto delta = sequence - last_sequence_;
+    if (last_report_ms_ >= 0 && (now_ms < last_report_ms_ || delta == 0 || delta >= sequence_half_range)) {
+      return false;
     }
-    last_sequence_ = sequence;
+    if (last_report_ms_ >= 0 && (delta != 1 || now_ms - last_report_ms_ > feedback_timeout_ms)) {
+      resume_since_ms_ = now_ms;
+      loss_window_.clear();
+      clean_since_ms_ = -1;
+      released_ms_ = -1;
+    }
     loss_window_.record(data, missing, now_ms);
+    last_sequence_ = sequence;
+    last_report_ms_ = now_ms;
     return true;
   }
 
@@ -253,25 +268,83 @@ namespace video_fec {
     if (fec_summary_negotiated_ || !allow_loss_stats_fallback_) {
       return false;
     }
+    if (last_report_ms_ >= 0 && now_ms < last_report_ms_) {
+      return false;
+    }
+    if (last_report_ms_ >= 0 && now_ms - last_report_ms_ > feedback_timeout_ms) {
+      resume_since_ms_ = now_ms;
+      loss_window_.clear();
+      clean_since_ms_ = -1;
+      released_ms_ = -1;
+    }
     loss_window_.record(sent_packets, std::min(lost_packets, sent_packets), now_ms);
+    last_report_ms_ = now_ms;
     return true;
   }
 
-  unsigned controller_t::percentage(std::size_t data_shards, unsigned min_parity, std::int64_t now_ms) const {
-    std::lock_guard lg {mutex_};
-    if (mode_ == mode_e::fixed) {
-      return fixed_percentage_;
-    }
-    const bool automatic = (mode_ == mode_e::automatic) || (mode_ == mode_e::host && host_automatic_);
-    if (!automatic) {
-      return host_default_percentage_;
+  unsigned controller_t::percentage(std::size_t data_shards, unsigned min_parity, std::int64_t now_ms) {
+    unsigned fallback = host_default_percentage_;
+    double loss = 0.0;
+    {
+      std::lock_guard lg {mutex_};
+      if (mode_ == mode_e::fixed) {
+        return fixed_percentage_;
+      }
+      fallback = host_default_percentage_;
+      const bool automatic = (mode_ == mode_e::automatic) || (mode_ == mode_e::host && host_automatic_);
+      const bool fresh_report = last_report_ms_ >= 0 && now_ms >= last_report_ms_ &&
+                                now_ms - last_report_ms_ <= feedback_timeout_ms;
+      if (!automatic || !fresh_report) {
+        return fallback;
+      }
+
+      const auto estimate = loss_window_.estimate(now_ms);
+      if (!estimate || (*estimate == 0.0 && resume_since_ms_ >= 0 &&
+                        now_ms - resume_since_ms_ < loss_window_t::duration_ms)) {
+        return fallback;
+      }
+
+      if (*estimate > 0.0) {
+        if (released_ms_ >= 0) {
+          if (now_ms - released_ms_ <= premature_release_ms) {
+            release_delay_ms_ = release_delay_ms_ > 0 ?
+                                  std::min(release_delay_ms_ * 2, release_backoff_maximum_ms) :
+                                  loss_window_t::duration_ms;
+            epoch_loss_ = std::max(*estimate, released_loss_);
+          } else {
+            epoch_loss_ = *estimate;
+          }
+          released_ms_ = -1;
+        } else {
+          epoch_loss_ = std::max(epoch_loss_, *estimate);
+        }
+        clean_since_ms_ = -1;
+        loss = epoch_loss_;
+      } else if (released_ms_ >= 0) {
+        if (release_delay_ms_ > 0 && now_ms >= decay_at_ms_) {
+          release_delay_ms_ /= 2;
+          decay_at_ms_ = now_ms + release_delay_ms_ + loss_window_t::duration_ms;
+        }
+        return 0;
+      } else {
+        if (epoch_loss_ == 0.0) {
+          return 0;
+        }
+        if (clean_since_ms_ < 0) {
+          clean_since_ms_ = now_ms;
+        }
+        if (now_ms - clean_since_ms_ < release_delay_ms_) {
+          loss = epoch_loss_;
+        } else {
+          released_ms_ = now_ms;
+          released_loss_ = epoch_loss_;
+          decay_at_ms_ = now_ms + release_delay_ms_ + loss_window_t::duration_ms;
+          return 0;
+        }
+      }
     }
 
-    const auto estimate = loss_window_.estimate(now_ms);
-    if (!estimate) {
-      return host_default_percentage_;
-    }
-    return select_percentage(*estimate, data_shards, min_parity, max_client_percentage);
+    return select_percentage(loss, data_shards, min_parity, max_client_percentage);
   }
 
   mode_e controller_t::mode() const {
