@@ -81,6 +81,8 @@ export class StreamInputHandler {
     onPointerLockChange,
     onRequestPointerLock,
     onShortcut,
+    onPasteShortcut,
+    onCancelPaste,
     onTouchAnchor,
     onTouchFeedback,
     onViewportGesture,
@@ -94,6 +96,8 @@ export class StreamInputHandler {
     this.onPointerLockChange = onPointerLockChange || (() => {});
     this.onRequestPointerLock = onRequestPointerLock || null;
     this.onShortcut = onShortcut || null;
+    this.onPasteShortcut = onPasteShortcut || null;
+    this.onCancelPaste = onCancelPaste || null;
     this.onTouchAnchor = onTouchAnchor || null;
     this.onTouchFeedback = onTouchFeedback || null;
     this.onViewportGesture = onViewportGesture || null;
@@ -113,6 +117,8 @@ export class StreamInputHandler {
     this.pointerLocked = false;
     this.pressedVks = new Set();
     this.metaComboVks = new Set();
+    this.releasedForPaste = false;
+    this.lastCopyCutKeyTime = 0;
     this.pressedMouseButtons = new Set();
 
     // Fractional accumulators for smooth trackpad / high-res wheel scrolling
@@ -357,12 +363,66 @@ export class StreamInputHandler {
     this.pointerLocked = false;
   }
 
-  releaseAllInputs() {
+  releaseKeyboardInputs() {
     for (const vk of this.pressedVks) {
       this.session.sendControlBinary(encodeKeyboardPacket(vk, false, 0, 0));
     }
     this.pressedVks.clear();
     this.metaComboVks.clear();
+  }
+
+  markReleasedForPaste() {
+    this.releaseKeyboardInputs();
+    this.releasedForPaste = true;
+  }
+
+  wasRecentCopyCut(windowMs = 160) {
+    return performance.now() - this.lastCopyCutKeyTime <= windowMs;
+  }
+
+  _mapModifierVk(vk) {
+    if (!this.options.swapCtrlMeta) return vk;
+    if (vk === 0xa2) return 0x5b;
+    if (vk === 0x5b) return 0xa2;
+    if (vk === 0xa3) return 0x5c;
+    if (vk === 0x5c) return 0xa3;
+    return vk;
+  }
+
+  _resolvePasteCombo(e) {
+    if (e.code === 'Insert' && e.shiftKey) {
+      return { modifierVks: [0xa0], keyVk: 0x2d, modifiersMask: 0x01 };
+    }
+    let modVk = e.metaKey ? 0x5b : 0xa2;
+    let modMask = e.metaKey ? 0x08 : 0x02;
+    if (this.options.swapCtrlMeta) {
+      modVk = modVk === 0x5b ? 0xa2 : 0x5b;
+      modMask = modMask === 0x08 ? 0x02 : 0x08;
+    }
+    return { modifierVks: [modVk], keyVk: 0x56, modifiersMask: modMask };
+  }
+
+  _restoreModifiersAfterPaste(e, excludeVk) {
+    const heldModifiers = [
+      [0xa2, e.ctrlKey, 0x02],
+      [0x5b, e.metaKey, 0x08],
+      [0xa0, e.shiftKey, 0x01],
+      [0xa4, e.altKey, 0x04],
+    ];
+    for (const [rawVk, isHeld] of heldModifiers) {
+      if (!isHeld) continue;
+      const mappedVk = this._mapModifierVk(rawVk);
+      if (mappedVk === excludeVk || this.pressedVks.has(mappedVk)) continue;
+      this.pressedVks.add(mappedVk);
+      this.session.sendControlBinary(encodeKeyboardPacket(mappedVk, true, 0, 0));
+    }
+    this.releasedForPaste = false;
+  }
+
+  releaseAllInputs() {
+    this.onCancelPaste?.();
+    this.releasedForPaste = false;
+    this.releaseKeyboardInputs();
 
     for (const btn of this.pressedMouseButtons) {
       this.session.sendControlBinary(encodeMouseButtonPacket(btn, false));
@@ -418,14 +478,39 @@ export class StreamInputHandler {
       }
     }
 
+    const isCtrlOrMetaPaste =
+      e.code === 'KeyV' &&
+      (e.ctrlKey || e.metaKey) &&
+      !(e.ctrlKey && e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey;
+    const isShiftInsertPaste =
+      e.code === 'Insert' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if ((isCtrlOrMetaPaste || isShiftInsertPaste) && this.onPasteShortcut) {
+      const handled = this.onPasteShortcut(e, this._resolvePasteCombo(e));
+      if (handled) {
+        return;
+      }
+    }
+
+    this.onCancelPaste?.();
+
     const { vk, modifiers } = this._mapVkAndModifiers(e);
     if (!vk) return;
+
+    if (this.releasedForPaste) {
+      this._restoreModifiersAfterPaste(e, vk);
+    }
 
     e.preventDefault();
     e.stopPropagation();
 
     // Let host-side key repeat handle held repeats (src/input.cpp)
     if (e.repeat && this.pressedVks.has(vk)) return;
+
+    if ((e.code === 'KeyC' || e.code === 'KeyX') && (e.ctrlKey || e.metaKey) && !e.altKey) {
+      this.lastCopyCutKeyTime = performance.now();
+    }
 
     this.pressedVks.add(vk);
     if (e.metaKey && vk !== 0x5b && vk !== 0x5c && vk !== 0xa2 && vk !== 0xa3) {
@@ -436,6 +521,10 @@ export class StreamInputHandler {
 
   _handleKeyUp(e) {
     if (this._isEditableTarget(e.target) && !this.pressedVks.size) return;
+
+    if (this.releasedForPaste && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+      this.releasedForPaste = false;
+    }
 
     const { vk, modifiers } = this._mapVkAndModifiers(e);
     if (!vk) return;
@@ -618,6 +707,7 @@ export class StreamInputHandler {
   _handleMouseDown(e) {
     if (performance.now() - this.lastTouchTime < 500) return;
     if (this.isHudElement(e.target)) return;
+    this.onCancelPaste?.();
     if (this.targetEl && document.activeElement !== this.targetEl) {
       this.targetEl.focus({ preventScroll: true });
     }

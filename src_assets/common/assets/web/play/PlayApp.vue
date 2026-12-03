@@ -1238,7 +1238,16 @@ let wakeLockSentinel = null;
 let toastTimer = null;
 let resizeTimer = null;
 let scaleUpdateTimer = null;
+const isMacClient =
+  typeof navigator !== 'undefined' &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 let lastClipboardText = '';
+let lastClipboardPngSig = '';
+let pendingRemoteClipboardText = null;
+let clipboardReadState = 'unknown';
+let clipboardPermissionStatus = null;
+let pasteToken = 0;
+let pendingPaste = null;
 let userInitiatedDisconnect = false;
 
 const apps = computed(() => serverConfig.apps || []);
@@ -1502,20 +1511,95 @@ function base64ToBlob(base64, mimeType = 'image/png') {
   return new Blob([bytes], { type: mimeType });
 }
 
+function isEditableElement(el) {
+  if (!el || !el.tagName) return false;
+  const tag = el.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+function shouldGuardStageClipboardEvent(target) {
+  if (!isStreaming.value || !session) return false;
+  if (customButtonsEditing.value) return false;
+  if (isEditableElement(target) || isEditableElement(document.activeElement)) return false;
+  return true;
+}
+
+function pngSignature(base64) {
+  if (!base64) return '';
+  return `${base64.length}:${base64.slice(0, 32)}:${base64.slice(-32)}`;
+}
+
+function initClipboardPermissionMonitor() {
+  if (!navigator.permissions?.query) return;
+  navigator.permissions
+    .query({ name: 'clipboard-read' })
+    .then((status) => {
+      clipboardPermissionStatus = status;
+      clipboardReadState = status.state || 'unknown';
+      status.onchange = () => {
+        clipboardReadState = status.state || 'unknown';
+      };
+    })
+    .catch(() => {
+      clipboardReadState = 'unknown';
+    });
+}
+
+function cancelPendingPaste() {
+  pasteToken++;
+  if (pendingPaste?.fallbackTimer) {
+    clearTimeout(pendingPaste.fallbackTimer);
+  }
+  pendingPaste = null;
+}
+
+function isNativeClientPasteEvent(e) {
+  if (isMacClient) {
+    return e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.code === 'KeyV';
+  }
+  return (
+    (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'KeyV') ||
+    (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.code === 'Insert')
+  );
+}
+
+async function flushPendingRemoteClipboard() {
+  if (!pendingRemoteClipboardText || !form.enableClipboard || !navigator.clipboard?.writeText) {
+    return;
+  }
+  const text = pendingRemoteClipboardText;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (pendingRemoteClipboardText === text) {
+      pendingRemoteClipboardText = null;
+    }
+  } catch (_) {
+    // Keep pendingRemoteClipboardText for next user gesture or copy event
+  }
+}
+
 async function handleIncomingClipboardText(text) {
   if (!form.enableClipboard) return;
   lastClipboardText = text;
+  lastClipboardPngSig = '';
+  pendingRemoteClipboardText = text;
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
+      if (pendingRemoteClipboardText === text) {
+        pendingRemoteClipboardText = null;
+      }
     } catch (_) {
-      // Browser may block async clipboard write when document lacks focus
+      // Browser may block async clipboard write when document lacks focus or gesture
     }
   }
 }
 
 async function handleIncomingClipboardPng(base64) {
   if (!form.enableClipboard) return;
+  lastClipboardPngSig = pngSignature(base64);
+  lastClipboardText = '';
+  pendingRemoteClipboardText = null;
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
       const blob = base64ToBlob(base64, 'image/png');
@@ -1524,6 +1608,138 @@ async function handleIncomingClipboardPng(base64) {
       // Ignore permission errors
     }
   }
+}
+
+async function readLocalClipboardPayload(includeImages = true) {
+  if (includeImages && navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        if (item.types.includes('image/png')) {
+          const blob = await item.getType('image/png');
+          const base64 = await blobToBase64(blob);
+          if (base64) return { kind: 'png', base64 };
+        }
+        if (item.types.includes('text/plain')) {
+          const blob = await item.getType('text/plain');
+          const text = await blob.text();
+          if (text) return { kind: 'text', text };
+        }
+      }
+    } catch (_) {
+      // Fall through to readText
+    }
+  }
+
+  if (navigator.clipboard?.readText) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) return { kind: 'text', text };
+    } catch (_) {
+      // Clipboard read denied or unavailable
+    }
+  }
+
+  return null;
+}
+
+function sendRemotePasteCombo(combo) {
+  if (
+    !isStreaming.value ||
+    !session ||
+    !inputHandler ||
+    !document.hasFocus() ||
+    isEditableElement(document.activeElement)
+  ) {
+    return;
+  }
+  inputHandler.releaseKeyboardInputs();
+  inputHandler.sendKeyCombo(combo.modifierVks, combo.keyVk, combo.modifiersMask);
+}
+
+async function syncAndTriggerRemotePaste(payload, combo, token) {
+  if (token !== pasteToken || !isStreaming.value || !session || !document.hasFocus()) {
+    return;
+  }
+
+  let didSync = false;
+  if (payload?.kind === 'png' && payload.base64) {
+    const sig = pngSignature(payload.base64);
+    if (sig !== lastClipboardPngSig) {
+      lastClipboardPngSig = sig;
+      lastClipboardText = '';
+      pendingRemoteClipboardText = null;
+      didSync = Boolean(session.sendClipboardPng(payload.base64));
+    }
+  } else if (payload?.kind === 'text' && payload.text) {
+    if (payload.text !== lastClipboardText) {
+      lastClipboardText = payload.text;
+      lastClipboardPngSig = '';
+      pendingRemoteClipboardText = null;
+      didSync = Boolean(session.sendClipboardText(payload.text));
+    }
+  }
+
+  if (didSync) {
+    // Give the host clipboard worker (NSPasteboard) a brief window to apply the inbound item
+    await new Promise((resolve) => setTimeout(resolve, payload?.kind === 'png' ? 60 : 45));
+  }
+
+  if (token !== pasteToken || !isStreaming.value || !session || !document.hasFocus()) {
+    return;
+  }
+  sendRemotePasteCombo(combo);
+}
+
+function handlePasteShortcut(e, combo) {
+  if (!isStreaming.value || !session || !form.enableClipboard) {
+    return false;
+  }
+  if (e.repeat) {
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  }
+
+  // Case 1: Clipboard read already granted — sync without browser popup and send paste combo
+  if (
+    clipboardReadState === 'granted' &&
+    (navigator.clipboard?.read || navigator.clipboard?.readText)
+  ) {
+    cancelPendingPaste();
+    const token = ++pasteToken;
+    inputHandler?.markReleasedForPaste();
+    e.preventDefault();
+    e.stopPropagation();
+    readLocalClipboardPayload(true)
+      .then((payload) => syncAndTriggerRemotePaste(payload, combo, token))
+      .catch(() => {
+        if (token === pasteToken) {
+          sendRemotePasteCombo(combo);
+        }
+      });
+    return true;
+  }
+
+  // Case 2: Windowed mode without pre-granted Clipboard API permission —
+  // allow the trusted native browser 'paste' event to deliver clipboardData without prompts.
+  if (!document.fullscreenElement && isNativeClientPasteEvent(e)) {
+    cancelPendingPaste();
+    const token = ++pasteToken;
+    inputHandler?.markReleasedForPaste();
+    const fallbackTimer = setTimeout(() => {
+      if (pendingPaste && pendingPaste.token === token) {
+        pendingPaste = null;
+        sendRemotePasteCombo(combo);
+      }
+    }, 90);
+    pendingPaste = { token, combo, fallbackTimer };
+    return true;
+  }
+
+  // Case 3: Fullscreen keyboard lock (no native paste event) or non-native paste chord —
+  // forward keydown normally so existing shortcut behavior is preserved.
+  return false;
 }
 
 async function syncClipboardToHost(explicit = false) {
@@ -1536,6 +1752,8 @@ async function syncClipboardToHost(explicit = false) {
         if (item.types.includes('image/png')) {
           const blob = await item.getType('image/png');
           const base64 = await blobToBase64(blob);
+          lastClipboardPngSig = pngSignature(base64);
+          lastClipboardText = '';
           session.sendClipboardPng(base64);
           showHudToast('Clipboard image synced');
           return;
@@ -1545,6 +1763,7 @@ async function syncClipboardToHost(explicit = false) {
           const text = await blob.text();
           if (text) {
             lastClipboardText = text;
+            lastClipboardPngSig = '';
             session.sendClipboardText(text);
             showHudToast('Clipboard text synced');
             return;
@@ -1561,6 +1780,7 @@ async function syncClipboardToHost(explicit = false) {
       const text = await navigator.clipboard.readText();
       if (text && (explicit || text !== lastClipboardText)) {
         lastClipboardText = text;
+        lastClipboardPngSig = '';
         session.sendClipboardText(text);
         if (explicit) showHudToast('Clipboard text synced');
       }
@@ -1570,34 +1790,98 @@ async function syncClipboardToHost(explicit = false) {
   }
 }
 
-async function onWindowPaste(e) {
-  if (!isStreaming.value || !session || !form.enableClipboard) return;
-  const dt = e.clipboardData;
-  if (!dt) return;
+function onWindowPaste(e) {
+  if (!shouldGuardStageClipboardEvent(e.target)) return;
+  e.preventDefault();
 
-  if (dt.items) {
+  const activePending = pendingPaste;
+  pendingPaste = null;
+  if (activePending?.fallbackTimer) {
+    clearTimeout(activePending.fallbackTimer);
+  }
+
+  const combo = activePending?.combo || { modifierVks: [0x5b], keyVk: 0x56, modifiersMask: 0x08 };
+  const token = activePending ? activePending.token : ++pasteToken;
+
+  if (!form.enableClipboard) {
+    sendRemotePasteCombo(combo);
+    return;
+  }
+
+  // Extract clipboardData synchronously before the paste event finishes
+  const dt = e.clipboardData;
+  let pngBlob = null;
+  if (dt?.items) {
     for (const item of dt.items) {
       if (item.type === 'image/png') {
-        const blob = item.getAsFile();
-        if (blob) {
-          const base64 = await blobToBase64(blob);
-          session.sendClipboardPng(base64);
-          return;
-        }
+        pngBlob = item.getAsFile();
+        if (pngBlob) break;
       }
     }
   }
+  const text = dt ? dt.getData('text/plain') : '';
 
-  const text = dt.getData('text/plain');
-  if (text) {
-    lastClipboardText = text;
-    session.sendClipboardText(text);
+  if (pngBlob) {
+    blobToBase64(pngBlob)
+      .then((base64) => syncAndTriggerRemotePaste(base64 ? { kind: 'png', base64 } : null, combo, token))
+      .catch(() => {
+        if (token === pasteToken) {
+          sendRemotePasteCombo(combo);
+        }
+      });
+    return;
+  }
+
+  void syncAndTriggerRemotePaste(text ? { kind: 'text', text } : null, combo, token);
+}
+
+function onWindowCopy(e) {
+  if (!shouldGuardStageClipboardEvent(e.target)) return;
+  e.preventDefault();
+
+  if (pendingRemoteClipboardText && e.clipboardData?.setData) {
+    try {
+      e.clipboardData.setData('text/plain', pendingRemoteClipboardText);
+      pendingRemoteClipboardText = null;
+    } catch (_) {}
+  }
+
+  // If the browser intercepted Cmd/Ctrl+C or Edit -> Copy before keydown reached the stage,
+  // synthesize macOS Cmd+C on the host so the copy still executes remotely.
+  if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
+    inputHandler.sendKeyCombo([0x5b], 0x43, 0x08);
+  }
+}
+
+function onWindowCut(e) {
+  if (!shouldGuardStageClipboardEvent(e.target)) return;
+  e.preventDefault();
+
+  if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
+    inputHandler.sendKeyCombo([0x5b], 0x58, 0x08);
+  }
+}
+
+function onStageSelectOrDragStart(e) {
+  if (!shouldGuardStageClipboardEvent(e.target)) return;
+  if (stageRef.value && stageRef.value.contains(e.target) && !isHudElement(e.target)) {
+    e.preventDefault();
+  }
+}
+
+function onWindowPointerDown() {
+  if (isStreaming.value && pendingRemoteClipboardText) {
+    flushPendingRemoteClipboard();
   }
 }
 
 function onWindowFocus() {
   if (isStreaming.value && form.enableClipboard) {
-    syncClipboardToHost(false);
+    if (pendingRemoteClipboardText) {
+      flushPendingRemoteClipboard();
+    } else if (clipboardReadState === 'granted') {
+      syncClipboardToHost(false);
+    }
   }
   if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
     videoRef.value.muted = Boolean(form.muteAudio);
@@ -1608,6 +1892,7 @@ function onWindowFocus() {
 }
 
 function onWindowBlur() {
+  cancelPendingPaste();
   if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
     videoRef.value.muted = true;
   }
@@ -1821,6 +2106,8 @@ async function startStream() {
         togglePointerLock();
       },
       onShortcut: handleShortcut,
+      onPasteShortcut: handlePasteShortcut,
+      onCancelPaste: cancelPendingPaste,
       onTouchAnchor: (pt) => {
         if (pt && Number.isFinite(pt.y)) {
           lastTouchAnchorY = pt.y;
@@ -1941,7 +2228,10 @@ function toggleDrawer() {
   drawerOpen.value = !drawerOpen.value;
   inputHandler?.releaseAllInputs();
   if (!drawerOpen.value) {
-    stageRef.value?.focus();
+    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    stageRef.value?.focus({ preventScroll: true });
   }
 }
 
@@ -2334,6 +2624,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   clearTimeout(scaleUpdateTimer);
   scaleUpdateTimer = null;
   scaleUpdating.value = false;
+  cancelPendingPaste();
+  pendingRemoteClipboardText = null;
   releaseWakeLock();
   stopRenderer();
   if (inputHandler) {
@@ -2449,7 +2741,11 @@ function requestIdr() {
 
 function onFullscreenChange() {
   isFullscreen.value = Boolean(document.fullscreenElement);
-  if (!isFullscreen.value) {
+  if (isFullscreen.value) {
+    if (isStreaming.value && form.captureShortcuts !== 'never' && navigator.keyboard?.lock) {
+      navigator.keyboard.lock().catch(() => {});
+    }
+  } else {
     inputHandler?.releaseAllInputs();
     if (navigator.keyboard?.unlock) {
       try {
@@ -2502,6 +2798,7 @@ function onPageUnload() {
 onMounted(() => {
   loadSavedSettings();
   loadConfig();
+  initClipboardPermissionMonitor();
   window.addEventListener('resize', onResize);
   window.visualViewport?.addEventListener('resize', onVisualViewportChange);
   window.visualViewport?.addEventListener('scroll', onVisualViewportChange);
@@ -2509,11 +2806,21 @@ onMounted(() => {
   window.addEventListener('pagehide', onPageUnload);
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('blur', onWindowBlur);
-  window.addEventListener('paste', onWindowPaste);
+  window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
+  document.addEventListener('copy', onWindowCopy);
+  document.addEventListener('cut', onWindowCut);
+  document.addEventListener('paste', onWindowPaste);
+  document.addEventListener('selectstart', onStageSelectOrDragStart);
+  document.addEventListener('dragstart', onStageSelectOrDragStart);
   document.addEventListener('fullscreenchange', onFullscreenChange);
 });
 
 onBeforeUnmount(() => {
+  cancelPendingPaste();
+  if (clipboardPermissionStatus) {
+    clipboardPermissionStatus.onchange = null;
+    clipboardPermissionStatus = null;
+  }
   clearTimeout(toastTimer);
   clearTimeout(resizeTimer);
   clearTimeout(scaleUpdateTimer);
@@ -2527,7 +2834,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', onPageUnload);
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('blur', onWindowBlur);
-  window.removeEventListener('paste', onWindowPaste);
+  window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
+  document.removeEventListener('copy', onWindowCopy);
+  document.removeEventListener('cut', onWindowCut);
+  document.removeEventListener('paste', onWindowPaste);
+  document.removeEventListener('selectstart', onStageSelectOrDragStart);
+  document.removeEventListener('dragstart', onStageSelectOrDragStart);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
   onPageUnload();
 });
