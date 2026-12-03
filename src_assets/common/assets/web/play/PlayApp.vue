@@ -511,6 +511,7 @@
     </template>
 
     <!-- Full-viewport streaming stage -->
+    <div v-if="isStreaming" class="play-ios-status-fix" aria-hidden="true"></div>
     <div
       v-show="isStreaming"
       ref="stageRef"
@@ -3717,6 +3718,24 @@ onBeforeUnmount(() => {
 
 .play-root:fullscreen {
   background: #000;
+}
+
+.play-ios-status-fix {
+  display: none;
+}
+
+@media (display-mode: standalone) {
+  .play-ios-status-fix {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: min(10px, env(safe-area-inset-top, 0px));
+    background-color: #000000;
+    pointer-events: none;
+    z-index: 2147483647;
+  }
 }
 
 .play-stage {

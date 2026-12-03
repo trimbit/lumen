@@ -449,35 +449,46 @@ static BOOL waitForDisplayValidation(CGDirectDisplayID displayID, int expectedLo
 
 // Compatibility fallback for WindowServer versions that create a HiDPI
 // display in its LoDPI twin even when the preferred entry was supplied in
-// the settings array. This is intentionally never the primary path.
-static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
-                                   int expectedLogicalWidth, int expectedLogicalHeight,
-                                   int expectedPixelWidth, int expectedPixelHeight) {
+// the settings array. Retries across both direct and transactional CG display
+// configuration so cold-boot / post-wake WindowServer delays do not prematurely
+// downgrade a requested HiDPI session to 1x SDR.
+static CGDisplayModeRef copyMatchingDisplayMode(CGDirectDisplayID displayID,
+                                                int expectedLogicalWidth, int expectedLogicalHeight,
+                                                int expectedPixelWidth, int expectedPixelHeight,
+                                                int expectedFPS) {
   NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
   CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)opts);
-  if (!allModes) return NO;
+  if (!allModes) return NULL;
 
-  CGDisplayModeRef wanted = NULL;
+  CGDisplayModeRef best = NULL;
   for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
     CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
     if (CGDisplayModeGetWidth(mode) == (size_t)expectedLogicalWidth &&
         CGDisplayModeGetHeight(mode) == (size_t)expectedLogicalHeight &&
         CGDisplayModeGetPixelWidth(mode) == (size_t)expectedPixelWidth &&
         CGDisplayModeGetPixelHeight(mode) == (size_t)expectedPixelHeight) {
-      wanted = (CGDisplayModeRef)CFRetain(mode);
-      break;
+      const double rate = CGDisplayModeGetRefreshRate(mode);
+      if (!best) {
+        best = (CGDisplayModeRef)CFRetain(mode);
+      }
+      if (expectedFPS <= 0 || rate <= 0.0 || fabs(rate - (double)expectedFPS) <= 1.5) {
+        if (best != mode) {
+          CFRelease(best);
+          best = (CGDisplayModeRef)CFRetain(mode);
+        }
+        break;
+      }
     }
   }
-  if (!wanted) {
-    CFRelease(allModes);
-    return NO;
-  }
-
-  const CGError modeErr = CGDisplaySetDisplayMode(displayID, wanted, NULL);
-  fprintf(stderr, "[vd_helper] HiDPI compatibility mode switch: %d\n", modeErr);
-  CFRelease(wanted);
   CFRelease(allModes);
-  for (int waitedMs = 0; waitedMs < 500; waitedMs += 50) {
+  return best;
+}
+
+static BOOL waitForModeMatch(CGDirectDisplayID displayID,
+                             int expectedLogicalWidth, int expectedLogicalHeight,
+                             int expectedPixelWidth, int expectedPixelHeight,
+                             int maxWaitMs) {
+  for (int waitedMs = 0; waitedMs < maxWaitMs; waitedMs += 50) {
     usleep(50000);
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
     if (cur) {
@@ -488,11 +499,52 @@ static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
         CGDisplayModeGetPixelHeight(cur) == (size_t)expectedPixelHeight;
       CFRelease(cur);
       if (matched) {
-        break;
+        return YES;
       }
     }
   }
-  return YES;
+  return NO;
+}
+
+static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
+                                   int expectedLogicalWidth, int expectedLogicalHeight,
+                                   int expectedPixelWidth, int expectedPixelHeight,
+                                   int expectedFPS) {
+  for (int attempt = 1; attempt <= 3; ++attempt) {
+    CGDisplayModeRef wanted = copyMatchingDisplayMode(
+      displayID, expectedLogicalWidth, expectedLogicalHeight,
+      expectedPixelWidth, expectedPixelHeight, expectedFPS
+    );
+    if (!wanted) {
+      usleep(150000);
+      continue;
+    }
+
+    CGError modeErr = kCGErrorFailure;
+    if (attempt == 2) {
+      CGDisplayConfigRef cfg = NULL;
+      modeErr = CGBeginDisplayConfiguration(&cfg);
+      if (modeErr == kCGErrorSuccess && cfg) {
+        modeErr = CGConfigureDisplayWithDisplayMode(cfg, displayID, wanted, NULL);
+        if (modeErr == kCGErrorSuccess) {
+          modeErr = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        } else {
+          CGCancelDisplayConfiguration(cfg);
+        }
+      }
+      fprintf(stderr, "[vd_helper] HiDPI transactional mode switch (attempt %d): %d\n", attempt, modeErr);
+    } else {
+      modeErr = CGDisplaySetDisplayMode(displayID, wanted, NULL);
+      fprintf(stderr, "[vd_helper] HiDPI compatibility mode switch (attempt %d): %d\n", attempt, modeErr);
+    }
+    CFRelease(wanted);
+
+    if (waitForModeMatch(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                         expectedPixelWidth, expectedPixelHeight, 800)) {
+      return YES;
+    }
+  }
+  return NO;
 }
 
 static id makeDisplayMode(Class modeClass, unsigned int width, unsigned int height, double fps, BOOL hdr) {
@@ -670,7 +722,7 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
                                         backingWidth, backingHeight, fps, hidpi,
                                         150, 1000, YES);
   if (hidpi && !valid) {
-    tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight);
+    tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps);
     valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi, YES);
   }
   if (!valid && !hidpi) {
