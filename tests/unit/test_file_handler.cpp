@@ -6,6 +6,7 @@
 
 #include <format>
 #include <src/file_handler.h>
+#include <src/utility.h>
 
 struct FileHandlerParentDirectoryTest: testing::TestWithParam<std::tuple<std::string, std::string>> {};
 
@@ -80,14 +81,28 @@ Hey, hey, hey!
 
 TEST_P(FileHandlerTests, WriteFileTest) {
   auto [fileNum, content] = GetParam();
-  const std::string fileName = std::format("write_file_test_{}.txt", fileNum);
-  EXPECT_EQ(file_handler::write_file(fileName.c_str(), content), 0);
+  const auto testDir = platf::appdata() / "tests";
+  std::filesystem::create_directories(testDir);
+  const auto filePath = testDir / std::format("write_file_test_{}.txt", fileNum);
+  auto cleanup = util::fail_guard([&]() {
+    std::error_code ec;
+    std::filesystem::remove(filePath, ec);
+  });
+  EXPECT_EQ(file_handler::write_file(filePath.string().c_str(), content), 0);
+  EXPECT_EQ(file_handler::read_file(filePath.string().c_str()), content);
 }
 
 TEST_P(FileHandlerTests, ReadFileTest) {
   auto [fileNum, content] = GetParam();
-  const std::string fileName = std::format("write_file_test_{}.txt", fileNum);
-  EXPECT_EQ(file_handler::read_file(fileName.c_str()), content);
+  const auto testDir = platf::appdata() / "tests";
+  std::filesystem::create_directories(testDir);
+  const auto filePath = testDir / std::format("read_file_test_{}.txt", fileNum);
+  auto cleanup = util::fail_guard([&]() {
+    std::error_code ec;
+    std::filesystem::remove(filePath, ec);
+  });
+  ASSERT_EQ(file_handler::write_file(filePath.string().c_str(), content), 0);
+  EXPECT_EQ(file_handler::read_file(filePath.string().c_str()), content);
 }
 
 TEST(FileHandlerTests, ReadMissingFileTest) {
