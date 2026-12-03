@@ -366,8 +366,8 @@ export class WebRtcStreamSession {
 
     pc.oniceconnectionstatechange = () => {
       const iceState = pc.iceConnectionState;
-      if (iceState === 'failed') {
-        this.callbacks.onError?.('WebRTC ICE connection failed');
+      if (iceState === 'failed' || iceState === 'closed') {
+        this.callbacks.onError?.(`WebRTC ICE connection ${iceState}`);
       }
     };
 
@@ -733,6 +733,30 @@ export class WebRtcStreamSession {
   sendClipboardPng(base64) {
     if (typeof base64 !== 'string' || base64.length === 0) return false;
     return this.sendControlJson({ type: 'clipboard_png', base64 });
+  }
+
+  getConnectionHealth() {
+    if (this.closed || !this.pc) return 'closed';
+    const connState = this.pc.connectionState;
+    const iceState = this.pc.iceConnectionState;
+    const ctrlState = this.controlChannel?.readyState;
+    if (
+      connState === 'failed' ||
+      connState === 'closed' ||
+      iceState === 'failed' ||
+      iceState === 'closed' ||
+      ctrlState === 'closed' ||
+      ctrlState === 'closing'
+    ) {
+      return 'dead';
+    }
+    if (connState === 'disconnected' || iceState === 'disconnected') {
+      return 'disconnected';
+    }
+    if (connState === 'connecting' || connState === 'new') {
+      return 'connecting';
+    }
+    return 'healthy';
   }
 
   _startStatsLoop() {

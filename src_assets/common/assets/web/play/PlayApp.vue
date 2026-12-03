@@ -481,6 +481,11 @@
                     <input id="play-keep-awake" class="form-check-input" type="checkbox" v-model="form.keepAwake" :disabled="connecting" />
                     <label class="form-check-label" for="play-keep-awake">{{ $t('play.keep_awake') }}</label>
                   </div>
+
+                  <div class="form-check form-switch">
+                    <input id="play-auto-reconnect" class="form-check-input" type="checkbox" v-model="form.autoReconnect" :disabled="connecting" />
+                    <label class="form-check-label" for="play-auto-reconnect">{{ $t('play.auto_reconnect') }}</label>
+                  </div>
                 </div>
               </div>
 
@@ -1314,11 +1319,37 @@
       <div v-if="connectionLost" ref="reconnectRef" class="play-reconnect-backdrop">
         <div class="play-reconnect-card">
           <h5 class="mb-2">{{ $t('play.connection_lost') }}</h5>
-          <p class="small text-secondary mb-3">{{ $t('play.connection_lost_desc') }}</p>
-          <div class="d-flex justify-content-center gap-2">
+          <p class="small text-secondary mb-2">
+            <template v-if="reconnecting || reconnectState.status === 'attempting'">
+              {{ $t('play.auto_reconnecting', { attempt: Math.max(1, reconnectState.attempt), max: reconnectState.maxAttempts }) }}
+            </template>
+            <template v-else-if="reconnectState.status === 'scheduled'">
+              {{
+                $t('play.auto_reconnect_countdown', {
+                  seconds: Math.max(1, reconnectState.countdownSec),
+                  attempt: Math.min(reconnectState.attempt + 1, reconnectState.maxAttempts),
+                  max: reconnectState.maxAttempts,
+                })
+              }}
+            </template>
+            <template v-else-if="reconnectState.status === 'waiting_online'">
+              {{ $t('play.auto_reconnect_waiting_online') }}
+            </template>
+            <template v-else-if="reconnectState.status === 'waiting_foreground'">
+              {{ $t('play.auto_reconnect_waiting_foreground') }}
+            </template>
+            <template v-else-if="reconnectState.status === 'exhausted'">
+              {{ $t('play.auto_reconnect_exhausted') }}
+            </template>
+            <template v-else>
+              {{ $t('play.connection_lost_desc') }}
+            </template>
+          </p>
+          <p v-if="reconnectState.lastError" class="small text-warning mb-3">{{ reconnectState.lastError }}</p>
+          <div class="d-flex justify-content-center gap-2 mt-2">
             <button type="button" class="btn btn-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="reconnecting" @click="reconnectStream">
               <RotateCcw :size="14" :class="{ 'spin-icon': reconnecting }" />
-              <span>{{ $t('play.reconnect') }}</span>
+              <span>{{ reconnecting ? $t('play.reconnecting_now') : $t('play.reconnect') }}</span>
             </button>
             <button type="button" class="btn btn-outline-light btn-sm" @click="disconnectStream">
               {{ $t('play.back_to_setup') }}
@@ -1422,6 +1453,7 @@ import {
   saveHudConfig,
 } from './hud_config.js';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
+import { ReconnectController } from './reconnect_controller.js';
 import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
@@ -1492,6 +1524,7 @@ const DEFAULT_FORM = {
   volume: 100,
   muteOnFocusLoss: false,
   keepAwake: false,
+  autoReconnect: true,
   enableMic: false,
   mouseMode: 'desktop',
   hideLocalCursor: true,
@@ -1516,6 +1549,13 @@ const isStreaming = ref(false);
 const connectionState = ref('new');
 const connectionLost = ref(false);
 const reconnecting = ref(false);
+const reconnectState = reactive({
+  status: 'idle',
+  attempt: 0,
+  maxAttempts: 5,
+  countdownSec: 0,
+  lastError: '',
+});
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
@@ -1974,6 +2014,7 @@ function loadSavedSettings() {
     if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 100) form.volume = saved.volume;
     if (typeof saved.muteOnFocusLoss === 'boolean') form.muteOnFocusLoss = saved.muteOnFocusLoss;
     if (typeof saved.keepAwake === 'boolean') form.keepAwake = saved.keepAwake;
+    if (typeof saved.autoReconnect === 'boolean') form.autoReconnect = saved.autoReconnect;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
     if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
@@ -2536,12 +2577,20 @@ async function releaseWakeLock() {
   }
 }
 
-async function startStream() {
-  if (connecting.value || isStreaming.value) return;
-  errorMsg.value = '';
-  warningMsg.value = '';
-  connectionLost.value = false;
-  userInitiatedDisconnect = false;
+async function startStream(opts = {}) {
+  const isReconnect = Boolean(opts?.isReconnect);
+  if (connecting.value || (!isReconnect && isStreaming.value)) {
+    return { ok: false, error: 'Stream is already connecting' };
+  }
+  if (!isReconnect) {
+    reconnectController.cancel();
+    errorMsg.value = '';
+    warningMsg.value = '';
+    connectionLost.value = false;
+    userInitiatedDisconnect = false;
+  } else {
+    warningMsg.value = '';
+  }
   connecting.value = true;
   connectionState.value = 'connecting';
 
@@ -2557,12 +2606,21 @@ async function startStream() {
 
   const newSession = new WebRtcStreamSession({
     onStateChange: (state) => {
+      if (session !== newSession) return;
       connectionState.value = state;
       if (state === 'connected') {
         connectionLost.value = false;
+        reconnectController.onConnected();
+      } else if (state === 'disconnected' && isStreaming.value && !userInitiatedDisconnect) {
+        reconnectController.onDisconnected();
       } else if ((state === 'failed' || state === 'closed') && isStreaming.value && !userInitiatedDisconnect) {
-        connectionLost.value = true;
-        releaseAllSessionInputs();
+        handleUnexpectedDisconnect(`WebRTC connection ${state}`);
+      }
+    },
+    onChannelClose: (channelName) => {
+      if (session !== newSession) return;
+      if (channelName === 'control' && isStreaming.value && !userInitiatedDisconnect) {
+        handleUnexpectedDisconnect('Control channel closed');
       }
     },
     onStats: (s) => {
@@ -2669,9 +2727,10 @@ async function startStream() {
       warningMsg.value = msg;
     },
     onError: (msg) => {
+      if (session !== newSession) return;
       if (isStreaming.value) {
         if (!userInitiatedDisconnect) {
-          connectionLost.value = true;
+          handleUnexpectedDisconnect(msg);
         }
         showHudToast(msg);
       } else {
@@ -2700,7 +2759,7 @@ async function startStream() {
       }
     }
 
-    if (isUnmounted || session !== newSession) return;
+    if (isUnmounted || session !== newSession) return { ok: false, error: 'Session cancelled' };
 
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
     liveBitrateMbps.value = bitrateMbps;
@@ -2735,28 +2794,33 @@ async function startStream() {
       if (result && (isUnmounted || session !== newSession)) {
         await newSession.disconnect({ beacon: false, notifyServer: true }).catch(() => {});
       }
-      return;
+      return { ok: false, error: 'Session cancelled' };
     }
     negotiated.value = result.negotiated;
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
     isStreaming.value = true;
-    closeActiveDrawer('hud', { restoreFocus: false });
+    connectionLost.value = false;
+    if (!isReconnect) {
+      closeActiveDrawer('hud', { restoreFocus: false });
+      hudState.value =
+        form.hudMode === 'icon'
+          ? 'icon'
+          : form.hudMode === 'collapsed'
+            ? 'compact'
+            : 'expanded';
+    }
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
-    hudState.value =
-      form.hudMode === 'icon'
-        ? 'icon'
-        : form.hudMode === 'collapsed'
-          ? 'compact'
-          : 'expanded';
     hudKeysOpen.value = false;
     if (form.keepAwake) {
       acquireWakeLock();
     }
 
     await nextTick();
-    if (isUnmounted || session !== newSession || !isStreaming.value) return;
+    if (isUnmounted || session !== newSession || !isStreaming.value) {
+      return { ok: false, error: 'Session cancelled' };
+    }
     if (typeof window !== 'undefined') {
       window.scrollTo(0, 0);
     }
@@ -2769,7 +2833,9 @@ async function startStream() {
     clampHudPosition();
     stageRef.value?.focus();
     await newSession.ensureVideoPlayback();
-    if (isUnmounted || session !== newSession || !isStreaming.value) return;
+    if (isUnmounted || session !== newSession || !isStreaming.value) {
+      return { ok: false, error: 'Session cancelled' };
+    }
     startRendererIfNeeded();
 
     inputHandler = new StreamInputHandler({
@@ -2807,16 +2873,23 @@ async function startStream() {
     });
     inputHandler.attach();
 
-    if (form.displayMode === 'fullscreen' && !document.fullscreenElement) {
+    if (!isReconnect && form.displayMode === 'fullscreen' && !document.fullscreenElement) {
       toggleFullscreen();
     } else if (form.captureShortcuts === 'always' && navigator.keyboard?.lock) {
       navigator.keyboard.lock().catch(() => {});
     }
+    return { ok: true };
   } catch (err) {
+    const msg = err?.message || 'Failed to establish WebRTC session';
     if (session === newSession && !isUnmounted) {
-      errorMsg.value = err?.message || 'Failed to establish WebRTC session';
-      await cleanupLocalSession({ notifyServer: false });
+      if (isReconnect) {
+        await cleanupLocalSession({ beacon: false, notifyServer: false, keepStage: true });
+      } else {
+        errorMsg.value = msg;
+        await cleanupLocalSession({ notifyServer: false });
+      }
     }
+    return { ok: false, error: msg };
   } finally {
     connecting.value = false;
   }
@@ -3412,18 +3485,66 @@ function handleShortcut(action, payload = null) {
   }
 }
 
-async function reconnectStream() {
-  if (reconnecting.value) return;
-  reconnecting.value = true;
-  try {
-    await cleanupLocalSession({ beacon: false, notifyServer: false });
-    await startStream();
-  } finally {
-    reconnecting.value = false;
+function handleUnexpectedDisconnect(reason = '') {
+  connectionLost.value = true;
+  releaseAllSessionInputs();
+  reconnectController.onConnectionLost(reason);
+}
+
+function handleForegroundHealthyResume() {
+  if (!isStreaming.value || !session) return;
+  session.ensureVideoPlayback();
+  session.requestIdr();
+  startRendererIfNeeded();
+  if (form.keepAwake && !wakeLockSentinel) {
+    acquireWakeLock();
+  }
+  if (form.enableClipboard) {
+    if (pendingRemoteClipboardText) {
+      flushPendingRemoteClipboard();
+    } else if (clipboardReadState === 'granted') {
+      syncClipboardToHost(false);
+    }
   }
 }
 
-async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
+async function performReconnectAttempt() {
+  connectionLost.value = true;
+  await cleanupLocalSession({ beacon: true, notifyServer: true, keepStage: true });
+  if (isUnmounted || userInitiatedDisconnect || !isStreaming.value) {
+    return { ok: false, error: 'Reconnect cancelled' };
+  }
+  return startStream({ isReconnect: true });
+}
+
+const reconnectController = new ReconnectController({
+  isEnabled: () => Boolean(form.autoReconnect),
+  shouldReconnect: () => isStreaming.value && !userInitiatedDisconnect && !isUnmounted,
+  isHidden: () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  isOnline: () => (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true),
+  getHealth: () => (session ? session.getConnectionHealth() : 'closed'),
+  doReconnect: () => performReconnectAttempt(),
+  onResumeHealthy: () => handleForegroundHealthyResume(),
+  onStateChange: (snap) => {
+    reconnectState.status = snap.status;
+    reconnectState.attempt = snap.attempt;
+    reconnectState.maxAttempts = snap.maxAttempts;
+    reconnectState.countdownSec = snap.countdownSec;
+    reconnectState.lastError = snap.lastError;
+    reconnecting.value = snap.status === 'attempting';
+  },
+});
+
+async function reconnectStream() {
+  if (reconnecting.value) return;
+  if (isStreaming.value && !userInitiatedDisconnect) {
+    reconnectController.triggerManualReconnect();
+    return;
+  }
+  await startStream();
+}
+
+async function cleanupLocalSession({ beacon = false, notifyServer = true, keepStage = false } = {}) {
   clearTimeout(resizeTimer);
   resizeTimer = null;
   clearTimeout(orientationTimer);
@@ -3447,20 +3568,25 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
     activeSession.value = null;
     await active.disconnect({ beacon, notifyServer });
   }
-  if (document.fullscreenElement) {
+  if (!keepStage && document.fullscreenElement) {
     try {
       await document.exitFullscreen();
     } catch (_) {}
   }
-  if (navigator.keyboard?.unlock) {
+  if (!keepStage && navigator.keyboard?.unlock) {
     try {
       navigator.keyboard.unlock();
     } catch (_) {}
   }
-  isStreaming.value = false;
-  connectionLost.value = false;
-  if (activeDrawer.value !== 'files') {
-    activeDrawer.value = null;
+  if (!keepStage) {
+    isStreaming.value = false;
+    connectionLost.value = false;
+    if (activeDrawer.value !== 'files') {
+      activeDrawer.value = null;
+    }
+    isFullscreen.value = false;
+  } else {
+    connectionLost.value = true;
   }
   hudKeysOpen.value = false;
   softKeyboardOpen.value = false;
@@ -3478,9 +3604,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   hasActiveMic.value = false;
   micMuted.value = false;
   isPointerLocked.value = false;
-  isFullscreen.value = false;
   negotiated.value = null;
-  connectionState.value = 'new';
+  connectionState.value = keepStage ? 'connecting' : 'new';
   stats.fps = 0;
   stats.bitrateMbps = 0;
   stats.rttMs = 0;
@@ -3500,6 +3625,7 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
 
 async function disconnectStream() {
   userInitiatedDisconnect = true;
+  reconnectController.cancel();
   await cleanupLocalSession({ beacon: false, notifyServer: true });
 }
 
@@ -3630,6 +3756,42 @@ function onPageUnload() {
   }
 }
 
+function onPageHide() {
+  const shouldResumeOnReturn = isStreaming.value && !userInitiatedDisconnect && !isUnmounted;
+  onPageUnload();
+  if (shouldResumeOnReturn) {
+    connectionLost.value = true;
+    connectionState.value = 'closed';
+    reconnectController.markPendingForegroundReconnect();
+  }
+}
+
+function onPageShow() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    reconnectController.onForegroundResume();
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState === 'hidden') {
+    if (isStreaming.value) {
+      releaseAllSessionInputs();
+    }
+    reconnectController.onVisibilityHidden();
+  } else {
+    reconnectController.onForegroundResume();
+  }
+}
+
+function onNetworkOnline() {
+  reconnectController.onOnline();
+}
+
+function onNetworkOffline() {
+  reconnectController.onOffline();
+}
+
 watch(hudKeysOpen, () => {
   nextTick(() => {
     clampHudPosition();
@@ -3646,7 +3808,11 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', onVisualViewportChange);
   window.visualViewport?.addEventListener('scroll', onVisualViewportChange);
   window.addEventListener('beforeunload', onPageUnload);
-  window.addEventListener('pagehide', onPageUnload);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('online', onNetworkOnline);
+  window.addEventListener('offline', onNetworkOffline);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
@@ -3660,6 +3826,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  reconnectController.destroy();
   cancelPendingPaste();
   if (clipboardPermissionStatus) {
     clipboardPermissionStatus.onchange = null;
@@ -3681,7 +3848,11 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', onVisualViewportChange);
   window.visualViewport?.removeEventListener('scroll', onVisualViewportChange);
   window.removeEventListener('beforeunload', onPageUnload);
-  window.removeEventListener('pagehide', onPageUnload);
+  window.removeEventListener('pagehide', onPageHide);
+  window.removeEventListener('pageshow', onPageShow);
+  window.removeEventListener('online', onNetworkOnline);
+  window.removeEventListener('offline', onNetworkOffline);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
