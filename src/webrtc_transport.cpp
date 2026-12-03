@@ -25,6 +25,8 @@
 // lib includes
 #include <boost/asio/ip/address.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <rtc/rtc.hpp>
 
 // local includes
@@ -296,14 +298,32 @@ namespace webrtc {
       std::string mid = "0";
       int h265_pt = -1;
       int h265_rtx_pt = -1;
+      bool h265_remb = false;
       int h264_pt = -1;
       std::string h264_fmtp;
       int h264_rtx_pt = -1;
+      bool h264_remb = false;
       std::string offered_codecs;
       std::uint8_t playout_delay_ext_id = 0;
       std::uint8_t abs_send_time_ext_id = 0;
       std::uint8_t mid_ext_id = 0;
     };
+
+    bool has_rtcp_fb(const std::vector<std::string> &fbs, std::string_view token) {
+      for (const auto &fb : fbs) {
+        std::string_view sv = fb;
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+          sv.remove_prefix(1);
+        }
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+          sv.remove_suffix(1);
+        }
+        if (iequals_ascii(sv, token)) {
+          return true;
+        }
+      }
+      return false;
+    }
 
     int h264_profile_rank(const std::string &lower_fmtp) {
       const auto pos = lower_fmtp.find("profile-level-id=");
@@ -387,6 +407,7 @@ namespace webrtc {
               }
             } else if ((iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) && video_info.h265_pt < 0) {
               video_info.h265_pt = pt;
+              video_info.h265_remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
             } else if (iequals_ascii(rm->format, "H264")) {
               std::string joined_fmtp;
               for (const auto &f : rm->fmtps) {
@@ -397,16 +418,19 @@ namespace webrtc {
               }
               const auto lower_fmtp = to_lower_ascii(joined_fmtp);
               const bool pm1 = lower_fmtp.find("packetization-mode=1") != std::string::npos;
+              const bool remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
               if (pm1) {
                 const int rank = h264_profile_rank(lower_fmtp);
                 if (rank > best_h264_rank) {
                   best_h264_rank = rank;
                   video_info.h264_pt = pt;
                   video_info.h264_fmtp = joined_fmtp;
+                  video_info.h264_remb = remb;
                 }
               } else if (fallback_h264_pt < 0) {
                 fallback_h264_pt = pt;
                 fallback_h264_fmtp = joined_fmtp;
+                video_info.h264_remb = remb;
               }
             }
           }
@@ -518,15 +542,18 @@ namespace webrtc {
     public:
       using nack_callback_t = std::function<void(const std::vector<std::uint16_t> &, const rtc::message_callback &)>;
       using pli_callback_t = std::function<void()>;
+      using remb_callback_t = std::function<void(std::uint64_t)>;
 
       video_rtcp_handler_t(
         std::uint32_t media_ssrc,
         nack_callback_t on_nack,
-        pli_callback_t on_pli
+        pli_callback_t on_pli,
+        remb_callback_t on_remb = {}
       ):
           media_ssrc_ {media_ssrc},
           on_nack_ {std::move(on_nack)},
-          on_pli_ {std::move(on_pli)} {}
+          on_pli_ {std::move(on_pli)},
+          on_remb_ {std::move(on_remb)} {}
 
       void outgoing(rtc::message_vector &messages, [[maybe_unused]] const rtc::message_callback &send) override {
         for (auto &msg : messages) {
@@ -575,6 +602,11 @@ namespace webrtc {
               if (on_pli_) {
                 on_pli_();
               }
+            } else if (pt == 206 && fmt == 15 && on_remb_) {
+              // Receiver Estimated Maximum Bitrate (REMB)
+              if (const auto remb_bps = parse_rtcp_remb_bps(msg->data() + offset, pkt_len, media_ssrc_)) {
+                on_remb_(*remb_bps);
+              }
             }
 
             offset += pkt_len;
@@ -586,6 +618,7 @@ namespace webrtc {
       std::uint32_t media_ssrc_;
       nack_callback_t on_nack_;
       pli_callback_t on_pli_;
+      remb_callback_t on_remb_;
     };
 
     class webrtc_session_sink_t final: public session_sink_t, public std::enable_shared_from_this<webrtc_session_sink_t> {
@@ -600,6 +633,7 @@ namespace webrtc {
         double scale = 1.0;
         int packetsize = 1120;
         int initial_video_bitrate_kbps = 15000;
+        int configured_total_bitrate_kbps = 20000;
         std::uint8_t video_pt = 96;
         std::uint8_t video_rtx_pt = 0;
         bool rtx_negotiated = false;
@@ -681,12 +715,24 @@ namespace webrtc {
               if (auto self = self_weak.lock()) {
                 self->request_idr_throttled();
               }
+            },
+            [self_weak](std::uint64_t remb_bps) {
+              if (auto self = self_weak.lock()) {
+                self->handle_remb(remb_bps);
+              }
             }
           );
           video_track_->setMediaHandler(rtcp_handler);
           video_track_->onOpen([self_weak]() {
             if (auto self = self_weak.lock()) {
               self->video_open_.store(true, std::memory_order_release);
+              {
+                std::lock_guard lg {self->remb_mutex_};
+                const auto now = std::chrono::steady_clock::now();
+                self->remb_controller_.mark_started(now);
+                self->last_send_rate_sample_time_ = now;
+                self->last_send_rate_sample_bytes_ = self->total_video_wire_bytes_sent_.load(std::memory_order_relaxed);
+              }
               BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: video track open"sv;
               self->request_idr_now();
             }
@@ -1212,15 +1258,24 @@ namespace webrtc {
           const int render_w = msg.value("renderWidth", 0);
           const int render_h = msg.value("renderHeight", 0);
           const double dpr = msg.value("dpr", 1.0);
+          const std::string ice_route = msg.value("iceRoute", std::string {});
+          const auto now = std::chrono::steady_clock::now();
+          int remb_cap_kbps = 0;
+          int last_remb_kbps = 0;
           {
-            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard lg {remb_mutex_};
+            remb_cap_kbps = remb_controller_.fresh_cap_kbps(now);
+            last_remb_kbps = remb_controller_.last_remb_kbps();
+          }
+          {
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
               last_stats_log_ = now;
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << fps
                               << " rx="sv << rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
-                              << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
+                              << "Kbps remb="sv << last_remb_kbps << "Kbps rtt="sv << rtt_ms << "ms dec="sv << decode_ms
                               << "ms jb="sv << jb_ms << "ms jitter="sv << jitter_ms << "ms loss="sv << loss_pct << '%'
                               << " drop="sv << dropped << " frz="sv << freezes
+                              << " ice="sv << (ice_route.empty() ? "unknown"sv : std::string_view(ice_route))
                               << " vid="sv << video_w << 'x' << video_h
                               << " ren="sv << render_w << 'x' << render_h << '@' << dpr << 'x';
             }
@@ -1236,7 +1291,9 @@ namespace webrtc {
                 .decode_fps = fps,
                 .dropped_frames = 0,
                 .current_bitrate_kbps = cur_bitrate,
-              }
+                .remb_cap_kbps = remb_cap_kbps,
+              },
+              now
             );
             if (action.new_bitrate_kbps > 0) {
               BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
@@ -1519,6 +1576,7 @@ namespace webrtc {
             try {
               if (video_track_ && video_track_->isOpen()) {
                 video_track_->send(*pkt);
+                total_video_wire_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
                 ++sr_packet_count_;
                 sr_octet_count_ += static_cast<std::uint32_t>(wire_bytes > 12 ? wire_bytes - 12 : 0);
                 sent_any = true;
@@ -1635,8 +1693,86 @@ namespace webrtc {
         }).detach();
       }
 
+      void handle_remb(std::uint64_t remb_bps) {
+        if (closed_.load(std::memory_order_acquire) || !video_open_.load(std::memory_order_acquire)) {
+          return;
+        }
+
+        auto ss = lock_stream_session();
+        if (!ss) {
+          return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+        const int host_max = (config::video.max_bitrate > 0) ?
+                               std::min(cfg_.configured_total_bitrate_kbps, config::video.max_bitrate) :
+                               cfg_.configured_total_bitrate_kbps;
+        const int max_bitrate = std::max(dynamic_param::min_bitrate_kbps, std::max(host_max, cur_bitrate));
+        const int min_bitrate = std::min(2000, max_bitrate);
+
+        remb_decision_t decision {};
+        {
+          std::lock_guard lg {remb_mutex_};
+          const std::uint64_t total_bytes = total_video_wire_bytes_sent_.load(std::memory_order_relaxed);
+          double recent_send_kbps = 0.0;
+          if (last_send_rate_sample_time_ != std::chrono::steady_clock::time_point {}) {
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send_rate_sample_time_).count();
+            if (dt_ms >= 200) {
+              const std::uint64_t delta_bytes = (total_bytes >= last_send_rate_sample_bytes_) ?
+                                                  (total_bytes - last_send_rate_sample_bytes_) :
+                                                  0;
+              recent_send_kbps = (static_cast<double>(delta_bytes) * 8.0) / static_cast<double>(dt_ms);
+              last_send_rate_kbps_ = recent_send_kbps;
+              last_send_rate_sample_time_ = now;
+              last_send_rate_sample_bytes_ = total_bytes;
+            } else {
+              recent_send_kbps = last_send_rate_kbps_;
+            }
+          } else {
+            last_send_rate_sample_time_ = now;
+            last_send_rate_sample_bytes_ = total_bytes;
+          }
+
+          decision = remb_controller_.on_remb(
+            remb_bps,
+            cur_bitrate,
+            min_bitrate,
+            max_bitrate,
+            recent_send_kbps,
+            now
+          );
+        }
+
+        if (!enable_abr_.load(std::memory_order_relaxed) && !config::stream.auto_bitrate) {
+          return;
+        }
+
+        if (decision.new_bitrate_kbps > 0) {
+          const auto key = stream::session::client_key(*ss);
+          BOOST_LOG(info) << "WebRTC REMB ["sv << cfg_.session_id << "]: est="sv << decision.smoothed_remb_kbps
+                          << "Kbps -> bitrate "sv << decision.new_bitrate_kbps << "Kbps"sv;
+          stream::session::set_session_bitrate(key, decision.new_bitrate_kbps, false);
+          abr::sync_bitrate(key, decision.new_bitrate_kbps, now);
+          send_control_json({
+            {"type", "bitrate"},
+            {"ok", true},
+            {"bitrateKbps", decision.new_bitrate_kbps},
+            {"reason", "remb"},
+            {"rembKbps", decision.smoothed_remb_kbps},
+          });
+        }
+      }
+
       std::mutex gate_mutex_;
       frame_gate_t frame_gate_;
+
+      std::mutex remb_mutex_;
+      remb_controller_t remb_controller_;
+      std::atomic<std::uint64_t> total_video_wire_bytes_sent_ {0};
+      std::chrono::steady_clock::time_point last_send_rate_sample_time_ {};
+      std::uint64_t last_send_rate_sample_bytes_ = 0;
+      double last_send_rate_kbps_ = 0.0;
 
       std::mutex resize_mutex_;
       int pending_resize_w_ {0};
@@ -1737,6 +1873,383 @@ namespace webrtc {
     }
 
     return origin_auth.host == host_auth.host && origin_auth.port == host_auth.port;
+  }
+
+  std::optional<port_range_t> parse_port_range(std::string_view text) {
+    text = trim_ascii(text);
+    if (text.empty()) {
+      return std::nullopt;
+    }
+
+    auto parse_u16 = [](std::string_view sv) -> std::optional<std::uint16_t> {
+      sv = trim_ascii(sv);
+      if (sv.empty()) {
+        return std::nullopt;
+      }
+      std::uint32_t val = 0;
+      for (char ch : sv) {
+        if (ch < '0' || ch > '9') {
+          return std::nullopt;
+        }
+        val = val * 10u + static_cast<std::uint32_t>(ch - '0');
+        if (val > 65535u) {
+          return std::nullopt;
+        }
+      }
+      if (val < 1024u) {
+        return std::nullopt;
+      }
+      return static_cast<std::uint16_t>(val);
+    };
+
+    const auto dash = text.find('-');
+    if (dash == std::string_view::npos) {
+      const auto port = parse_u16(text);
+      if (!port) {
+        return std::nullopt;
+      }
+      return port_range_t {*port, *port};
+    }
+
+    if (text.find('-', dash + 1) != std::string_view::npos) {
+      return std::nullopt;
+    }
+
+    const auto begin = parse_u16(text.substr(0, dash));
+    const auto end = parse_u16(text.substr(dash + 1));
+    if (!begin || !end || *begin > *end) {
+      return std::nullopt;
+    }
+    return port_range_t {*begin, *end};
+  }
+
+  std::pair<std::string, std::string> generate_turn_rest_credentials(
+    std::string_view secret,
+    std::int64_t now_epoch_sec,
+    std::int64_t ttl_sec,
+    std::string_view user_tag
+  ) {
+    if (secret.empty()) {
+      return {};
+    }
+    if (ttl_sec <= 0) {
+      ttl_sec = 3600;
+    }
+    if (now_epoch_sec <= 0) {
+      now_epoch_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()
+      )
+                        .count();
+    }
+
+    const std::int64_t expiry = now_epoch_sec + ttl_sec;
+    std::string username = std::to_string(expiry);
+    if (!user_tag.empty()) {
+      username.push_back(':');
+      username.append(user_tag.data(), user_tag.size());
+    }
+
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest {};
+    unsigned int digest_len = 0;
+    if (!HMAC(
+          EVP_sha1(),
+          secret.data(),
+          static_cast<int>(secret.size()),
+          reinterpret_cast<const unsigned char *>(username.data()),
+          username.size(),
+          digest.data(),
+          &digest_len
+        ) ||
+        digest_len == 0) {
+      return {};
+    }
+
+    std::string credential(((digest_len + 2u) / 3u) * 4u, '\0');
+    const int encoded_len = EVP_EncodeBlock(
+      reinterpret_cast<unsigned char *>(credential.data()),
+      digest.data(),
+      static_cast<int>(digest_len)
+    );
+    if (encoded_len <= 0) {
+      return {};
+    }
+    credential.resize(static_cast<std::size_t>(encoded_len));
+    return {std::move(username), std::move(credential)};
+  }
+
+  std::vector<ice_server_entry_t> resolve_ice_servers(
+    std::string_view servers_spec,
+    std::string_view static_username,
+    std::string_view static_password,
+    std::string_view turn_secret,
+    std::int64_t now_epoch_sec
+  ) {
+    std::vector<ice_server_entry_t> out;
+    if (servers_spec.empty()) {
+      return out;
+    }
+
+    std::pair<std::string, std::string> ephemeral_creds;
+    if (!turn_secret.empty()) {
+      ephemeral_creds = generate_turn_rest_credentials(turn_secret, now_epoch_sec);
+    }
+
+    std::size_t pos = 0;
+    while (pos < servers_spec.size()) {
+      while (pos < servers_spec.size()) {
+        const unsigned char c = static_cast<unsigned char>(servers_spec[pos]);
+        if (c == ',' || c == ';' || std::isspace(c)) {
+          ++pos;
+        } else {
+          break;
+        }
+      }
+      if (pos >= servers_spec.size()) {
+        break;
+      }
+
+      std::size_t end = pos;
+      while (end < servers_spec.size()) {
+        const unsigned char c = static_cast<unsigned char>(servers_spec[end]);
+        if (c == ',' || c == ';' || std::isspace(c)) {
+          break;
+        }
+        ++end;
+      }
+
+      std::string_view token = servers_spec.substr(pos, end - pos);
+      pos = end;
+
+      const auto colon = token.find(':');
+      if (colon == std::string_view::npos || colon == 0 || colon + 1 >= token.size()) {
+        continue;
+      }
+
+      const std::string scheme = to_lower_ascii(token.substr(0, colon));
+      const bool is_stun = (scheme == "stun" || scheme == "stuns");
+      const bool is_turn = (scheme == "turn" || scheme == "turns");
+      if (!is_stun && !is_turn) {
+        continue;
+      }
+
+      std::string_view rest = token.substr(colon + 1);
+      if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/') {
+        rest.remove_prefix(2);
+      }
+      if (rest.empty()) {
+        continue;
+      }
+
+      // Extract optional inline user:pass@ prefix so browser RTCIceServer.urls stays clean
+      std::string inline_user;
+      std::string inline_pass;
+      const auto query_pos = rest.find('?');
+      const std::string_view authority_part = (query_pos == std::string_view::npos) ? rest : rest.substr(0, query_pos);
+      const auto at_pos = authority_part.rfind('@');
+      if (at_pos != std::string_view::npos) {
+        const std::string_view userinfo = authority_part.substr(0, at_pos);
+        const auto sep = userinfo.find(':');
+        if (sep != std::string_view::npos) {
+          inline_user.assign(userinfo.substr(0, sep));
+          inline_pass.assign(userinfo.substr(sep + 1));
+        } else {
+          inline_user.assign(userinfo);
+        }
+        rest.remove_prefix(at_pos + 1);
+      }
+      if (rest.empty()) {
+        continue;
+      }
+
+      ice_server_entry_t entry;
+      entry.url = scheme + ":" + std::string(rest);
+      entry.is_turn = is_turn;
+
+      if (is_turn) {
+        if (!ephemeral_creds.first.empty() && !ephemeral_creds.second.empty()) {
+          entry.username = ephemeral_creds.first;
+          entry.credential = ephemeral_creds.second;
+        } else if (!inline_user.empty() || !inline_pass.empty()) {
+          entry.username = std::move(inline_user);
+          entry.credential = std::move(inline_pass);
+        } else {
+          entry.username.assign(static_username);
+          entry.credential.assign(static_password);
+        }
+      }
+
+      out.push_back(std::move(entry));
+    }
+
+    return out;
+  }
+
+  std::vector<ice_server_entry_t> configured_ice_servers() {
+    return resolve_ice_servers(
+      config::stream.webrtc_ice_servers,
+      config::stream.webrtc_turn_username,
+      config::stream.webrtc_turn_password,
+      config::stream.webrtc_turn_secret,
+      0
+    );
+  }
+
+  std::optional<std::uint64_t> parse_rtcp_remb_bps(
+    const std::byte *packet,
+    std::size_t length,
+    std::uint32_t expected_media_ssrc
+  ) {
+    // Minimum REMB packet: 4B RTCP header + 4B sender SSRC + 4B media SSRC (0) + 4B "REMB" + 4B (num_ssrc + exp/mantissa)
+    if (!packet || length < 20) {
+      return std::nullopt;
+    }
+
+    const auto b0 = std::to_integer<std::uint8_t>(packet[0]);
+    const auto pt = std::to_integer<std::uint8_t>(packet[1]);
+    const std::uint8_t version = (b0 >> 6) & 0x03u;
+    const std::uint8_t fmt = b0 & 0x1Fu;
+    if (version != 2u || pt != 206u || fmt != 15u) {
+      return std::nullopt;
+    }
+
+    if (std::to_integer<std::uint8_t>(packet[12]) != 'R' ||
+        std::to_integer<std::uint8_t>(packet[13]) != 'E' ||
+        std::to_integer<std::uint8_t>(packet[14]) != 'M' ||
+        std::to_integer<std::uint8_t>(packet[15]) != 'B') {
+      return std::nullopt;
+    }
+
+    const std::size_t num_ssrc = std::to_integer<std::uint8_t>(packet[16]);
+    if (length < 20u + num_ssrc * 4u) {
+      return std::nullopt;
+    }
+
+    if (expected_media_ssrc != 0 && num_ssrc > 0) {
+      bool matched = false;
+      for (std::size_t i = 0; i < num_ssrc; ++i) {
+        const std::size_t off = 20u + i * 4u;
+        const std::uint32_t ssrc = (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[off])) << 24) |
+                                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[off + 1])) << 16) |
+                                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[off + 2])) << 8) |
+                                   static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(packet[off + 3]));
+        if (ssrc == expected_media_ssrc) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return std::nullopt;
+      }
+    }
+
+    const auto b17 = std::to_integer<std::uint8_t>(packet[17]);
+    const auto b18 = std::to_integer<std::uint8_t>(packet[18]);
+    const auto b19 = std::to_integer<std::uint8_t>(packet[19]);
+    const std::uint8_t exp = (b17 >> 2) & 0x3Fu;
+    const std::uint32_t mantissa = ((static_cast<std::uint32_t>(b17 & 0x03u)) << 16) |
+                                   (static_cast<std::uint32_t>(b18) << 8) |
+                                   static_cast<std::uint32_t>(b19);
+
+    if (mantissa == 0) {
+      return std::uint64_t {0};
+    }
+
+    // Clamp shift to prevent UB / overflow (anything above 10 Gbps is capped).
+    constexpr std::uint64_t kMaxBps = 10'000'000'000ULL;
+    if (exp >= 46u) {
+      return kMaxBps;
+    }
+    const std::uint64_t raw = static_cast<std::uint64_t>(mantissa) << exp;
+    return std::min(raw, kMaxBps);
+  }
+
+  remb_controller_t::remb_controller_t(
+    std::chrono::milliseconds warmup,
+    std::chrono::milliseconds cooldown
+  ):
+      warmup_ {warmup},
+      cooldown_ {cooldown} {}
+
+  void remb_controller_t::mark_started(std::chrono::steady_clock::time_point now) {
+    started_ = true;
+    start_time_ = now;
+  }
+
+  remb_decision_t remb_controller_t::on_remb(
+    std::uint64_t remb_bps,
+    int current_bitrate_kbps,
+    int min_bitrate_kbps,
+    int max_bitrate_kbps,
+    double recent_send_kbps,
+    std::chrono::steady_clock::time_point now
+  ) {
+    if (remb_bps == 0) {
+      return {};
+    }
+
+    if (!started_) {
+      mark_started(now);
+    }
+
+    const int raw_kbps = static_cast<int>(std::clamp<std::uint64_t>(remb_bps / 1000ULL, 100ULL, 1'000'000ULL));
+    const bool sudden_drop = has_remb_ && last_raw_kbps_ > 0 &&
+                             static_cast<double>(raw_kbps) <= static_cast<double>(last_raw_kbps_) * 0.80;
+
+    if (!has_remb_) {
+      smoothed_kbps_ = static_cast<double>(raw_kbps);
+    } else if (static_cast<double>(raw_kbps) < smoothed_kbps_) {
+      smoothed_kbps_ = smoothed_kbps_ * 0.50 + static_cast<double>(raw_kbps) * 0.50;
+    } else {
+      smoothed_kbps_ = smoothed_kbps_ * 0.80 + static_cast<double>(raw_kbps) * 0.20;
+    }
+
+    last_raw_kbps_ = raw_kbps;
+    has_remb_ = true;
+    last_remb_time_ = now;
+
+    const int smoothed_int = static_cast<int>(std::lround(smoothed_kbps_));
+    if (now - start_time_ < warmup_) {
+      return {0, smoothed_int};
+    }
+    if (has_adjusted_ && (now - last_adjust_time_) < cooldown_) {
+      return {0, smoothed_int};
+    }
+    if (current_bitrate_kbps <= min_bitrate_kbps || max_bitrate_kbps < min_bitrate_kbps) {
+      return {0, smoothed_int};
+    }
+
+    const bool below_target = smoothed_kbps_ < static_cast<double>(current_bitrate_kbps) * 0.85;
+    const bool actively_loaded = recent_send_kbps >= smoothed_kbps_ * 0.70;
+    if (!below_target || (!actively_loaded && !sudden_drop)) {
+      return {0, smoothed_int};
+    }
+
+    const int proposed = std::clamp(
+      static_cast<int>(std::lround(smoothed_kbps_ * 0.90)),
+      min_bitrate_kbps,
+      max_bitrate_kbps
+    );
+    if (proposed >= current_bitrate_kbps) {
+      return {0, smoothed_int};
+    }
+    if ((current_bitrate_kbps - proposed) < 250 && proposed != min_bitrate_kbps) {
+      return {0, smoothed_int};
+    }
+
+    has_adjusted_ = true;
+    last_adjust_time_ = now;
+    return {proposed, smoothed_int};
+  }
+
+  int remb_controller_t::fresh_cap_kbps(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds max_age
+  ) const {
+    if (!started_ || !has_remb_ || (now - start_time_) < warmup_ || (now - last_remb_time_) > max_age) {
+      return 0;
+    }
+    // Allow 15% probe headroom above smoothed REMB so ABR can smoothly probe upward as network recovers.
+    return std::max(100, static_cast<int>(std::lround(smoothed_kbps_ * 1.15)));
   }
 
   frame_gate_decision_t frame_gate_t::evaluate(bool is_idr, bool backlog_exceeded) noexcept {
@@ -2122,7 +2635,47 @@ namespace webrtc {
 
     // Configure libdatachannel PeerConnection
     rtc::Configuration rtc_cfg;
-    rtc_cfg.iceServers = {};
+    const auto resolved_ice = configured_ice_servers();
+    bool has_turn_relay = false;
+    for (const auto &entry : resolved_ice) {
+      if (entry.url.starts_with("stuns:")) {
+        // libdatachannel only supports stun:/turn:/turns:; stuns: is still forwarded to browsers.
+        continue;
+      }
+      try {
+        rtc::IceServer server(entry.url);
+        if (entry.is_turn) {
+          if (entry.url.starts_with("turns:")) {
+            // Preserve TLS even when browser-style "?transport=tcp" query param is present.
+            server.relayType = rtc::IceServer::RelayType::TurnTls;
+          }
+          if (!entry.username.empty()) {
+            server.username = entry.username;
+          }
+          if (!entry.credential.empty()) {
+            server.password = entry.credential;
+          }
+          has_turn_relay = true;
+        }
+        rtc_cfg.iceServers.push_back(std::move(server));
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "WebRTC ["sv << session_id << "]: ignoring invalid ICE server '"sv
+                           << entry.url << "': "sv << e.what();
+      }
+    }
+    const bool effective_force_relay = req.force_relay && has_turn_relay;
+    if (effective_force_relay) {
+      rtc_cfg.iceTransportPolicy = rtc::TransportPolicy::Relay;
+    }
+    if (!config::stream.webrtc_port_range.empty()) {
+      if (const auto range = parse_port_range(config::stream.webrtc_port_range)) {
+        rtc_cfg.portRangeBegin = range->begin;
+        rtc_cfg.portRangeEnd = range->end;
+      } else {
+        BOOST_LOG(warning) << "WebRTC ["sv << session_id << "]: ignoring invalid webrtc_port_range '"sv
+                           << config::stream.webrtc_port_range << "'"sv;
+      }
+    }
     rtc_cfg.disableAutoNegotiation = true;
     if (!config::sunshine.bind_address.empty()) {
       rtc_cfg.bindAddress = config::sunshine.bind_address;
@@ -2130,7 +2683,8 @@ namespace webrtc {
       try {
         auto parsed = boost::asio::ip::make_address(req.local_address);
         auto norm = net::normalize_address(parsed);
-        if (!norm.is_unspecified()) {
+        // Do not pin libjuice to loopback when external ICE servers are configured (e.g. local HTTPS reverse proxy).
+        if (!norm.is_unspecified() && (rtc_cfg.iceServers.empty() || !norm.is_loopback())) {
           rtc_cfg.bindAddress = norm.to_string();
         }
       } catch (...) {
@@ -2156,6 +2710,7 @@ namespace webrtc {
     const int rtx_pt_raw = use_hevc ? video_info.h265_rtx_pt : video_info.h264_rtx_pt;
     const bool rtx_negotiated = (rtx_pt_raw >= 0);
     const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
+    const bool remb_negotiated = use_hevc ? video_info.h265_remb : video_info.h264_remb;
 
     const bool enable_mic_track = audio_info.present &&
                                   req.enable_mic &&
@@ -2180,6 +2735,9 @@ namespace webrtc {
           rm->addFeedback("nack");
           rm->addFeedback("nack pli");
           rm->addFeedback("ccm fir");
+          if (remb_negotiated) {
+            rm->addFeedback("goog-remb");
+          }
         }
       }
       if (rtx_negotiated) {
@@ -2265,6 +2823,7 @@ namespace webrtc {
     sink_cfg.scale = scale;
     sink_cfg.packetsize = packetsize;
     sink_cfg.initial_video_bitrate_kbps = stream_cfg.monitor.bitrate;
+    sink_cfg.configured_total_bitrate_kbps = bitrate_kbps;
     sink_cfg.video_pt = video_pt;
     sink_cfg.video_rtx_pt = video_rtx_pt;
     sink_cfg.rtx_negotiated = rtx_negotiated;
@@ -2370,6 +2929,8 @@ namespace webrtc {
       .fps = fps,
       .scale = scale,
       .packetsize = packetsize,
+      .remb = remb_negotiated,
+      .force_relay = effective_force_relay,
     };
 
     BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: session started codec="sv << resp.negotiated.codec
@@ -2379,7 +2940,10 @@ namespace webrtc {
                     << " bitrate="sv << bitrate_kbps << "Kbps (video="sv << stream_cfg.monitor.bitrate << "Kbps)"sv
                     << " range="sv << (req.full_range ? "full"sv : "limited"sv)
                     << " abr="sv << (req.enable_abr ? "on"sv : "off"sv)
+                    << " remb="sv << (remb_negotiated ? "on"sv : "off"sv)
                     << " rtx="sv << (rtx_negotiated ? "on"sv : "off"sv)
+                    << " ice="sv << rtc_cfg.iceServers.size()
+                    << (effective_force_relay ? "(relay)"sv : ""sv)
                     << " mic="sv << (enable_mic_track ? "on"sv : "off"sv);
     return resp;
   }

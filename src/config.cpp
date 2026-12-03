@@ -546,6 +546,12 @@ namespace config {
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
     true,  // dscp_tagging
+
+    {},  // webrtc_ice_servers
+    {},  // webrtc_turn_username
+    {},  // webrtc_turn_password
+    {},  // webrtc_turn_secret
+    {},  // webrtc_port_range
   };
 
   nvhttp_t nvhttp {
@@ -1406,6 +1412,11 @@ namespace config {
     int_between_f(vars, "lan_encryption_mode", stream.lan_encryption_mode, {0, 2});
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, {0, 2});
     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
+    string_f(vars, "webrtc_ice_servers", stream.webrtc_ice_servers);
+    string_f(vars, "webrtc_turn_username", stream.webrtc_turn_username);
+    string_f(vars, "webrtc_turn_password", stream.webrtc_turn_password);
+    string_f(vars, "webrtc_turn_secret", stream.webrtc_turn_secret);
+    string_f(vars, "webrtc_port_range", stream.webrtc_port_range);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

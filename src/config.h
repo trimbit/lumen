@@ -212,6 +212,13 @@ namespace config {
     int wan_encryption_mode;
 
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
+
+    // WebRTC (/play) ICE / STUN / TURN and port-range settings
+    std::string webrtc_ice_servers;
+    std::string webrtc_turn_username;
+    std::string webrtc_turn_password;
+    std::string webrtc_turn_secret;
+    std::string webrtc_port_range;
   };
 
   struct nvhttp_t {

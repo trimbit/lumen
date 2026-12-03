@@ -67,6 +67,7 @@ namespace abr {
     double decode_fps = 0.0;
     int dropped_frames = 0;
     int current_bitrate_kbps = 0;
+    int remb_cap_kbps = 0;  ///< Optional browser RTCP REMB ceiling (kbps); 0 disables capping probe_up.
   };
 
   struct action_t {
@@ -85,6 +86,11 @@ namespace abr {
   void cleanup(const std::string &client_key);
   [[nodiscard]] bool is_enabled(const std::string &client_key);
   void update_current_bitrate(const std::string &client_key, int bitrate_kbps, int host_max_bitrate_kbps = 0);
+  void sync_bitrate(
+    const std::string &client_key,
+    int bitrate_kbps,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+  );
 
   action_t process_feedback(
     const std::string &client_key,

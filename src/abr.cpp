@@ -233,6 +233,25 @@ namespace abr {
     it->second.stable_ticks = 0;
   }
 
+  void sync_bitrate(
+    const std::string &client_key,
+    int bitrate_kbps,
+    std::chrono::steady_clock::time_point now
+  ) {
+    if (bitrate_kbps <= 0) {
+      return;
+    }
+    std::lock_guard lg {g_mutex};
+    const auto it = g_sessions.find(client_key);
+    if (it == g_sessions.end()) {
+      return;
+    }
+    const auto &cfg = it->second.config;
+    it->second.current_bitrate_kbps = std::clamp(bitrate_kbps, cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+    it->second.stable_ticks = 0;
+    it->second.last_adjust_time = now;
+  }
+
   action_t process_feedback(
     const std::string &client_key,
     const network_feedback_t &raw_feedback,
@@ -318,11 +337,14 @@ namespace abr {
       reason = "fallback: rtt_inflation";
     } else if (loss < policy.probe_loss && !rtt_elevated) {
       ++state.stable_ticks;
-      if (state.stable_ticks < policy.probe_stable_ticks || !cooldown_elapsed || current >= cfg.max_bitrate_kbps) {
+      const int effective_max = (raw_feedback.remb_cap_kbps > 0) ?
+                                  std::clamp(raw_feedback.remb_cap_kbps, cfg.min_bitrate_kbps, cfg.max_bitrate_kbps) :
+                                  cfg.max_bitrate_kbps;
+      if (state.stable_ticks < policy.probe_stable_ticks || !cooldown_elapsed || current >= effective_max) {
         return {0, "stable"};
       }
       const int scaled = std::max(current + min_step_kbps, static_cast<int>(current * policy.probe_factor));
-      target = std::clamp(scaled, cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+      target = std::clamp(scaled, cfg.min_bitrate_kbps, effective_max);
       reason = "fallback: probe_up";
     } else {
       state.stable_ticks = 0;

@@ -35,6 +35,7 @@ namespace webrtc {
     bool host_audio = false;
     bool full_range = false;
     bool enable_abr = false;
+    bool force_relay = false;
     int packetsize = 0;  // 0 = default (kDefaultPacketsize)
     std::string remote_address;
     std::string local_address;
@@ -47,6 +48,8 @@ namespace webrtc {
     int fps = 0;
     double scale = 1.0;
     int packetsize = 0;
+    bool remb = false;
+    bool force_relay = false;
   };
 
   struct offer_response_t {
@@ -68,6 +71,107 @@ namespace webrtc {
    * @brief Validate that an HTTP Origin header matches the request Host for same-origin HTTPS requests.
    */
   bool is_same_origin(std::string_view origin, std::string_view host);
+
+  struct ice_server_entry_t {
+    std::string url;
+    std::string username;
+    std::string credential;
+    bool is_turn = false;
+  };
+
+  struct port_range_t {
+    std::uint16_t begin = 0;
+    std::uint16_t end = 0;
+  };
+
+  /**
+   * @brief Parse a WebRTC ICE UDP port range such as "48100-48120" or "48100".
+   */
+  std::optional<port_range_t> parse_port_range(std::string_view text);
+
+  /**
+   * @brief Generate Coturn REST API time-limited TURN credentials (HMAC-SHA1 + Base64).
+   */
+  std::pair<std::string, std::string> generate_turn_rest_credentials(
+    std::string_view secret,
+    std::int64_t now_epoch_sec,
+    std::int64_t ttl_sec = 3600,
+    std::string_view user_tag = "lumen"
+  );
+
+  /**
+   * @brief Resolve STUN/TURN servers with optional static or Coturn HMAC-SHA1 ephemeral credentials.
+   */
+  std::vector<ice_server_entry_t> resolve_ice_servers(
+    std::string_view servers_spec,
+    std::string_view static_username,
+    std::string_view static_password,
+    std::string_view turn_secret,
+    std::int64_t now_epoch_sec = 0
+  );
+
+  /**
+   * @brief Resolve configured ICE servers from runtime config using fresh ephemeral TURN credentials when configured.
+   */
+  std::vector<ice_server_entry_t> configured_ice_servers();
+
+  /**
+   * @brief Parse an RTCP REMB packet (PT=206, FMT=15, "REMB") and return estimated bitrate in bps.
+   */
+  std::optional<std::uint64_t> parse_rtcp_remb_bps(
+    const std::byte *packet,
+    std::size_t length,
+    std::uint32_t expected_media_ssrc = 0
+  );
+
+  struct remb_decision_t {
+    int new_bitrate_kbps = 0;
+    int smoothed_remb_kbps = 0;
+  };
+
+  /**
+   * @brief Congestion-aware REMB controller that reacts rapidly to real bandwidth drops
+   *        while guarding against cold-start ramp-up and idle-screen false positives.
+   */
+  class remb_controller_t {
+  public:
+    explicit remb_controller_t(
+      std::chrono::milliseconds warmup = std::chrono::milliseconds(3000),
+      std::chrono::milliseconds cooldown = std::chrono::milliseconds(500)
+    );
+
+    void mark_started(std::chrono::steady_clock::time_point now);
+
+    remb_decision_t on_remb(
+      std::uint64_t remb_bps,
+      int current_bitrate_kbps,
+      int min_bitrate_kbps,
+      int max_bitrate_kbps,
+      double recent_send_kbps,
+      std::chrono::steady_clock::time_point now
+    );
+
+    [[nodiscard]] int fresh_cap_kbps(
+      std::chrono::steady_clock::time_point now,
+      std::chrono::milliseconds max_age = std::chrono::milliseconds(3000)
+    ) const;
+
+    [[nodiscard]] int last_remb_kbps() const noexcept {
+      return last_raw_kbps_;
+    }
+
+  private:
+    std::chrono::milliseconds warmup_;
+    std::chrono::milliseconds cooldown_;
+    bool started_ = false;
+    std::chrono::steady_clock::time_point start_time_ {};
+    bool has_remb_ = false;
+    std::chrono::steady_clock::time_point last_remb_time_ {};
+    bool has_adjusted_ = false;
+    std::chrono::steady_clock::time_point last_adjust_time_ {};
+    double smoothed_kbps_ = 0.0;
+    int last_raw_kbps_ = 0;
+  };
 
   /**
    * @brief Pre-sequence frame admission decision.

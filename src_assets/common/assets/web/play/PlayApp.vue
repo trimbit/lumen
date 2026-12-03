@@ -264,6 +264,17 @@
                   <input id="play-enable-abr" class="form-check-input" type="checkbox" v-model="form.enableAbr" :disabled="connecting" />
                   <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
                 </div>
+
+                <div class="form-check form-switch" :title="serverConfig.hasTurnRelay ? '' : $t('play.force_relay_no_turn')">
+                  <input
+                    id="play-force-relay"
+                    class="form-check-input"
+                    type="checkbox"
+                    v-model="form.forceRelay"
+                    :disabled="connecting || !serverConfig.hasTurnRelay"
+                  />
+                  <label class="form-check-label" for="play-force-relay">{{ $t('play.force_relay') }}</label>
+                </div>
               </div>
 
               <!-- Section 2: Audio Settings -->
@@ -710,9 +721,10 @@
       <div v-if="showPerfOverlay" class="play-perf-overlay">
         <div><strong>{{ (negotiated?.codec || '').toUpperCase() }}</strong> {{ stats.videoWidth || negotiated?.width }}×{{ stats.videoHeight || negotiated?.height }} @ {{ Math.round(stats.fps) }} fps</div>
         <div>Render: {{ stats.renderWidth }}×{{ stats.renderHeight }} ({{ windowSize.dpr }}× DPR, {{ webglActive ? 'WebGL2' : 'Native' }})</div>
-        <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? '(ABR)' : '' }}</div>
+        <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? (negotiated?.remb ? '(ABR+REMB)' : '(ABR)') : '' }}</div>
         <div>Latency: RTT {{ stats.rttMs.toFixed(1) }} ms | Dec {{ stats.decodeMs.toFixed(1) }} ms | JB {{ stats.jitterBufferMs.toFixed(1) }} ms</div>
         <div>Health: Loss {{ stats.lossPct.toFixed(1) }}% | Drop {{ stats.framesDropped }} | NACK {{ stats.nackCount }} | PLI {{ stats.pliCount }} | Frz {{ stats.freezeCount }}</div>
+        <div v-if="stats.iceRoute">Route: {{ stats.iceRoute.toUpperCase() }} ({{ stats.localCandidateType || '?' }} ↔ {{ stats.remoteCandidateType || '?' }}<span v-if="stats.iceProtocol">, {{ stats.iceProtocol }}</span>)</div>
       </div>
 
       <!-- Moonlight V+ Style In-Stream Quick Settings Drawer -->
@@ -1077,6 +1089,8 @@ const serverConfig = reactive({
   micEnabled: false,
   clipboardEnabled: false,
   defaultPacketsize: 1200,
+  iceServers: [],
+  hasTurnRelay: false,
 });
 
 const HIDPI_SCALE_OPTIONS = [
@@ -1112,6 +1126,7 @@ const DEFAULT_FORM = {
   codec: 'auto',
   fullRange: true,
   enableAbr: false,
+  forceRelay: false,
   dynamicResize: true,
   rendererMode: 'native',
   sharpness: 0.35,
@@ -1209,6 +1224,10 @@ const stats = reactive({
   videoHeight: 0,
   renderWidth: 0,
   renderHeight: 0,
+  iceRoute: '',
+  localCandidateType: '',
+  remoteCandidateType: '',
+  iceProtocol: '',
 });
 
 const stageRef = ref(null);
@@ -1358,6 +1377,7 @@ function loadSavedSettings() {
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
     if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
+    if (typeof saved.forceRelay === 'boolean') form.forceRelay = saved.forceRelay;
     if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
     if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
     if ([0, 0.35, 0.55, 0.75].includes(saved.sharpness)) form.sharpness = saved.sharpness;
@@ -1459,9 +1479,12 @@ async function loadConfig() {
     serverConfig.micEnabled = Boolean(cfg.micEnabled);
     serverConfig.clipboardEnabled = Boolean(cfg.clipboardEnabled);
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
+    serverConfig.iceServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
+    serverConfig.hasTurnRelay = Boolean(cfg.hasTurnRelay);
 
     if (!serverConfig.micEnabled) form.enableMic = false;
     if (!serverConfig.clipboardEnabled) form.enableClipboard = false;
+    if (!serverConfig.hasTurnRelay) form.forceRelay = false;
     if (form.codec !== 'auto' && !serverConfig.codecs.includes(form.codec)) {
       form.codec = 'auto';
     }
@@ -1960,6 +1983,10 @@ async function startStream() {
       stats.videoHeight = s.videoHeight || 0;
       stats.renderWidth = s.renderWidth || 0;
       stats.renderHeight = s.renderHeight || 0;
+      stats.iceRoute = s.iceRoute || '';
+      stats.localCandidateType = s.localCandidateType || '';
+      stats.remoteCandidateType = s.remoteCandidateType || '';
+      stats.iceProtocol = s.iceProtocol || '';
     },
     getRenderDimensions: () => (webglActive.value && webglRenderer ? webglRenderer.getRenderDimensions() : null),
     onClipboardText: handleIncomingClipboardText,
@@ -2054,6 +2081,23 @@ async function startStream() {
   activeSession.value = newSession;
 
   try {
+    // Refresh ephemeral TURN credentials when TURN is configured so long-open tabs never use expired tokens.
+    let activeIceServers = serverConfig.iceServers;
+    let activeHasTurn = serverConfig.hasTurnRelay;
+    if (activeHasTurn) {
+      try {
+        const freshCfg = await fetchWebRtcConfig();
+        if (Array.isArray(freshCfg?.iceServers)) {
+          activeIceServers = freshCfg.iceServers;
+          serverConfig.iceServers = activeIceServers;
+          activeHasTurn = Boolean(freshCfg.hasTurnRelay);
+          serverConfig.hasTurnRelay = activeHasTurn;
+        }
+      } catch (_) {
+        // Fall back to cached ICE config if refresh fails transiently.
+      }
+    }
+
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
     liveBitrateMbps.value = bitrateMbps;
     const result = await newSession.connect(
@@ -2071,6 +2115,8 @@ async function startStream() {
         muteAudio: form.muteAudio,
         fullRange: form.fullRange,
         enableAbr: form.enableAbr,
+        forceRelay: form.forceRelay && activeHasTurn,
+        iceServers: activeIceServers,
         packetsize: form.packetsize,
         jitterMode: form.jitterMode,
       },

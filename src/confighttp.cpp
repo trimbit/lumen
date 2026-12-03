@@ -545,6 +545,24 @@ namespace confighttp {
       });
     }
 
+    nlohmann::json ice_servers_json = nlohmann::json::array();
+    bool has_turn_relay = false;
+    for (const auto &entry : webrtc::configured_ice_servers()) {
+      nlohmann::json ice_obj {
+        {"urls", entry.url},
+      };
+      if (entry.is_turn) {
+        has_turn_relay = true;
+        if (!entry.username.empty()) {
+          ice_obj["username"] = entry.username;
+        }
+        if (!entry.credential.empty()) {
+          ice_obj["credential"] = entry.credential;
+        }
+      }
+      ice_servers_json.push_back(std::move(ice_obj));
+    }
+
     nlohmann::json out {
       {"apps", std::move(apps_json)},
       {"codecs", std::move(codecs)},
@@ -554,6 +572,8 @@ namespace confighttp {
       {"micEnabled", config::audio.stream_mic},
       {"clipboardEnabled", config::input.clipboard_sync && clipboard::available()},
       {"defaultPacketsize", webrtc::kDefaultPacketsize},
+      {"iceServers", std::move(ice_servers_json)},
+      {"hasTurnRelay", has_turn_relay},
     };
     send_response(response, out);
   }
@@ -595,6 +615,7 @@ namespace confighttp {
       offer_req.host_audio = body.value("hostAudio", false);
       offer_req.full_range = body.value("fullRange", false);
       offer_req.enable_abr = body.value("enableAbr", false);
+      offer_req.force_relay = body.value("forceRelay", false);
       offer_req.packetsize = body.value("packetsize", 0);
     } catch (const std::exception &e) {
       bad_request(response, request, std::string("Invalid WebRTC offer field: ") + e.what());
@@ -654,6 +675,8 @@ namespace confighttp {
                        {"fps", result.negotiated.fps},
                        {"scale", result.negotiated.scale},
                        {"packetsize", result.negotiated.packetsize},
+                       {"remb", result.negotiated.remb},
+                       {"forceRelay", result.negotiated.force_relay},
                      }},
     };
     send_response(response, out);

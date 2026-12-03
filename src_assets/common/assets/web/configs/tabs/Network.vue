@@ -167,6 +167,47 @@ const effectivePort = computed(() => +config.value?.port ?? defaultMoonlightPort
               default="true"
     ></Checkbox>
 
+    <!-- WebRTC ICE Servers -->
+    <div class="mb-3">
+      <label for="webrtc_ice_servers" class="form-label">{{ $t('config.webrtc_ice_servers') }}</label>
+      <input type="text" class="form-control" id="webrtc_ice_servers"
+             placeholder="stun:stun.example.com:3478,turn:turn.example.com:3478?transport=udp,turns:turn.example.com:443?transport=tcp"
+             v-model="config.webrtc_ice_servers" />
+      <div class="form-text">{{ $t('config.webrtc_ice_servers_desc') }}</div>
+    </div>
+
+    <!-- WebRTC TURN Username -->
+    <div class="mb-3">
+      <label for="webrtc_turn_username" class="form-label">{{ $t('config.webrtc_turn_username') }}</label>
+      <input type="text" class="form-control" id="webrtc_turn_username" autocomplete="off"
+             v-model="config.webrtc_turn_username" />
+      <div class="form-text">{{ $t('config.webrtc_turn_username_desc') }}</div>
+    </div>
+
+    <!-- WebRTC TURN Password -->
+    <div class="mb-3">
+      <label for="webrtc_turn_password" class="form-label">{{ $t('config.webrtc_turn_password') }}</label>
+      <input type="password" class="form-control" id="webrtc_turn_password" autocomplete="new-password"
+             v-model="config.webrtc_turn_password" />
+      <div class="form-text">{{ $t('config.webrtc_turn_password_desc') }}</div>
+    </div>
+
+    <!-- WebRTC TURN Shared Secret -->
+    <div class="mb-3">
+      <label for="webrtc_turn_secret" class="form-label">{{ $t('config.webrtc_turn_secret') }}</label>
+      <input type="password" class="form-control" id="webrtc_turn_secret" autocomplete="new-password"
+             v-model="config.webrtc_turn_secret" />
+      <div class="form-text">{{ $t('config.webrtc_turn_secret_desc') }}</div>
+    </div>
+
+    <!-- WebRTC ICE Port Range -->
+    <div class="mb-3">
+      <label for="webrtc_port_range" class="form-label">{{ $t('config.webrtc_port_range') }}</label>
+      <input type="text" class="form-control" id="webrtc_port_range" placeholder="48100-48120"
+             v-model="config.webrtc_port_range" />
+      <div class="form-text">{{ $t('config.webrtc_port_range_desc') }}</div>
+    </div>
+
   </div>
 </template>
 

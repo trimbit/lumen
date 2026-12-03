@@ -281,3 +281,166 @@ TEST(WebRtcTransportTest, SameOriginValidation) {
   EXPECT_FALSE(webrtc::is_same_origin("", "localhost:47990"));
   EXPECT_FALSE(webrtc::is_same_origin("https://localhost:47990", ""));
 }
+
+TEST(WebRtcTransportTest, ParsePortRangeValidAndInvalid) {
+  const auto r1 = webrtc::parse_port_range("48100-48120");
+  ASSERT_TRUE(r1.has_value());
+  EXPECT_EQ(r1->begin, 48100);
+  EXPECT_EQ(r1->end, 48120);
+
+  const auto r2 = webrtc::parse_port_range(" 48150 ");
+  ASSERT_TRUE(r2.has_value());
+  EXPECT_EQ(r2->begin, 48150);
+  EXPECT_EQ(r2->end, 48150);
+
+  EXPECT_FALSE(webrtc::parse_port_range("").has_value());
+  EXPECT_FALSE(webrtc::parse_port_range("80-443").has_value());
+  EXPECT_FALSE(webrtc::parse_port_range("48120-48100").has_value());
+  EXPECT_FALSE(webrtc::parse_port_range("48100-70000").has_value());
+  EXPECT_FALSE(webrtc::parse_port_range("48100-48110-48120").has_value());
+  EXPECT_FALSE(webrtc::parse_port_range("abc-def").has_value());
+}
+
+TEST(WebRtcTransportTest, GenerateTurnRestCredentialsDeterministicHmacSha1) {
+  const auto [user1, cred1] = webrtc::generate_turn_rest_credentials("my-shared-secret", 1700000000, 3600, "lumen");
+  EXPECT_EQ(user1, "1700003600:lumen");
+  EXPECT_EQ(cred1.size(), 28u);  // Base64 of 20-byte SHA-1 digest
+
+  const auto [user2, cred2] = webrtc::generate_turn_rest_credentials("my-shared-secret", 1700000000, 3600, "lumen");
+  EXPECT_EQ(user1, user2);
+  EXPECT_EQ(cred1, cred2);
+
+  const auto [user3, cred3] = webrtc::generate_turn_rest_credentials("different-secret", 1700000000, 3600, "lumen");
+  EXPECT_EQ(user1, user3);
+  EXPECT_NE(cred1, cred3);
+
+  const auto [empty_u, empty_c] = webrtc::generate_turn_rest_credentials("", 1700000000);
+  EXPECT_TRUE(empty_u.empty());
+  EXPECT_TRUE(empty_c.empty());
+}
+
+TEST(WebRtcTransportTest, ResolveIceServersSupportsStaticInlineAndEphemeralSecret) {
+  const std::string spec =
+    "stun:stun.example.com:3478, "
+    "turn:inlineuser:inlinepass@turn.example.com:3478?transport=udp; "
+    "turns:turn.example.com:443?transport=tcp "
+    "invalid://ignored.example";
+
+  // Without shared secret: inline creds win over static fallback, clean URLs emitted.
+  const auto static_list = webrtc::resolve_ice_servers(spec, "staticu", "staticp", "", 1700000000);
+  ASSERT_EQ(static_list.size(), 3u);
+  EXPECT_EQ(static_list[0].url, "stun:stun.example.com:3478");
+  EXPECT_FALSE(static_list[0].is_turn);
+  EXPECT_TRUE(static_list[0].username.empty());
+
+  EXPECT_EQ(static_list[1].url, "turn:turn.example.com:3478?transport=udp");
+  EXPECT_TRUE(static_list[1].is_turn);
+  EXPECT_EQ(static_list[1].username, "inlineuser");
+  EXPECT_EQ(static_list[1].credential, "inlinepass");
+
+  EXPECT_EQ(static_list[2].url, "turns:turn.example.com:443?transport=tcp");
+  EXPECT_TRUE(static_list[2].is_turn);
+  EXPECT_EQ(static_list[2].username, "staticu");
+  EXPECT_EQ(static_list[2].credential, "staticp");
+
+  // With Coturn shared secret: all TURN entries receive ephemeral time-limited credentials.
+  const auto secret_list = webrtc::resolve_ice_servers(spec, "staticu", "staticp", "coturn-secret", 1700000000);
+  ASSERT_EQ(secret_list.size(), 3u);
+  EXPECT_TRUE(secret_list[0].username.empty());
+  EXPECT_EQ(secret_list[1].username, "1700003600:lumen");
+  EXPECT_EQ(secret_list[2].username, "1700003600:lumen");
+  EXPECT_EQ(secret_list[1].credential, secret_list[2].credential);
+  EXPECT_EQ(secret_list[1].credential.size(), 28u);
+}
+
+TEST(WebRtcTransportTest, ParseRtcpRembBpsDecodesStandardPacketAndValidatesSsrc) {
+  auto make_remb = [](std::uint8_t exp, std::uint32_t mantissa, std::uint32_t target_ssrc) {
+    std::vector<std::byte> pkt(24, std::byte {0});
+    pkt[0] = static_cast<std::byte>(0x80u | 15u);  // V=2, FMT=15
+    pkt[1] = static_cast<std::byte>(206u);  // PT=206 (PSFB)
+    pkt[2] = static_cast<std::byte>(0x00u);
+    pkt[3] = static_cast<std::byte>(5u);  // length = 5 (24 bytes)
+    // Unique ID "REMB"
+    pkt[12] = static_cast<std::byte>('R');
+    pkt[13] = static_cast<std::byte>('E');
+    pkt[14] = static_cast<std::byte>('M');
+    pkt[15] = static_cast<std::byte>('B');
+    pkt[16] = static_cast<std::byte>(1u);  // num_ssrc = 1
+    pkt[17] = static_cast<std::byte>(((exp & 0x3Fu) << 2) | ((mantissa >> 16) & 0x03u));
+    pkt[18] = static_cast<std::byte>((mantissa >> 8) & 0xFFu);
+    pkt[19] = static_cast<std::byte>(mantissa & 0xFFu);
+    pkt[20] = static_cast<std::byte>((target_ssrc >> 24) & 0xFFu);
+    pkt[21] = static_cast<std::byte>((target_ssrc >> 16) & 0xFFu);
+    pkt[22] = static_cast<std::byte>((target_ssrc >> 8) & 0xFFu);
+    pkt[23] = static_cast<std::byte>(target_ssrc & 0xFFu);
+    return pkt;
+  };
+
+  // 10,000,000 bps = 156250 * 2^6
+  const auto pkt = make_remb(6, 156250, 0x11223344u);
+  const auto matched = webrtc::parse_rtcp_remb_bps(pkt.data(), pkt.size(), 0x11223344u);
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_EQ(*matched, 10'000'000ULL);
+
+  // SSRC mismatch is rejected.
+  EXPECT_FALSE(webrtc::parse_rtcp_remb_bps(pkt.data(), pkt.size(), 0x55667788u).has_value());
+
+  // Wildcard SSRC (0) accepts any SSRC list.
+  const auto wildcard = webrtc::parse_rtcp_remb_bps(pkt.data(), pkt.size(), 0u);
+  ASSERT_TRUE(wildcard.has_value());
+  EXPECT_EQ(*wildcard, 10'000'000ULL);
+
+  // Truncated or corrupted magic is rejected.
+  EXPECT_FALSE(webrtc::parse_rtcp_remb_bps(pkt.data(), 19, 0u).has_value());
+  auto bad_magic = pkt;
+  bad_magic[12] = static_cast<std::byte>('X');
+  EXPECT_FALSE(webrtc::parse_rtcp_remb_bps(bad_magic.data(), bad_magic.size(), 0u).has_value());
+
+  // Extreme exponent is safely clamped without UB.
+  const auto huge = make_remb(60, 1000, 0x11223344u);
+  const auto clamped = webrtc::parse_rtcp_remb_bps(huge.data(), huge.size(), 0x11223344u);
+  ASSERT_TRUE(clamped.has_value());
+  EXPECT_EQ(*clamped, 10'000'000'000ULL);
+}
+
+TEST(WebRtcTransportTest, RembControllerAndAbrCoordination) {
+  const auto t0 = std::chrono::steady_clock::now();
+  webrtc::remb_controller_t ctrl(3000ms, 500ms);
+  ctrl.mark_started(t0);
+
+  // During 3s warmup, even low REMB must not drop bitrate.
+  const auto d_warm = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 15000.0, t0 + 1000ms);
+  EXPECT_EQ(d_warm.new_bitrate_kbps, 0);
+  EXPECT_EQ(ctrl.fresh_cap_kbps(t0 + 1000ms), 0);
+
+  // After warmup, idle screen (low actual send rate) must not falsely drop bitrate.
+  const auto d_idle = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 400.0, t0 + 3500ms);
+  EXPECT_EQ(d_idle.new_bitrate_kbps, 0);
+
+  // Under real load (sending near REMB ceiling), REMB immediately cuts bitrate with 10% headroom.
+  const auto d_drop = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 4500.0, t0 + 4000ms);
+  EXPECT_EQ(d_drop.new_bitrate_kbps, 3600);
+
+  // Within 500ms cooldown, another REMB is suppressed.
+  const auto d_cool = ctrl.on_remb(3'000'000ULL, 3600, 2000, 20000, 3500.0, t0 + 4200ms);
+  EXPECT_EQ(d_cool.new_bitrate_kbps, 0);
+
+  // Verify ABR sync_bitrate preserves original ceiling (20 Mbps) while respecting fresh REMB cap.
+  const std::string client = "webrtc-remb-abr-test";
+  abr::cleanup(client);
+  abr::enable(client, {.enabled = true, .min_bitrate_kbps = 2000, .max_bitrate_kbps = 20000, .mode = abr::mode_e::balanced}, 20000, 20000);
+  abr::sync_bitrate(client, d_drop.new_bitrate_kbps, t0 + 4000ms);
+
+  // Stable ticks with low REMB cap (4000 kbps) should not overshoot the REMB cap.
+  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 4000}, t0 + 8000ms);
+  const auto probe_capped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 4000}, t0 + 12000ms);
+  EXPECT_GT(probe_capped.new_bitrate_kbps, d_drop.new_bitrate_kbps);
+  EXPECT_LE(probe_capped.new_bitrate_kbps, 4000);
+
+  // Once REMB recovers (cap removed / high), ABR can climb back above 4000 kbps because max_bitrate_kbps stayed 20000.
+  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 20000}, t0 + 16000ms);
+  const auto probe_recover = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 20000}, t0 + 20000ms);
+  EXPECT_GT(probe_recover.new_bitrate_kbps, probe_capped.new_bitrate_kbps);
+
+  abr::cleanup(client);
+}

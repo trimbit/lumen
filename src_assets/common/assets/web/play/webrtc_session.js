@@ -2,12 +2,13 @@
  * Generic WebRTC streaming session manager for Lumen (/play).
  *
  * Wire contract:
- *   GET  /api/webrtc/config -> { apps, codecs, micEnabled, clipboardEnabled, defaultPacketsize }
+ *   GET  /api/webrtc/config -> { apps, codecs, micEnabled, clipboardEnabled, defaultPacketsize, iceServers, hasTurnRelay }
  *   POST /api/webrtc/offer  -> { sessionId, sdp, type: "answer", negotiated }
  *   POST /api/webrtc/stop   -> { sessionId }
  */
 
 const ICE_GATHER_TIMEOUT_MS = 1200;
+const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 3000;
 const STATS_INTERVAL_MS = 500;
 const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
@@ -136,7 +137,18 @@ export class WebRtcStreamSession {
     this.cleanSinceMs = null;
     this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const iceServers = Array.isArray(options.iceServers) ? options.iceServers : [];
+    const hasTurnServer = iceServers.some((srv) => {
+      const urls = Array.isArray(srv?.urls) ? srv.urls : [srv?.urls];
+      return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+    });
+    const effectiveForceRelay = Boolean(options.forceRelay) && hasTurnServer;
+    const rtcConfig = { iceServers };
+    if (effectiveForceRelay) {
+      rtcConfig.iceTransportPolicy = 'relay';
+    }
+
+    const pc = new RTCPeerConnection(rtcConfig);
     this.pc = pc;
     this.remoteStream = new MediaStream();
 
@@ -240,7 +252,7 @@ export class WebRtcStreamSession {
     // 4. Create offer and wait briefly for local ICE candidate gathering
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc);
+    await waitForIceGathering(pc, iceServers.length > 0 ? ICE_GATHER_TIMEOUT_EXTERNAL_MS : ICE_GATHER_TIMEOUT_MS);
 
     if (this.closed) {
       return null;
@@ -262,6 +274,7 @@ export class WebRtcStreamSession {
       hostAudio: Boolean(options.hostAudio),
       fullRange: Boolean(options.fullRange),
       enableAbr: Boolean(options.enableAbr),
+      forceRelay: effectiveForceRelay,
       packetsize: Number(options.packetsize) || 0,
     };
 
@@ -476,6 +489,24 @@ export class WebRtcStreamSession {
     const rttMs = selectedPair?.currentRoundTripTime != null
       ? selectedPair.currentRoundTripTime * 1000
       : 0;
+    const localCand = selectedPair?.localCandidateId ? report.get(selectedPair.localCandidateId) : null;
+    const remoteCand = selectedPair?.remoteCandidateId ? report.get(selectedPair.remoteCandidateId) : null;
+    const localCandidateType = localCand?.candidateType || '';
+    const remoteCandidateType = remoteCand?.candidateType || '';
+    const iceProtocol = (localCand?.relayProtocol || localCand?.protocol || remoteCand?.protocol || '').toLowerCase();
+    let iceRoute = '';
+    if (localCandidateType === 'relay' || remoteCandidateType === 'relay') {
+      iceRoute = 'relay';
+    } else if (
+      localCandidateType === 'srflx' ||
+      localCandidateType === 'prflx' ||
+      remoteCandidateType === 'srflx' ||
+      remoteCandidateType === 'prflx'
+    ) {
+      iceRoute = 'p2p';
+    } else if (localCandidateType === 'host' || remoteCandidateType === 'host') {
+      iceRoute = 'lan';
+    }
 
     let fps = 0;
     let bitrateMbps = 0;
@@ -577,6 +608,10 @@ export class WebRtcStreamSession {
       renderWidth,
       renderHeight,
       dpr: Math.round(dpr * 100) / 100,
+      iceRoute,
+      localCandidateType,
+      remoteCandidateType,
+      iceProtocol,
     };
 
     this.callbacks.onStats?.(summary);

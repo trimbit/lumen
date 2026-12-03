@@ -1,7 +1,8 @@
 # WebRTC (`/play`) 公网直连设计备忘
 
-> **状态：规划留档（暂不实施）**
-> 本文记录 Lumen 内置 WebRTC 浏览器客户端（`/play`）未来扩展到公网直连的架构思路、代码改动清单与路由器侧避坑要点，待有实际外网免 VPN 访问需求时再落地。
+> **状态：核心传输层已落地，公网安全隔离与路由部署按需启用**
+> - ✅ **已落地**：后端可配置 `webrtc_ice_servers` / `webrtc_turn_username` / `webrtc_turn_password` / `webrtc_turn_secret`（Coturn HMAC-SHA1 动态临时凭据）/ `webrtc_port_range`；前端 `/play` 动态消费 `iceServers`、`Force Relay` 开关、ICE 路径类型（`LAN`/`P2P`/`Relay`）展示；以及 **RTCP REMB** 毫秒级带宽估计接入 ABR。
+> - ⏳ **规划留档（待有公网免 VPN 需求时再做）**：公网 `/play` 独立安全隔离入口、Trickle ICE 与路由器端端口映射落地。
 
 ---
 
