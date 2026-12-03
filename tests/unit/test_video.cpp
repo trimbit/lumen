@@ -615,7 +615,7 @@ TEST(DuplicateFramePacerTest, LeakyBucketCapsAverageFpsWhenRealFrameFollowsDupli
   EXPECT_GE(avg_fps, 38.0);
 }
 
-TEST(DuplicateFramePacerTest, StagedIdleRampsDownAndWakesImmediatelyOnRealFrame) {
+TEST(DuplicateFramePacerTest, StagedIdleRampsDownAndRequiresBurstToWakeActiveDuplicates) {
   using namespace std::chrono;
   const auto pacing = video::compute_min_fps_pacing(0.0, 60);
   video::duplicate_frame_pacer_t pacer {pacing};
@@ -636,8 +636,109 @@ TEST(DuplicateFramePacerTest, StagedIdleRampsDownAndWakesImmediatelyOnRealFrame)
   pacer.on_frame_encoded(t_stage3, false);
   EXPECT_NEAR(pacer.next_wait_timeout(t_stage3).count(), 4000.0, 0.5);
 
-  // Real frame arrives at 10.5s -> wakes immediately back to Stage 1 (25ms)
-  const auto t_wake = t0 + milliseconds(10500);
+  // A single sporadic real frame (e.g. blinking cursor) does NOT wake duplicate pacing back to 40fps.
+  const auto t_blink = t0 + milliseconds(10500);
+  pacer.on_frame_encoded(t_blink, true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_blink).count(), 4000.0, 0.5);
+
+  // Sustained motion burst (3 real frames within 250ms) wakes immediately back to Stage 1 (25ms).
+  pacer.on_frame_encoded(t_blink + milliseconds(17), true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_blink + milliseconds(17)).count(), 4000.0, 0.5);
+  const auto t_wake = t_blink + milliseconds(34);
   pacer.on_frame_encoded(t_wake, true);
   EXPECT_NEAR(pacer.next_wait_timeout(t_wake).count(), 25.0, 0.2);
+}
+
+TEST(DuplicateFramePacerTest, SporadicBlinkingCursorStillEntersDeepIdle) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true);
+
+  // Simulate 2Hz blinking cursor (1 real frame every 500ms) for 12 seconds.
+  for (int i = 1; i <= 24; ++i) {
+    const auto t = t0 + milliseconds(i * 500);
+    pacer.on_frame_encoded(t, true);
+  }
+
+  const auto t_end = t0 + seconds(12);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_end).count(), 4000.0, 0.5);
+}
+
+TEST(DuplicateFramePacerTest, HighRateSmallDirtySpinnerThrottlesWhenInputIdleAndWakesInstantly) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  // 60Hz tiny sidebar spinner (dirty area 0.05%) while user input is idle.
+  // During the 2s cooldown it is not yet throttled, but it does not refresh active motion.
+  int encoded_stage1 = 0;
+  int encoded_stage2 = 0;
+  for (int ms = 16; ms <= 15000; ms += 16) {
+    const auto now = t0 + milliseconds(ms);
+    constexpr float spinner_dirty = 0.0005f;
+    if (!pacer.should_throttle_real_frame(now, spinner_dirty, false)) {
+      const bool counts = !pacer.is_micro_update_frame(spinner_dirty, false);
+      pacer.on_frame_encoded(now, true, counts);
+      if (ms > 2000 && ms <= 10000) {
+        ++encoded_stage1;
+      } else if (ms > 10000) {
+        ++encoded_stage2;
+      }
+    }
+  }
+
+  // Stage 1 (8s window at ~5fps): ~40 frames instead of ~480.
+  EXPECT_LE(encoded_stage1, 45);
+  EXPECT_GE(encoded_stage1, 35);
+  // Stage 2 (5s window at ~0.25fps): 1-2 frames instead of ~300.
+  EXPECT_LE(encoded_stage2, 3);
+
+  const auto t_idle = t0 + milliseconds(15016);
+  // Substantial dirty rect (>2%, e.g. video starts) is never throttled.
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_idle, 0.25f, false));
+  // User input wakes immediately even for tiny dirty rects (e.g. cursor move).
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_idle, 0.0005f, true));
+}
+
+TEST(DuplicateFramePacerTest, FullSurfaceTinyPframeSpinnerThrottlesAndWakesOnLargePframe) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+  const auto threshold = video::compute_micro_pframe_byte_threshold(1422, 830, 4000, 60.0);
+  EXPECT_GE(threshold, 512u);
+  EXPECT_LE(threshold, 1000u);
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  // Electron-style full-window dirty rect (1.0) with tiny ~350-byte P-frames while input is idle.
+  int encoded_stage2 = 0;
+  for (int ms = 16; ms <= 15000; ms += 16) {
+    const auto now = t0 + milliseconds(ms);
+    if (!pacer.should_throttle_real_frame(now, 1.0f, false)) {
+      const bool counts = !pacer.is_micro_update_frame(1.0f, false);
+      pacer.on_frame_encoded(now, true, counts);
+      pacer.on_encoded_pframe_size(now, 350, threshold, false, false);
+      if (ms > 10500) {
+        ++encoded_stage2;
+      }
+    }
+  }
+
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+  // Stage 2 (4.5s window capped at 1fps probe): ~4-5 frames instead of ~270.
+  EXPECT_LE(encoded_stage2, 6);
+  EXPECT_GE(encoded_stage2, 3);
+
+  // Once a probe frame produces a large P-frame (e.g. video playback starts), wake immediately.
+  const auto t_big = t0 + milliseconds(16000);
+  pacer.on_encoded_pframe_size(t_big, 12000, threshold, false, false);
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_big + milliseconds(16), 1.0f, false));
 }

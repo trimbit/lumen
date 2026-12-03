@@ -389,6 +389,7 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       void *channel_data;
       safe::mail_raw_t::queue_t<packet_t> packets;
+      encode_session_t *owner {nullptr};
     };
 
     OSStatus set_vt_bool(VTCompressionSessionRef session, CFStringRef key, bool value) {
@@ -742,6 +743,10 @@ namespace video {
         return;
       }
 
+      if (ctx->owner) {
+        ctx->owner->record_encoded_packet(out.size(), is_idr);
+      }
+
       auto packet = std::make_unique<packet_raw_generic>(std::move(out), ctx->frame_nr, is_idr);
       packet->replacements = nullptr;
       packet->channel_data = ctx->channel_data;
@@ -912,6 +917,7 @@ namespace video {
       frame_timestamp,
       channel_data,
       packets,
+      this,
     };
 
     VTEncodeInfoFlags info_flags = 0;

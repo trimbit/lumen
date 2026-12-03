@@ -79,6 +79,57 @@ namespace platf {
   }
 
   /**
+   * @brief Compute total dirty-rect area fraction from ScreenCaptureKit sample attachments.
+   *
+   * @return Area ratio clamped to [0.0, 1.0], or -1.0 when dirty-rect metadata is unavailable.
+   */
+  static float compute_dirty_area_ratio(CMSampleBufferRef sampleBuffer, std::int32_t width, std::int32_t height) {
+    if (@available(macOS 12.3, *)) {
+      if (!sampleBuffer || width <= 0 || height <= 0) {
+        return -1.0f;
+      }
+      CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+      if (!attachmentsArray || CFArrayGetCount(attachmentsArray) <= 0) {
+        return -1.0f;
+      }
+      CFDictionaryRef attachments = (CFDictionaryRef) CFArrayGetValueAtIndex(attachmentsArray, 0);
+      if (!attachments || CFGetTypeID(attachments) != CFDictionaryGetTypeID()) {
+        return -1.0f;
+      }
+      CFTypeRef dirtyRef = CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoDirtyRects);
+      if (!dirtyRef || CFGetTypeID(dirtyRef) != CFArrayGetTypeID()) {
+        return -1.0f;
+      }
+      CFArrayRef dirtyRects = (CFArrayRef) dirtyRef;
+      const CFIndex count = CFArrayGetCount(dirtyRects);
+      double dirtyArea = 0.0;
+      for (CFIndex i = 0; i < count; ++i) {
+        CFTypeRef entry = CFArrayGetValueAtIndex(dirtyRects, i);
+        if (!entry) {
+          continue;
+        }
+        CGRect rect = CGRectZero;
+        bool parsed = false;
+        if (CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
+          parsed = CGRectMakeWithDictionaryRepresentation((CFDictionaryRef) entry, &rect);
+        } else if ([(__bridge id) entry isKindOfClass:[NSValue class]]) {
+          NSValue *val = (__bridge NSValue *) entry;
+          if (std::strcmp([val objCType], @encode(CGRect)) == 0) {
+            [val getValue:&rect];
+            parsed = true;
+          }
+        }
+        if (parsed && rect.size.width > 0.0 && rect.size.height > 0.0) {
+          dirtyArea += static_cast<double>(rect.size.width) * static_cast<double>(rect.size.height);
+        }
+      }
+      const double totalArea = static_cast<double>(width) * static_cast<double>(height);
+      return static_cast<float>(std::clamp(dirtyArea / totalArea, 0.0, 1.0));
+    }
+    return -1.0f;
+  }
+
+  /**
    * @brief Process a CMSampleBuffer frame into an img_t for the encoder pipeline.
    * Shared between AVFoundation and ScreenCaptureKit capture backends.
    */
@@ -108,6 +159,7 @@ namespace platf {
     img->data = requires_cpu_copy(new_pixel_buffer->buf) ? new_pixel_buffer->data() : nullptr;
 
     fill_img_geometry(img, new_pixel_buffer->buf);
+    img->dirty_area_ratio = compute_dirty_area_ratio(sampleBuffer, img->width, img->height);
     img->frame_timestamp = std::chrono::steady_clock::now();
 
     old_data_retainer = nullptr;

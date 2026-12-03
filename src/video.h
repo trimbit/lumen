@@ -5,7 +5,9 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
+#include <deque>
 #include <optional>
 
 // local includes
@@ -293,6 +295,25 @@ namespace video {
   }
 
   struct encode_session_t {
+    encode_session_t() = default;
+    encode_session_t(const encode_session_t &) = delete;
+    encode_session_t &operator=(const encode_session_t &) = delete;
+    encode_session_t(encode_session_t &&other) noexcept:
+        idr_pending(other.idr_pending),
+        idr_requested_at(other.idr_requested_at),
+        last_pframe_seq(other.last_pframe_seq.load(std::memory_order_relaxed)),
+        last_pframe_bytes(other.last_pframe_bytes.load(std::memory_order_relaxed)) {
+    }
+    encode_session_t &operator=(encode_session_t &&other) noexcept {
+      if (this != &other) {
+        idr_pending = other.idr_pending;
+        idr_requested_at = other.idr_requested_at;
+        last_pframe_seq.store(other.last_pframe_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_pframe_bytes.store(other.last_pframe_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      }
+      return *this;
+    }
+
     virtual ~encode_session_t() = default;
 
     virtual int convert(platf::img_t &img) = 0;
@@ -336,8 +357,17 @@ namespace video {
 
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
 
+    void record_encoded_packet(std::size_t bytes, bool is_idr) noexcept {
+      if (!is_idr && bytes > 0) {
+        last_pframe_bytes.store(bytes, std::memory_order_relaxed);
+        last_pframe_seq.fetch_add(1, std::memory_order_release);
+      }
+    }
+
     bool idr_pending {false};
     std::optional<std::chrono::steady_clock::time_point> idr_requested_at;
+    std::atomic<std::uint64_t> last_pframe_seq {0};
+    std::atomic<std::size_t> last_pframe_bytes {0};
   };
 
   /**
@@ -530,6 +560,11 @@ namespace video {
     std::chrono::duration<double, std::milli> deep_idle_timeout;
     std::chrono::milliseconds stage1_hold {2000};
     std::chrono::milliseconds stage2_hold {10000};
+    std::chrono::milliseconds active_burst_window {250};
+    std::size_t active_burst_frames {3};
+    std::chrono::milliseconds input_active_hold {2000};
+    float micro_dirty_area_threshold {0.02f};
+    std::chrono::milliseconds micro_motion_probe_max {1000};
   };
 
   /**
@@ -543,26 +578,70 @@ namespace video {
   min_fps_pacing_t compute_min_fps_pacing(double configured_min_fps, int framerate, int framerateX100 = 0);
 
   /**
-   * @brief Tracks duplicate-frame timeout deadlines without delaying real captured frames.
+   * @brief Compute the non-IDR P-frame byte ceiling for classifying micro-motion frames
+   * (such as a small spinning indicator in a full-window-composited app) while user input is idle.
+   */
+  std::size_t compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept;
+
+  /**
+   * @brief Tracks duplicate-frame and idle micro-motion pacing without delaying active frames.
    *
-   * Real frames are always encoded immediately when received and reset the idle timer back to
-   * Stage 1. Duplicate keep-alive frames step down through active -> half -> deep-idle stages
-   * while a target-FPS leaky bucket prevents real + duplicate frames from exceeding target_fps.
+   * Sustained motion (at least active_burst_frames substantial real frames within
+   * active_burst_window) refreshes Stage 0 active keep-alive. Sporadic single-frame repaints
+   * (e.g. a blinking text caret) are encoded immediately without pulling duplicate pacing back
+   * up to active_min_fps. When user input is idle, high-frequency micro-updates (tiny dirty
+   * rects or consecutive tiny P-frames such as a sidebar spinner) are throttled to the idle
+   * cadence while waking immediately on user input or substantial visual change.
    */
   class duplicate_frame_pacer_t {
   public:
     explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing);
 
-    std::chrono::duration<double, std::milli> next_wait_timeout(std::chrono::steady_clock::time_point now) const;
-    void on_frame_encoded(std::chrono::steady_clock::time_point now, bool is_real_frame = true);
+    std::chrono::duration<double, std::milli> next_wait_timeout(
+      std::chrono::steady_clock::time_point now,
+      bool has_deferred_micro_frame = false
+    ) const;
+
+    void on_frame_encoded(
+      std::chrono::steady_clock::time_point now,
+      bool is_real_frame = true,
+      bool counts_as_active_motion = true
+    );
+
+    void on_encoded_pframe_size(
+      std::chrono::steady_clock::time_point now,
+      std::size_t bytes,
+      std::size_t micro_threshold_bytes,
+      bool input_active,
+      bool dirty_was_micro
+    );
+
+    bool is_micro_update_frame(float dirty_area_ratio, bool input_active) const noexcept;
+
+    bool should_throttle_real_frame(
+      std::chrono::steady_clock::time_point now,
+      float dirty_area_ratio,
+      bool input_active
+    ) const;
+
+    bool is_bitstream_micro_idle() const noexcept {
+      return _bitstream_micro_idle;
+    }
 
   private:
     std::chrono::duration<double, std::milli> current_stage_timeout(std::chrono::steady_clock::time_point now) const;
+    std::chrono::duration<double, std::milli> micro_throttle_interval(
+      std::chrono::steady_clock::time_point now,
+      float dirty_area_ratio
+    ) const;
 
     min_fps_pacing_t _pacing;
     std::optional<std::chrono::steady_clock::time_point> _last_frame_time;
-    std::optional<std::chrono::steady_clock::time_point> _last_real_frame_time;
+    std::optional<std::chrono::steady_clock::time_point> _last_active_time;
     std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
+    std::deque<std::chrono::steady_clock::time_point> _recent_motion_frames;
+    std::size_t _consecutive_small_pframes {0};
+    bool _bitstream_micro_idle {false};
   };
 
   /**

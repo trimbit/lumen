@@ -1672,6 +1672,26 @@ namespace input {
     }
   }
 
+  namespace {
+    constexpr std::int64_t kNoInputActivityNs = std::numeric_limits<std::int64_t>::min();
+    std::atomic<std::int64_t> last_input_activity_ns {kNoInputActivityNs};
+  }  // namespace
+
+  void mark_activity(std::chrono::steady_clock::time_point now) noexcept {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    last_input_activity_ns.store(ns, std::memory_order_relaxed);
+  }
+
+  std::optional<std::chrono::steady_clock::time_point> last_activity_time() noexcept {
+    const auto ns = last_input_activity_ns.load(std::memory_order_relaxed);
+    if (ns == kNoInputActivityNs) {
+      return std::nullopt;
+    }
+    return std::chrono::steady_clock::time_point {
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds {ns})
+    };
+  }
+
   /**
    * @brief Called on the control stream thread to queue an input message.
    * @param input The input context pointer.
@@ -1691,6 +1711,8 @@ namespace input {
       }
       return;
     }
+
+    mark_activity();
 
     // Fast path: for gamepad state updates on already-allocated gamepads,
     // send the HID report directly on the control stream thread to avoid

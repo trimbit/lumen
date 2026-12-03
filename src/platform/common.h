@@ -383,6 +383,10 @@ namespace platf {
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
+    /// Fraction of the captured frame marked dirty by the capture API in [0.0, 1.0],
+    /// or negative (-1.0) when dirty-rect metadata is unavailable.
+    float dirty_area_ratio {-1.0f};
+
     virtual ~img_t() = default;
   };
 
@@ -699,6 +703,18 @@ namespace platf {
   void set_thread_name(const std::string &name);
 
   void enable_mouse_keys();
+
+#ifdef __APPLE__
+  /**
+   * @brief Seconds elapsed since the last local or injected HID input event on the host.
+   * @return Elapsed seconds, or std::nullopt if unavailable.
+   */
+  std::optional<double> seconds_since_last_local_input();
+#else
+  inline std::optional<double> seconds_since_last_local_input() {
+    return std::nullopt;
+  }
+#endif
 
   // Allow OS-specific actions to be taken to prepare for streaming
   void streaming_will_start();

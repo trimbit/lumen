@@ -123,6 +123,23 @@ namespace video {
     };
   }
 
+  std::size_t compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept {
+    constexpr std::size_t kMinThresholdBytes = 512;
+    const double pixels = static_cast<double>(std::max(width, 1)) * static_cast<double>(std::max(height, 1));
+    // ~0.0048 bits/pixel (~708B at 1422x830, ~1244B at 1080p) covers small animated icons/spinners
+    // while staying well below active video/scrolling P-frames.
+    const double pixel_cap = pixels * 0.0006;
+
+    double threshold = pixel_cap;
+    if (bitrate_kbps > 0 && target_fps > 0.0) {
+      const double frame_budget_bytes = (static_cast<double>(bitrate_kbps) * 125.0) / target_fps;
+      const double bitrate_cap = frame_budget_bytes * 0.20;
+      threshold = std::min(threshold, bitrate_cap);
+    }
+
+    return std::max<std::size_t>(kMinThresholdBytes, static_cast<std::size_t>(std::max(0.0, threshold)));
+  }
+
   duplicate_frame_pacer_t::duplicate_frame_pacer_t(min_fps_pacing_t pacing):
       _pacing {pacing} {
   }
@@ -130,11 +147,11 @@ namespace video {
   std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::current_stage_timeout(
     std::chrono::steady_clock::time_point now
   ) const {
-    if (!_last_real_frame_time) {
+    if (!_last_active_time) {
       return _pacing.active_timeout;
     }
 
-    const auto idle = now - *_last_real_frame_time;
+    const auto idle = now - *_last_active_time;
     if (idle >= _pacing.stage2_hold) {
       return _pacing.deep_idle_timeout;
     }
@@ -144,10 +161,28 @@ namespace video {
     return _pacing.active_timeout;
   }
 
-  std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::next_wait_timeout(
-    std::chrono::steady_clock::time_point now
+  std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::micro_throttle_interval(
+    std::chrono::steady_clock::time_point now,
+    float dirty_area_ratio
   ) const {
     const auto stage_timeout = current_stage_timeout(now);
+    const bool dirty_is_micro = (dirty_area_ratio >= 0.0f && dirty_area_ratio <= _pacing.micro_dirty_area_threshold);
+    if (!dirty_is_micro && _bitstream_micro_idle) {
+      const std::chrono::duration<double, std::milli> probe_cap {_pacing.micro_motion_probe_max};
+      return std::min(stage_timeout, probe_cap);
+    }
+    return stage_timeout;
+  }
+
+  std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::next_wait_timeout(
+    std::chrono::steady_clock::time_point now,
+    bool has_deferred_micro_frame
+  ) const {
+    auto stage_timeout = current_stage_timeout(now);
+    if (has_deferred_micro_frame && _bitstream_micro_idle) {
+      const std::chrono::duration<double, std::milli> probe_cap {_pacing.micro_motion_probe_max};
+      stage_timeout = std::min(stage_timeout, probe_cap);
+    }
     if (!_last_frame_time) {
       return stage_timeout;
     }
@@ -165,16 +200,103 @@ namespace video {
     return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(deadline - now);
   }
 
-  void duplicate_frame_pacer_t::on_frame_encoded(std::chrono::steady_clock::time_point now, bool is_real_frame) {
+  void duplicate_frame_pacer_t::on_frame_encoded(
+    std::chrono::steady_clock::time_point now,
+    bool is_real_frame,
+    bool counts_as_active_motion
+  ) {
     _last_frame_time = now;
-    if (is_real_frame) {
-      _last_real_frame_time = now;
+    if (is_real_frame && counts_as_active_motion) {
+      if (!_last_active_time) {
+        _last_active_time = now;
+        _recent_motion_frames.clear();
+        _recent_motion_frames.push_back(now);
+      } else {
+        const std::size_t required = std::max<std::size_t>(_pacing.active_burst_frames, 1);
+        _recent_motion_frames.push_back(now);
+        while (_recent_motion_frames.size() > required) {
+          _recent_motion_frames.pop_front();
+        }
+        if (required <= 1 ||
+            (_recent_motion_frames.size() >= required &&
+             (now - _recent_motion_frames.front()) <= _pacing.active_burst_window)) {
+          _last_active_time = now;
+        }
+      }
     }
 
     const auto target_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(_pacing.target_frametime);
     const auto base = (_next_allowed_duplicate && *_next_allowed_duplicate > now) ? *_next_allowed_duplicate : now;
     const auto max_slot = now + target_step * 2;
     _next_allowed_duplicate = std::min(base + target_step, max_slot);
+  }
+
+  void duplicate_frame_pacer_t::on_encoded_pframe_size(
+    std::chrono::steady_clock::time_point now,
+    std::size_t bytes,
+    std::size_t micro_threshold_bytes,
+    bool input_active,
+    bool dirty_was_micro
+  ) {
+    constexpr std::size_t kSmallPframeConfirmCount = 6;
+    if (input_active || dirty_was_micro || micro_threshold_bytes == 0) {
+      _consecutive_small_pframes = 0;
+      _bitstream_micro_idle = false;
+      return;
+    }
+
+    if (bytes <= micro_threshold_bytes) {
+      ++_consecutive_small_pframes;
+      if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
+        _bitstream_micro_idle = true;
+      }
+    } else {
+      const bool was_micro_idle = _bitstream_micro_idle;
+      _consecutive_small_pframes = 0;
+      _bitstream_micro_idle = false;
+      if (was_micro_idle) {
+        _last_active_time = now;
+        _recent_motion_frames.clear();
+        _recent_motion_frames.push_back(now);
+      }
+    }
+  }
+
+  bool duplicate_frame_pacer_t::is_micro_update_frame(float dirty_area_ratio, bool input_active) const noexcept {
+    if (input_active) {
+      return false;
+    }
+    if (dirty_area_ratio >= 0.0f && dirty_area_ratio <= _pacing.micro_dirty_area_threshold) {
+      return true;
+    }
+    return _bitstream_micro_idle;
+  }
+
+  bool duplicate_frame_pacer_t::should_throttle_real_frame(
+    std::chrono::steady_clock::time_point now,
+    float dirty_area_ratio,
+    bool input_active
+  ) const {
+    if (input_active) {
+      return false;
+    }
+    if (_pacing.deep_idle_timeout <= _pacing.active_timeout) {
+      return false;
+    }
+    if (!is_micro_update_frame(dirty_area_ratio, input_active)) {
+      return false;
+    }
+
+    const auto interval = micro_throttle_interval(now, dirty_area_ratio);
+    if (interval <= _pacing.active_timeout) {
+      return false;
+    }
+    if (!_last_frame_time) {
+      return false;
+    }
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(now - *_last_frame_time);
+    return elapsed < interval;
   }
 
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config) {
@@ -1405,6 +1527,7 @@ namespace video {
           // trim allocated but unused portion of the pool based on timeouts
           trim_imgs();
           img_out->frame_timestamp.reset();
+          img_out->dirty_area_ratio = -1.0f;
           return true;
         } else {
           // sleep and retry if image pool is full
@@ -1635,6 +1758,13 @@ namespace video {
         session.pts_to_timestamp.erase(session.pts_to_timestamp.begin());
       }
 
+      if (av_packet) {
+        session.record_encoded_packet(
+          av_packet->size > 0 ? static_cast<std::size_t>(av_packet->size) : 0,
+          (av_packet->flags & AV_PKT_FLAG_KEY) != 0
+        );
+      }
+
       packet->replacements = &session.replacements;
       packet->channel_data = channel_data;
       packets->raise(std::move(packet));
@@ -1654,6 +1784,7 @@ namespace video {
       BOOST_LOG(error) << "NvENC frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
     }
 
+    session.record_encoded_packet(encoded_frame.data.size(), encoded_frame.idr);
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
     packet->supports_ref_frames_invalidation = true;
@@ -2165,6 +2296,44 @@ namespace video {
     idr_state_t idr_state;
     bool waiting_for_first_real_frame = disp->has_cold_start_delay();
     bool dummy_frame_sent = false;
+    std::shared_ptr<platf::img_t> deferred_micro_img;
+    std::uint64_t seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
+    bool last_encoded_was_real = false;
+    bool last_encoded_dirty_was_micro = false;
+
+    auto is_user_input_active = [&](std::chrono::steady_clock::time_point now) -> bool {
+      if (auto last_remote = input::last_activity_time()) {
+        if (now >= *last_remote && (now - *last_remote) < pacing.input_active_hold) {
+          return true;
+        }
+      }
+      if (auto local_sec = platf::seconds_since_last_local_input()) {
+        const double hold_sec = static_cast<double>(pacing.input_active_hold.count()) / 1000.0;
+        if (*local_sec < hold_sec) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    auto sync_pframe_feedback = [&](std::chrono::steady_clock::time_point now, bool input_active) {
+      const auto seq = session->last_pframe_seq.load(std::memory_order_acquire);
+      if (seq == seen_pframe_seq) {
+        return;
+      }
+      seen_pframe_seq = seq;
+      if (!last_encoded_was_real) {
+        return;
+      }
+      const auto bytes = session->last_pframe_bytes.load(std::memory_order_relaxed);
+      const auto threshold = compute_micro_pframe_byte_threshold(
+        config.width,
+        config.height,
+        config.bitrate,
+        pacing.target_fps
+      );
+      pacer.on_encoded_pframe_size(now, bytes, threshold, input_active, last_encoded_dirty_was_micro);
+    };
 
     while (true) {
       // Break out of the encoding loop if any of the following are true:
@@ -2175,6 +2344,7 @@ namespace video {
       // If we have to reinit before we have received any captured frames, we will encode
       // the blank dummy frame just to let Moonlight know that we're alive.
       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+        deferred_micro_img.reset();
         break;
       }
 
@@ -2201,6 +2371,8 @@ namespace video {
       }
 
       auto now = std::chrono::steady_clock::now();
+      bool input_active = is_user_input_active(now);
+      sync_pframe_feedback(now, input_active);
 
       // Collect incoming IDR requests from the client/network
       if (idr_events->peek()) {
@@ -2222,13 +2394,30 @@ namespace video {
       // This avoids blank/white-screen cold start on virtual displays.
       auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
                             std::chrono::duration<double, std::milli> {1000.0} :
-                            pacer.next_wait_timeout(now);
+                            pacer.next_wait_timeout(now, deferred_micro_img != nullptr);
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
+      // Encode at a minimum FPS to avoid image quality issues with static content,
+      // while throttling idle micro-updates (e.g. a small sidebar spinner) when user input is idle.
       bool got_real_frame = false;
+      bool counts_as_active_motion = true;
+      bool current_dirty_was_micro = false;
       if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
         if (auto img = images->pop(wait_timeout)) {
+          const auto pop_now = std::chrono::steady_clock::now();
+          input_active = is_user_input_active(pop_now);
+          sync_pframe_feedback(pop_now, input_active);
+
+          if (!requested_idr_frame && !waiting_for_first_real_frame &&
+              pacer.should_throttle_real_frame(pop_now, img->dirty_area_ratio, input_active)) {
+            deferred_micro_img = std::move(img);
+            continue;
+          }
+
+          deferred_micro_img.reset();
           got_real_frame = true;
+          current_dirty_was_micro = (!input_active && img->dirty_area_ratio >= 0.0f &&
+                                     img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
+          counts_as_active_motion = !pacer.is_micro_update_frame(img->dirty_area_ratio, input_active);
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2245,9 +2434,32 @@ namespace video {
             }
           }
         } else if (!images->running()) {
+          deferred_micro_img.reset();
           break;
         } else if (waiting_for_first_real_frame) {
           dummy_frame_sent = true;
+        } else if (deferred_micro_img) {
+          auto flush_img = std::move(deferred_micro_img);
+          got_real_frame = true;
+          counts_as_active_motion = false;
+          current_dirty_was_micro = (flush_img->dirty_area_ratio >= 0.0f &&
+                                     flush_img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
+          frame_timestamp = flush_img->frame_timestamp;
+          if (session->convert(*flush_img)) {
+            BOOST_LOG(error) << "Could not convert deferred image"sv;
+            return;
+          }
+        }
+      } else if (deferred_micro_img) {
+        auto flush_img = std::move(deferred_micro_img);
+        got_real_frame = true;
+        counts_as_active_motion = false;
+        current_dirty_was_micro = (flush_img->dirty_area_ratio >= 0.0f &&
+                                   flush_img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
+        frame_timestamp = flush_img->frame_timestamp;
+        if (session->convert(*flush_img)) {
+          BOOST_LOG(error) << "Could not convert deferred image for IDR"sv;
+          return;
         }
       }
 
@@ -2255,7 +2467,9 @@ namespace video {
         session->request_idr_frame();
       }
 
-      pacer.on_frame_encoded(std::chrono::steady_clock::now(), got_real_frame);
+      last_encoded_was_real = got_real_frame;
+      last_encoded_dirty_was_micro = current_dirty_was_micro;
+      pacer.on_frame_encoded(std::chrono::steady_clock::now(), got_real_frame, counts_as_active_motion);
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;

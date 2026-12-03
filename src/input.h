@@ -5,7 +5,9 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <functional>
+#include <optional>
 #include <span>
 
 // local includes
@@ -18,6 +20,16 @@ namespace input {
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data);
+
+  /**
+   * @brief Record remote user input activity timestamp for idle frame pacing.
+   */
+  void mark_activity(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept;
+
+  /**
+   * @brief Return the most recent remote user input activity timestamp, if any.
+   */
+  std::optional<std::chrono::steady_clock::time_point> last_activity_time() noexcept;
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 

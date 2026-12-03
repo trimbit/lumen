@@ -251,6 +251,17 @@ namespace platf {
     // Unimplemented
   }
 
+  std::optional<double> seconds_since_last_local_input() {
+    const CFTimeInterval elapsed = CGEventSourceSecondsSinceLastEventType(
+      kCGEventSourceStateCombinedSessionState,
+      kCGAnyInputEventType
+    );
+    if (elapsed >= 0.0 && elapsed < 1e9) {
+      return static_cast<double>(elapsed);
+    }
+    return std::nullopt;
+  }
+
   namespace {
     IOPMAssertionID display_sleep_assertion = kIOPMNullAssertionID;
     IOPMAssertionID system_sleep_assertion = kIOPMNullAssertionID;
