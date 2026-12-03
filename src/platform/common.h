@@ -993,6 +993,14 @@ namespace platf {
    * @brief Report whether this macOS host supports ScreenCaptureKit HDR capture (Apple Silicon, macOS 15+).
    */
   bool macos_platform_supports_hdr_capture();
+
+  /**
+   * @brief Poll ScreenCaptureKit/WindowServer until a newly created virtual display is capturable.
+   * @param display_id The CGDirectDisplayID of the virtual display.
+   * @param timeout_ms Maximum wait budget in milliseconds before falling through.
+   * @return true if the display was observed ready before the timeout, false otherwise.
+   */
+  bool wait_for_virtual_display_ready(std::uint32_t display_id, int timeout_ms);
 #endif
 
 #define SERVICE_NAME "Sunshine"

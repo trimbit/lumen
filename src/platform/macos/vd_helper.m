@@ -355,10 +355,13 @@ static void deactivateDisplay(CGDirectDisplayID displayID) {
 }
 
 static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidth, int expectedLogicalHeight,
-                            int expectedPixelWidth, int expectedPixelHeight, int expectedFPS, BOOL hidpi) {
+                            int expectedPixelWidth, int expectedPixelHeight, int expectedFPS, BOOL hidpi,
+                            BOOL logDetails) {
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
   if (!mode) {
-    fprintf(stderr, "[vd_helper] Virtual display actual: no current display mode\n");
+    if (logDetails) {
+      fprintf(stderr, "[vd_helper] Virtual display actual: no current display mode\n");
+    }
     return NO;
   }
 
@@ -369,8 +372,10 @@ static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidt
   const double refresh = CGDisplayModeGetRefreshRate(mode);
   const size_t pixelsWide = CGDisplayPixelsWide(displayID);
   const size_t pixelsHigh = CGDisplayPixelsHigh(displayID);
-  fprintf(stderr, "[vd_helper] Virtual display actual: logical=%zux%zu pixel=%zux%zu CGDisplayPixels=%zux%zu refresh=%.3f hidpi=%s\n",
-          logicalWidth, logicalHeight, pixelWidth, pixelHeight, pixelsWide, pixelsHigh, refresh, hidpi ? "yes" : "no");
+  if (logDetails) {
+    fprintf(stderr, "[vd_helper] Virtual display actual: logical=%zux%zu pixel=%zux%zu CGDisplayPixels=%zux%zu refresh=%.3f hidpi=%s\n",
+            logicalWidth, logicalHeight, pixelWidth, pixelHeight, pixelsWide, pixelsHigh, refresh, hidpi ? "yes" : "no");
+  }
   CFRelease(mode);
 
   // On macOS 26, CGDisplayPixelsWide/High report the logical drawable size
@@ -383,18 +388,63 @@ static BOOL validateDisplay(CGDirectDisplayID displayID, int expectedLogicalWidt
                                    pixelHeight == (size_t)expectedPixelHeight;
   const BOOL displayPixelsMatch = pixelsWide == (size_t)expectedPixelWidth &&
                                   pixelsHigh == (size_t)expectedPixelHeight;
-  if (!displayPixelsMatch && !(hidpi && pixelsWide == (size_t)expectedLogicalWidth &&
-                               pixelsHigh == (size_t)expectedLogicalHeight)) {
+  if (logDetails && !displayPixelsMatch && !(hidpi && pixelsWide == (size_t)expectedLogicalWidth &&
+                                             pixelsHigh == (size_t)expectedLogicalHeight)) {
     fprintf(stderr, "[vd_helper] CGDisplayPixels dimensions are neither logical nor backing size\n");
   }
   const BOOL dimensionsMatch = modeDimensionsMatch && (hidpi || displayPixelsMatch);
   const BOOL refreshMatches = refresh <= 0.0 || fabs(refresh - expectedFPS) < 0.5;
   if (!dimensionsMatch || !refreshMatches) {
-    fprintf(stderr, "[vd_helper] Virtual display mode validation failed: requested logical=%dx%d pixel=%dx%d refresh=%d\n",
-            expectedLogicalWidth, expectedLogicalHeight, expectedPixelWidth, expectedPixelHeight, expectedFPS);
+    if (logDetails) {
+      fprintf(stderr, "[vd_helper] Virtual display mode validation failed: requested logical=%dx%d pixel=%dx%d refresh=%d\n",
+              expectedLogicalWidth, expectedLogicalHeight, expectedPixelWidth, expectedPixelHeight, expectedFPS);
+    }
     return NO;
   }
   return hidpi ? (pixelWidth != logicalWidth) : (pixelWidth == logicalWidth);
+}
+
+static BOOL waitForDisplayValidation(CGDirectDisplayID displayID, int expectedLogicalWidth, int expectedLogicalHeight,
+                                     int expectedPixelWidth, int expectedPixelHeight, int expectedFPS, BOOL hidpi,
+                                     int minSettleMs, int maxWaitMs, BOOL checkMirror) {
+  int elapsedMs = 0;
+  int unmirrorSettleRemainingMs = 0;
+  int unmirrorAttempts = 0;
+  const int stepMs = 50;
+
+  while (elapsedMs < maxWaitMs) {
+    usleep((useconds_t)stepMs * 1000u);
+    elapsedMs += stepMs;
+    if (unmirrorSettleRemainingMs > 0) {
+      unmirrorSettleRemainingMs = (unmirrorSettleRemainingMs > stepMs) ? (unmirrorSettleRemainingMs - stepMs) : 0;
+    }
+
+    BOOL mirrored = NO;
+    if (checkMirror && (CGDisplayIsInMirrorSet(displayID) || CGDisplayMirrorsDisplay(displayID) != 0)) {
+      mirrored = YES;
+      if (unmirrorAttempts < 2 && unmirrorSettleRemainingMs == 0) {
+        fprintf(stderr, "[vd_helper] Mirror detected at %dms, forcing extend mode\n", elapsedMs);
+        forceExtendMode(displayID);
+        unmirrorAttempts++;
+        unmirrorSettleRemainingMs = 150;
+        continue;
+      }
+    }
+
+    if (elapsedMs < minSettleMs || unmirrorSettleRemainingMs > 0 || mirrored) {
+      continue;
+    }
+
+    if (checkDisplayInList(displayID, NULL) &&
+        validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                        expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, NO)) {
+      return validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                             expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, YES);
+    }
+  }
+
+  return validateDisplay(displayID, expectedLogicalWidth, expectedLogicalHeight,
+                         expectedPixelWidth, expectedPixelHeight, expectedFPS, hidpi, YES);
 }
 
 // Compatibility fallback for WindowServer versions that create a HiDPI
@@ -427,7 +477,21 @@ static BOOL tryLegacyModeSelection(CGDirectDisplayID displayID,
   fprintf(stderr, "[vd_helper] HiDPI compatibility mode switch: %d\n", modeErr);
   CFRelease(wanted);
   CFRelease(allModes);
-  usleep(500000);
+  for (int waitedMs = 0; waitedMs < 500; waitedMs += 50) {
+    usleep(50000);
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(displayID);
+    if (cur) {
+      const BOOL matched =
+        CGDisplayModeGetWidth(cur) == (size_t)expectedLogicalWidth &&
+        CGDisplayModeGetHeight(cur) == (size_t)expectedLogicalHeight &&
+        CGDisplayModeGetPixelWidth(cur) == (size_t)expectedPixelWidth &&
+        CGDisplayModeGetPixelHeight(cur) == (size_t)expectedPixelHeight;
+      CFRelease(cur);
+      if (matched) {
+        break;
+      }
+    }
+  }
   return YES;
 }
 
@@ -602,17 +666,12 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
     fprintf(stderr, "[vd_helper] SLSCompleteDisplayConfiguration: %d\n", completeErr);
   }
 
-  usleep(500000);
-  if (CGDisplayIsInMirrorSet(resultID) || CGDisplayMirrorsDisplay(resultID) != 0) {
-    fprintf(stderr, "[vd_helper] Mirror detected, forcing extend mode\n");
-    forceExtendMode(resultID);
-  }
-  usleep(500000);
-
-  BOOL valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+  BOOL valid = waitForDisplayValidation(resultID, logicalWidth, logicalHeight,
+                                        backingWidth, backingHeight, fps, hidpi,
+                                        150, 1000, YES);
   if (hidpi && !valid) {
     tryLegacyModeSelection(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight);
-    valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi);
+    valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, hidpi, YES);
   }
   if (!valid && !hidpi) {
     // Compatibility fallback for older WindowServer versions. Never use
@@ -632,8 +691,9 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
       }
       CFRelease(allModes);
     }
-    usleep(500000);
-    valid = validateDisplay(resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+    valid = waitForDisplayValidation(resultID, logicalWidth, logicalHeight,
+                                     backingWidth, backingHeight, fps, NO,
+                                     50, 500, NO);
   }
 
   if (valid) {
@@ -642,7 +702,7 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
     uint32_t count = 0;
     BOOL found = checkDisplayInList(resultID, &count);
     fprintf(stderr, "[vd_helper] Display %u - %s in active list (%u total)\n", resultID, found ? "FOUND" : "NOT found", count);
-    double potEDR = measurePotentialEDR(resultID, hdr);
+    double potEDR = hdr ? measurePotentialEDR(resultID, YES) : 1.0;
     if (outDisplayID) *outDisplayID = resultID;
     if (outPotentialEDR) *outPotentialEDR = potEDR;
     return YES;
@@ -684,8 +744,9 @@ static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
   }
 
   const CGDirectDisplayID displayID = keepAlive.displayID;
-  usleep(250000);
-  BOOL valid = validateDisplay(displayID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+  BOOL valid = waitForDisplayValidation(displayID, logicalWidth, logicalHeight,
+                                        backingWidth, backingHeight, fps, NO,
+                                        50, 300, NO);
   if (!valid) {
     NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
     CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)opts);
@@ -702,8 +763,9 @@ static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
       }
       CFRelease(allModes);
     }
-    usleep(250000);
-    valid = validateDisplay(displayID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps, NO);
+    valid = waitForDisplayValidation(displayID, logicalWidth, logicalHeight,
+                                     backingWidth, backingHeight, fps, NO,
+                                     50, 300, NO);
   }
 
   if (valid) {

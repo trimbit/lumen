@@ -39,6 +39,8 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 
+extern "C" bool macos_wait_for_display_in_sck(uint32_t display_id, int timeout_ms);
+
 using namespace std::literals;
 namespace fs = std::filesystem;
 namespace bp = boost::process::v1;
@@ -411,6 +413,10 @@ namespace platf {
 
   double virtual_display_get_edr_headroom() {
     return ::virtual_display_get_edr_headroom();
+  }
+
+  bool wait_for_virtual_display_ready(std::uint32_t display_id, int timeout_ms) {
+    return ::macos_wait_for_display_in_sck(display_id, timeout_ms);
   }
 
   bool macos_platform_supports_hdr_capture() {

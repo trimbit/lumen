@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { WebRtcStreamSession } from '../../src_assets/common/assets/web/play/webrtc_session.js';
+import { WebRtcStreamSession, waitForIceGathering } from '../../src_assets/common/assets/web/play/webrtc_session.js';
 import { StreamInputHandler } from '../../src_assets/common/assets/web/play/input_handler.js';
 import { WebGlVideoRenderer } from '../../src_assets/common/assets/web/play/webgl_renderer.js';
 
@@ -297,4 +297,73 @@ test('WebRtcStreamSession.ensureVideoPlayback falls back to muted play on autopl
   assert.equal(playAttempts, 2);
   assert.equal(videoEl.muted, true);
   assert.equal(mutedCallbackCount, 1);
+});
+
+test('waitForIceGathering settles early on usable candidates without waiting full timeout', async () => {
+  const createMockPc = () => {
+    const listeners = new Map();
+    return {
+      iceGatheringState: 'gathering',
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      emit(type, event) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      listenerCount(type) {
+        return listeners.get(type)?.size || 0;
+      },
+    };
+  };
+
+  // 1. Direct/LAN mode settles shortly after an IP host candidate arrives
+  const lanPc = createMockPc();
+  const lanStart = Date.now();
+  const lanPromise = waitForIceGathering(lanPc, 1200, { hasExternalIce: false, hasTurn: false, forceRelay: false });
+  lanPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:1 1 UDP 2122252543 192.168.1.10 54321 typ host' },
+  });
+  await lanPromise;
+  const lanElapsed = Date.now() - lanStart;
+  assert.ok(lanElapsed < 600, `expected early host settle (<600ms), got ${lanElapsed}ms`);
+  assert.equal(lanPc.listenerCount('icecandidate'), 0);
+
+  // 2. External STUN mode ignores host-only and settles early after srflx
+  const stunPc = createMockPc();
+  const stunStart = Date.now();
+  const stunPromise = waitForIceGathering(stunPc, 2000, { hasExternalIce: true, hasTurn: false, forceRelay: false });
+  stunPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:1 1 UDP 2122252543 192.168.1.10 54321 typ host' },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  stunPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:2 1 UDP 1686052607 203.0.113.5 60000 typ srflx raddr 192.168.1.10 rport 54321' },
+  });
+  await stunPromise;
+  const stunElapsed = Date.now() - stunStart;
+  assert.ok(stunElapsed < 700, `expected early srflx settle (<700ms), got ${stunElapsed}ms`);
+  assert.equal(stunPc.listenerCount('icecandidate'), 0);
+
+  // 3. forceRelay ignores host/srflx and settles early only after relay arrives
+  const relayPc = createMockPc();
+  const relayStart = Date.now();
+  const relayPromise = waitForIceGathering(relayPc, 2000, { hasExternalIce: true, hasTurn: true, forceRelay: true });
+  relayPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:1 1 UDP 2122252543 192.168.1.10 54321 typ host' },
+  });
+  relayPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:2 1 UDP 1686052607 203.0.113.5 60000 typ srflx raddr 192.168.1.10 rport 54321' },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  relayPc.emit('icecandidate', {
+    candidate: { candidate: 'candidate:3 1 UDP 41885439 198.51.100.2 49152 typ relay raddr 203.0.113.5 rport 60000' },
+  });
+  await relayPromise;
+  const relayElapsed = Date.now() - relayStart;
+  assert.ok(relayElapsed < 700, `expected early relay settle (<700ms), got ${relayElapsed}ms`);
+  assert.equal(relayPc.listenerCount('icecandidate'), 0);
 });

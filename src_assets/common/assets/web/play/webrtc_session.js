@@ -7,8 +7,13 @@
  *   POST /api/webrtc/stop   -> { sessionId }
  */
 
-const ICE_GATHER_TIMEOUT_MS = 1200;
-const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 3000;
+const ICE_GATHER_TIMEOUT_MS = 1000;
+const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 2500;
+const ICE_GATHER_HOST_SETTLE_MS = 150;
+const ICE_GATHER_MDNS_SETTLE_MS = 300;
+const ICE_GATHER_SRFLX_SETTLE_MS = 150;
+const ICE_GATHER_SRFLX_WITH_TURN_SETTLE_MS = 350;
+const ICE_GATHER_RELAY_SETTLE_MS = 150;
 const STATS_INTERVAL_MS = 500;
 const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
@@ -81,26 +86,93 @@ function preferVideoCodec(transceiver, requestedCodec) {
   }
 }
 
-function waitForIceGathering(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS) {
+function classifyIceCandidate(candidate) {
+  if (!candidate) return '';
+  const line = typeof candidate.candidate === 'string' ? candidate.candidate : '';
+  const typeMatch = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(line);
+  const rawType = (typeMatch ? typeMatch[1] : candidate.type || '').toLowerCase();
+  if (rawType === 'relay') return 'relay';
+  if (rawType === 'srflx') return 'srflx';
+  if (rawType === 'host') {
+    if (/\S+\.local\b/i.test(line)) {
+      return 'host-mdns';
+    }
+    return 'host-ip';
+  }
+  return rawType;
+}
+
+export function waitForIceGathering(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS, options = {}) {
   if (pc.iceGatheringState === 'complete') {
     return Promise.resolve();
   }
+  const { hasExternalIce = false, hasTurn = false, forceRelay = false } = options;
   return new Promise((resolve) => {
     let settled = false;
+    let settleTimer = null;
+    let settleDeadlineMs = Infinity;
+
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       pc.removeEventListener('icegatheringstatechange', onStateChange);
+      pc.removeEventListener('icecandidate', onIceCandidate);
       resolve();
     };
+
+    const scheduleEarlySettle = (delayMs) => {
+      const targetDeadline = Date.now() + delayMs;
+      if (targetDeadline >= settleDeadlineMs) {
+        return;
+      }
+      settleDeadlineMs = targetDeadline;
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+      }
+      settleTimer = setTimeout(finish, delayMs);
+    };
+
     const onStateChange = () => {
       if (pc.iceGatheringState === 'complete') {
         finish();
       }
     };
+
+    const onIceCandidate = (event) => {
+      if (!event?.candidate || !event.candidate.candidate) {
+        finish();
+        return;
+      }
+      const kind = classifyIceCandidate(event.candidate);
+      if (forceRelay) {
+        if (kind === 'relay') {
+          scheduleEarlySettle(ICE_GATHER_RELAY_SETTLE_MS);
+        }
+        return;
+      }
+      if (!hasExternalIce) {
+        if (kind === 'host-ip') {
+          scheduleEarlySettle(ICE_GATHER_HOST_SETTLE_MS);
+        } else if (kind === 'host-mdns') {
+          scheduleEarlySettle(ICE_GATHER_MDNS_SETTLE_MS);
+        }
+        return;
+      }
+      if (kind === 'relay') {
+        scheduleEarlySettle(ICE_GATHER_RELAY_SETTLE_MS);
+      } else if (kind === 'srflx') {
+        scheduleEarlySettle(hasTurn ? ICE_GATHER_SRFLX_WITH_TURN_SETTLE_MS : ICE_GATHER_SRFLX_SETTLE_MS);
+      }
+    };
+
     const timer = setTimeout(finish, timeoutMs);
     pc.addEventListener('icegatheringstatechange', onStateChange);
+    pc.addEventListener('icecandidate', onIceCandidate);
   });
 }
 
@@ -395,7 +467,15 @@ export class WebRtcStreamSession {
     if (this.closed || this.pc !== pc) {
       return null;
     }
-    await waitForIceGathering(pc, iceServers.length > 0 ? ICE_GATHER_TIMEOUT_EXTERNAL_MS : ICE_GATHER_TIMEOUT_MS);
+    await waitForIceGathering(
+      pc,
+      iceServers.length > 0 ? ICE_GATHER_TIMEOUT_EXTERNAL_MS : ICE_GATHER_TIMEOUT_MS,
+      {
+        hasExternalIce: iceServers.length > 0,
+        hasTurn: hasTurnServer,
+        forceRelay: effectiveForceRelay,
+      }
+    );
 
     if (this.closed || this.pc !== pc) {
       return null;

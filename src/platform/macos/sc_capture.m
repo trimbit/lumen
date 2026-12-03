@@ -179,10 +179,11 @@ API_AVAILABLE(macos(12.3))
     if (display) return display;
 
     // Virtual displays may not appear immediately or display may be asleep — wake and retry
+    const NSTimeInterval backoffSeconds[3] = {0.2, 0.4, 0.8};
     for (int attempt = 1; attempt <= 3; attempt++) {
         NSLog(@"[SCCapture] Display %u not found in SCShareableContent, waking display and refreshing (attempt %d/3)", displayID, attempt);
         macos_wake_display();
-        [NSThread sleepForTimeInterval:1.0];
+        [NSThread sleepForTimeInterval:backoffSeconds[attempt - 1]];
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block BOOL success = NO;
@@ -522,3 +523,85 @@ API_AVAILABLE(macos(12.3))
 }
 
 @end
+
+bool macos_wait_for_display_in_sck(uint32_t display_id, int timeout_ms) {
+    if (display_id == 0) {
+        return false;
+    }
+    if (timeout_ms <= 0) {
+        return true;
+    }
+
+    @autoreleasepool {
+        const NSTimeInterval startTime = [[NSProcessInfo processInfo] systemUptime];
+        const NSTimeInterval deadline = startTime + ((NSTimeInterval) timeout_ms / 1000.0);
+        NSTimeInterval lastWakeTime = startTime;
+
+        if (@available(macOS 12.3, *)) {
+            while (YES) {
+                const NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+                const NSTimeInterval remaining = deadline - now;
+                if (remaining <= 0.0) {
+                    break;
+                }
+
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block BOOL found = NO;
+                [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+                    if (!error && content) {
+                        for (SCDisplay *display in content.displays) {
+                            if (display.displayID == (CGDirectDisplayID) display_id &&
+                                display.width > 0 && display.height > 0) {
+                                found = YES;
+                                break;
+                            }
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+
+                const NSTimeInterval waitSec = remaining < 2.0 ? remaining : 2.0;
+                const long waitRes = dispatch_semaphore_wait(
+                    sem,
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t) (waitSec * (NSTimeInterval) NSEC_PER_SEC)));
+                dispatch_release(sem);
+
+                if (waitRes == 0 && found) {
+                    const long long elapsedMs = (long long) ((([[NSProcessInfo processInfo] systemUptime] - startTime) * 1000.0) + 0.5);
+                    NSLog(@"[SCCapture] Virtual display %u ready in SCShareableContent after %lldms", display_id, elapsedMs);
+                    return true;
+                }
+
+                const NSTimeInterval after = [[NSProcessInfo processInfo] systemUptime];
+                if (after >= deadline) {
+                    break;
+                }
+                if (after - lastWakeTime >= 0.5) {
+                    macos_wake_display();
+                    lastWakeTime = after;
+                }
+                const NSTimeInterval sleepSec = (deadline - after) < 0.08 ? (deadline - after) : 0.08;
+                if (sleepSec > 0.0) {
+                    [NSThread sleepForTimeInterval:sleepSec];
+                }
+            }
+            return false;
+        }
+
+        // Pre-macOS 12.3 fallback: wait until CGGetActiveDisplayList reports the display.
+        while ([[NSProcessInfo processInfo] systemUptime] < deadline) {
+            CGDirectDisplayID activeDisplays[kMaxDisplays];
+            uint32_t displayCount = 0;
+            if (CGGetActiveDisplayList(kMaxDisplays, activeDisplays, &displayCount) == kCGErrorSuccess) {
+                for (uint32_t i = 0; i < displayCount; i++) {
+                    if (activeDisplays[i] == (CGDirectDisplayID) display_id) {
+                        [NSThread sleepForTimeInterval:0.15];
+                        return true;
+                    }
+                }
+            }
+            [NSThread sleepForTimeInterval:0.05];
+        }
+        return false;
+    }
+}

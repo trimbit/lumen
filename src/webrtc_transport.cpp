@@ -822,7 +822,47 @@ namespace webrtc {
           video_track_->setMediaHandler(rtcp_handler);
           video_track_->onOpen([self_weak]() {
             if (auto self = self_weak.lock()) {
-              self->video_open_.store(true, std::memory_order_release);
+              bool need_idr = true;
+              bool flushed_cached_idr = false;
+              {
+                std::lock_guard vlock {self->video_send_mutex_};
+                if (self->closed_.load(std::memory_order_acquire)) {
+                  return;
+                }
+                self->video_open_.store(true, std::memory_order_release);
+                const auto now = std::chrono::steady_clock::now();
+                const bool has_fresh_idr =
+                  !self->preopen_idr_.empty() &&
+                  self->preopen_idr_time_ != std::chrono::steady_clock::time_point {} &&
+                  (now - self->preopen_idr_time_) < 3s;
+                if (has_fresh_idr) {
+                  flushed_cached_idr = self->enqueue_video_frame_locked(
+                    self->preopen_idr_.data(),
+                    self->preopen_idr_.size(),
+                    true,
+                    false,
+                    now
+                  );
+                  need_idr = self->preopen_pframe_seen_;
+                  {
+                    std::lock_guard glock {self->gate_mutex_};
+                    if (need_idr) {
+                      self->frame_gate_.require_idr();
+                    } else {
+                      self->frame_gate_.reset();
+                    }
+                  }
+                } else {
+                  std::lock_guard glock {self->gate_mutex_};
+                  self->frame_gate_.require_idr();
+                }
+                self->preopen_idr_.clear();
+                self->preopen_idr_.shrink_to_fit();
+                self->preopen_pframe_seen_ = false;
+              }
+              if (flushed_cached_idr) {
+                self->pacer_cv_.notify_one();
+              }
               {
                 std::lock_guard lg {self->remb_mutex_};
                 const auto now = std::chrono::steady_clock::now();
@@ -830,8 +870,12 @@ namespace webrtc {
                 self->last_send_rate_sample_time_ = now;
                 self->last_send_rate_sample_bytes_ = self->total_video_wire_bytes_sent_.load(std::memory_order_relaxed);
               }
-              BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id << "]: video track open"sv;
-              self->request_idr_now();
+              BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id
+                              << "]: video track open (cached_idr="sv << (flushed_cached_idr ? "flushed"sv : "none"sv)
+                              << ", request_idr="sv << (need_idr ? "yes"sv : "no"sv) << ")"sv;
+              if (need_idr) {
+                self->request_idr_now();
+              }
             }
           });
           video_track_->onClosed([self_weak]() {
@@ -923,47 +967,13 @@ namespace webrtc {
         });
       }
 
-      void send_video(
+      bool enqueue_video_frame_locked(
         const std::uint8_t *data,
         std::size_t size,
         bool is_idr,
-        std::optional<std::chrono::steady_clock::time_point> frame_timestamp
-      ) override {
-        if (closed_.load(std::memory_order_acquire) || !video_open_.load(std::memory_order_acquire) || !data || size == 0) {
-          return;
-        }
-
-        const auto now = frame_timestamp.value_or(std::chrono::steady_clock::now());
-
-        // Check pacing queue backlog BEFORE assigning RTP sequence numbers.
-        // Only trigger a drop when truly backed up (>80ms or >300 queued packets)
-        // so normal IDR/scroll frames never trip a self-inflicted IDR storm.
-        bool backlog_exceeded = false;
-        {
-          std::lock_guard qlock {pacer_mutex_};
-          const double pacing_bps = effective_pacing_bps();
-          const double queued_ms = pacing_bps > 0.0 ?
-                                     (static_cast<double>(queued_bytes_) * 8000.0 / pacing_bps) :
-                                     0.0;
-          if (queued_ms > 80.0 || pacer_queue_.size() > 300) {
-            backlog_exceeded = true;
-          }
-        }
-
-        frame_gate_decision_t decision {};
-        {
-          std::lock_guard glock {gate_mutex_};
-          decision = frame_gate_.evaluate(is_idr, backlog_exceeded);
-        }
-
-        if (!decision.admit) {
-          if (decision.request_idr) {
-            BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id << "]: pacing backlog drop -> requesting IDR"sv;
-            request_idr_throttled();
-          }
-          return;
-        }
-
+        bool backlog_exceeded,
+        std::chrono::steady_clock::time_point now
+      ) {
         // Convert steady_clock timestamp to 90 kHz RTP clock.
         if (!video_epoch_set_) {
           video_epoch_ = now;
@@ -983,7 +993,7 @@ namespace webrtc {
         packetizer_->outgoing(packets, [](rtc::message_ptr) {});
 
         if (packets.empty()) {
-          return;
+          return false;
         }
 
         {
@@ -1000,7 +1010,78 @@ namespace webrtc {
             pacer_queue_.push_back(std::move(pkt));
           }
         }
-        pacer_cv_.notify_one();
+        return true;
+      }
+
+      void send_video(
+        const std::uint8_t *data,
+        std::size_t size,
+        bool is_idr,
+        std::optional<std::chrono::steady_clock::time_point> frame_timestamp
+      ) override {
+        if (closed_.load(std::memory_order_acquire) || !data || size == 0) {
+          return;
+        }
+
+        const auto now = frame_timestamp.value_or(std::chrono::steady_clock::now());
+        bool should_notify_pacer = false;
+        bool should_request_idr = false;
+
+        {
+          std::lock_guard vlock {video_send_mutex_};
+          if (closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+          if (!video_open_.load(std::memory_order_acquire)) {
+            // Cache the most recent IDR encoded while DTLS/SRTP is still finishing so onOpen()
+            // can deliver an immediately decodable first frame without waiting for a new encode.
+            constexpr std::size_t kMaxPreopenIdrBytes = 4 * 1024 * 1024;
+            if (is_idr && size <= kMaxPreopenIdrBytes) {
+              preopen_idr_.assign(data, data + size);
+              preopen_idr_time_ = now;
+              preopen_pframe_seen_ = false;
+            } else if (!preopen_idr_.empty()) {
+              preopen_pframe_seen_ = true;
+            }
+            return;
+          }
+
+          // Check pacing queue backlog BEFORE assigning RTP sequence numbers.
+          // Only trigger a drop when truly backed up (>80ms or >300 queued packets)
+          // so normal IDR/scroll frames never trip a self-inflicted IDR storm.
+          bool backlog_exceeded = false;
+          {
+            std::lock_guard qlock {pacer_mutex_};
+            const double pacing_bps = effective_pacing_bps();
+            const double queued_ms = pacing_bps > 0.0 ?
+                                       (static_cast<double>(queued_bytes_) * 8000.0 / pacing_bps) :
+                                       0.0;
+            if (queued_ms > 80.0 || pacer_queue_.size() > 300) {
+              backlog_exceeded = true;
+            }
+          }
+
+          frame_gate_decision_t decision {};
+          {
+            std::lock_guard glock {gate_mutex_};
+            decision = frame_gate_.evaluate(is_idr, backlog_exceeded);
+          }
+
+          if (!decision.admit) {
+            should_request_idr = decision.request_idr;
+          } else {
+            should_notify_pacer = enqueue_video_frame_locked(data, size, is_idr, backlog_exceeded, now);
+          }
+        }
+
+        if (should_request_idr) {
+          BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id << "]: pacing backlog drop -> requesting IDR"sv;
+          request_idr_throttled();
+          return;
+        }
+        if (should_notify_pacer) {
+          pacer_cv_.notify_one();
+        }
       }
 
       void send_audio(
@@ -1118,7 +1199,13 @@ namespace webrtc {
         const bool external_close = !stopping_by_manager_.load(std::memory_order_acquire);
 
         cancel_connect_timeout();
-        video_open_.store(false, std::memory_order_release);
+        {
+          std::lock_guard vlock {video_send_mutex_};
+          video_open_.store(false, std::memory_order_release);
+          preopen_idr_.clear();
+          preopen_idr_.shrink_to_fit();
+          preopen_pframe_seen_ = false;
+        }
         audio_open_.store(false, std::memory_order_release);
 
         pacer_running_.store(false, std::memory_order_release);
@@ -1420,7 +1507,7 @@ namespace webrtc {
               display_cursor = show;
             }
             config::save_show_cursor(show);
-            mail::man->event<bool>(mail::switch_cursor)->raise(show);
+            mail::man->event<bool>(mail::switch_cursor)->raise(true);
             BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host cursor="sv << (show ? "on"sv : "off"sv);
             send_control_json({
               {"type", "host_cursor"},
@@ -1953,6 +2040,11 @@ namespace webrtc {
           });
         }
       }
+
+      std::mutex video_send_mutex_;
+      std::vector<std::uint8_t> preopen_idr_;
+      std::chrono::steady_clock::time_point preopen_idr_time_ {};
+      bool preopen_pframe_seen_ {false};
 
       std::mutex gate_mutex_;
       frame_gate_t frame_gate_;
@@ -2907,33 +2999,9 @@ namespace webrtc {
       }
     });
 
-    stream::host_session_prepare_result_t prep {};
-    bool pending_reserved = false;
-    {
-      const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
-      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app, true);
-      if (!prep.ok) {
-        resp.status_code = prep.status_code;
-        resp.error = prep.status_message;
-        return resp;
-      }
-      {
-        std::lock_guard lg {g_sessions_mutex};
-        ++g_pending_sessions;
-        pending_reserved = true;
-      }
-    }
-
-    auto cleanup_host_guard = util::fail_guard([&]() {
-      if (pending_reserved) {
-        std::lock_guard lg {g_sessions_mutex};
-        --g_pending_sessions;
-        pending_reserved = false;
-      }
-      stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
-    });
-
-    // Configure libdatachannel PeerConnection
+    // Configure libdatachannel PeerConnection and start async ICE gathering BEFORE
+    // stream::prepare_host_session() so server ICE gathering overlaps with encoder probing
+    // and macOS virtual display creation instead of running serially after them.
     rtc::Configuration rtc_cfg;
     const auto resolved_ice = configured_ice_servers();
     bool has_turn_relay = false;
@@ -3149,8 +3217,11 @@ namespace webrtc {
       std::mutex mutex;
       std::condition_variable cv;
       bool done {false};
+      std::optional<std::chrono::steady_clock::time_point> settle_deadline;
     };
     auto gather_state = std::make_shared<gather_state_t>();
+    const bool has_external_ice = !rtc_cfg.iceServers.empty();
+
     pc->onGatheringStateChange([gather_state](rtc::PeerConnection::GatheringState state) {
       if (state == rtc::PeerConnection::GatheringState::Complete) {
         {
@@ -3160,28 +3231,104 @@ namespace webrtc {
         gather_state->cv.notify_all();
       }
     });
+    pc->onLocalCandidate([gather_state, has_external_ice, has_turn_relay, effective_force_relay](rtc::Candidate cand) {
+      const auto type = cand.type();
+      std::optional<std::chrono::milliseconds> settle_window;
+      if (effective_force_relay) {
+        if (type == rtc::Candidate::Type::Relayed) {
+          settle_window = 150ms;
+        }
+      } else if (!has_external_ice) {
+        if (type == rtc::Candidate::Type::Host) {
+          settle_window = 150ms;
+        }
+      } else {
+        if (type == rtc::Candidate::Type::Relayed) {
+          settle_window = 150ms;
+        } else if (type == rtc::Candidate::Type::ServerReflexive) {
+          settle_window = has_turn_relay ? 350ms : 150ms;
+        }
+      }
+      if (!settle_window) {
+        return;
+      }
+      const auto target = std::chrono::steady_clock::now() + *settle_window;
+      bool tightened = false;
+      {
+        std::lock_guard lg {gather_state->mutex};
+        if (!gather_state->settle_deadline || target < *gather_state->settle_deadline) {
+          gather_state->settle_deadline = target;
+          tightened = true;
+        }
+      }
+      if (tightened) {
+        gather_state->cv.notify_all();
+      }
+    });
 
     sink->bind_peer_and_tracks(pc, video_track, audio_track);
 
+    auto cleanup_pc_guard = util::fail_guard([&]() {
+      if (pc) {
+        pc->onGatheringStateChange(nullptr);
+        pc->onLocalCandidate(nullptr);
+      }
+      sink->mark_stopping_by_manager();
+      sink->close();
+    });
+
+    const auto gather_start = std::chrono::steady_clock::now();
     try {
       pc->setRemoteDescription(*remote_desc);
       pc->setLocalDescription(rtc::Description::Type::Answer);
     } catch (const std::exception &e) {
-      pc->onGatheringStateChange(nullptr);
-      sink->mark_stopping_by_manager();
-      sink->close();
       resp.status_code = 500;
       resp.error = std::string("WebRTC SDP negotiation failed: ") + e.what();
       return resp;
     }
 
+    stream::host_session_prepare_result_t prep {};
+    bool pending_reserved = false;
+    {
+      const bool should_execute_app = (proc::proc.running() == 0 && resolved_appid > 0);
+      prep = stream::prepare_host_session(launch_session, resolved_appid, should_execute_app, true);
+      if (!prep.ok) {
+        resp.status_code = prep.status_code;
+        resp.error = prep.status_message;
+        return resp;
+      }
+      {
+        std::lock_guard lg {g_sessions_mutex};
+        ++g_pending_sessions;
+        pending_reserved = true;
+      }
+    }
+
+    auto cleanup_host_guard = util::fail_guard([&]() {
+      if (pending_reserved) {
+        std::lock_guard lg {g_sessions_mutex};
+        --g_pending_sessions;
+        pending_reserved = false;
+      }
+      stream::release_pending_host_session(prep.pending_token, prep.configured_display, prep.launched_app);
+    });
+
+    const auto hard_deadline = gather_start + (has_external_ice ? 2500ms : 1000ms);
     {
       std::unique_lock lk {gather_state->mutex};
-      gather_state->cv.wait_for(lk, 3s, [&]() {
-        return gather_state->done || sink->has_peer_failed();
-      });
+      while (!gather_state->done && !sink->has_peer_failed()) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto target_deadline = gather_state->settle_deadline ?
+                                       std::min(*gather_state->settle_deadline, hard_deadline) :
+                                       hard_deadline;
+        if (now >= target_deadline) {
+          break;
+        }
+        gather_state->cv.wait_until(lk, target_deadline);
+      }
     }
     pc->onGatheringStateChange(nullptr);
+    pc->onLocalCandidate(nullptr);
 
     auto is_peer_failed = [&]() {
       const auto st = pc->state();
@@ -3192,8 +3339,6 @@ namespace webrtc {
 
     auto local_desc = pc->localDescription();
     if (!local_desc || is_peer_failed()) {
-      sink->mark_stopping_by_manager();
-      sink->close();
       resp.status_code = 500;
       resp.error = !local_desc ? "Failed to generate WebRTC SDP answer" : "WebRTC PeerConnection failed during setup";
       return resp;
@@ -3214,8 +3359,6 @@ namespace webrtc {
       start_rc = -1;
     }
     if (start_rc != 0) {
-      sink->mark_stopping_by_manager();
-      sink->close();
       resp.status_code = 500;
       resp.error = "Failed to start streaming session";
       return resp;
@@ -3232,6 +3375,7 @@ namespace webrtc {
     stream::release_pending_host_session(prep.pending_token, false, false);
 
     cleanup_host_guard.disable();
+    cleanup_pc_guard.disable();
     cleanup_scale_guard.disable();
 
     if (is_peer_failed()) {

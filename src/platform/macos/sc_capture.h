@@ -70,4 +70,11 @@ typedef void (^AudioSampleCallbackBlock)(CMSampleBufferRef);
 
 @end
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 void macos_wake_display(void);
+bool macos_wait_for_display_in_sck(uint32_t display_id, int timeout_ms);
+#ifdef __cplusplus
+}
+#endif

@@ -836,8 +836,12 @@ namespace display_device {
                         << (enable_hdr ? "yes" : "no") << ", edr_headroom=" << platf::virtual_display_get_edr_headroom() << "x)"
                         << " identity vendor=" << vd_identity.vendor_id << " product=" << vd_identity.product_id
                         << " serial=" << vd_identity.serial_num << " (CGDirectDisplayID " << vd_id << " is volatile, not identity)";
-        // Give the window server time to register the display before capture
-        std::this_thread::sleep_for(5s);
+        // Wait until WindowServer / ScreenCaptureKit reports the virtual display as capturable.
+        // Returns immediately once ready (typically <200ms) instead of sleeping a fixed 5s.
+        if (!platf::wait_for_virtual_display_ready(vd_id, 5000)) {
+          BOOST_LOG(warning) << "Virtual display " << vd_id
+                             << " was not confirmed by ScreenCaptureKit within 5000ms; continuing to capture anyway";
+        }
       } else {
         BOOST_LOG(warning) << "Failed to create virtual display, falling back to existing display";
       }
@@ -893,7 +897,10 @@ namespace display_device {
                     << ", hdr=" << (effective_hdr ? "yes" : "no")
                     << ", mode=" << (recreated ? "recreated" : "in-place") << ")";
     if (recreated) {
-      std::this_thread::sleep_for(1500ms);
+      if (!platf::wait_for_virtual_display_ready(vd_id, 2000)) {
+        BOOST_LOG(warning) << "Recreated virtual display " << vd_id
+                           << " was not confirmed by ScreenCaptureKit within 2000ms; continuing to capture anyway";
+      }
     }
     return true;
 #else

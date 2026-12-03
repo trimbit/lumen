@@ -128,6 +128,16 @@ TEST(WebRtcTransportTest, DroppingUntilIdrGatingPreservesContiguousSequence) {
   auto d5 = gate.evaluate(false, false);
   EXPECT_TRUE(d5.admit);
   EXPECT_FALSE(d5.request_idr);
+
+  // Explicitly requiring an IDR (e.g. initial track open) suppresses P-frames until an IDR arrives.
+  gate.require_idr();
+  EXPECT_TRUE(gate.dropping_until_idr());
+  auto d6 = gate.evaluate(false, false);
+  EXPECT_FALSE(d6.admit);
+  EXPECT_FALSE(d6.request_idr);
+  auto d7 = gate.evaluate(true, false);
+  EXPECT_TRUE(d7.admit);
+  EXPECT_FALSE(gate.dropping_until_idr());
 }
 
 TEST(WebRtcTransportTest, Rfc4588RtxEncapsulationAndCooldown) {

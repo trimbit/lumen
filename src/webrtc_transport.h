@@ -261,6 +261,10 @@ namespace webrtc {
       dropping_until_idr_ = false;
     }
 
+    void require_idr() noexcept {
+      dropping_until_idr_ = true;
+    }
+
   private:
     bool dropping_until_idr_ = false;
   };
