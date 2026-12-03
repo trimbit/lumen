@@ -39,9 +39,11 @@
             'cb-btn-selected': editing && selectedIds.has(btn.id),
             'cb-btn-locked': btn.locked,
             'cb-btn-dragging': (editing && dragState?.activeIds?.has(btn.id)) || (!editing && runtimeDraggingIds.has(btn.id)),
+            'cb-btn-right-holding': rightHoldingBtnId === btn.id,
           },
         ]"
         :style="buttonStyle(btn)"
+        @contextmenu.prevent.stop
         @pointerdown.stop="onButtonPointerDown(btn, $event)"
         @pointermove.stop="onButtonPointerMove(btn, $event)"
         @pointerup.stop="onButtonPointerUp(btn, $event)"
@@ -102,9 +104,24 @@
     </button>
 
     <!-- Edit Mode Top Floating Toolbar -->
-    <div v-if="editing" class="cb-edit-bar" @pointerdown.stop @click.stop>
+    <div
+      v-if="editing"
+      ref="editBarRef"
+      class="cb-edit-bar"
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'editBar' }"
+      :style="panelStyle('editBar')"
+      @pointerdown.stop="onPanelPointerDown('editBar', $event)"
+      @click.stop
+    >
       <div class="cb-edit-group">
-        <span class="cb-edit-badge">{{ $t('play.custom_edit_mode') }}</span>
+        <span
+          class="cb-drag-handle"
+          :title="$t('play.custom_drag_panel_hint')"
+          @dblclick.stop="resetPanelPosition('editBar')"
+        >
+          <GripVertical :size="13" />
+        </span>
+        <span class="cb-edit-badge" @dblclick.stop="resetPanelPosition('editBar')">{{ $t('play.custom_edit_mode') }}</span>
         <select
           class="cb-select cb-profile-select"
           :value="state.activeProfileId"
@@ -224,7 +241,12 @@
       </div>
 
       <!-- Profile Actions Dropdown -->
-      <div v-if="profileMenuOpen" class="cb-profile-popover" @pointerdown.stop>
+      <div
+        v-if="profileMenuOpen"
+        class="cb-profile-popover"
+        :class="{ 'cb-profile-popover-up': isEditBarLow }"
+        @pointerdown.stop
+      >
         <div class="cb-pop-row">
           <input
             type="text"
@@ -277,9 +299,25 @@
     </div>
 
     <!-- VoidLink-style Quick Widget Palette Drawer -->
-    <div v-if="editing && paletteOpen" class="cb-palette" @pointerdown.stop @click.stop>
-      <div class="cb-ins-header">
-        <span class="cb-ins-title">{{ $t('play.custom_palette_title') }}</span>
+    <div
+      v-if="editing && paletteOpen"
+      ref="paletteRef"
+      class="cb-palette"
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'palette' }"
+      :style="panelStyle('palette')"
+      @pointerdown.stop
+      @click.stop
+    >
+      <div
+        class="cb-ins-header cb-drag-header"
+        :title="$t('play.custom_drag_panel_hint')"
+        @pointerdown="onPanelPointerDown('palette', $event)"
+        @dblclick.stop="resetPanelPosition('palette')"
+      >
+        <span class="cb-ins-title">
+          <GripVertical :size="13" class="cb-drag-icon" />
+          <span>{{ $t('play.custom_palette_title') }}</span>
+        </span>
         <div class="cb-ins-header-actions">
           <button type="button" class="cb-tbtn cb-tbtn-accent" @click="addBlankCustomButton">
             <Plus :size="12" />
@@ -328,11 +366,21 @@
     <!-- Single-Button Compact Floating Quick Action Bar (VoidLink-style non-blocking bar) -->
     <div
       v-if="editing && singleSelectedButton && !inspectorOpen"
+      ref="quickBarRef"
       class="cb-quick-bar"
-      @pointerdown.stop
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'quickBar' }"
+      :style="panelStyle('quickBar')"
+      @pointerdown.stop="onPanelPointerDown('quickBar', $event)"
       @click.stop
     >
-      <span class="cb-qbar-name">{{ singleSelectedButton.label }}</span>
+      <span
+        class="cb-drag-handle"
+        :title="$t('play.custom_drag_panel_hint')"
+        @dblclick.stop="resetPanelPosition('quickBar')"
+      >
+        <GripVertical :size="13" />
+      </span>
+      <span class="cb-qbar-name" @dblclick.stop="resetPanelPosition('quickBar')">{{ singleSelectedButton.label }}</span>
       <span class="cb-bar-sep"></span>
 
       <button
@@ -380,11 +428,21 @@
     <!-- Multi-Select Batch Alignment & Action Bar -->
     <div
       v-if="editing && selectedIds.size >= 2"
+      ref="batchBarRef"
       class="cb-quick-bar cb-batch-bar"
-      @pointerdown.stop
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'batchBar' }"
+      :style="panelStyle('batchBar')"
+      @pointerdown.stop="onPanelPointerDown('batchBar', $event)"
       @click.stop
     >
-      <span class="cb-qbar-name">{{ $t('play.custom_selected_count', { count: selectedIds.size }) }}</span>
+      <span
+        class="cb-drag-handle"
+        :title="$t('play.custom_drag_panel_hint')"
+        @dblclick.stop="resetPanelPosition('batchBar')"
+      >
+        <GripVertical :size="13" />
+      </span>
+      <span class="cb-qbar-name" @dblclick.stop="resetPanelPosition('batchBar')">{{ $t('play.custom_selected_count', { count: selectedIds.size }) }}</span>
       <span class="cb-bar-sep"></span>
 
       <button type="button" class="cb-tbtn" @click="alignSelected('left')" :title="$t('play.custom_align_left')">
@@ -433,16 +491,24 @@
       </button>
     </div>
 
-    <!-- Detailed 3-Tab Button Property Inspector -->
+    <!-- Detailed 3-Tab Button Property Inspector (centered by default, freely draggable) -->
     <div
       v-if="editing && singleSelectedButton && inspectorOpen"
+      ref="inspectorRef"
       class="cb-inspector"
-      :class="singleSelectedButton.xPct > 52 ? 'cb-inspector-left' : 'cb-inspector-right'"
+      :class="{ 'cb-panel-dragging': draggingPanelKey === 'inspector' }"
+      :style="panelStyle('inspector')"
       @pointerdown.stop
       @click.stop
     >
-      <div class="cb-ins-header">
+      <div
+        class="cb-ins-header cb-drag-header"
+        :title="$t('play.custom_drag_panel_hint')"
+        @pointerdown="onPanelPointerDown('inspector', $event)"
+        @dblclick.stop="resetPanelPosition('inspector')"
+      >
         <div class="cb-ins-title">
+          <GripVertical :size="13" class="cb-drag-icon" />
           <span>{{ $t('play.custom_btn_settings') }}</span>
           <span class="cb-ins-coords">{{ Math.round(singleSelectedButton.xPct) }}%, {{ Math.round(singleSelectedButton.yPct) }}%</span>
         </div>
@@ -939,10 +1005,25 @@
 
     <!-- JSON Import / Export Modal -->
     <div v-if="transferModal.open" class="cb-modal-backdrop" @pointerdown.stop @click.stop="transferModal.open = false">
-      <div class="cb-modal" @click.stop>
-        <div class="cb-ins-header">
+      <div
+        ref="transferModalRef"
+        class="cb-modal"
+        :class="{
+          'cb-modal-custom-pos': Boolean(panelPositions.transferModal),
+          'cb-panel-dragging': draggingPanelKey === 'transferModal',
+        }"
+        :style="panelStyle('transferModal')"
+        @click.stop
+      >
+        <div
+          class="cb-ins-header cb-drag-header"
+          :title="$t('play.custom_drag_panel_hint')"
+          @pointerdown="onPanelPointerDown('transferModal', $event)"
+          @dblclick.stop="resetPanelPosition('transferModal')"
+        >
           <span class="cb-ins-title">
-            {{ transferModal.mode === 'export' ? $t('play.custom_export_json') : $t('play.custom_import_json') }}
+            <GripVertical :size="13" class="cb-drag-icon" />
+            <span>{{ transferModal.mode === 'export' ? $t('play.custom_export_json') : $t('play.custom_import_json') }}</span>
           </span>
           <button type="button" class="cb-tbtn" @click="transferModal.open = false">
             <X :size="14" />
@@ -1008,7 +1089,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -1025,6 +1106,7 @@ import {
   FilePlus2,
   FolderCog,
   Grid3x3,
+  GripVertical,
   Layers,
   Lock,
   Maximize,
@@ -1081,6 +1163,7 @@ const ACTION_TYPES = [
 ];
 
 const MAX_UNDO_HISTORY = 40;
+const RIGHT_HOLD_EDIT_MS = 380;
 
 const props = defineProps({
   session: { type: Object, default: null },
@@ -1095,6 +1178,13 @@ const props = defineProps({
 const emit = defineEmits(['update:editing', 'client-action', 'update-kb-anchor', 'toast']);
 
 const rootRef = ref(null);
+const editBarRef = ref(null);
+const paletteRef = ref(null);
+const quickBarRef = ref(null);
+const batchBarRef = ref(null);
+const inspectorRef = ref(null);
+const transferModalRef = ref(null);
+
 const selectedIds = reactive(new Set());
 const multiSelectMode = ref(false);
 const inspectorOpen = ref(false);
@@ -1106,6 +1196,21 @@ const renameBuffer = ref('');
 const isRecordingKey = ref(false);
 const guideX = ref(null);
 const guideY = ref(null);
+const rightHoldingBtnId = ref(null);
+
+const panelPositions = reactive({
+  editBar: null,
+  palette: null,
+  quickBar: null,
+  batchBar: null,
+  inspector: null,
+  transferModal: null,
+});
+const draggingPanelKey = ref(null);
+let panelDragSession = null;
+
+let rightHoldState = null;
+let pendingInspectBtnId = null;
 
 const undoStack = ref([]);
 const redoStack = ref([]);
@@ -1171,6 +1276,144 @@ const fabStyle = computed(() => {
   };
 });
 
+const isEditBarLow = computed(() => {
+  const pos = panelPositions.editBar;
+  if (!pos || typeof window === 'undefined') return false;
+  return pos.y > window.innerHeight * 0.62;
+});
+
+function getPanelElement(key) {
+  switch (key) {
+    case 'editBar':
+      return editBarRef.value;
+    case 'palette':
+      return paletteRef.value;
+    case 'quickBar':
+      return quickBarRef.value;
+    case 'batchBar':
+      return batchBarRef.value;
+    case 'inspector':
+      return inspectorRef.value;
+    case 'transferModal':
+      return transferModalRef.value;
+    default:
+      return null;
+  }
+}
+
+function panelStyle(key) {
+  const pos = panelPositions[key];
+  if (!pos) return {};
+  return {
+    left: `${pos.x}px`,
+    top: `${pos.y}px`,
+    right: 'auto',
+    bottom: 'auto',
+    transform: 'none',
+  };
+}
+
+function clampPanelPosition(key) {
+  const pos = panelPositions[key];
+  const el = getPanelElement(key);
+  if (!pos || !el) return;
+  const rect = el.getBoundingClientRect();
+  if (!rect.width && !rect.height) return;
+  const pad = 8;
+  const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+  const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+  pos.x = Math.round(Math.max(pad, Math.min(maxX, pos.x)));
+  pos.y = Math.round(Math.max(pad, Math.min(maxY, pos.y)));
+}
+
+function clampAllPanelPositions() {
+  for (const key of Object.keys(panelPositions)) {
+    clampPanelPosition(key);
+  }
+}
+
+watch(
+  () => [props.editing, inspectorOpen.value, paletteOpen.value, transferModal.open, selectedIds.size],
+  () => {
+    nextTick(() => {
+      clampAllPanelPositions();
+    });
+  }
+);
+
+function resetPanelPosition(key) {
+  panelPositions[key] = null;
+}
+
+function onPanelPointerDown(key, e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (e.target instanceof Element && e.target.closest('button, input, select, textarea, a, label')) {
+    return;
+  }
+  const el = getPanelElement(key);
+  if (!el) return;
+
+  e.preventDefault();
+  const rect = el.getBoundingClientRect();
+  panelDragSession = {
+    key,
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    origX: rect.left,
+    origY: rect.top,
+    width: rect.width,
+    height: rect.height,
+    moved: false,
+  };
+}
+
+function handlePanelDragMove(e) {
+  if (!panelDragSession || panelDragSession.pointerId !== e.pointerId) return;
+  const dx = e.clientX - panelDragSession.startX;
+  const dy = e.clientY - panelDragSession.startY;
+  if (!panelDragSession.moved) {
+    if (Math.hypot(dx, dy) < 3) return;
+    panelDragSession.moved = true;
+    draggingPanelKey.value = panelDragSession.key;
+  }
+  const pad = 8;
+  const maxX = Math.max(pad, window.innerWidth - panelDragSession.width - pad);
+  const maxY = Math.max(pad, window.innerHeight - panelDragSession.height - pad);
+  const nextX = Math.round(Math.max(pad, Math.min(maxX, panelDragSession.origX + dx)));
+  const nextY = Math.round(Math.max(pad, Math.min(maxY, panelDragSession.origY + dy)));
+  panelPositions[panelDragSession.key] = { x: nextX, y: nextY };
+}
+
+function finishPanelDrag(e) {
+  if (!panelDragSession || (e && panelDragSession.pointerId !== e.pointerId)) return;
+  panelDragSession = null;
+  draggingPanelKey.value = null;
+}
+
+function clearRightHold() {
+  if (rightHoldState?.timer) {
+    clearTimeout(rightHoldState.timer);
+  }
+  rightHoldState = null;
+  rightHoldingBtnId.value = null;
+}
+
+function openButtonEditorDirectly(btn) {
+  if (!btn) return;
+  vibrateTap();
+  if (props.editing) {
+    selectedIds.clear();
+    selectedIds.add(btn.id);
+    profileMenuOpen.value = false;
+    paletteOpen.value = false;
+    inspectorOpen.value = true;
+  } else {
+    pendingInspectBtnId = btn.id;
+    emit('update:editing', true);
+  }
+}
+
 watch(
   () => activeProfile.value?.name,
   (name) => {
@@ -1196,12 +1439,27 @@ watch(
       props.state.collapsed = false;
       profileMenuOpen.value = false;
       paletteOpen.value = false;
-      inspectorOpen.value = false;
       multiSelectMode.value = false;
       renameBuffer.value = activeProfile.value?.name || '';
       undoStack.value = [];
       redoStack.value = [];
+      if (pendingInspectBtnId) {
+        const targetId = pendingInspectBtnId;
+        pendingInspectBtnId = null;
+        if (activeButtons.value.some((b) => b.id === targetId)) {
+          selectedIds.clear();
+          selectedIds.add(targetId);
+          inspectorOpen.value = true;
+        } else {
+          inspectorOpen.value = false;
+        }
+      } else {
+        inspectorOpen.value = false;
+      }
     } else {
+      pendingInspectBtnId = null;
+      clearRightHold();
+      finishPanelDrag();
       clearSelection();
       profileMenuOpen.value = false;
       paletteOpen.value = false;
@@ -1583,6 +1841,7 @@ function clearRuntimeDrag(pointerId) {
 
 function releaseAllVirtualInputs() {
   macroRunToken += 1;
+  clearRightHold();
 
   for (const [, rd] of runtimeDrags.entries()) {
     if (rd.holdTimer) clearTimeout(rd.holdTimer);
@@ -1616,6 +1875,31 @@ function releaseAllVirtualInputs() {
 
 // Button pointer & click handlers
 function onButtonPointerDown(btn, e) {
+  // Right-click long-press on any virtual button opens its editor directly
+  // without firing the button's remote key/mouse/client action.
+  if (e.button === 2) {
+    e.preventDefault();
+    clearRightHold();
+    rightHoldingBtnId.value = btn.id;
+    try {
+      e.currentTarget?.setPointerCapture?.(e.pointerId);
+    } catch (_) {}
+    rightHoldState = {
+      btn,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      timer: setTimeout(() => {
+        const current = rightHoldState;
+        clearRightHold();
+        if (current) {
+          openButtonEditorDirectly(current.btn);
+        }
+      }, RIGHT_HOLD_EDIT_MS),
+    };
+    return;
+  }
+
   if (props.editing) {
     e.preventDefault();
     profileMenuOpen.value = false;
@@ -1786,6 +2070,14 @@ function finishRuntimeDrag(btn, pointerId, cancelled = false) {
 }
 
 function onButtonPointerMove(btn, e) {
+  if (rightHoldState && rightHoldState.pointerId === e.pointerId) {
+    const dx = e.clientX - rightHoldState.startX;
+    const dy = e.clientY - rightHoldState.startY;
+    if (Math.hypot(dx, dy) >= 10) {
+      clearRightHold();
+    }
+    return;
+  }
   if (!props.editing) {
     handleRuntimeDragMove(e);
     return;
@@ -1861,6 +2153,15 @@ function onButtonPointerMove(btn, e) {
 }
 
 function onButtonPointerUp(btn, e) {
+  if (rightHoldState && rightHoldState.pointerId === e.pointerId) {
+    clearRightHold();
+    e.preventDefault();
+    return;
+  }
+  if (e.button === 2) {
+    e.preventDefault();
+    return;
+  }
   if (props.editing) {
     if (dragState.value && dragState.value.pointerId === e.pointerId) {
       dragState.value = null;
@@ -1878,6 +2179,10 @@ function onButtonPointerUp(btn, e) {
 }
 
 function onButtonLostCapture(btn, e) {
+  if (rightHoldState && rightHoldState.pointerId === e.pointerId) {
+    clearRightHold();
+    return;
+  }
   if (props.editing) {
     if (dragState.value && dragState.value.pointerId === e.pointerId) {
       dragState.value = null;
@@ -2599,12 +2904,32 @@ function handleVisibilityChange() {
 }
 
 function onWindowPointerMove(e) {
+  if (panelDragSession && panelDragSession.pointerId === e.pointerId) {
+    handlePanelDragMove(e);
+    return;
+  }
+  if (rightHoldState && rightHoldState.pointerId === e.pointerId) {
+    const dx = e.clientX - rightHoldState.startX;
+    const dy = e.clientY - rightHoldState.startY;
+    if (Math.hypot(dx, dy) >= 10) {
+      clearRightHold();
+    }
+    return;
+  }
   if (!props.editing && runtimeDrags.has(e.pointerId)) {
     handleRuntimeDragMove(e);
   }
 }
 
 function onWindowPointerUp(e) {
+  if (panelDragSession && panelDragSession.pointerId === e.pointerId) {
+    finishPanelDrag(e);
+    return;
+  }
+  if (rightHoldState && rightHoldState.pointerId === e.pointerId) {
+    clearRightHold();
+    return;
+  }
   if (!props.editing && runtimeDrags.has(e.pointerId)) {
     const rd = runtimeDrags.get(e.pointerId);
     if (rd) {
@@ -2620,18 +2945,22 @@ onMounted(() => {
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('pointercancel', onWindowPointerUp);
+  window.addEventListener('resize', clampAllPanelPositions);
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onBeforeUnmount(() => {
   clearFabLongPress();
+  clearRightHold();
+  finishPanelDrag();
   clearTimeout(suppressClickTimer);
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerup', onWindowPointerUp);
   window.removeEventListener('pointercancel', onWindowPointerUp);
+  window.removeEventListener('resize', clampAllPanelPositions);
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   releaseAllVirtualInputs();
@@ -2659,7 +2988,7 @@ defineExpose({
 
 .cb-layer-editing {
   pointer-events: auto;
-  background-color: rgba(2, 6, 23, 0.34);
+  background-color: rgba(2, 6, 23, 0.22);
   background-image:
     linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px);
@@ -2784,6 +3113,20 @@ defineExpose({
 @keyframes cb-pulse {
   0%, 100% { box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.4); }
   50% { box-shadow: 0 0 0 4px rgba(45, 212, 191, 0.7); }
+}
+
+.cb-btn-right-holding {
+  border-color: rgba(56, 189, 248, 0.95) !important;
+  animation: cb-right-hold 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes cb-right-hold {
+  0% {
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75);
+  }
+  100% {
+    box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.45), 0 0 18px rgba(56, 189, 248, 0.55);
+  }
 }
 
 /* Edit Mode & Runtime Movable button states */
@@ -2934,13 +3277,54 @@ defineExpose({
   padding: 5px 9px;
   max-width: calc(100vw - 16px);
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.94);
+  background: rgba(15, 23, 42, 0.68);
   border: 1px solid rgba(56, 189, 248, 0.38);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   color: #f8fafc;
   font-size: 12px;
+  touch-action: none;
+  cursor: grab !important;
+  transition: opacity 140ms ease, border-color 140ms ease;
+}
+
+.cb-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(203, 213, 225, 0.62);
+  padding: 2px 1px;
+  cursor: grab !important;
+  flex-shrink: 0;
+  transition: color 120ms ease;
+}
+
+.cb-drag-handle:hover {
+  color: #f8fafc;
+}
+
+.cb-drag-header {
+  cursor: grab !important;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cb-drag-icon {
+  color: rgba(203, 213, 225, 0.6);
+  flex-shrink: 0;
+}
+
+.cb-panel-dragging {
+  opacity: 0.82 !important;
+  border-color: rgba(56, 189, 248, 0.78) !important;
+  cursor: grabbing !important;
+}
+
+.cb-panel-dragging .cb-drag-handle,
+.cb-panel-dragging .cb-drag-header {
+  cursor: grabbing !important;
 }
 
 .cb-edit-group {
@@ -3040,7 +3424,7 @@ defineExpose({
   padding: 0 8px;
   border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(30, 41, 59, 0.92);
+  background: rgba(30, 41, 59, 0.66);
   color: #f8fafc;
   font-size: 11px;
   outline: none;
@@ -3073,10 +3457,18 @@ defineExpose({
   width: 235px;
   padding: 10px;
   border-radius: 12px;
-  background: rgba(15, 23, 42, 0.96);
+  background: rgba(15, 23, 42, 0.76);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   z-index: 1068;
+  cursor: default !important;
+}
+
+.cb-profile-popover-up {
+  top: auto;
+  bottom: calc(100% + 8px);
 }
 
 .cb-pop-row {
@@ -3146,14 +3538,15 @@ defineExpose({
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.95);
+  background: rgba(15, 23, 42, 0.72);
   border: 1px solid rgba(56, 189, 248, 0.35);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   color: #f8fafc;
   z-index: 1067;
   overflow: hidden;
+  transition: opacity 140ms ease, border-color 140ms ease;
 }
 
 .cb-palette-tabs {
@@ -3208,7 +3601,9 @@ defineExpose({
   z-index: 1065;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.86);
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #cbd5e1;
   font-size: 11px;
@@ -3232,12 +3627,15 @@ defineExpose({
   padding: 6px 10px;
   max-width: calc(100vw - 16px);
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.94);
+  background: rgba(15, 23, 42, 0.68);
   border: 1px solid rgba(56, 189, 248, 0.38);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
   color: #f8fafc;
+  touch-action: none;
+  cursor: grab !important;
+  transition: opacity 140ms ease, border-color 140ms ease;
 }
 
 .cb-qbar-name {
@@ -3251,31 +3649,26 @@ defineExpose({
   white-space: nowrap;
 }
 
-/* Inspector Panel */
+/* Inspector Panel (centered by default, translucent & movable) */
 .cb-inspector {
   position: fixed;
-  bottom: max(12px, env(safe-area-inset-bottom));
-  width: min(308px, calc(100vw - 20px));
-  max-height: calc(100vh - 120px);
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(336px, calc(100vw - 20px));
+  max-height: min(560px, calc(100vh - 120px));
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
   color: #f8fafc;
   z-index: 1066;
   overflow: hidden;
-}
-
-.cb-inspector-right {
-  right: max(10px, env(safe-area-inset-right));
-}
-
-.cb-inspector-left {
-  left: max(10px, env(safe-area-inset-left));
+  transition: opacity 140ms ease, border-color 140ms ease;
 }
 
 .cb-ins-header {
@@ -3311,7 +3704,7 @@ defineExpose({
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(2, 6, 23, 0.35);
+  background: rgba(2, 6, 23, 0.22);
 }
 
 .cb-ins-tab {
@@ -3555,8 +3948,9 @@ defineExpose({
   position: fixed;
   inset: 0;
   z-index: 1072;
-  background: rgba(2, 6, 23, 0.72);
-  backdrop-filter: blur(6px);
+  background: rgba(2, 6, 23, 0.42);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3565,11 +3959,18 @@ defineExpose({
 .cb-modal {
   width: min(440px, calc(100vw - 24px));
   border-radius: 14px;
-  background: rgba(15, 23, 42, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.76);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   color: #f8fafc;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.54);
   overflow: hidden;
+  transition: opacity 140ms ease, border-color 140ms ease;
+}
+
+.cb-modal-custom-pos {
+  position: fixed;
 }
 
 .cb-modal-body {
@@ -3581,7 +3982,7 @@ defineExpose({
   padding: 8px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(2, 6, 23, 0.75);
+  background: rgba(2, 6, 23, 0.54);
   color: #e2e8f0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
@@ -3612,10 +4013,8 @@ defineExpose({
     gap: 4px;
   }
   .cb-inspector {
-    left: 10px !important;
-    right: 10px !important;
-    width: auto;
-    max-height: 48vh;
+    width: min(336px, calc(100vw - 20px));
+    max-height: min(62vh, calc(100vh - 110px));
   }
 }
 </style>

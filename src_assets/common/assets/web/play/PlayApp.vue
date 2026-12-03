@@ -378,6 +378,7 @@
                   <select id="play-hud-mode" class="form-select" v-model="form.hudMode" :disabled="connecting">
                     <option value="expanded">{{ $t('play.hud_expanded') }}</option>
                     <option value="collapsed">{{ $t('play.hud_collapsed') }}</option>
+                    <option value="icon">{{ $t('play.hud_icon') }}</option>
                   </select>
                 </div>
                 <div class="col-md-6 pt-md-4 d-flex flex-wrap gap-3">
@@ -468,9 +469,45 @@
         ></span>
       </div>
 
-      <!-- Collapsible minimal top HUD pill -->
-      <div ref="hudRef" class="play-hud-wrapper" @mousedown.prevent>
-        <div v-if="hudCollapsed" key="hud-collapsed" class="play-hud-pill play-hud-pill-compact">
+      <!-- Collapsible & freely movable top HUD pill (expanded / compact / icon-only) -->
+      <div
+        ref="hudRef"
+        class="play-hud-wrapper"
+        :class="{
+          'play-hud-wrapper-custom': hudPos.custom,
+          'play-hud-wrapper-bottom': hudFlipUp,
+          'play-hud-wrapper-dragging': hudDragging,
+        }"
+        :style="hudWrapperStyle"
+        @mousedown.prevent
+      >
+        <button
+          v-if="hudState === 'icon'"
+          key="hud-icon"
+          type="button"
+          class="play-hud-icon-btn"
+          :class="{ 'play-hud-dragging': hudDragging }"
+          :title="$t('play.expand_hud_icon_hint')"
+          @pointerdown.stop="onHudPointerDown($event, true)"
+        >
+          <MonitorPlay :size="16" />
+          <span class="play-hud-icon-dot" :class="connectionDotClass"></span>
+        </button>
+
+        <div
+          v-else-if="hudState === 'compact'"
+          key="hud-collapsed"
+          class="play-hud-pill play-hud-pill-compact"
+          :class="{ 'play-hud-dragging': hudDragging }"
+          @pointerdown.stop="onHudPointerDown($event, false)"
+        >
+          <span
+            class="play-hud-grip"
+            :title="$t('play.drag_hud_hint')"
+            @dblclick.stop="resetHudPosition"
+          >
+            <GripVertical :size="13" />
+          </span>
           <span class="play-status-dot" :class="connectionDotClass"></span>
           <span class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
           <span class="play-hud-stat-mini">
@@ -498,14 +535,35 @@
           <button
             type="button"
             class="play-hud-btn"
-            @click="hudCollapsed = false"
+            @click="setHudState('icon')"
+            :title="$t('play.minimize_hud_icon')"
+          >
+            <ChevronsUp :size="15" />
+          </button>
+          <button
+            type="button"
+            class="play-hud-btn"
+            @click="setHudState('expanded')"
             :title="$t('play.expand_hud')"
           >
             <ChevronDown :size="15" />
           </button>
         </div>
 
-        <div v-else key="hud-expanded" class="play-hud-pill">
+        <div
+          v-else
+          key="hud-expanded"
+          class="play-hud-pill"
+          :class="{ 'play-hud-dragging': hudDragging }"
+          @pointerdown.stop="onHudPointerDown($event, false)"
+        >
+          <span
+            class="play-hud-grip"
+            :title="$t('play.drag_hud_hint')"
+            @dblclick.stop="resetHudPosition"
+          >
+            <GripVertical :size="13" />
+          </span>
           <span class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
 
           <div class="play-hud-stats" :title="negotiatedSummary">
@@ -664,7 +722,7 @@
           <button
             type="button"
             class="play-hud-btn"
-            @click="hudCollapsed = true"
+            @click="setHudState('compact')"
             :title="$t('play.collapse_hud')"
           >
             <ChevronUp :size="15" />
@@ -680,7 +738,7 @@
           </button>
         </div>
 
-        <div v-if="!hudCollapsed && hudKeysOpen" class="play-hud-vkeys-bar">
+        <div v-if="hudState === 'expanded' && hudKeysOpen" class="play-hud-vkeys-bar">
           <button
             type="button"
             class="play-mbtn"
@@ -1048,7 +1106,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 import {
   ChevronDown,
   ChevronUp,
+  ChevronsUp,
   ClipboardCopy,
+  GripVertical,
   Keyboard,
   LayoutGrid,
   Maximize2,
@@ -1077,6 +1137,7 @@ import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const STORAGE_KEY = 'lumen.play.settings.v1';
+const HUD_POS_STORAGE_KEY = 'lumen.play.hudPos.v1';
 
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
@@ -1164,7 +1225,137 @@ const connectionLost = ref(false);
 const reconnecting = ref(false);
 const errorMsg = ref('');
 const warningMsg = ref('');
-const hudCollapsed = ref(false);
+const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
+const hudPos = reactive({ custom: false, x: 0, y: 10 });
+const hudDragging = ref(false);
+let hudDragSession = null;
+
+const hudWrapperStyle = computed(() => {
+  if (!hudPos.custom) return {};
+  return {
+    left: `${hudPos.x}px`,
+    top: `${hudPos.y}px`,
+    transform: 'none',
+  };
+});
+
+const hudFlipUp = computed(() => {
+  return hudPos.custom && hudPos.y > windowSize.height * 0.72;
+});
+
+function loadHudPosition() {
+  try {
+    const raw = localStorage.getItem(HUD_POS_STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (saved && typeof saved.x === 'number' && typeof saved.y === 'number' && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+      hudPos.custom = true;
+      hudPos.x = saved.x;
+      hudPos.y = saved.y;
+    }
+  } catch (_) {}
+}
+
+function saveHudPosition() {
+  try {
+    if (!hudPos.custom) {
+      localStorage.removeItem(HUD_POS_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(HUD_POS_STORAGE_KEY, JSON.stringify({ x: Math.round(hudPos.x), y: Math.round(hudPos.y) }));
+  } catch (_) {}
+}
+
+function clampHudPosition() {
+  if (!hudPos.custom || !hudRef.value) return;
+  const rect = hudRef.value.getBoundingClientRect();
+  if (!rect.width && !rect.height) return;
+  const pad = 6;
+  const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+  const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+  hudPos.x = Math.round(Math.max(pad, Math.min(maxX, hudPos.x)));
+  hudPos.y = Math.round(Math.max(pad, Math.min(maxY, hudPos.y)));
+}
+
+function setHudState(nextState) {
+  hudState.value = nextState;
+  if (nextState !== 'expanded') {
+    hudKeysOpen.value = false;
+  }
+  nextTick(() => {
+    clampHudPosition();
+  });
+}
+
+function resetHudPosition() {
+  hudPos.custom = false;
+  hudPos.x = 0;
+  hudPos.y = 10;
+  saveHudPosition();
+}
+
+function detachHudDragListeners() {
+  window.removeEventListener('pointermove', onHudWindowPointerMove);
+  window.removeEventListener('pointerup', onHudWindowPointerUp);
+  window.removeEventListener('pointercancel', onHudWindowPointerUp);
+}
+
+function onHudPointerDown(e, isIconMode) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!isIconMode && e.target instanceof Element && e.target.closest('button, input, select, textarea, a')) {
+    return;
+  }
+  const wrapperEl = hudRef.value;
+  if (!wrapperEl) return;
+
+  e.preventDefault();
+  const rect = wrapperEl.getBoundingClientRect();
+  hudDragSession = {
+    pointerId: e.pointerId,
+    isIconMode,
+    startX: e.clientX,
+    startY: e.clientY,
+    origX: rect.left,
+    origY: rect.top,
+    width: rect.width,
+    height: rect.height,
+    moved: false,
+  };
+  window.addEventListener('pointermove', onHudWindowPointerMove);
+  window.addEventListener('pointerup', onHudWindowPointerUp);
+  window.addEventListener('pointercancel', onHudWindowPointerUp);
+}
+
+function onHudWindowPointerMove(e) {
+  if (!hudDragSession || hudDragSession.pointerId !== e.pointerId) return;
+  const dx = e.clientX - hudDragSession.startX;
+  const dy = e.clientY - hudDragSession.startY;
+  if (!hudDragSession.moved) {
+    if (Math.hypot(dx, dy) < 6) return;
+    hudDragSession.moved = true;
+    hudDragging.value = true;
+    hudPos.custom = true;
+  }
+  const pad = 6;
+  const maxX = Math.max(pad, window.innerWidth - hudDragSession.width - pad);
+  const maxY = Math.max(pad, window.innerHeight - hudDragSession.height - pad);
+  hudPos.x = Math.round(Math.max(pad, Math.min(maxX, hudDragSession.origX + dx)));
+  hudPos.y = Math.round(Math.max(pad, Math.min(maxY, hudDragSession.origY + dy)));
+}
+
+function onHudWindowPointerUp(e) {
+  if (!hudDragSession || hudDragSession.pointerId !== e.pointerId) return;
+  const drag = hudDragSession;
+  hudDragSession = null;
+  hudDragging.value = false;
+  detachHudDragListeners();
+
+  if (drag.moved) {
+    saveHudPosition();
+  } else if (drag.isIconMode && e.type !== 'pointercancel') {
+    setHudState('expanded');
+  }
+}
 const touchRipples = ref([]);
 let nextTouchRippleId = 1;
 
@@ -1404,7 +1595,7 @@ function loadSavedSettings() {
     if (typeof saved.enableGamepad === 'boolean') form.enableGamepad = saved.enableGamepad;
     if (typeof saved.swapGamepadButtons === 'boolean') form.swapGamepadButtons = saved.swapGamepadButtons;
     if (typeof saved.enableClipboard === 'boolean') form.enableClipboard = saved.enableClipboard;
-    if (['expanded', 'collapsed'].includes(saved.hudMode)) form.hudMode = saved.hudMode;
+    if (['expanded', 'collapsed', 'icon'].includes(saved.hudMode)) form.hudMode = saved.hudMode;
     if (typeof saved.appid === 'number') form.appid = saved.appid;
   } catch (_) {
     // Ignore corrupt localStorage entries
@@ -2130,13 +2321,19 @@ async function startStream() {
     isStreaming.value = true;
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
-    hudCollapsed.value = isCoarsePointer || form.hudMode === 'collapsed';
+    hudState.value =
+      form.hudMode === 'icon'
+        ? 'icon'
+        : isCoarsePointer || form.hudMode === 'collapsed'
+          ? 'compact'
+          : 'expanded';
     hudKeysOpen.value = false;
     if (form.keepAwake) {
       acquireWakeLock();
     }
 
     await nextTick();
+    clampHudPosition();
     stageRef.value?.focus();
     startRendererIfNeeded();
 
@@ -2810,6 +3007,7 @@ function onResize() {
   windowSize.height = window.innerHeight;
   windowSize.dpr = window.devicePixelRatio || 1;
   baselineViewportHeight = window.innerHeight;
+  clampHudPosition();
   if (webglRenderer) {
     webglRenderer.syncSize();
     webglRenderer.renderOnce();
@@ -2841,8 +3039,15 @@ function onPageUnload() {
   }
 }
 
+watch(hudKeysOpen, () => {
+  nextTick(() => {
+    clampHudPosition();
+  });
+});
+
 onMounted(() => {
   loadSavedSettings();
+  loadHudPosition();
   loadConfig();
   initClipboardPermissionMonitor();
   window.addEventListener('resize', onResize);
@@ -2873,6 +3078,9 @@ onBeforeUnmount(() => {
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
   clearTimeout(abrPulseTimer);
+  detachHudDragListeners();
+  hudDragSession = null;
+  hudDragging.value = false;
   window.removeEventListener('resize', onResize);
   window.visualViewport?.removeEventListener('resize', onVisualViewportChange);
   window.visualViewport?.removeEventListener('scroll', onVisualViewportChange);
@@ -2977,9 +3185,79 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
+.play-hud-wrapper-bottom {
+  flex-direction: column-reverse;
+}
+
+.play-hud-icon-btn {
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f8fafc;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  opacity: 0.62;
+  cursor: pointer !important;
+  transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.play-hud-icon-btn:hover {
+  opacity: 1;
+  background: rgba(15, 23, 42, 0.84);
+  border-color: rgba(125, 211, 252, 0.55);
+}
+
+.play-hud-icon-btn.play-hud-dragging {
+  opacity: 0.95;
+  cursor: grabbing !important;
+  border-color: rgba(56, 189, 248, 0.8);
+}
+
+.play-hud-icon-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid rgba(15, 23, 42, 0.9);
+  pointer-events: none;
+}
+
+.play-hud-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(203, 213, 225, 0.58);
+  padding: 2px 1px;
+  margin-left: -2px;
+  cursor: grab !important;
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+.play-hud-grip:hover {
+  color: #f8fafc;
+}
+
 .play-hud-pill {
   pointer-events: auto;
-  cursor: default !important;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab !important;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2992,6 +3270,12 @@ onBeforeUnmount(() => {
   color: #f8fafc;
   font-size: 12px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.play-hud-pill.play-hud-dragging,
+.play-hud-pill.play-hud-dragging .play-hud-grip {
+  cursor: grabbing !important;
+  border-color: rgba(56, 189, 248, 0.6);
 }
 
 .play-hud-codec {
