@@ -3,14 +3,17 @@
  * @brief Unit tests for sandboxed Web UI file transfer (browsing, chunked upload, download validation).
  */
 
+#include "src/config.h"
 #include "src/file_transfer.h"
 #include "tests/tests_common.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -263,4 +266,219 @@ TEST_F(FileTransferTest, EmptyFileSizeLimitAbortAndExpiryCleanup) {
   std::this_thread::sleep_for(30ms);
   EXPECT_EQ(svc.prune_expired(), 1u);
   EXPECT_FALSE(fs::exists(exp_part));
+}
+
+TEST_F(FileTransferTest, StrengthenedBlacklistDynamicPathsAndWriteRestrictions) {
+  // Dotfiles are rejected for upload filenames
+  EXPECT_FALSE(file_transfer::is_valid_filename(".zshenv"));
+  EXPECT_FALSE(file_transfer::is_valid_filename(".bashrc"));
+  EXPECT_FALSE(file_transfer::is_valid_filename(".gitconfig"));
+  EXPECT_FALSE(file_transfer::is_valid_filename(".hidden.txt"));
+
+  const std::vector<fs::path> sensitive_dirs {
+    root_dir_ / "Library" / "LaunchAgents",
+    root_dir_ / "Library" / "LaunchDaemons",
+    root_dir_ / "Library" / "Cookies",
+    root_dir_ / "Library" / "Mail",
+    root_dir_ / "Library" / "Messages",
+    root_dir_ / "Library" / "Safari",
+    root_dir_ / "Library" / "Caches",
+    root_dir_ / ".kube",
+    root_dir_ / ".docker",
+    root_dir_ / ".cargo",
+    root_dir_ / ".config" / "gcloud",
+    root_dir_ / ".config" / "gh",
+    root_dir_ / ".config" / "op",
+    root_dir_ / ".password-store",
+    root_dir_ / ".azure",
+  };
+  for (const auto &d : sensitive_dirs) {
+    fs::create_directories(d);
+  }
+  write_text(root_dir_ / "Library" / "LaunchAgents" / "com.test.plist", "plist");
+  write_text(root_dir_ / ".kube" / "config", "kube");
+  write_text(root_dir_ / ".docker" / "config.json", "docker");
+  write_text(root_dir_ / ".netrc", "netrc");
+  write_text(root_dir_ / ".git-credentials", "git");
+  write_text(root_dir_ / ".npmrc", "npm");
+  write_text(root_dir_ / ".pypirc", "pypi");
+  write_text(root_dir_ / ".cargo" / "credentials", "cargo1");
+  write_text(root_dir_ / ".cargo" / "credentials.toml", "cargo2");
+  write_text(root_dir_ / ".zsh_history", "hist1");
+  write_text(root_dir_ / ".bash_history", "hist2");
+  write_text(root_dir_ / ".sh_history", "hist3");
+
+  file_transfer::transfer_service_t svc(root_dir_);
+
+  // Read/list/download blocked on strengthened blacklist
+  EXPECT_EQ(svc.list_directory("Library/LaunchAgents").http_status, 403);
+  EXPECT_EQ(svc.list_directory("library/launchdaemons").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Cookies").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Mail").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Messages").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Safari").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".kube").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".docker").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".config/gcloud").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".config/gh").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".config/op").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".password-store").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".azure").http_status, 403);
+
+  EXPECT_EQ(svc.prepare_download("Library/LaunchAgents/com.test.plist").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".kube/config").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".netrc").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".git-credentials").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".npmrc").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".pypirc").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".cargo/credentials").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".cargo/credentials.toml").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".zsh_history").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".bash_history").http_status, 403);
+  EXPECT_EQ(svc.prepare_download(".sh_history").http_status, 403);
+
+  // Write restrictions: forbid uploading to any Library subdir or uploading dotfiles
+  EXPECT_EQ(svc.init_upload("Library/Caches", "payload.txt", 4).http_status, 403);
+  EXPECT_EQ(svc.init_upload("Library/LaunchAgents", "evil.plist", 4).http_status, 403);
+  EXPECT_EQ(svc.set_default_dir("~/Library/Caches").http_status, 403);
+  EXPECT_EQ(svc.set_default_dir("~/Library").http_status, 403);
+  EXPECT_EQ(svc.init_upload("~", ".zshenv", 4).http_status, 400);
+  EXPECT_EQ(svc.init_upload("Downloads", ".bashrc", 4).http_status, 400);
+
+  // Dynamic sensitive path blocking (custom web_pkey / credentials_file inside $HOME)
+  const auto custom_secret_dir = root_dir_ / "custom_tls";
+  fs::create_directories(custom_secret_dir);
+  const auto custom_key = custom_secret_dir / "web_priv.pem";
+  write_text(custom_key, "PRIVATE KEY");
+
+  const std::string saved_web_pkey = config::nvhttp.web_pkey;
+  config::nvhttp.web_pkey = custom_key.string();
+  EXPECT_EQ(svc.prepare_download("custom_tls/web_priv.pem").http_status, 403);
+  const auto listed = svc.list_directory("custom_tls", true);
+  ASSERT_EQ(listed.http_status, 200);
+  EXPECT_TRUE(listed.body["entries"].empty());
+  config::nvhttp.web_pkey = saved_web_pkey;
+}
+
+TEST_F(FileTransferTest, RejectsControlCharsNullBytesAndConfigLineInjection) {
+  file_transfer::transfer_service_t svc(root_dir_);
+
+  EXPECT_EQ(svc.list_directory(std::string("Downloads\0extra", 15)).http_status, 400);
+  EXPECT_EQ(svc.list_directory("Downloads\nfoo").http_status, 400);
+  EXPECT_EQ(svc.prepare_download("Downloads/a\rb.txt").http_status, 400);
+
+  EXPECT_EQ(svc.set_default_dir("Downloads/a\norigin_web_ui_allowed = wan").http_status, 400);
+  EXPECT_EQ(svc.set_default_dir("Downloads/a\rfoo").http_status, 400);
+  EXPECT_EQ(svc.set_default_dir("Downloads/a#comment").http_status, 400);
+  EXPECT_EQ(svc.set_default_dir(std::string("Downloads/a\0b", 13)).http_status, 400);
+  EXPECT_FALSE(fs::exists(root_dir_ / "Downloads" / "a\norigin_web_ui_allowed = wan"));
+  EXPECT_FALSE(fs::exists(root_dir_ / "Downloads" / "a#comment"));
+}
+
+TEST_F(FileTransferTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAndCleanup) {
+  file_transfer::transfer_service_t svc(root_dir_, 128, 30ms, 80ms);
+
+  // Fill all MAX_ACTIVE_UPLOADS slots -> 5th returns 429
+  std::vector<std::string> ids;
+  for (std::size_t i = 0; i < file_transfer::MAX_ACTIVE_UPLOADS; ++i) {
+    const auto r = svc.init_upload("Downloads", "slot_" + std::to_string(i) + ".bin", 16);
+    ASSERT_EQ(r.http_status, 200);
+    ids.push_back(r.body["uploadId"].get<std::string>());
+  }
+  EXPECT_EQ(svc.init_upload("Downloads", "overflow.bin", 16).http_status, 429);
+
+  // Chunk exceeding MAX_CHUNK_SIZE -> 413; exceeding declared total_size -> 400
+  EXPECT_EQ(svc.write_chunk(ids[0], 0, nullptr, file_transfer::MAX_CHUNK_SIZE + 1).http_status, 413);
+  EXPECT_EQ(svc.write_chunk(ids[0], 0, "01234567890123456", 17).http_status, 400);
+
+  // cleanup_all removes all active .part files and frees slots
+  svc.cleanup_all();
+  for (const auto &id : ids) {
+    EXPECT_FALSE(fs::exists(root_dir_ / "Downloads" / (".lumen_upload_" + id + ".part")));
+  }
+
+  // Zero-byte write_chunk must NOT refresh last_activity
+  const auto hb = svc.init_upload("Downloads", "heartbeat.bin", 16);
+  ASSERT_EQ(hb.http_status, 200);
+  const auto hb_id = hb.body["uploadId"].get<std::string>();
+  std::this_thread::sleep_for(20ms);
+  ASSERT_EQ(svc.write_chunk(hb_id, 0, "", 0).http_status, 200);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(svc.prune_expired(), 1u);
+
+  // Absolute max_session_lifetime expires session even with active non-empty chunks
+  const auto abs_up = svc.init_upload("Downloads", "long.bin", 100);
+  ASSERT_EQ(abs_up.http_status, 200);
+  const auto abs_id = abs_up.body["uploadId"].get<std::string>();
+  const char byte = 'a';
+  for (int i = 0; i < 6; ++i) {
+    std::this_thread::sleep_for(18ms);
+    const auto res = svc.write_chunk(abs_id, static_cast<std::uint64_t>(i), &byte, 1);
+    if (res.http_status == 404) {
+      break;
+    }
+  }
+  std::this_thread::sleep_for(25ms);
+  const auto post_abs = svc.write_chunk(abs_id, 6, &byte, 1);
+  EXPECT_EQ(post_abs.http_status, 404);
+
+  // Orphaned .part file cleanup deletes untracked .part while preserving active & normal files
+  const auto default_dir = root_dir_ / "Downloads" / "lumen" / "webplay";
+  fs::create_directories(default_dir);
+  write_text(default_dir / ".lumen_upload_orphaned_deadbeef.part", "stale");
+  write_text(default_dir / "keep.txt", "keep");
+  const auto active = svc.init_upload("", "active.txt", 4);
+  ASSERT_EQ(active.http_status, 200);
+  const auto active_id = active.body["uploadId"].get<std::string>();
+  const auto active_part = default_dir / (".lumen_upload_" + active_id + ".part");
+
+  EXPECT_EQ(svc.cleanup_orphaned_part_files(), 1u);
+  EXPECT_FALSE(fs::exists(default_dir / ".lumen_upload_orphaned_deadbeef.part"));
+  EXPECT_TRUE(fs::exists(default_dir / "keep.txt"));
+  EXPECT_TRUE(fs::exists(active_part));
+  svc.cleanup_all();
+}
+
+TEST_F(FileTransferTest, ConcurrentInitFinishAndPruneHasNoAbBaDeadlock) {
+  file_transfer::transfer_service_t svc(root_dir_, 1024 * 1024, 500ms);
+  std::atomic<bool> stop {false};
+  std::atomic<int> completed {0};
+
+  auto worker = [&](int tid) {
+    const std::string data = "worker-payload-" + std::to_string(tid);
+    for (int i = 0; i < 40; ++i) {
+      const auto init = svc.init_upload("Downloads", "concurrent.txt", data.size());
+      if (init.http_status == 429) {
+        std::this_thread::yield();
+        continue;
+      }
+      ASSERT_EQ(init.http_status, 200);
+      const auto uid = init.body["uploadId"].get<std::string>();
+      const auto wr = svc.write_chunk(uid, 0, data.data(), data.size());
+      ASSERT_EQ(wr.http_status, 200);
+      const auto fin = svc.finish_upload(uid);
+      ASSERT_EQ(fin.http_status, 200);
+      EXPECT_EQ(read_text(fin.body["path"].get<std::string>()), data);
+      ++completed;
+    }
+  };
+
+  std::thread pruner([&]() {
+    while (!stop.load()) {
+      svc.prune_expired();
+      std::this_thread::yield();
+    }
+  });
+
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back(worker, t);
+  }
+  for (auto &w : workers) {
+    w.join();
+  }
+  stop.store(true);
+  pruner.join();
+
+  EXPECT_GT(completed.load(), 0);
 }

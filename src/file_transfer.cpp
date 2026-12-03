@@ -7,12 +7,25 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
+#ifndef _WIN32
+  #include <fcntl.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
+#ifdef __APPLE__
+  #include <sys/stdio.h>
+#endif
+
 // local includes
+#include "config.h"
 #include "file_transfer.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -45,6 +58,35 @@ namespace file_transfer {
         out.push_back(static_cast<char>(std::tolower(c)));
       }
       return out;
+    }
+
+    bool has_control_chars(std::string_view input) {
+      for (unsigned char c : input) {
+        if (c < 0x20 || c == 0x7F) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    bool is_same_or_descendant_path(const fs::path &base, const fs::path &target) {
+      auto base_it = base.begin();
+      auto target_it = target.begin();
+      for (; base_it != base.end(); ++base_it, ++target_it) {
+        if (target_it == target.end()) {
+          return false;
+        }
+#if defined(__APPLE__) || defined(_WIN32)
+        if (to_lower_ascii(base_it->string()) != to_lower_ascii(target_it->string())) {
+          return false;
+        }
+#else
+        if (*base_it != *target_it) {
+          return false;
+        }
+#endif
+      }
+      return true;
     }
 
     bool is_valid_utf8(std::string_view s) {
@@ -222,6 +264,10 @@ namespace file_transfer {
     if (filename == "." || filename == "..") {
       return false;
     }
+    // Reject hidden dotfiles (e.g. .zshenv, .bashrc, .gitconfig, .lumen_upload_*.part) for upload safety.
+    if (filename.front() == '.') {
+      return false;
+    }
     if (filename.starts_with(TEMP_PREFIX)) {
       return false;
     }
@@ -239,10 +285,12 @@ namespace file_transfer {
   transfer_service_t::transfer_service_t(
     fs::path root_dir,
     std::uint64_t max_file_size,
-    std::chrono::milliseconds session_ttl
+    std::chrono::milliseconds session_ttl,
+    std::chrono::milliseconds max_session_lifetime
   ):
       max_file_size_(max_file_size),
-      session_ttl_(session_ttl) {
+      session_ttl_(session_ttl),
+      max_session_lifetime_(std::max(session_ttl, max_session_lifetime)) {
     std::error_code ec;
     auto canonical = fs::weakly_canonical(root_dir, ec);
     root_dir_ = (!ec && !canonical.empty()) ? std::move(canonical) : std::move(root_dir);
@@ -271,15 +319,86 @@ namespace file_transfer {
     return matches_prefix(segments, {".ssh"}) ||
            matches_prefix(segments, {".gnupg"}) ||
            matches_prefix(segments, {".aws"}) ||
+           matches_prefix(segments, {".kube"}) ||
+           matches_prefix(segments, {".docker"}) ||
+           matches_prefix(segments, {".netrc"}) ||
+           matches_prefix(segments, {".git-credentials"}) ||
+           matches_prefix(segments, {".npmrc"}) ||
+           matches_prefix(segments, {".pypirc"}) ||
+           matches_prefix(segments, {".password-store"}) ||
+           matches_prefix(segments, {".azure"}) ||
+           matches_prefix(segments, {".zsh_history"}) ||
+           matches_prefix(segments, {".bash_history"}) ||
+           matches_prefix(segments, {".sh_history"}) ||
+           matches_prefix(segments, {".cargo", "credentials"}) ||
+           matches_prefix(segments, {".cargo", "credentials.toml"}) ||
            matches_prefix(segments, {".config", "sunshine"}) ||
+           matches_prefix(segments, {".config", "gcloud"}) ||
+           matches_prefix(segments, {".config", "gh"}) ||
+           matches_prefix(segments, {".config", "op"}) ||
            matches_prefix(segments, {".local", "share", "lumen"}) ||
            matches_prefix(segments, {"library", "keychains"}) ||
-           matches_prefix(segments, {"library", "application support", "lumen"});
+           matches_prefix(segments, {"library", "launchagents"}) ||
+           matches_prefix(segments, {"library", "launchdaemons"}) ||
+           matches_prefix(segments, {"library", "cookies"}) ||
+           matches_prefix(segments, {"library", "mail"}) ||
+           matches_prefix(segments, {"library", "messages"}) ||
+           matches_prefix(segments, {"library", "safari"}) ||
+           matches_prefix(segments, {"library", "application support", "lumen"}) ||
+           matches_prefix(segments, {"library", "application support", "sunshine"});
+  }
+
+  bool transfer_service_t::is_blocked_dynamic_path(const fs::path &canonical_target) const {
+    const fs::path appdata = platf::appdata();
+    const std::array<fs::path, 8> dynamic_paths {{
+      appdata,
+      fs::path(config::sunshine.credentials_file),
+      fs::path(config::sunshine.config_file),
+      fs::path(config::nvhttp.file_state),
+      fs::path(config::nvhttp.pkey),
+      fs::path(config::nvhttp.cert),
+      fs::path(config::nvhttp.web_pkey),
+      fs::path(config::nvhttp.web_cert),
+    }};
+
+    for (const auto &raw_entry : dynamic_paths) {
+      if (raw_entry.empty()) {
+        continue;
+      }
+      fs::path candidate = raw_entry;
+      if (candidate.is_relative()) {
+        if (appdata.empty()) {
+          continue;
+        }
+        candidate = appdata / candidate;
+      }
+      std::error_code ec;
+      const auto canon = fs::weakly_canonical(candidate, ec);
+      if (ec || canon.empty() || canon == root_dir_ || !is_within_root(canon)) {
+        continue;
+      }
+      if (is_same_or_descendant_path(canon, canonical_target)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool transfer_service_t::is_blocked_path(const fs::path &canonical_target, const fs::path &rel_path) const {
+    return is_blocked_relative_path(rel_path) || is_blocked_dynamic_path(canonical_target);
+  }
+
+  bool transfer_service_t::is_write_blocked_path(const fs::path &canonical_target, const fs::path &rel_path) const {
+    if (is_blocked_path(canonical_target, rel_path)) {
+      return true;
+    }
+    const auto segments = split_lowercase_segments(rel_path);
+    return matches_prefix(segments, {"library"});
   }
 
   transfer_service_t::resolved_path_t transfer_service_t::resolve_or_create_dir(std::string_view raw_path) const {
     resolved_path_t res;
-    if (raw_path.find('\0') != std::string_view::npos) {
+    if (has_control_chars(raw_path) || raw_path.find('#') != std::string_view::npos) {
       res.http_status = 400;
       res.error = "Invalid path";
       return res;
@@ -336,7 +455,7 @@ namespace file_transfer {
     }
 
     const auto rel_before = weak_canon.lexically_relative(root_dir_);
-    if (is_blocked_relative_path(rel_before)) {
+    if (is_write_blocked_path(weak_canon, rel_before)) {
       res.http_status = 403;
       res.error = "Access to sensitive directory is forbidden";
       return res;
@@ -368,9 +487,16 @@ namespace file_transfer {
     }
 
     const auto rel = fs::relative(canonical, root_dir_, ec);
-    if (ec || is_blocked_relative_path(rel)) {
+    if (ec || is_write_blocked_path(canonical, rel)) {
       res.http_status = 403;
       res.error = "Access to sensitive directory is forbidden";
+      return res;
+    }
+
+    const std::string rel_generic = (rel == ".") ? std::string {} : rel.generic_string();
+    if (has_control_chars(rel_generic) || rel_generic.find('#') != std::string::npos) {
+      res.http_status = 400;
+      res.error = "Invalid directory path characters";
       return res;
     }
 
@@ -409,6 +535,9 @@ namespace file_transfer {
   }
 
   api_result_t transfer_service_t::set_default_dir(std::string_view raw_dir) {
+    if (has_control_chars(raw_dir) || raw_dir.find('#') != std::string_view::npos) {
+      return make_error(400, "Invalid path");
+    }
     const std::string trimmed = trim_ascii(raw_dir);
     if (trimmed.empty()) {
       const auto builtin = resolve_or_create_dir("");
@@ -461,7 +590,7 @@ namespace file_transfer {
 
   transfer_service_t::resolved_path_t transfer_service_t::resolve_existing_path(std::string_view raw_path) const {
     resolved_path_t res;
-    if (raw_path.find('\0') != std::string_view::npos) {
+    if (has_control_chars(raw_path)) {
       res.http_status = 400;
       res.error = "Invalid path";
       return res;
@@ -517,7 +646,7 @@ namespace file_transfer {
       return res;
     }
 
-    if (is_blocked_relative_path(rel)) {
+    if (is_blocked_path(canonical, rel)) {
       res.http_status = 403;
       res.error = "Access to sensitive directory is forbidden";
       return res;
@@ -555,6 +684,7 @@ namespace file_transfer {
       return make_error(403, "Permission denied reading directory");
     }
 
+    bool truncated = false;
     for (; it != fs::directory_iterator(); it.increment(ec)) {
       if (ec) {
         ec.clear();
@@ -578,8 +708,12 @@ namespace file_transfer {
       if (stat_ec || !is_within_root(canonical_entry)) {
         continue;
       }
+      const auto canonical_entry_str = canonical_entry.string();
+      if (!is_valid_utf8(canonical_entry_str)) {
+        continue;
+      }
       const auto rel_entry = fs::relative(canonical_entry, root_dir_, stat_ec);
-      if (stat_ec || is_blocked_relative_path(rel_entry)) {
+      if (stat_ec || is_blocked_path(canonical_entry, rel_entry)) {
         continue;
       }
 
@@ -591,6 +725,11 @@ namespace file_transfer {
       const bool is_reg = fs::is_regular_file(status);
       if (!is_dir && !is_reg) {
         continue;
+      }
+
+      if (items.size() >= MAX_LIST_ENTRIES) {
+        truncated = true;
+        break;
       }
 
       std::uint64_t size = 0;
@@ -610,7 +749,7 @@ namespace file_transfer {
 
       items.push_back(entry_item_t {
         name,
-        canonical_entry.string(),
+        canonical_entry_str,
         is_dir,
         size,
         mtime_ms,
@@ -697,6 +836,7 @@ namespace file_transfer {
         {"isCustomDefaultDir", is_custom_default},
         {"maxFileSize", max_file_size_},
         {"chunkSize", DEFAULT_CHUNK_SIZE},
+        {"truncated", truncated},
         {"shortcuts", std::move(shortcuts)},
         {"entries", std::move(entries)},
       },
@@ -725,6 +865,87 @@ namespace file_transfer {
       return info;
     }
 
+#ifndef _WIN32
+    int raw_fd = -1;
+    do {
+      raw_fd = ::open(resolved.full_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
+
+    if (raw_fd < 0) {
+      if (errno == ELOOP) {
+        info.http_status = 403;
+        info.error = "Symlink target is not allowed";
+      } else if (errno == EACCES || errno == EPERM) {
+        info.http_status = 403;
+        info.error = "Permission denied";
+      } else if (errno == ENOENT) {
+        info.http_status = 404;
+        info.error = "Path not found";
+      } else {
+        info.http_status = 500;
+        info.error = "Failed to open file for reading";
+      }
+      return info;
+    }
+
+    auto fd_guard = std::shared_ptr<int>(new int(raw_fd), [](int *p) {
+      if (p) {
+        if (*p >= 0) {
+          ::close(*p);
+        }
+        delete p;
+      }
+    });
+
+    struct stat st {};
+    if (::fstat(raw_fd, &st) != 0) {
+      info.http_status = 500;
+      info.error = "Unable to inspect file metadata";
+      return info;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      info.http_status = 400;
+      info.error = "Target path is not a regular file";
+      return info;
+    }
+    if (st.st_size < 0) {
+      info.http_status = 500;
+      info.error = "Invalid file size";
+      return info;
+    }
+
+  #ifdef __APPLE__
+    char actual_path_buf[PATH_MAX] {};
+    if (::fcntl(raw_fd, F_GETPATH, actual_path_buf) == 0 && actual_path_buf[0] != '\0') {
+      std::error_code path_ec;
+      const fs::path actual_path = fs::weakly_canonical(fs::path(actual_path_buf), path_ec);
+      if (path_ec || !is_within_root(actual_path)) {
+        info.http_status = 403;
+        info.error = "Access outside allowed root is forbidden";
+        return info;
+      }
+      const auto actual_rel = fs::relative(actual_path, root_dir_, path_ec);
+      if (path_ec || is_blocked_path(actual_path, actual_rel)) {
+        info.http_status = 403;
+        info.error = "Access to sensitive directory is forbidden";
+        return info;
+      }
+      if (is_temp_part_name(actual_path.filename().string())) {
+        info.http_status = 403;
+        info.error = "Temporary staging file cannot be downloaded";
+        return info;
+      }
+    }
+  #endif
+
+    info.ok = true;
+    info.http_status = 200;
+    info.full_path = resolved.full_path;
+    info.filename = filename;
+    info.size = static_cast<std::uint64_t>(st.st_size);
+    info.fd = std::move(fd_guard);
+    return info;
+#else
     std::error_code ec;
     if (!fs::is_regular_file(resolved.full_path, ec)) {
       info.http_status = 400;
@@ -745,27 +966,81 @@ namespace file_transfer {
     info.filename = filename;
     info.size = size;
     return info;
+#endif
   }
 
-  fs::path transfer_service_t::allocate_unique_target(const fs::path &dir, std::string_view filename) const {
+  fs::path transfer_service_t::move_temp_to_unique_target(
+    const fs::path &temp_path,
+    const fs::path &dir,
+    std::string_view filename,
+    std::error_code &ec
+  ) const {
+    ec.clear();
     const fs::path raw_name {std::string(filename)};
+    const std::string stem = raw_name.stem().string();
+    const std::string ext = raw_name.extension().string();
+
+    auto try_move_exclusive = [&](const fs::path &candidate) -> bool {
+#ifdef __APPLE__
+      if (::renamex_np(temp_path.c_str(), candidate.c_str(), RENAME_EXCL) == 0) {
+        ec.clear();
+        return true;
+      }
+      if (errno == EEXIST) {
+        return false;
+      }
+      ec = std::error_code(errno, std::generic_category());
+      return true;
+#elif !defined(_WIN32)
+      if (::link(temp_path.c_str(), candidate.c_str()) == 0) {
+        ::unlink(temp_path.c_str());
+        ec.clear();
+        return true;
+      }
+      if (errno == EEXIST) {
+        return false;
+      }
+      if (errno == EPERM || errno == EOPNOTSUPP || errno == EXDEV) {
+        std::error_code check_ec;
+        if (fs::exists(candidate, check_ec) || fs::is_symlink(candidate, check_ec)) {
+          return false;
+        }
+        fs::rename(temp_path, candidate, ec);
+        return true;
+      }
+      ec = std::error_code(errno, std::generic_category());
+      return true;
+#else
+      std::error_code check_ec;
+      if (fs::exists(candidate, check_ec) || fs::is_symlink(candidate, check_ec)) {
+        return false;
+      }
+      fs::rename(temp_path, candidate, ec);
+      return true;
+#endif
+    };
+
     fs::path candidate = dir / raw_name;
-    std::error_code ec;
-    if (!fs::exists(candidate, ec) && !fs::is_symlink(candidate, ec)) {
+    if (try_move_exclusive(candidate)) {
       return candidate;
     }
 
-    const std::string stem = raw_name.stem().string();
-    const std::string ext = raw_name.extension().string();
     for (int idx = 1; idx <= 9999; ++idx) {
-      const std::string next_name = stem + " (" + std::to_string(idx) + ")" + ext;
-      candidate = dir / next_name;
-      ec.clear();
-      if (!fs::exists(candidate, ec) && !fs::is_symlink(candidate, ec)) {
+      candidate = dir / (stem + " (" + std::to_string(idx) + ")" + ext);
+      if (try_move_exclusive(candidate)) {
         return candidate;
       }
     }
-    return dir / (stem + "_" + generate_upload_id().substr(0, 8) + ext);
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      candidate = dir / (stem + "_" + generate_upload_id().substr(0, 8) + ext);
+      if (try_move_exclusive(candidate)) {
+        return candidate;
+      }
+    }
+
+    ec = std::make_error_code(std::errc::file_exists);
+    return {};
   }
 
   void transfer_service_t::remove_temp_file(const fs::path &temp_path) {
@@ -776,23 +1051,52 @@ namespace file_transfer {
     fs::remove(temp_path, ec);
   }
 
+  bool transfer_service_t::is_session_expired_locked(
+    const upload_session_t &session,
+    std::chrono::steady_clock::time_point now
+  ) const {
+    return (now - session.last_activity > session_ttl_) ||
+           (now - session.created_at > max_session_lifetime_);
+  }
+
+  void transfer_service_t::close_session_handle_locked(upload_session_t &session) {
+#ifndef _WIN32
+    if (session.fd >= 0) {
+      ::close(session.fd);
+      session.fd = -1;
+    }
+#else
+    if (session.stream.is_open()) {
+      session.stream.close();
+    }
+#endif
+  }
+
+  bool transfer_service_t::is_session_handle_open_locked(const upload_session_t &session) {
+#ifndef _WIN32
+    return session.fd >= 0;
+#else
+    return session.stream.is_open();
+#endif
+  }
+
   std::size_t transfer_service_t::prune_expired_locked(std::chrono::steady_clock::time_point now) {
     std::size_t removed = 0;
     for (auto it = sessions_.begin(); it != sessions_.end();) {
       auto session = it->second;
       bool expired = false;
+      fs::path temp_to_remove;
       {
         std::lock_guard<std::mutex> slock(session->mutex);
-        if (now - session->last_activity > session_ttl_) {
+        if (!session->finalized && is_session_expired_locked(*session, now)) {
           expired = true;
-          if (session->stream.is_open()) {
-            session->stream.close();
-          }
+          close_session_handle_locked(*session);
           session->finalized = true;
-          remove_temp_file(session->temp_path);
+          temp_to_remove = session->temp_path;
         }
       }
       if (expired) {
+        remove_temp_file(temp_to_remove);
         it = sessions_.erase(it);
         ++removed;
       } else {
@@ -807,6 +1111,76 @@ namespace file_transfer {
     return prune_expired_locked(std::chrono::steady_clock::now());
   }
 
+  std::size_t transfer_service_t::cleanup_orphaned_part_files() {
+    std::unordered_set<std::string> active_temps;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      for (const auto &[id, session] : sessions_) {
+        std::lock_guard<std::mutex> slock(session->mutex);
+        if (!session->temp_path.empty()) {
+          active_temps.insert(session->temp_path.string());
+        }
+      }
+    }
+
+    std::vector<fs::path> scan_dirs;
+    auto add_dir_if_valid = [&](const fs::path &dir) {
+      std::error_code ec;
+      if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
+        return;
+      }
+      const auto canon = fs::canonical(dir, ec);
+      if (ec || !is_within_root(canon)) {
+        return;
+      }
+      if (std::find(scan_dirs.begin(), scan_dirs.end(), canon) == scan_dirs.end()) {
+        scan_dirs.push_back(canon);
+      }
+    };
+
+    add_dir_if_valid(root_dir_ / fs::path(DEFAULT_SUBDIR));
+    const std::string configured = configured_default_dir();
+    if (!configured.empty()) {
+      const auto resolved = resolve_existing_path(configured);
+      if (resolved.ok) {
+        add_dir_if_valid(resolved.full_path);
+      }
+    }
+
+    std::size_t removed = 0;
+    for (const auto &dir : scan_dirs) {
+      std::error_code ec;
+      auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+      if (ec) {
+        continue;
+      }
+      for (; it != fs::directory_iterator(); it.increment(ec)) {
+        if (ec) {
+          ec.clear();
+          continue;
+        }
+        const auto entry_path = it->path();
+        const auto name = entry_path.filename().string();
+        if (!is_temp_part_name(name)) {
+          continue;
+        }
+        if (active_temps.contains(entry_path.string())) {
+          continue;
+        }
+        std::error_code st_ec;
+        const auto st = fs::symlink_status(entry_path, st_ec);
+        if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) {
+          continue;
+        }
+        fs::remove(entry_path, st_ec);
+        if (!st_ec) {
+          ++removed;
+        }
+      }
+    }
+    return removed;
+  }
+
   void transfer_service_t::cleanup_all() {
     std::unordered_map<std::string, std::shared_ptr<upload_session_t>> leftover;
     {
@@ -814,12 +1188,16 @@ namespace file_transfer {
       leftover.swap(sessions_);
     }
     for (auto &[id, session] : leftover) {
-      std::lock_guard<std::mutex> slock(session->mutex);
-      if (session->stream.is_open()) {
-        session->stream.close();
+      fs::path temp_to_remove;
+      {
+        std::lock_guard<std::mutex> slock(session->mutex);
+        if (!session->finalized) {
+          close_session_handle_locked(*session);
+          session->finalized = true;
+          temp_to_remove = session->temp_path;
+        }
       }
-      session->finalized = true;
-      remove_temp_file(session->temp_path);
+      remove_temp_file(temp_to_remove);
     }
   }
 
@@ -838,6 +1216,10 @@ namespace file_transfer {
     const auto resolved = resolve_existing_path(raw_dir);
     if (!resolved.ok) {
       return make_error(resolved.http_status, resolved.error);
+    }
+
+    if (is_write_blocked_path(resolved.full_path, resolved.rel_path)) {
+      return make_error(403, "Upload to sensitive directory is forbidden");
     }
 
     std::error_code ec;
@@ -865,12 +1247,24 @@ namespace file_transfer {
     session->temp_path = resolved.full_path / (std::string(TEMP_PREFIX) + session->id + std::string(TEMP_SUFFIX));
     session->total_size = total_size;
     session->received_bytes = 0;
+    session->created_at = now;
     session->last_activity = now;
 
+#ifndef _WIN32
+    int raw_fd = -1;
+    do {
+      raw_fd = ::open(session->temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } while (raw_fd < 0 && errno == EINTR);
+    if (raw_fd < 0) {
+      return make_error(500, "Failed to create upload staging file");
+    }
+    session->fd = raw_fd;
+#else
     session->stream.open(session->temp_path, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!session->stream.is_open()) {
       return make_error(500, "Failed to create upload staging file");
     }
+#endif
 
     const std::string upload_id = session->id;
     sessions_.emplace(upload_id, std::move(session));
@@ -909,35 +1303,101 @@ namespace file_transfer {
       session = it->second;
     }
 
-    std::lock_guard<std::mutex> slock(session->mutex);
-    if (session->finalized || !session->stream.is_open()) {
-      return make_error(409, "Upload session is no longer active");
+    const auto now = std::chrono::steady_clock::now();
+    bool drop_session = false;
+    fs::path temp_to_remove;
+    int fail_status = 500;
+    std::string fail_error;
+    std::uint64_t received_bytes = 0;
+    std::uint64_t total_size = 0;
+
+    {
+      std::lock_guard<std::mutex> slock(session->mutex);
+      if (session->finalized || !is_session_handle_open_locked(*session)) {
+        return make_error(409, "Upload session is no longer active");
+      }
+
+      if (is_session_expired_locked(*session, now)) {
+        close_session_handle_locked(*session);
+        session->finalized = true;
+        temp_to_remove = session->temp_path;
+        drop_session = true;
+        fail_status = 404;
+        fail_error = "Upload session expired";
+      } else if (offset > session->received_bytes) {
+        return make_error(409, "Chunk offset skips unreceived bytes");
+      } else if (length > session->total_size || offset > session->total_size - length) {
+        return make_error(400, "Chunk exceeds declared file size");
+      } else {
+        bool write_ok = true;
+        int write_errno = 0;
+        if (length > 0 && data != nullptr) {
+#ifndef _WIN32
+          std::size_t written = 0;
+          while (written < length) {
+            const ssize_t n = ::pwrite(
+              session->fd,
+              data + written,
+              length - written,
+              static_cast<off_t>(offset + written)
+            );
+            if (n < 0) {
+              if (errno == EINTR) {
+                continue;
+              }
+              write_ok = false;
+              write_errno = errno;
+              break;
+            }
+            if (n == 0) {
+              write_ok = false;
+              write_errno = EIO;
+              break;
+            }
+            written += static_cast<std::size_t>(n);
+          }
+#else
+          session->stream.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+          session->stream.write(data, static_cast<std::streamsize>(length));
+          write_ok = session->stream.good();
+#endif
+        }
+
+        if (!write_ok) {
+          close_session_handle_locked(*session);
+          session->finalized = true;
+          temp_to_remove = session->temp_path;
+          drop_session = true;
+          fail_status = (write_errno == ENOSPC) ? 507 : 500;
+          fail_error = (write_errno == ENOSPC) ? "Insufficient disk space" : "Failed to write upload chunk";
+        } else {
+          session->received_bytes = std::max(session->received_bytes, offset + static_cast<std::uint64_t>(length));
+          // Do not let 0-byte heartbeat requests extend upload TTL indefinitely.
+          if (length > 0) {
+            session->last_activity = now;
+          }
+          received_bytes = session->received_bytes;
+          total_size = session->total_size;
+        }
+      }
     }
 
-    if (offset > session->received_bytes) {
-      return make_error(409, "Chunk offset skips unreceived bytes");
+    if (drop_session) {
+      remove_temp_file(temp_to_remove);
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      auto it = sessions_.find(session->id);
+      if (it != sessions_.end() && it->second == session) {
+        sessions_.erase(it);
+      }
+      return make_error(fail_status, std::move(fail_error));
     }
-    if (length > session->total_size || offset > session->total_size - length) {
-      return make_error(400, "Chunk exceeds declared file size");
-    }
-
-    session->stream.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (length > 0 && data != nullptr) {
-      session->stream.write(data, static_cast<std::streamsize>(length));
-    }
-    if (!session->stream.good()) {
-      return make_error(500, "Failed to write upload chunk");
-    }
-
-    session->received_bytes = std::max(session->received_bytes, offset + static_cast<std::uint64_t>(length));
-    session->last_activity = std::chrono::steady_clock::now();
 
     return api_result_t {
       200,
       nlohmann::json {
         {"status", true},
-        {"receivedBytes", session->received_bytes},
-        {"totalSize", session->total_size},
+        {"receivedBytes", received_bytes},
+        {"totalSize", total_size},
       },
     };
   }
@@ -957,45 +1417,103 @@ namespace file_transfer {
       session = it->second;
     }
 
-    std::lock_guard<std::mutex> slock(session->mutex);
-    if (session->finalized) {
-      return make_error(409, "Upload session already finalized");
-    }
-    if (session->received_bytes != session->total_size) {
-      return make_error(400, "Upload is incomplete");
+    const auto now = std::chrono::steady_clock::now();
+    std::string session_id;
+    fs::path target_dir;
+    std::string filename;
+    fs::path temp_path;
+    std::uint64_t total_size = 0;
+    bool flush_ok = true;
+    bool expired = false;
+
+    {
+      std::lock_guard<std::mutex> slock(session->mutex);
+      if (session->finalized) {
+        return make_error(409, "Upload session already finalized");
+      }
+      if (is_session_expired_locked(*session, now)) {
+        close_session_handle_locked(*session);
+        session->finalized = true;
+        session_id = session->id;
+        temp_path = session->temp_path;
+        expired = true;
+      } else if (session->received_bytes != session->total_size) {
+        return make_error(400, "Upload is incomplete");
+      } else {
+        session_id = session->id;
+        target_dir = session->target_dir;
+        filename = session->filename;
+        temp_path = session->temp_path;
+        total_size = session->total_size;
+
+#ifndef _WIN32
+        if (session->fd >= 0) {
+          const int close_rc = ::close(session->fd);
+          session->fd = -1;
+          flush_ok = (close_rc == 0);
+        }
+#else
+        if (session->stream.is_open()) {
+          session->stream.flush();
+          flush_ok = session->stream.good();
+          session->stream.close();
+        }
+#endif
+        session->finalized = true;
+      }
     }
 
-    if (session->stream.is_open()) {
-      session->stream.flush();
-      const bool ok = session->stream.good();
-      session->stream.close();
-      if (!ok) {
-        remove_temp_file(session->temp_path);
-        session->finalized = true;
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
-        sessions_.erase(session->id);
-        return make_error(500, "Failed to flush uploaded file");
+    // session->mutex is released before acquiring sessions_mutex_ to maintain strict lock ordering.
+    auto erase_session = [&]() {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      auto it = sessions_.find(session_id);
+      if (it != sessions_.end() && it->second == session) {
+        sessions_.erase(it);
       }
+    };
+
+    if (expired) {
+      remove_temp_file(temp_path);
+      erase_session();
+      return make_error(404, "Upload session expired");
+    }
+
+    if (!flush_ok) {
+      remove_temp_file(temp_path);
+      erase_session();
+      return make_error(500, "Failed to flush uploaded file");
+    }
+
+    // Re-validate destination directory immediately before final move to mitigate TOCTOU symlink swap.
+    std::error_code dir_ec;
+    const auto canon_dir = fs::canonical(target_dir, dir_ec);
+    const auto rel_dir = dir_ec ? fs::path() : fs::relative(canon_dir, root_dir_, dir_ec);
+    if (dir_ec || !fs::is_directory(canon_dir, dir_ec) || !is_within_root(canon_dir) || is_write_blocked_path(canon_dir, rel_dir)) {
+      remove_temp_file(temp_path);
+      erase_session();
+      return make_error(403, "Upload destination is no longer valid");
     }
 
     fs::path final_path;
+    std::error_code move_ec;
     {
       std::lock_guard<std::mutex> lock(sessions_mutex_);
-      final_path = allocate_unique_target(session->target_dir, session->filename);
-      std::error_code ec;
-      fs::rename(session->temp_path, final_path, ec);
-      sessions_.erase(session->id);
-      session->finalized = true;
-      if (ec) {
-        remove_temp_file(session->temp_path);
-        return make_error(500, "Failed to finalize uploaded file: " + ec.message());
+      final_path = move_temp_to_unique_target(temp_path, canon_dir, filename, move_ec);
+      auto it = sessions_.find(session_id);
+      if (it != sessions_.end() && it->second == session) {
+        sessions_.erase(it);
       }
+    }
+
+    if (move_ec) {
+      remove_temp_file(temp_path);
+      return make_error(500, "Failed to finalize uploaded file: " + move_ec.message());
     }
 
     std::error_code rel_ec;
     const auto rel = fs::relative(final_path, root_dir_, rel_ec);
 
-    BOOST_LOG(info) << "FileTransfer: uploaded ["sv << final_path.string() << "] ("sv << session->total_size << " bytes)"sv;
+    BOOST_LOG(info) << "FileTransfer: uploaded ["sv << final_path.string() << "] ("sv << total_size << " bytes)"sv;
 
     return api_result_t {
       200,
@@ -1004,7 +1522,7 @@ namespace file_transfer {
         {"path", final_path.string()},
         {"relPath", rel_ec ? final_path.filename().string() : rel.generic_string()},
         {"filename", final_path.filename().string()},
-        {"size", session->total_size},
+        {"size", total_size},
       },
     };
   }
@@ -1014,35 +1532,33 @@ namespace file_transfer {
       return make_error(400, "uploadId is required");
     }
 
-    std::shared_ptr<upload_session_t> session;
+    bool aborted = false;
+    fs::path temp_to_remove;
     {
       std::lock_guard<std::mutex> lock(sessions_mutex_);
       auto it = sessions_.find(std::string(upload_id));
-      if (it == sessions_.end()) {
-        return api_result_t {
-          200,
-          nlohmann::json {
-            {"status", true},
-            {"aborted", false},
-          },
-        };
+      if (it != sessions_.end()) {
+        auto session = it->second;
+        std::lock_guard<std::mutex> slock(session->mutex);
+        if (!session->finalized) {
+          close_session_handle_locked(*session);
+          session->finalized = true;
+          temp_to_remove = session->temp_path;
+          sessions_.erase(it);
+          aborted = true;
+        }
       }
-      session = std::move(it->second);
-      sessions_.erase(it);
     }
 
-    std::lock_guard<std::mutex> slock(session->mutex);
-    if (session->stream.is_open()) {
-      session->stream.close();
+    if (aborted) {
+      remove_temp_file(temp_to_remove);
     }
-    session->finalized = true;
-    remove_temp_file(session->temp_path);
 
     return api_result_t {
       200,
       nlohmann::json {
         {"status", true},
-        {"aborted", true},
+        {"aborted", aborted},
       },
     };
   }

@@ -27,10 +27,26 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
+#include <src/file_transfer.h>
 #include <src/httpcommon.h>
 #include <src/network.h>
 #include <src/process.h>
 #include <src/utility.h>
+
+namespace confighttp {
+  using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
+  using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
+  void redirectPlayTrailingSlash(resp_https_t response, req_https_t request);
+  void getConfig(resp_https_t response, req_https_t request);
+  void saveConfig(resp_https_t response, req_https_t request);
+  void setFileTransferConfig(resp_https_t response, req_https_t request);
+  void listFiles(resp_https_t response, req_https_t request);
+  void downloadFile(resp_https_t response, req_https_t request);
+  void initFileUpload(resp_https_t response, req_https_t request);
+  void uploadFileChunk(resp_https_t response, req_https_t request);
+  void finishFileUpload(resp_https_t response, req_https_t request);
+  void abortFileUpload(resp_https_t response, req_https_t request);
+}  // namespace confighttp
 
 using namespace std::literals;
 
@@ -128,7 +144,18 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       server->config.reuse_address = true;
       server->config.timeout_request = 5;
       server->config.timeout_content = 30;
+      server->config.max_request_streambuf_size = file_transfer::MAX_CHUNK_SIZE + 64 * 1024;
+      server->resource["^/play/$"]["GET"] = confighttp::redirectPlayTrailingSlash;
       server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
+      server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
+      server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
+      server->resource["^/api/files/config$"]["POST"] = confighttp::setFileTransferConfig;
+      server->resource["^/api/files/list$"]["GET"] = confighttp::listFiles;
+      server->resource["^/api/files/download$"]["GET"] = confighttp::downloadFile;
+      server->resource["^/api/files/upload/init$"]["POST"] = confighttp::initFileUpload;
+      server->resource["^/api/files/upload/chunk$"]["POST"] = confighttp::uploadFileChunk;
+      server->resource["^/api/files/upload/finish$"]["POST"] = confighttp::finishFileUpload;
+      server->resource["^/api/files/upload/abort$"]["POST"] = confighttp::abortFileUpload;
 
       server_thread = std::thread([this]() {
         server->start([this](const unsigned short assigned_port) {
@@ -323,5 +350,283 @@ TEST_F(ConfigHttpTest, SaveAppOmitsNullOptionalFieldsAndPreservesConfiguredValue
     EXPECT_EQ(app.at("prep-cmd").at(0), (json {{"do", "prepare"}}));
     EXPECT_FALSE(app.at("prep-cmd").at(0).contains("undo"));
     EXPECT_FALSE(app.at("prep-cmd").at(0).contains("elevated"));
+  }
+}
+
+TEST_F(ConfigHttpTest, AuthPrecedesContentTypeAndHandlesMalformedAuthorizationHeader) {
+  // Unauthenticated POST with wrong/missing Content-Type must return 401 (not 400).
+  {
+    const auto resp = client->request("POST", "/api/config", "{}");
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  {
+    const auto resp = client->request("POST", "/api/files/upload/init", "{}");
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  // /play/ trailing slash redirect requires authentication.
+  {
+    const auto resp = client->request("GET", "/play/");
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  // Short / non-Basic Authorization headers must safely return 401 without throwing.
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", "x");
+    const auto resp = client->request("GET", "/api/files/list", "", headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", "Bearer invalidtoken");
+    const auto resp = client->request("GET", "/api/files/list", "", headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+}
+
+TEST_F(ConfigHttpTest, FileTransferEndpointsEnforceSameOriginAndRejectDuplicateHeaders) {
+  const std::string same_origin = std::format("https://localhost:{}", port);
+
+  // Cross-origin Origin rejected on GET /api/files/list and GET /api/files/download
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", "https://evil.example:47990");
+    const auto resp = client->request("GET", "/api/files/list", "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Sec-Fetch-Site", "cross-site");
+    const auto resp = client->request("GET", "/api/files/download?path=Downloads/any.txt", "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+  // Duplicate Origin or Sec-Fetch-Site headers rejected
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", same_origin);
+    headers.emplace("Origin", "https://evil.example:47990");
+    const auto resp = client->request("GET", "/api/files/list", "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Sec-Fetch-Site", "same-origin");
+    headers.emplace("Sec-Fetch-Site", "cross-site");
+    const auto resp = client->request("GET", "/api/files/list", "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+  // Cross-origin POST /api/files/config rejected
+  {
+    auto headers = authenticated_json_headers();
+    headers.emplace("Origin", "https://evil.example");
+    const auto resp = client->request("POST", "/api/files/config", R"({"defaultDir":""})", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+}
+
+TEST_F(ConfigHttpTest, ConfigMasksTurnSecretsPreservesOnSentinelAndRejectsInjection) {
+  using json = nlohmann::json;
+
+  const std::string saved_config_file = config::sunshine.config_file;
+  const std::string saved_ft_dir = config::stream.web_file_transfer_dir;
+  const auto tmp_conf = test_dir / "sunshine_mask_test.conf";
+  config::sunshine.config_file = tmp_conf.string();
+  config::stream.web_file_transfer_dir.clear();
+  auto restore_cfg = util::fail_guard([&]() {
+    config::sunshine.config_file = saved_config_file;
+    config::stream.web_file_transfer_dir = saved_ft_dir;
+  });
+
+  const auto headers = authenticated_json_headers();
+
+  // Save secrets via POST /api/config
+  {
+    json payload {
+      {"sunshine_name", "MyLumen"},
+      {"webrtc_turn_secret", "top-secret-hmac"},
+      {"webrtc_turn_password", "static-turn-pw"},
+    };
+    const auto resp = client->request("POST", "/api/config", payload.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+  }
+
+  // GET /api/config must mask both secrets
+  {
+    SimpleWeb::CaseInsensitiveMultimap auth_only;
+    auth_only.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    const auto resp = client->request("GET", "/api/config", "", auth_only);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto body = json::parse(resp->content.string());
+    EXPECT_EQ(body.at("sunshine_name").get<std::string>(), "MyLumen");
+    EXPECT_EQ(body.at("webrtc_turn_secret").get<std::string>(), "********");
+    EXPECT_EQ(body.at("webrtc_turn_password").get<std::string>(), "********");
+  }
+
+  // Re-posting masked sentinel must preserve the real secrets on disk
+  {
+    json payload {
+      {"sunshine_name", "MyLumen2"},
+      {"webrtc_turn_secret", "********"},
+      {"webrtc_turn_password", "********"},
+    };
+    const auto resp = client->request("POST", "/api/config", payload.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+
+    std::ifstream ifs(tmp_conf);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto parsed = config::parse_config(raw);
+    EXPECT_EQ(parsed.at("sunshine_name"), "MyLumen2");
+    EXPECT_EQ(parsed.at("webrtc_turn_secret"), "top-secret-hmac");
+    EXPECT_EQ(parsed.at("webrtc_turn_password"), "static-turn-pw");
+  }
+
+  // Omitting secret clears it
+  {
+    json payload {
+      {"sunshine_name", "MyLumen3"},
+    };
+    const auto resp = client->request("POST", "/api/config", payload.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+
+    std::ifstream ifs(tmp_conf);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto parsed = config::parse_config(raw);
+    EXPECT_EQ(parsed.find("webrtc_turn_secret"), parsed.end());
+    EXPECT_EQ(parsed.find("webrtc_turn_password"), parsed.end());
+  }
+
+  // Reject newline & comment line injection without modifying config file
+  {
+    json bad_nl {{"sunshine_name", "Good\norigin_web_ui_allowed = wan"}};
+    const auto resp = client->request("POST", "/api/config", bad_nl.dump(), headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+  {
+    json bad_hash {{"sunshine_name", "Good #injected"}};
+    const auto resp = client->request("POST", "/api/config", bad_hash.dump(), headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+  // Reject invalid web_file_transfer_dir before writing to sunshine.conf
+  {
+    json bad_dir {{"sunshine_name", "ShouldNotSave"}, {"web_file_transfer_dir", "~/.ssh"}};
+    const auto resp = client->request("POST", "/api/config", bad_dir.dump(), headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+
+    std::ifstream ifs(tmp_conf);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto parsed = config::parse_config(raw);
+    EXPECT_EQ(parsed.at("sunshine_name"), "MyLumen3");
+    EXPECT_EQ(parsed.find("web_file_transfer_dir"), parsed.end());
+  }
+}
+
+TEST_F(ConfigHttpTest, FileTransferHttpUploadOffsetValidationDownloadAndConfigInjection) {
+  using json = nlohmann::json;
+
+  const std::string same_origin = std::format("https://localhost:{}", port);
+  const auto &ft_root = file_transfer::default_service().root_dir();
+  const auto subdir_rel = std::format("Downloads/lumen_confighttp_test_{}", port);
+  const auto subdir_full = ft_root / subdir_rel;
+  std::filesystem::create_directories(subdir_full);
+
+  const std::string saved_config_file = config::sunshine.config_file;
+  const std::string saved_ft_dir = config::stream.web_file_transfer_dir;
+  const auto tmp_conf = test_dir / "sunshine_ft_test.conf";
+  config::sunshine.config_file = tmp_conf.string();
+
+  auto cleanup_guard = util::fail_guard([&]() {
+    config::sunshine.config_file = saved_config_file;
+    config::stream.web_file_transfer_dir = saved_ft_dir;
+    std::error_code ec;
+    std::filesystem::remove_all(subdir_full, ec);
+  });
+
+  auto json_headers = authenticated_json_headers();
+  json_headers.emplace("Origin", same_origin);
+  json_headers.emplace("Sec-Fetch-Site", "same-origin");
+
+  // Reject newline injection in POST /api/files/config
+  {
+    json bad_req {{"defaultDir", subdir_rel + "\norigin_web_ui_allowed = wan"}};
+    const auto resp = client->request("POST", "/api/files/config", bad_req.dump(), json_headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+
+  // Upload init -> reject negative offset -> upload chunk -> finish -> download via HTTP
+  const std::string payload = "Hello secure streaming download!";
+  std::string upload_id;
+  {
+    json init_req {
+      {"dir", subdir_rel},
+      {"filename", "report.txt"},
+      {"size", payload.size()},
+    };
+    const auto resp = client->request("POST", "/api/files/upload/init", init_req.dump(), json_headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    upload_id = json::parse(resp->content.string()).at("uploadId").get<std::string>();
+    ASSERT_FALSE(upload_id.empty());
+  }
+
+  SimpleWeb::CaseInsensitiveMultimap bin_headers;
+  bin_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  bin_headers.emplace("Content-Type", "application/octet-stream");
+  bin_headers.emplace("Origin", same_origin);
+  bin_headers.emplace("Sec-Fetch-Site", "same-origin");
+
+  // Negative offset must return 400 (must not wrap around in stoull)
+  {
+    const auto resp = client->request(
+      "POST",
+      std::format("/api/files/upload/chunk?uploadId={}&offset=-1", upload_id),
+      "x",
+      bin_headers
+    );
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+
+  // Valid chunk write
+  {
+    const auto resp = client->request(
+      "POST",
+      std::format("/api/files/upload/chunk?uploadId={}&offset=0", upload_id),
+      payload,
+      bin_headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+  }
+
+  // Finish upload
+  std::string uploaded_rel;
+  {
+    json fin_req {{"uploadId", upload_id}};
+    const auto resp = client->request("POST", "/api/files/upload/finish", fin_req.dump(), json_headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto body = json::parse(resp->content.string());
+    uploaded_rel = body.at("relPath").get<std::string>();
+  }
+
+  // Download file via fd-backed streaming endpoint
+  {
+    SimpleWeb::CaseInsensitiveMultimap dl_headers;
+    dl_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    dl_headers.emplace("Origin", same_origin);
+    dl_headers.emplace("Sec-Fetch-Site", "same-origin");
+    const auto resp = client->request(
+      "GET",
+      "/api/files/download?path=" + SimpleWeb::Percent::encode(uploaded_rel),
+      "",
+      dl_headers
+    );
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(resp->content.string(), payload);
+    auto nosniff = resp->header.find("X-Content-Type-Options");
+    ASSERT_NE(nosniff, resp->header.end());
+    EXPECT_EQ(nosniff->second, "nosniff");
+    auto cd = resp->header.find("Content-Disposition");
+    ASSERT_NE(cd, resp->header.end());
+    EXPECT_NE(cd->second.find("attachment;"), std::string::npos);
   }
 }

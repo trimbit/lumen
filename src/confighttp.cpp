@@ -7,13 +7,22 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_map>
+
+#ifndef _WIN32
+  #include <unistd.h>
+#endif
 
 // lib includes
 #include <boost/algorithm/string.hpp>
@@ -116,11 +125,28 @@ namespace confighttp {
         web_ctx_.reset();
         loaded_cert_path_.clear();
         loaded_pkey_path_.clear();
+        warned_cert_path_.clear();
+        warned_pkey_path_.clear();
         return;
       }
 
       std::error_code ec_cert;
       std::error_code ec_pkey;
+      const bool cert_is_file = fs::is_regular_file(cert_path, ec_cert);
+      const bool pkey_is_file = fs::is_regular_file(pkey_path, ec_pkey);
+      if (ec_cert || ec_pkey || !cert_is_file || !pkey_is_file) {
+        std::lock_guard lg {mutex_};
+        web_ctx_.reset();
+        loaded_cert_path_.clear();
+        loaded_pkey_path_.clear();
+        if (warned_cert_path_ != cert_path || warned_pkey_path_ != pkey_path) {
+          warned_cert_path_ = cert_path;
+          warned_pkey_path_ = pkey_path;
+          BOOST_LOG(warning) << "Web UI SNI certificate/key is not a readable regular file: cert="sv << cert_path << ", pkey="sv << pkey_path;
+        }
+        return;
+      }
+
       const auto cert_mtime = fs::last_write_time(cert_path, ec_cert);
       const auto pkey_mtime = fs::last_write_time(pkey_path, ec_pkey);
       if (ec_cert || ec_pkey) {
@@ -149,6 +175,8 @@ namespace confighttp {
         web_ctx_ = std::move(new_ctx);
         loaded_cert_path_ = cert_path;
         loaded_pkey_path_ = pkey_path;
+        warned_cert_path_.clear();
+        warned_pkey_path_.clear();
         loaded_cert_mtime_ = cert_mtime;
         loaded_pkey_mtime_ = pkey_mtime;
         BOOST_LOG(info) << "Loaded Web UI SNI certificate from ["sv << cert_path << ']';
@@ -161,6 +189,8 @@ namespace confighttp {
     std::shared_ptr<boost::asio::ssl::context> web_ctx_;
     std::string loaded_cert_path_;
     std::string loaded_pkey_path_;
+    std::string warned_cert_path_;
+    std::string warned_pkey_path_;
     fs::file_time_type loaded_cert_mtime_ {};
     fs::file_time_type loaded_pkey_mtime_ {};
     std::chrono::steady_clock::time_point last_check_ {};
@@ -184,7 +214,7 @@ namespace confighttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
+      BOOST_LOG(debug) << name << " -- " << (boost::iequals(name, "Authorization") ? "CREDENTIALS REDACTED" : val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;
@@ -284,10 +314,13 @@ namespace confighttp {
     }
 
     auto &rawAuth = auth->second;
+    if (!boost::istarts_with(rawAuth, "Basic "sv)) {
+      return false;
+    }
     auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
 
-    auto index = (int) authData.find(':');
-    if (index >= authData.size() - 1) {
+    const auto index = authData.find(':');
+    if (index == std::string::npos || index + 1 >= authData.size()) {
       return false;
     }
 
@@ -438,6 +471,10 @@ namespace confighttp {
   }
 
   void redirectPlayTrailingSlash(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
     print_req(request);
 
     const SimpleWeb::CaseInsensitiveMultimap headers {
@@ -468,39 +505,49 @@ namespace confighttp {
   }
 
   bool check_same_origin(resp_https_t response, req_https_t request) {
-    const auto origin_it = request->header.find("origin");
-    if (origin_it != request->header.end()) {
-      const auto host_it = request->header.find("host");
-      const std::string_view host = (host_it != request->header.end()) ? std::string_view(host_it->second) : std::string_view {};
-      if (!webrtc::is_same_origin(origin_it->second, host)) {
-        nlohmann::json err {
-          {"status", false},
-          {"error", "Cross-origin request rejected"},
-        };
-        SimpleWeb::CaseInsensitiveMultimap headers {
-          {"Content-Type", "application/json"},
-          {"X-Frame-Options", "DENY"},
-          {"Content-Security-Policy", "frame-ancestors 'none';"},
-        };
-        response->write(SimpleWeb::StatusCode::client_error_forbidden, err.dump(), headers);
-        return false;
-      }
-    }
-
-    const auto sec_fetch_site = request->header.find("sec-fetch-site");
-    if (sec_fetch_site != request->header.end() &&
-        !boost::iequals(sec_fetch_site->second, "same-origin") &&
-        !boost::iequals(sec_fetch_site->second, "none")) {
+    auto reject_forbidden = [&](std::string_view message) {
       nlohmann::json err {
         {"status", false},
-        {"error", "Cross-site request rejected"},
+        {"error", message},
       };
       SimpleWeb::CaseInsensitiveMultimap headers {
         {"Content-Type", "application/json"},
+        {"X-Content-Type-Options", "nosniff"},
         {"X-Frame-Options", "DENY"},
         {"Content-Security-Policy", "frame-ancestors 'none';"},
       };
       response->write(SimpleWeb::StatusCode::client_error_forbidden, err.dump(), headers);
+    };
+
+    const auto origin_range = request->header.equal_range("origin");
+    const auto origin_count = std::distance(origin_range.first, origin_range.second);
+    if (origin_count > 1) {
+      reject_forbidden("Duplicate Origin header rejected");
+      return false;
+    }
+    if (origin_count == 1) {
+      const auto host_range = request->header.equal_range("host");
+      const auto host_count = std::distance(host_range.first, host_range.second);
+      if (host_count != 1) {
+        reject_forbidden("Invalid Host header");
+        return false;
+      }
+      if (!webrtc::is_same_origin(origin_range.first->second, host_range.first->second)) {
+        reject_forbidden("Cross-origin request rejected");
+        return false;
+      }
+    }
+
+    const auto sec_fetch_range = request->header.equal_range("sec-fetch-site");
+    const auto sec_fetch_count = std::distance(sec_fetch_range.first, sec_fetch_range.second);
+    if (sec_fetch_count > 1) {
+      reject_forbidden("Duplicate Sec-Fetch-Site header rejected");
+      return false;
+    }
+    if (sec_fetch_count == 1 &&
+        !boost::iequals(sec_fetch_range.first->second, "same-origin") &&
+        !boost::iequals(sec_fetch_range.first->second, "none")) {
+      reject_forbidden("Cross-site request rejected");
       return false;
     }
 
@@ -580,13 +627,13 @@ namespace confighttp {
   }
 
   void postWebRtcOffer(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
-      return;
-    }
     if (!authenticate(response, request)) {
       return;
     }
     if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -1456,6 +1503,52 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  namespace {
+    std::mutex config_file_mutex;
+    constexpr std::string_view CONFIG_SECRET_MASK = "********";
+
+    bool is_masked_config_key(std::string_view key) {
+      return key == "webrtc_turn_password"sv || key == "webrtc_turn_secret"sv;
+    }
+
+    bool has_control_chars(std::string_view input) {
+      for (unsigned char c : input) {
+        if (c < 0x20 || c == 0x7F) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    bool is_valid_config_key(std::string_view key) {
+      if (key.empty() || has_control_chars(key)) {
+        return false;
+      }
+      if (std::isspace(static_cast<unsigned char>(key.front())) || std::isspace(static_cast<unsigned char>(key.back()))) {
+        return false;
+      }
+      return key.find('=') == std::string_view::npos && key.find('#') == std::string_view::npos;
+    }
+
+    bool has_config_value_injection(std::string_view value) {
+      return has_control_chars(value) || value.find('#') != std::string_view::npos;
+    }
+
+    void write_config_file_atomic(const std::string &path, const std::string &contents) {
+      const fs::path target(path);
+      const fs::path temp = fs::path(path + ".tmp");
+      if (file_handler::write_file(temp.string().c_str(), contents) == 0) {
+        std::error_code ec;
+        fs::rename(temp, target, ec);
+        if (!ec) {
+          return;
+        }
+        fs::remove(temp, ec);
+      }
+      file_handler::write_file(path.c_str(), contents);
+    }
+  }  // namespace
+
   /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
@@ -1475,10 +1568,18 @@ namespace confighttp {
     output_tree["platform"] = SUNSHINE_PLATFORM;
     output_tree["version"] = PROJECT_VERSION;
 
-    auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+    std::unordered_map<std::string, std::string> vars;
+    {
+      std::lock_guard<std::mutex> lock(config_file_mutex);
+      vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+    }
 
     for (auto &[name, value] : vars) {
-      output_tree[name] = std::move(value);
+      if (is_masked_config_key(name) && !value.empty()) {
+        output_tree[name] = std::string(CONFIG_SECRET_MASK);
+      } else {
+        output_tree[name] = std::move(value);
+      }
     }
 
     send_response(response, output_tree);
@@ -1518,10 +1619,10 @@ namespace confighttp {
    * @api_examples{/api/config| POST| {"key":"value"}}
    */
   void saveConfig(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -1530,29 +1631,94 @@ namespace confighttp {
     std::stringstream ss;
     ss << request->content.rdbuf();
     try {
-      // TODO: Input Validation
-      std::stringstream config_stream;
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
+      if (!input_tree.is_object()) {
+        bad_request(response, request, "Configuration payload must be a JSON object");
+        return;
+      }
+
       for (const auto &[k, v] : input_tree.items()) {
-        if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
+        if (!is_valid_config_key(k)) {
+          bad_request(response, request, "Invalid configuration key");
+          return;
+        }
+        if (v.is_null()) {
           continue;
         }
-
-        // v.dump() will dump valid json, which we do not want for strings in the config right now
-        // we should migrate the config file to straight json and get rid of all this nonsense
-        config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
-      }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
-      const std::string new_ft_dir = input_tree.contains("web_file_transfer_dir") && input_tree["web_file_transfer_dir"].is_string()
-                                       ? input_tree["web_file_transfer_dir"].get<std::string>()
-                                       : std::string {};
-      if (new_ft_dir != config::stream.web_file_transfer_dir) {
-        const auto ft_res = file_transfer::default_service().set_default_dir(new_ft_dir);
-        if (ft_res.http_status == 200) {
-          config::stream.web_file_transfer_dir = ft_res.body.value("configValue", std::string {});
+        if (v.is_string()) {
+          const auto str_val = v.get<std::string>();
+          if (!str_val.empty() && has_config_value_injection(str_val)) {
+            bad_request(response, request, "Invalid characters in configuration value");
+            return;
+          }
+        } else {
+          const auto dumped = v.dump();
+          if (has_control_chars(dumped)) {
+            bad_request(response, request, "Invalid control characters in configuration value");
+            return;
+          }
         }
       }
+
+      std::string requested_ft_dir;
+      if (input_tree.contains("web_file_transfer_dir") && !input_tree["web_file_transfer_dir"].is_null()) {
+        if (!input_tree["web_file_transfer_dir"].is_string()) {
+          bad_request(response, request, "web_file_transfer_dir must be a string");
+          return;
+        }
+        requested_ft_dir = input_tree["web_file_transfer_dir"].get<std::string>();
+      }
+
+      std::lock_guard<std::mutex> lock(config_file_mutex);
+      const auto existing_vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+
+      std::string effective_ft_dir = config::stream.web_file_transfer_dir;
+      if (requested_ft_dir != config::stream.web_file_transfer_dir) {
+        const auto ft_res = file_transfer::default_service().set_default_dir(requested_ft_dir);
+        if (ft_res.http_status != 200) {
+          bad_request(response, request, ft_res.body.value("error", "Invalid web_file_transfer_dir"));
+          return;
+        }
+        effective_ft_dir = ft_res.body.value("configValue", std::string {});
+        if (has_config_value_injection(effective_ft_dir)) {
+          bad_request(response, request, "Invalid characters in web_file_transfer_dir");
+          return;
+        }
+      }
+
+      std::stringstream config_stream;
+      for (const auto &[k, v] : input_tree.items()) {
+        if (k == "web_file_transfer_dir") {
+          continue;
+        }
+        if (v.is_null()) {
+          continue;
+        }
+        if (v.is_string()) {
+          std::string val = v.get<std::string>();
+          if (val.empty()) {
+            continue;
+          }
+          if (is_masked_config_key(k) && val == CONFIG_SECRET_MASK) {
+            auto it = existing_vars.find(k);
+            if (it == existing_vars.end() || it->second.empty() || has_config_value_injection(it->second)) {
+              continue;
+            }
+            val = it->second;
+          }
+          config_stream << k << " = " << val << std::endl;
+        } else {
+          config_stream << k << " = " << v.dump() << std::endl;
+        }
+      }
+      if (!effective_ft_dir.empty()) {
+        config_stream << "web_file_transfer_dir = " << effective_ft_dir << std::endl;
+      }
+
+      write_config_file_atomic(config::sunshine.config_file, config_stream.str());
+      config::stream.web_file_transfer_dir = effective_ft_dir;
+
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {
@@ -2030,17 +2196,25 @@ namespace confighttp {
   void send_file_transfer_result(resp_https_t response, const file_transfer::api_result_t &result) {
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/json");
+    headers.emplace("X-Content-Type-Options", "nosniff");
     headers.emplace("Cache-Control", "no-store");
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
-    response->write(status_code_from_int(result.http_status), result.body.dump(), headers);
+    response->write(
+      status_code_from_int(result.http_status),
+      result.body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+      headers
+    );
   }
 
   void setFileTransferConfig(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -2048,11 +2222,24 @@ namespace confighttp {
       std::stringstream ss;
       ss << request->content.rdbuf();
       const auto input = nlohmann::json::parse(ss);
+      if (!input.is_object()) {
+        bad_request(response, request, "Request body must be a JSON object");
+        return;
+      }
       const std::string requested_dir = input.value("defaultDir", "");
+      if (has_config_value_injection(requested_dir)) {
+        bad_request(response, request, "Invalid characters in directory path");
+        return;
+      }
 
+      std::lock_guard<std::mutex> lock(config_file_mutex);
       const auto res = file_transfer::default_service().set_default_dir(requested_dir);
       if (res.http_status == 200) {
         const std::string config_val = res.body.value("configValue", std::string {});
+        if (has_config_value_injection(config_val)) {
+          bad_request(response, request, "Invalid characters in resolved directory path");
+          return;
+        }
         config::stream.web_file_transfer_dir = config_val;
 
         auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
@@ -2063,12 +2250,12 @@ namespace confighttp {
         }
         std::stringstream config_stream;
         for (const auto &[k, v] : vars) {
-          if (v.empty()) {
+          if (v.empty() || !is_valid_config_key(k) || has_control_chars(v)) {
             continue;
           }
           config_stream << k << " = " << v << std::endl;
         }
-        file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+        write_config_file_atomic(config::sunshine.config_file, config_stream.str());
       }
       send_file_transfer_result(response, res);
     } catch (const std::exception &e) {
@@ -2080,20 +2267,30 @@ namespace confighttp {
     if (!authenticate(response, request)) {
       return;
     }
-    const auto query = request->parse_query_string();
-    std::string raw_path;
-    if (auto it = query.find("path"); it != query.end()) {
-      raw_path = it->second;
+    if (!check_same_origin(response, request)) {
+      return;
     }
-    bool include_hidden = false;
-    if (auto it = query.find("hidden"); it != query.end()) {
-      include_hidden = (it->second == "1" || it->second == "true");
+    try {
+      const auto query = request->parse_query_string();
+      std::string raw_path;
+      if (auto it = query.find("path"); it != query.end()) {
+        raw_path = it->second;
+      }
+      bool include_hidden = false;
+      if (auto it = query.find("hidden"); it != query.end()) {
+        include_hidden = (it->second == "1" || it->second == "true");
+      }
+      send_file_transfer_result(response, file_transfer::default_service().list_directory(raw_path, include_hidden));
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
     }
-    send_file_transfer_result(response, file_transfer::default_service().list_directory(raw_path, include_hidden));
   }
 
   void downloadFile(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
       return;
     }
     const auto query = request->parse_query_string();
@@ -2118,12 +2315,32 @@ namespace confighttp {
     }
 
     struct stream_state_t {
+#ifndef _WIN32
+      std::shared_ptr<int> fd;
+#else
       std::ifstream ifs;
+#endif
       std::vector<char> buffer;
       std::uint64_t remaining = 0;
     };
 
     auto state = std::make_shared<stream_state_t>();
+#ifndef _WIN32
+    if (!info.fd || *info.fd < 0) {
+      send_file_transfer_result(
+        response,
+        file_transfer::api_result_t {
+          500,
+          nlohmann::json {
+            {"status", false},
+            {"error", "Failed to open file for reading"},
+          },
+        }
+      );
+      return;
+    }
+    state->fd = info.fd;
+#else
     state->ifs.open(info.full_path, std::ios::binary);
     if (!state->ifs.is_open()) {
       send_file_transfer_result(
@@ -2138,6 +2355,7 @@ namespace confighttp {
       );
       return;
     }
+#endif
     state->buffer.resize(file_transfer::DOWNLOAD_CHUNK_SIZE);
     state->remaining = info.size;
 
@@ -2151,40 +2369,66 @@ namespace confighttp {
               << "Content-Security-Policy: frame-ancestors 'none';\r\n"
               << "\r\n";
 
-    auto send_next = std::make_shared<std::function<void(const SimpleWeb::error_code &)>>();
-    *send_next = [response, state, send_next](const SimpleWeb::error_code &ec) {
-      if (ec) {
-        response->close_connection_after_response = true;
-        *send_next = nullptr;
-        return;
+    struct chunk_sender_t: std::enable_shared_from_this<chunk_sender_t> {
+      std::weak_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response> weak_response;
+      std::shared_ptr<stream_state_t> state;
+
+      void on_sent(const SimpleWeb::error_code &ec) {
+        auto resp = weak_response.lock();
+        if (!resp) {
+          return;
+        }
+        if (ec) {
+          resp->close_connection_after_response = true;
+          return;
+        }
+        if (state->remaining == 0) {
+          return;
+        }
+
+        const auto to_read = static_cast<std::size_t>(
+          std::min<std::uint64_t>(state->remaining, state->buffer.size())
+        );
+        std::streamsize bytes_read = 0;
+#ifndef _WIN32
+        ssize_t n = -1;
+        do {
+          n = ::read(*state->fd, state->buffer.data(), to_read);
+        } while (n < 0 && errno == EINTR);
+        bytes_read = (n > 0) ? static_cast<std::streamsize>(n) : 0;
+#else
+        state->ifs.read(state->buffer.data(), static_cast<std::streamsize>(to_read));
+        bytes_read = state->ifs.gcount();
+#endif
+        if (bytes_read <= 0) {
+          resp->close_connection_after_response = true;
+          return;
+        }
+        state->remaining -= static_cast<std::uint64_t>(bytes_read);
+        resp->write(state->buffer.data(), bytes_read);
+        auto self = shared_from_this();
+        resp->send([self](const SimpleWeb::error_code &next_ec) {
+          self->on_sent(next_ec);
+        });
       }
-      if (state->remaining == 0) {
-        *send_next = nullptr;
-        return;
-      }
-      const auto to_read = static_cast<std::streamsize>(
-        std::min<std::uint64_t>(state->remaining, state->buffer.size())
-      );
-      state->ifs.read(state->buffer.data(), to_read);
-      const auto bytes_read = state->ifs.gcount();
-      if (bytes_read <= 0) {
-        response->close_connection_after_response = true;
-        *send_next = nullptr;
-        return;
-      }
-      state->remaining -= static_cast<std::uint64_t>(bytes_read);
-      response->write(state->buffer.data(), bytes_read);
-      response->send(*send_next);
     };
 
-    response->send(*send_next);
+    auto sender = std::make_shared<chunk_sender_t>();
+    sender->weak_response = response;
+    sender->state = std::move(state);
+    response->send([sender](const SimpleWeb::error_code &ec) {
+      sender->on_sent(ec);
+    });
   }
 
   void initFileUpload(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -2207,10 +2451,13 @@ namespace confighttp {
   }
 
   void uploadFileChunk(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/octet-stream")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/octet-stream")) {
       return;
     }
 
@@ -2222,11 +2469,19 @@ namespace confighttp {
       return;
     }
 
+    const std::string &offset_str = offset_it->second;
+    if (offset_str.empty() || !std::all_of(offset_str.begin(), offset_str.end(), [](unsigned char c) {
+          return std::isdigit(c) != 0;
+        })) {
+      bad_request(response, request, "Invalid offset");
+      return;
+    }
+
     std::uint64_t offset = 0;
     try {
       std::size_t pos = 0;
-      offset = std::stoull(offset_it->second, &pos);
-      if (pos != offset_it->second.size()) {
+      offset = std::stoull(offset_str, &pos);
+      if (pos != offset_str.size()) {
         bad_request(response, request, "Invalid offset");
         return;
       }
@@ -2265,10 +2520,13 @@ namespace confighttp {
   }
 
   void finishFileUpload(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -2284,10 +2542,13 @@ namespace confighttp {
   }
 
   void abortFileUpload(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!authenticate(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
       return;
     }
 
@@ -2392,6 +2653,10 @@ namespace confighttp {
                            << init_dir_res.body.value("error", "unknown error");
       }
     }
+    const auto orphans_removed = file_transfer::default_service().cleanup_orphaned_part_files();
+    if (orphans_removed > 0) {
+      BOOST_LOG(info) << "FileTransfer: cleaned up "sv << orphans_removed << " orphaned .part staging file(s)"sv;
+    }
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/images/sunshine-playing.svg$"]["GET"] = getSunshinePlayingSvg;
@@ -2399,6 +2664,7 @@ namespace confighttp {
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
     server.config.thread_pool_size = 4;
+    server.config.max_request_streambuf_size = file_transfer::MAX_CHUNK_SIZE + 64 * 1024;
     const auto bind_address = net::get_bind_address(address_family);
     server.config.address = bind_address;
     server.config.port = port_https;
