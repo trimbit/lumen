@@ -49,6 +49,97 @@ static _Atomic double vd_edr_headroom = 1.0;
 static int vd_ctrl_pipe_write = -1;
 static int vd_ctrl_pipe_read = -1;
 static vd_params_t vd_last_params = {0};
+static dispatch_source_t vd_destroy_timer = nil;
+static uint64_t vd_destroy_gen = 0;
+
+static void cancel_pending_destroy_locked(void) {
+  ++vd_destroy_gen;
+  if (vd_destroy_timer) {
+    dispatch_source_cancel(vd_destroy_timer);
+    vd_destroy_timer = nil;
+  }
+}
+
+static bool is_warm_display_healthy_locked(uint32_t displayID) {
+  if (vd_helper_pid <= 0 || displayID == 0 || !vd_last_params.valid) {
+    return false;
+  }
+
+  // Verify vd_helper process is still alive (non-blocking).
+  int status = 0;
+  pid_t waited = waitpid(vd_helper_pid, &status, WNOHANG);
+  if (waited != 0) {
+    NSLog(@"[Sunshine] Warm virtual display %u helper (pid=%d) already exited; will recreate",
+          displayID, vd_helper_pid);
+    if (vd_ctrl_pipe_write != -1) {
+      close(vd_ctrl_pipe_write);
+      vd_ctrl_pipe_write = -1;
+    }
+    if (vd_ctrl_pipe_read != -1) {
+      close(vd_ctrl_pipe_read);
+      vd_ctrl_pipe_read = -1;
+    }
+    vd_helper_pid = 0;
+    atomic_store_explicit(&vd_display_id, 0, memory_order_release);
+    atomic_store_explicit(&vd_edr_headroom, 1.0, memory_order_release);
+    vd_last_params.valid = false;
+    return false;
+  }
+
+  // Verify WindowServer still lists the display as active (e.g. survived sleep/wake).
+  CGDirectDisplayID activeDisplays[32];
+  uint32_t displayCount = 0;
+  BOOL found = NO;
+  if (CGGetActiveDisplayList(32, activeDisplays, &displayCount) == kCGErrorSuccess) {
+    for (uint32_t i = 0; i < displayCount; i++) {
+      if (activeDisplays[i] == displayID) {
+        found = YES;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    NSLog(@"[Sunshine] Warm virtual display %u missing from CGGetActiveDisplayList; will recreate", displayID);
+    return false;
+  }
+
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+  if (!mode) {
+    return false;
+  }
+  const size_t logicalW = CGDisplayModeGetWidth(mode);
+  const size_t logicalH = CGDisplayModeGetHeight(mode);
+  const size_t pixelW = CGDisplayModeGetPixelWidth(mode);
+  const size_t pixelH = CGDisplayModeGetPixelHeight(mode);
+  CFRelease(mode);
+
+  if (logicalW != (size_t)vd_last_params.logical_width ||
+      logicalH != (size_t)vd_last_params.logical_height ||
+      pixelW != (size_t)vd_last_params.backing_width ||
+      pixelH != (size_t)vd_last_params.backing_height) {
+    NSLog(@"[Sunshine] Warm virtual display %u mode drifted (%zux%zu / %zux%zu); will recreate",
+          displayID, logicalW, logicalH, pixelW, pixelH);
+    return false;
+  }
+
+  return true;
+}
+
+static bool params_match_locked(int stream_width, int stream_height, int fps,
+                                int logical_width, int logical_height,
+                                int backing_width, int backing_height,
+                                uint32_t product_id, bool enable_hdr) {
+  return vd_last_params.valid &&
+         vd_last_params.stream_width == stream_width &&
+         vd_last_params.stream_height == stream_height &&
+         vd_last_params.fps == fps &&
+         vd_last_params.logical_width == logical_width &&
+         vd_last_params.logical_height == logical_height &&
+         vd_last_params.backing_width == backing_width &&
+         vd_last_params.backing_height == backing_height &&
+         vd_last_params.product_id == product_id &&
+         vd_last_params.enable_hdr == enable_hdr;
+}
 
 static bool write_all(int fd, const char *data, size_t len) {
   size_t written = 0;
@@ -400,17 +491,49 @@ static uint32_t virtual_display_create_locked(int stream_width, int stream_heigh
   return displayID;
 }
 
-uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
-                                int logical_width, int logical_height,
-                                int backing_width, int backing_height,
-                                uint32_t product_id, bool enable_hdr) {
+uint32_t virtual_display_create_ex(int stream_width, int stream_height, int fps,
+                                   int logical_width, int logical_height,
+                                   int backing_width, int backing_height,
+                                   uint32_t product_id, bool enable_hdr,
+                                   bool *out_reused) {
+  if (out_reused) {
+    *out_reused = false;
+  }
+
   pthread_mutex_lock(&vd_mutex);
+  cancel_pending_destroy_locked();
+
+  const uint32_t existingID = atomic_load_explicit(&vd_display_id, memory_order_acquire);
+  if (params_match_locked(stream_width, stream_height, fps,
+                          logical_width, logical_height,
+                          backing_width, backing_height,
+                          product_id, enable_hdr) &&
+      is_warm_display_healthy_locked(existingID)) {
+    NSLog(@"[Sunshine] Reusing warm virtual display %u (%dx%d@%dHz, hdr=%s)",
+          existingID, stream_width, stream_height, fps, enable_hdr ? "yes" : "no");
+    if (out_reused) {
+      *out_reused = true;
+    }
+    pthread_mutex_unlock(&vd_mutex);
+    return existingID;
+  }
+
   uint32_t displayID = virtual_display_create_locked(stream_width, stream_height, fps,
                                                      logical_width, logical_height,
                                                      backing_width, backing_height,
                                                      product_id, enable_hdr);
   pthread_mutex_unlock(&vd_mutex);
   return displayID;
+}
+
+uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
+                                int logical_width, int logical_height,
+                                int backing_width, int backing_height,
+                                uint32_t product_id, bool enable_hdr) {
+  return virtual_display_create_ex(stream_width, stream_height, fps,
+                                   logical_width, logical_height,
+                                   backing_width, backing_height,
+                                   product_id, enable_hdr, NULL);
 }
 
 uint32_t virtual_display_resize_ex(int stream_width, int stream_height, int fps,
@@ -423,6 +546,7 @@ uint32_t virtual_display_resize_ex(int stream_width, int stream_height, int fps,
   }
 
   pthread_mutex_lock(&vd_mutex);
+  cancel_pending_destroy_locked();
   // Never spawn a fresh virtual display if the active display was already destroyed (e.g. concurrent disconnect).
   if (vd_helper_pid <= 0) {
     pthread_mutex_unlock(&vd_mutex);
@@ -498,6 +622,7 @@ uint32_t virtual_display_resize(int stream_width, int stream_height, int fps,
 
 void virtual_display_destroy(void) {
   pthread_mutex_lock(&vd_mutex);
+  cancel_pending_destroy_locked();
 
   if (vd_helper_pid > 0) {
     terminate_helper_process(vd_helper_pid, atomic_load_explicit(&vd_display_id, memory_order_relaxed));
@@ -507,6 +632,66 @@ void virtual_display_destroy(void) {
     vd_last_params.valid = false;
   }
 
+  pthread_mutex_unlock(&vd_mutex);
+}
+
+void virtual_display_schedule_destroy(int delay_seconds) {
+  if (delay_seconds <= 0) {
+    virtual_display_destroy();
+    return;
+  }
+
+  pthread_mutex_lock(&vd_mutex);
+  if (vd_helper_pid <= 0) {
+    cancel_pending_destroy_locked();
+    pthread_mutex_unlock(&vd_mutex);
+    return;
+  }
+
+  cancel_pending_destroy_locked();
+  const uint64_t expected_gen = vd_destroy_gen;
+  const uint32_t current_id = atomic_load_explicit(&vd_display_id, memory_order_relaxed);
+  NSLog(@"[Sunshine] Keeping virtual display %u alive for %ds for fast reconnect",
+        current_id, delay_seconds);
+
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+  if (timer) {
+    dispatch_source_set_timer(
+      timer,
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_seconds * (int64_t)NSEC_PER_SEC),
+      DISPATCH_TIME_FOREVER,
+      (uint64_t)NSEC_PER_SEC
+    );
+    dispatch_source_set_event_handler(timer, ^{
+      pthread_mutex_lock(&vd_mutex);
+      if (vd_destroy_gen == expected_gen) {
+        if (vd_destroy_timer) {
+          dispatch_source_cancel(vd_destroy_timer);
+          vd_destroy_timer = nil;
+        }
+        if (vd_helper_pid > 0) {
+          const uint32_t expired_id = atomic_load_explicit(&vd_display_id, memory_order_relaxed);
+          NSLog(@"[Sunshine] Virtual display %u keep-alive (%ds) expired; destroying",
+                expired_id, delay_seconds);
+          terminate_helper_process(vd_helper_pid, expired_id);
+          vd_helper_pid = 0;
+          atomic_store_explicit(&vd_display_id, 0, memory_order_release);
+          atomic_store_explicit(&vd_edr_headroom, 1.0, memory_order_release);
+          vd_last_params.valid = false;
+        }
+      }
+      pthread_mutex_unlock(&vd_mutex);
+    });
+    vd_destroy_timer = timer;
+    dispatch_resume(timer);
+  }
+  pthread_mutex_unlock(&vd_mutex);
+}
+
+void virtual_display_cancel_destroy(void) {
+  pthread_mutex_lock(&vd_mutex);
+  cancel_pending_destroy_locked();
   pthread_mutex_unlock(&vd_mutex);
 }
 

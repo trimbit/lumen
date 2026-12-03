@@ -330,6 +330,8 @@ namespace platf {
   }
 
   void streaming_will_start() {
+    ::virtual_display_cancel_destroy();
+
     // 1. Explicitly wake up the display if it is sleeping (e.g., at lock screen or idle sleep)
     wake_display();
 
@@ -367,7 +369,10 @@ namespace platf {
   }
 
   void streaming_will_stop() {
-    virtual_display_destroy();
+    // Keep the virtual display warm for 30 minutes after disconnect so quick reconnects
+    // reuse it in 0ms; power assertions are still released immediately below so macOS can sleep.
+    constexpr int kVirtualDisplayKeepAliveSeconds = 30 * 60;
+    ::virtual_display_schedule_destroy(kVirtualDisplayKeepAliveSeconds);
 
     // Release power assertions when streaming ends
     if (display_sleep_assertion != kIOPMNullAssertionID) {

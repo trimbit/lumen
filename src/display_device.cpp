@@ -740,6 +740,9 @@ namespace display_device {
           // we definitely don't want this to happen in destructor. Especially in the
           // deinit_t where the outcome does not really matter.
           revert_configuration_unlocked(revert_option_e::try_once);
+#ifdef __APPLE__
+          platf::virtual_display_destroy();
+#endif
         } catch (std::exception &err) {
           BOOST_LOG(fatal) << err.what();
         }
@@ -781,7 +784,14 @@ namespace display_device {
 
   void create_virtual_display([[maybe_unused]] const config::video_t &video_config, [[maybe_unused]] const rtsp_stream::launch_session_t &session) {
 #ifdef __APPLE__
-    if (video_config.virtual_display == "enabled" && session.width > 0 && session.height > 0 && session.fps > 0) {
+      // Clean up any warm virtual display when the user disabled virtual_display in config.
+      if (video_config.virtual_display != "enabled") {
+        if (platf::virtual_display_get_id() != 0) {
+          platf::virtual_display_destroy();
+        }
+        return;
+      }
+      if (session.width > 0 && session.height > 0 && session.fps > 0) {
       const auto requested_scale = config::virtual_display_scale_for_client(session.unique_id, session.client_uuid, session.client_name);
       const auto client_desc = session.client_name.empty()
         ? session.unique_id
@@ -824,23 +834,28 @@ namespace display_device {
       // Ensure display and window server are awake before creating virtual display
       platf::wake_display();
 
-      auto vd_id = platf::virtual_display_create(
+      bool reused = false;
+      auto vd_id = ::virtual_display_create_ex(
         geometry->stream_width, geometry->stream_height, geometry->refresh_rate,
         geometry->logical_width, geometry->logical_height,
         geometry->backing_width, geometry->backing_height,
         vd_identity.product_id,
-        enable_hdr
+        enable_hdr,
+        &reused
       );
       if (vd_id != 0) {
-        BOOST_LOG(info) << "Created virtual display " << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz, hdr="
+        BOOST_LOG(info) << (reused ? "Reused warm virtual display " : "Created virtual display ")
+                        << vd_id << " (" << session.width << "x" << session.height << "@" << session.fps << "Hz, hdr="
                         << (enable_hdr ? "yes" : "no") << ", edr_headroom=" << platf::virtual_display_get_edr_headroom() << "x)"
                         << " identity vendor=" << vd_identity.vendor_id << " product=" << vd_identity.product_id
                         << " serial=" << vd_identity.serial_num << " (CGDirectDisplayID " << vd_id << " is volatile, not identity)";
-        // Wait until WindowServer / ScreenCaptureKit reports the virtual display as capturable.
-        // Returns immediately once ready (typically <200ms) instead of sleeping a fixed 5s.
-        if (!platf::wait_for_virtual_display_ready(vd_id, 5000)) {
-          BOOST_LOG(warning) << "Virtual display " << vd_id
-                             << " was not confirmed by ScreenCaptureKit within 5000ms; continuing to capture anyway";
+        if (!reused) {
+          // Wait until WindowServer / ScreenCaptureKit reports the virtual display as capturable.
+          // Returns immediately once ready (typically <200ms) instead of sleeping a fixed 5s.
+          if (!platf::wait_for_virtual_display_ready(vd_id, 5000)) {
+            BOOST_LOG(warning) << "Virtual display " << vd_id
+                               << " was not confirmed by ScreenCaptureKit within 5000ms; continuing to capture anyway";
+          }
         }
       } else {
         BOOST_LOG(warning) << "Failed to create virtual display, falling back to existing display";

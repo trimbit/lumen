@@ -30,6 +30,17 @@ uint32_t virtual_display_create(int stream_width, int stream_height, int fps,
                                 uint32_t product_id, bool enable_hdr);
 
 /**
+ * @brief Create or reuse a warm virtual display matching the requested parameters.
+ * @param out_reused Optional output set to true when an existing healthy warm display was reused.
+ * @return The CGDirectDisplayID of the active display, or 0 on failure.
+ */
+uint32_t virtual_display_create_ex(int stream_width, int stream_height, int fps,
+                                   int logical_width, int logical_height,
+                                   int backing_width, int backing_height,
+                                   uint32_t product_id, bool enable_hdr,
+                                   bool *out_reused);
+
+/**
  * @brief Resize the active virtual display in-place when possible, falling back to recreation.
  * @return The CGDirectDisplayID of the resized display, or 0 on failure.
  */
@@ -50,9 +61,20 @@ uint32_t virtual_display_resize_ex(int stream_width, int stream_height, int fps,
                                    bool *out_recreated);
 
 /**
- * @brief Destroy the currently active virtual display.
+ * @brief Destroy the currently active virtual display immediately.
  */
 void virtual_display_destroy(void);
+
+/**
+ * @brief Schedule destruction of the active virtual display after delay_seconds of inactivity.
+ *        If a new session reuses/creates/resizes the display before expiration, the timer is cancelled.
+ */
+void virtual_display_schedule_destroy(int delay_seconds);
+
+/**
+ * @brief Cancel any pending delayed destruction timer.
+ */
+void virtual_display_cancel_destroy(void);
 
 /**
  * @brief Get the display ID of the currently active virtual display.
