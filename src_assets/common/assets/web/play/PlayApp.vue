@@ -436,11 +436,23 @@
               <div class="row g-3 mb-4 align-items-center">
                 <div class="col-md-6">
                   <label for="play-hud-mode" class="form-label">{{ $t('play.hud_mode') }}</label>
-                  <select id="play-hud-mode" class="form-select" v-model="form.hudMode" :disabled="connecting">
-                    <option value="expanded">{{ $t('play.hud_expanded') }}</option>
-                    <option value="collapsed">{{ $t('play.hud_collapsed') }}</option>
-                    <option value="icon">{{ $t('play.hud_icon') }}</option>
-                  </select>
+                  <div class="d-flex gap-2">
+                    <select id="play-hud-mode" class="form-select" v-model="form.hudMode" :disabled="connecting">
+                      <option value="expanded">{{ $t('play.hud_expanded') }}</option>
+                      <option value="collapsed">{{ $t('play.hud_collapsed') }}</option>
+                      <option value="icon">{{ $t('play.hud_icon') }}</option>
+                    </select>
+                    <button
+                      type="button"
+                      class="btn btn-outline-secondary text-nowrap d-inline-flex align-items-center gap-1"
+                      :disabled="connecting"
+                      @click="toggleHudCustomizer"
+                      :title="$t('play.hud_customize_title')"
+                    >
+                      <SlidersHorizontal :size="14" />
+                      <span>{{ $t('play.hud_customize_short') }}</span>
+                    </button>
+                  </div>
                 </div>
                 <div class="col-md-6 pt-md-4 d-flex flex-wrap gap-3">
                   <div class="form-check form-switch">
@@ -542,9 +554,12 @@
           'play-hud-wrapper-custom': hudPos.custom,
           'play-hud-wrapper-bottom': hudFlipUp,
           'play-hud-wrapper-dragging': hudDragging,
+          'play-hud-hover-opaque': hudConfig.hoverOpaque,
+          'play-hud-no-blur': !hudConfig.backdropBlur,
         }"
         :style="hudWrapperStyle"
         @mousedown.prevent
+        @contextmenu.prevent="openHudCustomizer"
       >
         <button
           v-if="hudState === 'icon'"
@@ -556,7 +571,7 @@
           @pointerdown.stop="onHudPointerDown($event, true)"
         >
           <MonitorPlay :size="16" />
-          <span class="play-hud-icon-dot" :class="connectionDotClass"></span>
+          <span v-if="hudConfig.showStatusDot" class="play-hud-icon-dot" :class="connectionDotClass"></span>
         </button>
 
         <div
@@ -567,18 +582,23 @@
           @pointerdown.stop="onHudPointerDown($event, false)"
         >
           <span
+            v-if="hudConfig.showGrip"
             class="play-hud-grip"
             :title="$t('play.drag_hud_hint')"
             @dblclick.stop="resetHudPosition"
           >
             <GripVertical :size="13" />
           </span>
-          <span class="play-status-dot" :class="connectionDotClass"></span>
-          <span class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
-          <span class="play-hud-stat-mini">
-            {{ stats.bitrateMbps.toFixed(1) }}<span class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
+          <span v-if="hudConfig.showStatusDot" class="play-status-dot" :class="connectionDotClass"></span>
+          <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
+          <span v-if="hudConfig.stats.resolution && hudResolutionLabel" class="play-hud-stat-mini">{{ hudResolutionLabel }}</span>
+          <span v-if="hudConfig.stats.fps" class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
+          <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-mini">
+            {{ stats.bitrateMbps.toFixed(1) }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
           </span>
-          <span class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
+          <span v-if="hudConfig.stats.rtt" class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
+          <span v-if="hudConfig.stats.decode" class="play-hud-stat-mini">dec {{ stats.decodeMs.toFixed(1) }} ms</span>
+          <span v-if="hudConfig.stats.loss" class="play-hud-stat-mini">loss {{ stats.lossPct.toFixed(1) }}%</span>
           <button
             v-if="viewport.scale > 1.02"
             type="button"
@@ -589,6 +609,7 @@
             {{ viewport.scale.toFixed(1) }}×↺
           </button>
           <button
+            v-if="hudConfig.visibleButtons.softKeyboard"
             type="button"
             class="play-hud-btn"
             :class="{ active: softKeyboardOpen }"
@@ -623,107 +644,195 @@
           @pointerdown.stop="onHudPointerDown($event, false)"
         >
           <span
+            v-if="hudConfig.showGrip"
             class="play-hud-grip"
             :title="$t('play.drag_hud_hint')"
             @dblclick.stop="resetHudPosition"
           >
             <GripVertical :size="13" />
           </span>
-          <span class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
+          <span v-if="hudConfig.showStatusDot" class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
 
-          <div class="play-hud-stats" :title="negotiatedSummary">
-            <span v-if="negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
-            <span><strong>{{ Math.round(stats.fps) }}</strong> fps</span>
-            <span><strong>{{ stats.bitrateMbps.toFixed(1) }}</strong><span class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps</span>
-            <span><strong>{{ stats.rttMs.toFixed(1) }}</strong> ms</span>
-            <span>dec <strong>{{ stats.decodeMs.toFixed(1) }}</strong> ms</span>
-            <span>loss <strong>{{ stats.lossPct.toFixed(1) }}</strong>%</span>
+          <div v-if="hudHasVisibleStats" class="play-hud-stats" :title="negotiatedSummary">
+            <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
+            <span v-if="hudConfig.stats.resolution && hudResolutionLabel"><strong>{{ hudResolutionLabel }}</strong></span>
+            <span v-if="hudConfig.stats.fps"><strong>{{ Math.round(stats.fps) }}</strong> fps</span>
+            <span v-if="hudConfig.stats.bitrate">
+              <strong>{{ stats.bitrateMbps.toFixed(1) }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
+            </span>
+            <span v-if="hudConfig.stats.rtt"><strong>{{ stats.rttMs.toFixed(1) }}</strong> ms</span>
+            <span v-if="hudConfig.stats.decode">dec <strong>{{ stats.decodeMs.toFixed(1) }}</strong> ms</span>
+            <span v-if="hudConfig.stats.loss">loss <strong>{{ stats.lossPct.toFixed(1) }}</strong>%</span>
           </div>
 
-          <span class="play-hud-sep"></span>
+          <span v-if="hudHasVisibleStats" class="play-hud-sep"></span>
 
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: isFullscreen }"
-            @click="toggleFullscreen"
-            :title="$t('play.fullscreen')"
-          >
-            <Minimize2 v-if="isFullscreen" :size="15" />
-            <Maximize2 v-else :size="15" />
-          </button>
+          <template v-for="btnId in visibleHudButtons" :key="btnId">
+            <button
+              v-if="btnId === 'fullscreen'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: isFullscreen }"
+              @click="toggleFullscreen"
+              :title="$t('play.fullscreen')"
+            >
+              <Minimize2 v-if="isFullscreen" :size="15" />
+              <Maximize2 v-else :size="15" />
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: isPointerLocked }"
-            @click="togglePointerLock"
-            :title="$t('play.pointer_lock')"
-          >
-            <MousePointer2 :size="15" />
-          </button>
+            <button
+              v-else-if="btnId === 'pointerLock'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: isPointerLocked }"
+              @click="togglePointerLock"
+              :title="$t('play.pointer_lock')"
+            >
+              <MousePointer2 :size="15" />
+            </button>
 
-          <button
-            v-if="form.enableClipboard"
-            type="button"
-            class="play-hud-btn"
-            @click="syncClipboardToHost(true)"
-            :title="$t('play.sync_clipboard')"
-          >
-            <ClipboardCopy :size="15" />
-          </button>
+            <button
+              v-else-if="btnId === 'clipboard' && form.enableClipboard"
+              type="button"
+              class="play-hud-btn"
+              @click="syncClipboardToHost(true)"
+              :title="$t('play.sync_clipboard')"
+            >
+              <ClipboardCopy :size="15" />
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn play-hud-file-btn"
-            :class="{ active: fileDrawerOpen || activeFileUploads > 0 }"
-            @click="toggleFileDrawer"
-            :title="$t('play.file_transfer')"
-          >
-            <FolderUp :size="15" />
-            <span v-if="activeFileUploads > 0" class="play-hud-badge">{{ activeFileUploads }}</span>
-          </button>
+            <button
+              v-else-if="btnId === 'fileTransfer'"
+              type="button"
+              class="play-hud-btn play-hud-file-btn"
+              :class="{ active: fileDrawerOpen || activeFileUploads > 0 }"
+              @click="toggleFileDrawer"
+              :title="$t('play.file_transfer')"
+            >
+              <FolderUp :size="15" />
+              <span v-if="activeFileUploads > 0" class="play-hud-badge">{{ activeFileUploads }}</span>
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn play-hud-btn-text"
-            :class="{ active: form.scaleMode === 'native' || isExactOneToOne }"
-            @click="toggleScaleMode"
-            :title="$t('play.toggle_scale_mode')"
-          >
-            1:1
-          </button>
+            <button
+              v-else-if="btnId === 'scaleMode'"
+              type="button"
+              class="play-hud-btn play-hud-btn-text"
+              :class="{ active: form.scaleMode === 'native' || isExactOneToOne }"
+              @click="toggleScaleMode"
+              :title="$t('play.toggle_scale_mode')"
+            >
+              1:1
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: webglActive }"
-            @click="toggleRenderer"
-            :title="$t('play.toggle_renderer')"
-          >
-            <Sparkles :size="15" />
-          </button>
+            <button
+              v-else-if="btnId === 'renderer'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: webglActive }"
+              @click="toggleRenderer"
+              :title="$t('play.toggle_renderer')"
+            >
+              <Sparkles :size="15" />
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: form.muteAudio }"
-            @click="toggleAudioMute"
-            :title="$t('play.mute_audio')"
-          >
-            <VolumeX v-if="form.muteAudio" :size="15" />
-            <Volume2 v-else :size="15" />
-          </button>
+            <button
+              v-else-if="btnId === 'muteAudio'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: form.muteAudio }"
+              @click="toggleAudioMute"
+              :title="$t('play.mute_audio')"
+            >
+              <VolumeX v-if="form.muteAudio" :size="15" />
+              <Volume2 v-else :size="15" />
+            </button>
 
-          <button
-            type="button"
-            class="play-hud-btn play-hud-btn-text"
-            :class="{ active: form.touchMode === 'ios' || form.touchMode === 'trackpad' }"
-            @click="toggleTouchMode"
-            :title="$t('play.touch_mode') + ': ' + form.touchMode"
-          >
-            {{ form.touchMode === 'ios' ? '📱' : (form.touchMode === 'trackpad' ? '🖱' : '👆') }}
-          </button>
+            <button
+              v-else-if="btnId === 'touchMode'"
+              type="button"
+              class="play-hud-btn play-hud-btn-text"
+              :class="{ active: form.touchMode === 'ios' || form.touchMode === 'trackpad' }"
+              @click="toggleTouchMode"
+              :title="$t('play.touch_mode') + ': ' + form.touchMode"
+            >
+              {{ form.touchMode === 'ios' ? '📱' : (form.touchMode === 'trackpad' ? '🖱' : '👆') }}
+            </button>
+
+            <button
+              v-else-if="btnId === 'softKeyboard'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: softKeyboardOpen }"
+              @click="toggleSoftKeyboard()"
+              :title="$t('play.custom_act_soft_keyboard')"
+            >
+              <Keyboard :size="15" />
+            </button>
+
+            <button
+              v-else-if="btnId === 'vkeys'"
+              type="button"
+              class="play-hud-btn play-hud-btn-text"
+              :class="{ active: hudKeysOpen }"
+              @click="hudKeysOpen = !hudKeysOpen"
+              :title="$t('play.mobile_toolbar')"
+            >
+              ⌘
+            </button>
+
+            <button
+              v-else-if="btnId === 'customButtons'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: customButtonsState.enabled }"
+              @click="toggleCustomButtons"
+              :title="$t('play.custom_buttons_toggle')"
+            >
+              <LayoutGrid :size="15" />
+            </button>
+
+            <button
+              v-else-if="btnId === 'customButtonsEdit' && (customButtonsState.enabled || customButtonsEditing)"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: customButtonsEditing }"
+              @click="toggleCustomButtonsEdit"
+              :title="$t('play.custom_buttons_edit')"
+            >
+              <Pencil :size="14" />
+            </button>
+
+            <button
+              v-else-if="btnId === 'perfOverlay'"
+              type="button"
+              class="play-hud-btn"
+              :class="{ active: showPerfOverlay }"
+              @click="showPerfOverlay = !showPerfOverlay"
+              :title="$t('play.perf_overlay')"
+            >
+              <Activity :size="15" />
+            </button>
+
+            <button
+              v-else-if="btnId === 'idr'"
+              type="button"
+              class="play-hud-btn"
+              @click="requestIdr"
+              :title="$t('play.request_idr')"
+            >
+              <RefreshCw :size="14" />
+            </button>
+
+            <button
+              v-else-if="btnId === 'disconnect'"
+              type="button"
+              class="play-hud-btn play-hud-btn-danger"
+              @click="disconnectStream"
+              :title="$t('play.disconnect')"
+            >
+              <PhoneOff :size="15" />
+            </button>
+          </template>
 
           <button
             v-if="viewport.scale > 1.02"
@@ -738,48 +847,7 @@
           <button
             type="button"
             class="play-hud-btn"
-            :class="{ active: softKeyboardOpen }"
-            @click="toggleSoftKeyboard()"
-            :title="$t('play.custom_act_soft_keyboard')"
-          >
-            <Keyboard :size="15" />
-          </button>
-
-          <button
-            type="button"
-            class="play-hud-btn play-hud-btn-text"
-            :class="{ active: hudKeysOpen }"
-            @click="hudKeysOpen = !hudKeysOpen"
-            :title="$t('play.mobile_toolbar')"
-          >
-            ⌘
-          </button>
-
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: customButtonsState.enabled }"
-            @click="toggleCustomButtons"
-            :title="$t('play.custom_buttons_toggle')"
-          >
-            <LayoutGrid :size="15" />
-          </button>
-
-          <button
-            v-if="customButtonsState.enabled || customButtonsEditing"
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: customButtonsEditing }"
-            @click="toggleCustomButtonsEdit"
-            :title="$t('play.custom_buttons_edit')"
-          >
-            <Pencil :size="14" />
-          </button>
-
-          <button
-            type="button"
-            class="play-hud-btn"
-            :class="{ active: drawerOpen }"
+            :class="{ active: drawerOpen || hudCustomizerOpen }"
             @click="toggleDrawer"
             :title="$t('play.quick_settings')"
           >
@@ -789,28 +857,10 @@
           <button
             type="button"
             class="play-hud-btn"
-            @click="requestIdr"
-            :title="$t('play.request_idr')"
-          >
-            <RefreshCw :size="14" />
-          </button>
-
-          <button
-            type="button"
-            class="play-hud-btn"
             @click="setHudState('compact')"
             :title="$t('play.collapse_hud')"
           >
             <ChevronUp :size="15" />
-          </button>
-
-          <button
-            type="button"
-            class="play-hud-btn play-hud-btn-danger"
-            @click="disconnectStream"
-            :title="$t('play.disconnect')"
-          >
-            <PhoneOff :size="15" />
           </button>
         </div>
 
@@ -1114,6 +1164,78 @@
             </div>
           </div>
 
+          <!-- HUD Toolbar Customization -->
+          <div class="play-drawer-section">
+            <div class="play-drawer-row">
+              <span>{{ $t('play.hud_toolbar') }}</span>
+              <div class="d-flex gap-1">
+                <button
+                  v-if="hudPos.custom"
+                  type="button"
+                  class="play-chip"
+                  @click="resetHudPosition"
+                >
+                  {{ $t('play.hud_reset_position') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip active"
+                  @click="openHudCustomizer"
+                >
+                  {{ $t('play.hud_customize_btn') }}
+                </button>
+              </div>
+            </div>
+            <div class="play-drawer-chips mb-2">
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: hudState === 'expanded' }"
+                @click="setHudState('expanded')"
+              >
+                {{ $t('play.hud_state_expanded') }}
+              </button>
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: hudState === 'compact' }"
+                @click="setHudState('compact')"
+              >
+                {{ $t('play.hud_state_compact') }}
+              </button>
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: hudState === 'icon' }"
+                @click="setHudState('icon')"
+              >
+                {{ $t('play.hud_icon') }}
+              </button>
+            </div>
+            <div class="play-drawer-row">
+              <span>{{ $t('play.hud_size') }}: <strong>{{ Math.round(hudConfig.scale * 100) }}%</strong></span>
+              <input
+                type="range"
+                class="form-range w-50"
+                :min="HUD_SCALE_MIN"
+                :max="HUD_SCALE_MAX"
+                :step="HUD_SCALE_STEP"
+                v-model.number="hudConfig.scale"
+              />
+            </div>
+            <div class="play-drawer-row mb-0">
+              <span>{{ $t('play.hud_opacity') }}: <strong>{{ Math.round(hudConfig.opacity * 100) }}%</strong></span>
+              <input
+                type="range"
+                class="form-range w-50"
+                :min="HUD_OPACITY_MIN"
+                :max="HUD_OPACITY_MAX"
+                :step="HUD_OPACITY_STEP"
+                v-model.number="hudConfig.opacity"
+              />
+            </div>
+          </div>
+
           <!-- macOS Shortcuts -->
           <div class="play-drawer-section">
             <div class="play-drawer-chips">
@@ -1121,6 +1243,9 @@
               <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
               <button type="button" class="play-chip" @click="tapKey(0x1b)">Esc</button>
               <button type="button" class="play-chip" @click="tapKey(0x09)">Tab</button>
+              <button type="button" class="play-chip play-chip-danger" @click="disconnectStream">
+                <PhoneOff :size="12" class="me-1" />{{ $t('play.disconnect') }}
+              </button>
             </div>
           </div>
 
@@ -1202,12 +1327,27 @@
       @queue-change="activeFileUploads = $event"
       @default-dir-change="fileDefaultDirLabel = $event"
     />
+
+    <!-- Shared HUD Toolbar Customizer Drawer (available before and during streaming) -->
+    <HudCustomizerDrawer
+      ref="hudCustomizerRef"
+      :open="hudCustomizerOpen"
+      :streaming="isStreaming"
+      :config="hudConfig"
+      :hud-state="hudState"
+      :has-custom-pos="hudPos.custom"
+      @close="closeHudCustomizer"
+      @set-hud-state="setHudState"
+      @reset-position="resetHudPosition"
+      @reset-defaults="resetHudConfig"
+    />
   </div>
 </template>
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import {
+  Activity,
   ChevronDown,
   ChevronUp,
   ChevronsUp,
@@ -1237,7 +1377,20 @@ import {
 import Navbar from '../Navbar.vue';
 import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
 import FileTransferDrawer from './FileTransferDrawer.vue';
+import HudCustomizerDrawer from './HudCustomizerDrawer.vue';
 import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
+import {
+  HUD_OPACITY_MAX,
+  HUD_OPACITY_MIN,
+  HUD_OPACITY_STEP,
+  HUD_SCALE_MAX,
+  HUD_SCALE_MIN,
+  HUD_SCALE_STEP,
+  applyHudPreset,
+  hasAnyVisibleStat,
+  loadHudConfig,
+  saveHudConfig,
+} from './hud_config.js';
 import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
 import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
@@ -1336,18 +1489,62 @@ const reconnecting = ref(false);
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
+const hudConfig = reactive(loadHudConfig());
 const hudPos = reactive({ custom: false, x: 0, y: 10 });
 const hudDragging = ref(false);
 let hudDragSession = null;
 
+const hudResolutionLabel = computed(() => {
+  const w = stats.videoWidth || negotiated.value?.width || 0;
+  const h = stats.videoHeight || negotiated.value?.height || 0;
+  return w && h ? `${w}×${h}` : '';
+});
+
+const hudHasVisibleStats = computed(() => {
+  if (!hasAnyVisibleStat(hudConfig)) return false;
+  return Boolean(
+    (hudConfig.stats.codec && negotiated.value?.codec) ||
+      (hudConfig.stats.resolution && hudResolutionLabel.value) ||
+      hudConfig.stats.fps ||
+      hudConfig.stats.bitrate ||
+      hudConfig.stats.rtt ||
+      hudConfig.stats.decode ||
+      hudConfig.stats.loss
+  );
+});
+
+const visibleHudButtons = computed(() =>
+  hudConfig.buttonOrder.filter((id) => Boolean(hudConfig.visibleButtons[id]))
+);
+
 const hudWrapperStyle = computed(() => {
-  if (!hudPos.custom) return {};
+  const base = {
+    '--hud-scale': String(hudConfig.scale),
+    '--hud-opacity': String(hudConfig.opacity),
+  };
+  if (!hudPos.custom) return base;
   return {
+    ...base,
     left: `${hudPos.x}px`,
     top: `${hudPos.y}px`,
     transform: 'none',
   };
 });
+
+watch(
+  hudConfig,
+  () => {
+    saveHudConfig(hudConfig);
+    nextTick(() => {
+      clampHudPosition();
+    });
+  },
+  { deep: true }
+);
+
+function resetHudConfig() {
+  applyHudPreset(hudConfig, 'full');
+}
 
 const hudFlipUp = computed(() => {
   return hudPos.custom && hudPos.y > windowSize.height * 0.72;
@@ -1484,6 +1681,7 @@ function pushTouchRipple(fb) {
 const hudToast = ref('');
 const drawerOpen = ref(false);
 const fileDrawerOpen = ref(false);
+const hudCustomizerOpen = ref(false);
 const activeFileUploads = ref(0);
 const fileDefaultDirLabel = ref('~/Downloads/lumen/webplay');
 const stageDragActive = ref(false);
@@ -1542,6 +1740,7 @@ const canvasRef = ref(null);
 const hudRef = ref(null);
 const drawerRef = ref(null);
 const fileDrawerRef = ref(null);
+const hudCustomizerRef = ref(null);
 const customOverlayRef = ref(null);
 const reconnectRef = ref(null);
 const customButtonsState = reactive(loadCustomButtonsState());
@@ -1819,6 +2018,7 @@ function isHudElement(el) {
     (hudRef.value && hudRef.value.contains(el)) ||
       (drawerRef.value && drawerRef.value.contains(el)) ||
       (fileDrawerRef.value && fileDrawerRef.value.containsNode?.(el)) ||
+      (hudCustomizerRef.value && hudCustomizerRef.value.containsNode?.(el)) ||
       (customOverlayRef.value && customOverlayRef.value.containsNode?.(el)) ||
       (reconnectRef.value && reconnectRef.value.contains(el))
   );
@@ -2444,6 +2644,7 @@ async function startStream() {
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
     isStreaming.value = true;
+    hudCustomizerOpen.value = false;
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
     hudState.value =
@@ -2596,6 +2797,7 @@ function toggleDrawer() {
   drawerOpen.value = !drawerOpen.value;
   if (drawerOpen.value) {
     fileDrawerOpen.value = false;
+    hudCustomizerOpen.value = false;
   }
   inputHandler?.releaseAllInputs();
   if (!drawerOpen.value) {
@@ -2610,9 +2812,36 @@ function toggleFileDrawer() {
   fileDrawerOpen.value = !fileDrawerOpen.value;
   if (fileDrawerOpen.value) {
     drawerOpen.value = false;
+    hudCustomizerOpen.value = false;
   }
   inputHandler?.releaseAllInputs();
   if (!fileDrawerOpen.value && isStreaming.value) {
+    if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    stageRef.value?.focus({ preventScroll: true });
+  }
+}
+
+function openHudCustomizer() {
+  hudCustomizerOpen.value = true;
+  drawerOpen.value = false;
+  fileDrawerOpen.value = false;
+  inputHandler?.releaseAllInputs();
+}
+
+function toggleHudCustomizer() {
+  if (hudCustomizerOpen.value) {
+    closeHudCustomizer();
+  } else {
+    openHudCustomizer();
+  }
+}
+
+function closeHudCustomizer() {
+  if (!hudCustomizerOpen.value) return;
+  hudCustomizerOpen.value = false;
+  if (isStreaming.value) {
     if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
       document.activeElement.blur();
     }
@@ -3100,6 +3329,7 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   isStreaming.value = false;
   connectionLost.value = false;
   drawerOpen.value = false;
+  hudCustomizerOpen.value = false;
   hudKeysOpen.value = false;
   softKeyboardOpen.value = false;
   softKeyboardRef.value?.blur();
@@ -3402,8 +3632,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: calc(34px * var(--hud-scale, 1));
+  height: calc(34px * var(--hud-scale, 1));
   padding: 0;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.2);
@@ -3412,15 +3642,32 @@ onBeforeUnmount(() => {
   -webkit-backdrop-filter: blur(10px);
   color: #f8fafc;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
-  opacity: 0.62;
+  opacity: var(--hud-opacity, 0.95);
   cursor: pointer !important;
   transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
 }
 
+.play-hud-icon-btn :deep(svg) {
+  width: calc(16px * var(--hud-scale, 1));
+  height: calc(16px * var(--hud-scale, 1));
+}
+
 .play-hud-icon-btn:hover {
-  opacity: 1;
   background: rgba(15, 23, 42, 0.84);
   border-color: rgba(125, 211, 252, 0.55);
+}
+
+.play-hud-wrapper.play-hud-hover-opaque .play-hud-icon-btn:hover,
+.play-hud-wrapper.play-hud-hover-opaque .play-hud-pill:hover {
+  opacity: 1;
+}
+
+.play-hud-wrapper.play-hud-no-blur .play-hud-pill,
+.play-hud-wrapper.play-hud-no-blur .play-hud-icon-btn,
+.play-hud-wrapper.play-hud-no-blur .play-hud-vkeys-bar {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(15, 23, 42, 0.92);
 }
 
 .play-hud-icon-btn.play-hud-dragging {
@@ -3431,10 +3678,10 @@ onBeforeUnmount(() => {
 
 .play-hud-icon-dot {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 6px;
-  height: 6px;
+  top: calc(4px * var(--hud-scale, 1));
+  right: calc(4px * var(--hud-scale, 1));
+  width: calc(6px * var(--hud-scale, 1));
+  height: calc(6px * var(--hud-scale, 1));
   border-radius: 50%;
   border: 1px solid rgba(15, 23, 42, 0.9);
   pointer-events: none;
@@ -3452,6 +3699,11 @@ onBeforeUnmount(() => {
   transition: color 140ms ease;
 }
 
+.play-hud-grip :deep(svg) {
+  width: calc(13px * var(--hud-scale, 1));
+  height: calc(13px * var(--hud-scale, 1));
+}
+
 .play-hud-grip:hover {
   color: #f8fafc;
 }
@@ -3464,50 +3716,47 @@ onBeforeUnmount(() => {
   cursor: grab !important;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
+  gap: calc(6px * var(--hud-scale, 1));
+  padding: calc(5px * var(--hud-scale, 1)) calc(10px * var(--hud-scale, 1));
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.78);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #f8fafc;
-  font-size: 12px;
+  font-size: calc(12px * var(--hud-scale, 1));
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  opacity: var(--hud-opacity, 0.95);
+  transition: opacity 150ms ease, border-color 140ms ease;
 }
 
 .play-hud-pill.play-hud-dragging,
 .play-hud-pill.play-hud-dragging .play-hud-grip {
   cursor: grabbing !important;
   border-color: rgba(56, 189, 248, 0.6);
+  opacity: 0.96;
 }
 
 .play-hud-codec {
-  padding: 1px 6px;
+  padding: calc(1px * var(--hud-scale, 1)) calc(6px * var(--hud-scale, 1));
   border-radius: 999px;
   background: rgba(59, 130, 246, 0.28);
   border: 1px solid rgba(96, 165, 250, 0.45);
   color: #dbeafe;
-  font-size: 10px;
+  font-size: calc(10px * var(--hud-scale, 1));
   font-weight: 700;
   letter-spacing: 0.04em;
 }
 
 .play-hud-pill-compact {
-  opacity: 0.65;
   flex-wrap: nowrap !important;
   white-space: nowrap;
-  transition: opacity 150ms ease;
-}
-
-.play-hud-pill-compact:hover {
-  opacity: 1;
 }
 
 .play-hud-stats {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: calc(10px * var(--hud-scale, 1));
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -3529,14 +3778,14 @@ onBeforeUnmount(() => {
 
 .play-hud-sep {
   width: 1px;
-  height: 16px;
+  height: calc(16px * var(--hud-scale, 1));
   background: rgba(255, 255, 255, 0.18);
   margin: 0 2px;
 }
 
 .play-status-dot {
-  width: 8px;
-  height: 8px;
+  width: calc(8px * var(--hud-scale, 1));
+  height: calc(8px * var(--hud-scale, 1));
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -3557,14 +3806,20 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: calc(28px * var(--hud-scale, 1));
+  height: calc(28px * var(--hud-scale, 1));
   border-radius: 999px;
   border: none;
   background: rgba(255, 255, 255, 0.08);
   color: #f8fafc;
   cursor: pointer !important;
+  flex-shrink: 0;
   transition: background-color 140ms ease, color 140ms ease;
+}
+
+.play-hud-btn :deep(svg) {
+  width: calc(15px * var(--hud-scale, 1));
+  height: calc(15px * var(--hud-scale, 1));
 }
 
 .play-hud-btn:hover {
@@ -3578,8 +3833,8 @@ onBeforeUnmount(() => {
 
 .play-hud-btn-text {
   width: auto;
-  padding: 0 8px;
-  font-size: 11px;
+  padding: 0 calc(8px * var(--hud-scale, 1));
+  font-size: calc(11px * var(--hud-scale, 1));
   font-weight: 700;
   letter-spacing: 0.02em;
 }
@@ -3720,6 +3975,16 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
+.play-chip-danger {
+  background: rgba(220, 38, 38, 0.75);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #ffffff;
+}
+
+.play-chip-danger:hover {
+  background: rgba(239, 68, 68, 0.9);
+}
+
 .play-chip:disabled {
   opacity: 0.5;
   cursor: wait !important;
@@ -3836,29 +4101,33 @@ onBeforeUnmount(() => {
   .play-hud-pill {
     flex-wrap: wrap;
     justify-content: center;
-    gap: 4px;
-    padding: 3px 7px;
+    gap: calc(4px * var(--hud-scale, 1));
+    padding: calc(3px * var(--hud-scale, 1)) calc(7px * var(--hud-scale, 1));
     max-width: calc(100vw - 10px);
     border-radius: 14px;
-    font-size: 11px;
+    font-size: calc(11px * var(--hud-scale, 1));
   }
   .play-hud-pill-compact {
     flex-wrap: nowrap;
-    gap: 5px;
-    padding: 2px 7px;
+    gap: calc(5px * var(--hud-scale, 1));
+    padding: calc(2px * var(--hud-scale, 1)) calc(7px * var(--hud-scale, 1));
   }
   .play-hud-btn {
-    width: 24px;
-    height: 24px;
+    width: calc(24px * var(--hud-scale, 1));
+    height: calc(24px * var(--hud-scale, 1));
     flex-shrink: 0;
+  }
+  .play-hud-btn :deep(svg) {
+    width: calc(13px * var(--hud-scale, 1));
+    height: calc(13px * var(--hud-scale, 1));
   }
   .play-hud-btn-text {
     width: auto;
-    min-width: 24px;
-    padding: 0 6px;
+    min-width: calc(24px * var(--hud-scale, 1));
+    padding: 0 calc(6px * var(--hud-scale, 1));
   }
   .play-hud-stats {
-    gap: 6px;
+    gap: calc(6px * var(--hud-scale, 1));
   }
 }
 
