@@ -257,6 +257,7 @@ watch(
   color: var(--play-text);
   z-index: var(--play-z-floating-high);
   pointer-events: auto;
+  cursor: default !important;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }

@@ -414,6 +414,7 @@ function commitImportJson() {
   inset: 0;
   z-index: var(--play-z-modal);
   pointer-events: auto;
+  cursor: default !important;
   background: var(--play-surface-backdrop);
   backdrop-filter: var(--play-blur-subtle);
   -webkit-backdrop-filter: var(--play-blur-subtle);
@@ -501,6 +502,7 @@ function commitImportJson() {
   color: #e2e8f0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
+  cursor: text;
   resize: vertical;
   outline: none;
 }

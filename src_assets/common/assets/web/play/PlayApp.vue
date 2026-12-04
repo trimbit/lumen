@@ -32,10 +32,15 @@
       ref="stageRef"
       class="play-stage"
       :class="{
-        'play-hide-cursor': serverConfig.capabilities.localCursor
-          ? effectiveCursorMode === 'remote'
-          : form.hideLocalCursor || isPointerLocked,
-        'play-local-cursor': serverConfig.capabilities.localCursor && effectiveCursorMode === 'local',
+        'play-hide-cursor':
+          !customButtonsEditing &&
+          (serverConfig.capabilities.localCursor
+            ? effectiveCursorMode === 'remote'
+            : form.hideLocalCursor || isPointerLocked),
+        'play-local-cursor':
+          !customButtonsEditing &&
+          serverConfig.capabilities.localCursor &&
+          effectiveCursorMode === 'local',
       }"
       :style="stageCursorStyle"
       tabindex="0"
@@ -470,7 +475,9 @@ const effectiveCursorMode = computed(() => {
   });
 });
 const stageCursorStyle = computed(() =>
-  serverConfig.capabilities.localCursor && effectiveCursorMode.value === CURSOR_MODE_LOCAL
+  !customButtonsEditing.value &&
+  serverConfig.capabilities.localCursor &&
+  effectiveCursorMode.value === CURSOR_MODE_LOCAL
     ? { '--play-synced-cursor': localCursorCss.value }
     : {},
 );

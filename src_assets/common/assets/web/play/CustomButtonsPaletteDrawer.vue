@@ -102,6 +102,7 @@ const currentPaletteItems = computed(() => {
   color: var(--play-text);
   z-index: var(--play-z-palette);
   pointer-events: auto;
+  cursor: default !important;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
 }

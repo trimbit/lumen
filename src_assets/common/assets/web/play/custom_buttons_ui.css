@@ -124,6 +124,14 @@
   outline: none;
 }
 
+.cb-select {
+  cursor: pointer;
+}
+
+.cb-input {
+  cursor: text;
+}
+
 .cb-select:focus,
 .cb-input:focus {
   border-color: var(--play-accent);

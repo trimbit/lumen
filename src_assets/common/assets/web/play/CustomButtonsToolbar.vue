@@ -460,6 +460,7 @@ function onOpacityInput(e) {
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--play-z-drawer);
+  cursor: default !important;
   padding: 5px 12px;
   border-radius: var(--play-radius-pill);
   background: var(--play-surface-bar);
