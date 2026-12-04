@@ -63,11 +63,11 @@ export function supportsLocalCursorMode(env = {}) {
 }
 
 /**
- * Resolve effective cursor mode. Gaming / pointer-lock / unsupported devices (iOS & touchscreens)
- * force remote host cursor so the user is never left with both cursors invisible.
+ * Resolve effective cursor mode. Gaming / pointer-lock forces remote host cursor
+ * so the user is never left without a cursor while pointer-locked.
  */
-export function resolveEffectiveCursorMode({ mode, mouseMode, pointerLocked, localCursorSupported = true }) {
-  if (!localCursorSupported || pointerLocked || mouseMode === 'gaming') {
+export function resolveEffectiveCursorMode({ mode, mouseMode, pointerLocked }) {
+  if (pointerLocked || mouseMode === 'gaming') {
     return CURSOR_MODE_REMOTE;
   }
   return normalizeCursorMode(mode);

@@ -21,19 +21,10 @@ test('normalizeCursorMode handles explicit values and legacy hideLocalCursor mig
   assert.equal(normalizeCursorMode('bogus', undefined), CURSOR_MODE_REMOTE);
 });
 
-test('resolveEffectiveCursorMode forces remote cursor during gaming, pointer lock, or unsupported devices', () => {
+test('resolveEffectiveCursorMode forces remote cursor during gaming or pointer lock', () => {
   assert.equal(
     resolveEffectiveCursorMode({ mode: CURSOR_MODE_LOCAL, mouseMode: 'desktop', pointerLocked: false }),
     CURSOR_MODE_LOCAL,
-  );
-  assert.equal(
-    resolveEffectiveCursorMode({
-      mode: CURSOR_MODE_LOCAL,
-      mouseMode: 'desktop',
-      pointerLocked: false,
-      localCursorSupported: false,
-    }),
-    CURSOR_MODE_REMOTE,
   );
   assert.equal(
     resolveEffectiveCursorMode({ mode: CURSOR_MODE_LOCAL, mouseMode: 'gaming', pointerLocked: false }),
