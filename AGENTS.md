@@ -189,6 +189,20 @@ mv assets.web.backup-20260909XXXXXX assets/web
 3. **严禁在自动化脚本中弹出 GUI 或阻塞交互**：
    - 严禁调用 `open "x-apple.systempreferences:..."` 或使用 `read` 等待终端输入。
 
+## Mac / Win 双端共用代码同步
+
+本仓库（Mac `lumen`）是 Mac / Win 双端共用代码的唯一源头；Win 仓（`../foundation-sunshine`）通过单向同步脚本和指纹锁保持一致：
+
+```bash
+python3 scripts/sync_lumen_shared.py --check     # 校验双仓共用文件与 .lumen-shared.lock.json 一致性
+python3 scripts/sync_lumen_shared.py --diff-win  # 查看 Mac 与 Win 共用模块的逐行差异
+python3 scripts/sync_lumen_shared.py --sync      # 单向同步共用模块与 play.* 多语言到 Win 并更新锁文件
+python3 -m unittest tests/scripts/test_sync_lumen_shared.py
+```
+
+- **共用范围**：`src/audio_silence_gate.h`、`src/web_files/web_files.{h,cpp}`、`tests/unit/test_web_files.cpp`、`src_assets/common/assets/web/play/*`、`tests/web/*.mjs` 及 `locale/{en,zh}.json` 中的 `play` 节点。
+- **隔离边界**：Mac 薄壳（`play.html`）与 Win 薄壳（`main.js`、`PlayNavbar.vue`、`play_base.css`、`play_i18n.js`、`play_session_guard.js` 及 `locale` 非 `play` 键）各自维护，同步脚本严禁覆盖。
+
 ## Agent 操作红线（破坏性操作清单）
 
 所有参与 Lumen 项目的 Agent 必须严格遵守以下红线：
