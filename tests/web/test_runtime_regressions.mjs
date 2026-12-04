@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { WebRtcStreamSession, waitForIceGathering } from '../../src_assets/common/assets/web/play/webrtc_session.js';
+import {
+  CLIENT_ID_STORAGE_KEY,
+  WebRtcStreamSession,
+  buildOfferPayload,
+  getOrCreateClientId,
+  normalizeServerCapabilities,
+  setCsrfHeadersProvider,
+  waitForIceGathering,
+} from '../../src_assets/common/assets/web/play/webrtc_session.js';
 import { StreamInputHandler } from '../../src_assets/common/assets/web/play/input_handler.js';
 import { WebGlVideoRenderer } from '../../src_assets/common/assets/web/play/webgl_renderer.js';
 
@@ -27,23 +35,16 @@ test('WebRtcStreamSession enforces SCTP maxMessageSize & bufferedAmount on contr
   assert.equal(sent.length, 1);
 });
 
-test('WebRtcStreamSession disconnect({ beacon: true }) prefers navigator.sendBeacon', async () => {
-  const beaconCalls = [];
-  const prevNav = globalThis.navigator;
+test('WebRtcStreamSession disconnect({ beacon: true }) uses keepalive fetch with CSRF header', async () => {
+  const fetchCalls = [];
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
   const prevFetch = globalThis.fetch;
-  let fetchCalled = false;
 
-  Object.defineProperty(globalThis, 'navigator', {
-    configurable: true,
-    value: {
-      sendBeacon(url, data) {
-        beaconCalls.push({ url, data });
-        return true;
-      },
-    },
-  });
-  globalThis.fetch = async () => {
-    fetchCalled = true;
+  globalThis.document = { cookie: '__Host-sunshine_csrf=csrf-secret-123' };
+  globalThis.window = { location: { port: '47990' } };
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
     return { ok: true };
   };
 
@@ -51,12 +52,35 @@ test('WebRtcStreamSession disconnect({ beacon: true }) prefers navigator.sendBea
     const session = new WebRtcStreamSession();
     session.sessionId = 'sess-beacon-1';
     await session.disconnect({ beacon: true, notifyServer: true });
-    assert.equal(beaconCalls.length, 1);
-    assert.equal(beaconCalls[0].url, '/api/webrtc/stop');
-    assert.equal(fetchCalled, false);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/webrtc/stop');
+    assert.equal(fetchCalls[0].init.method, 'POST');
+    assert.equal(fetchCalls[0].init.keepalive, true);
+    assert.equal(fetchCalls[0].init.headers['X-CSRF-Token'], 'csrf-secret-123');
+    assert.equal(JSON.parse(fetchCalls[0].init.body).sessionId, 'sess-beacon-1');
+
+    // Custom CSRF provider overrides cookie extraction (used by Win shell).
+    setCsrfHeadersProvider(() => ({ 'X-CSRF-Token': 'provider-token-456' }));
+    const session2 = new WebRtcStreamSession();
+    session2.sessionId = 'sess-beacon-2';
+    await session2.disconnect({ beacon: true, notifyServer: true });
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].init.headers['X-CSRF-Token'], 'provider-token-456');
+
+    // Without CSRF cookie or provider (e.g. Mac), no X-CSRF-Token header is injected.
+    setCsrfHeadersProvider(null);
+    globalThis.document = { cookie: '' };
+    const session3 = new WebRtcStreamSession();
+    session3.sessionId = 'sess-beacon-3';
+    await session3.disconnect({ beacon: true, notifyServer: true });
+    assert.equal(fetchCalls.length, 3);
+    assert.equal(fetchCalls[2].init.headers['X-CSRF-Token'], undefined);
   } finally {
-    if (prevNav === undefined) delete globalThis.navigator;
-    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
+    setCsrfHeadersProvider(null);
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
     globalThis.fetch = prevFetch;
   }
 });
@@ -366,4 +390,145 @@ test('waitForIceGathering settles early on usable candidates without waiting ful
   const relayElapsed = Date.now() - relayStart;
   assert.ok(relayElapsed < 700, `expected early relay settle (<700ms), got ${relayElapsed}ms`);
   assert.equal(relayPc.listenerCount('icecandidate'), 0);
+});
+
+test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards useVdd, customScreenMode, and enableAdaptiveResolution', () => {
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+  };
+
+  const first = getOrCreateClientId(storage);
+  assert.match(first, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(backing.get(CLIENT_ID_STORAGE_KEY), first);
+
+  const second = getOrCreateClientId(storage);
+  assert.equal(second, first);
+
+  // Corrupt stored value is replaced with a fresh valid clientId.
+  backing.set(CLIENT_ID_STORAGE_KEY, '../bad id!');
+  const repaired = getOrCreateClientId(storage);
+  assert.match(repaired, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.notEqual(repaired, '../bad id!');
+
+  // Throwing storage falls back cleanly to stable in-memory clientId.
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {},
+  };
+  const mem1 = getOrCreateClientId(throwingStorage);
+  const mem2 = getOrCreateClientId(throwingStorage);
+  assert.match(mem1, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(mem2, mem1);
+
+  const payload = buildOfferPayload(
+    {
+      width: 2560,
+      height: 1440,
+      fps: 120,
+      bitrateKbps: 40000,
+      scale: 1,
+      codec: 'hevc',
+      appid: 0,
+      useVdd: true,
+      customScreenMode: 3,
+      enableClipboard: true,
+      enableAdaptiveResolution: true,
+    },
+    'v=0...',
+    { micActive: false, effectiveForceRelay: false, clientId: first }
+  );
+  assert.equal(payload.clientId, first);
+  assert.equal(payload.useVdd, true);
+  assert.equal(payload.customScreenMode, 3);
+  assert.equal(payload.enableAdaptiveResolution, true);
+
+  const fallbackPayload = buildOfferPayload({ customScreenMode: 99 }, 'v=0...', { clientId: 'bad!' });
+  assert.equal(fallbackPayload.useVdd, false);
+  assert.equal(fallbackPayload.customScreenMode, -1);
+  assert.equal(fallbackPayload.enableAdaptiveResolution, false);
+  assert.match(fallbackPayload.clientId, /^[A-Za-z0-9_-]{8,64}$/);
+});
+
+test('normalizeServerCapabilities respects explicit capabilities and falls back safely on legacy configs', () => {
+  // Explicit capabilities from new backend (Windows)
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'windows',
+      micEnabled: true,
+      clipboardEnabled: true,
+      capabilities: {
+        hidpiScale: true,
+        localCursor: false,
+        adaptiveResolution: false,
+        virtualDisplay: true,
+        mic: true,
+        clipboard: false,
+        fileTransfer: true,
+      },
+    }),
+    {
+      hidpiScale: true,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: true,
+      mic: true,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
+
+  // Legacy Mac backend without platform or capabilities
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      micEnabled: false,
+      clipboardEnabled: true,
+    }),
+    {
+      hidpiScale: true,
+      localCursor: true,
+      adaptiveResolution: true,
+      virtualDisplay: false,
+      mic: false,
+      clipboard: true,
+      fileTransfer: true,
+    }
+  );
+
+  // Legacy Windows backend with platform only
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'windows',
+      micEnabled: true,
+      clipboardEnabled: false,
+    }),
+    {
+      hidpiScale: true,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: true,
+      mic: true,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
+
+  // Linux fallback without explicit capabilities
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'linux',
+    }),
+    {
+      hidpiScale: false,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: false,
+      mic: false,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
 });

@@ -402,12 +402,12 @@ watch(activeCount, (count) => {
 
 const breadcrumbs = computed(() => {
   if (!relPath.value || !rootPath.value) return [];
-  const parts = relPath.value.split('/').filter(Boolean);
+  const parts = relPath.value.split(/[\\/]+/).filter(Boolean);
   const out = [];
-  let acc = rootPath.value.replace(/\/+$/, '');
+  let relAcc = '';
   for (const name of parts) {
-    acc = `${acc}/${name}`;
-    out.push({ name, path: acc });
+    relAcc = relAcc ? `${relAcc}/${name}` : name;
+    out.push({ name, path: `~/${relAcc}` });
   }
   return out;
 });

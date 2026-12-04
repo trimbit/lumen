@@ -2,7 +2,7 @@
   <div ref="playRootRef" class="play-root" :style="playThemeVars">
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
-      <Navbar />
+      <slot name="navbar" />
       <div class="container py-4 play-setup-container">
         <div class="card play-setup-card mx-auto">
           <div class="card-header d-flex align-items-center justify-content-between py-3 px-4">
@@ -12,6 +12,7 @@
             </div>
             <div class="d-flex align-items-center gap-2">
               <button
+                v-if="serverConfig.capabilities.fileTransfer"
                 type="button"
                 class="btn btn-sm btn-outline-primary d-inline-flex align-items-center gap-1"
                 @click="toggleFileDrawer"
@@ -79,7 +80,7 @@
 
               <div class="row g-3 mb-3">
                 <!-- Resolution -->
-                <div class="col-md-5">
+                <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-5' : 'col-md-8'">
                   <label for="play-resolution" class="form-label">{{ $t('play.resolution') }}</label>
                   <select id="play-resolution" class="form-select" v-model="form.resolution" :disabled="connecting">
                     <option value="window">
@@ -96,7 +97,7 @@
                 </div>
 
                 <!-- FPS -->
-                <div class="col-md-3">
+                <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-3' : 'col-md-4'">
                   <label for="play-fps" class="form-label">{{ $t('play.fps') }}</label>
                   <select id="play-fps" class="form-select" v-model.number="form.fps" :disabled="connecting">
                     <option :value="30">30 FPS</option>
@@ -108,7 +109,7 @@
                 </div>
 
                 <!-- HiDPI Scale -->
-                <div class="col-md-4">
+                <div v-if="serverConfig.capabilities.hidpiScale" class="col-md-4">
                   <label for="play-scale" class="form-label">{{ $t('play.scale') }}</label>
                   <select id="play-scale" class="form-select" v-model.number="form.scale" :disabled="connecting">
                     <option v-for="opt in HIDPI_SCALE_OPTIONS" :key="opt.value" :value="opt.value">
@@ -283,7 +284,7 @@
                   <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
                 </div>
 
-                <div class="form-check form-switch">
+                <div v-if="serverConfig.capabilities.adaptiveResolution" class="form-check form-switch">
                   <input
                     id="play-enable-adaptive-res"
                     class="form-check-input"
@@ -303,6 +304,35 @@
                     :disabled="connecting || !serverConfig.hasTurnRelay"
                   />
                   <label class="form-check-label" for="play-force-relay">{{ $t('play.force_relay') }}</label>
+                </div>
+              </div>
+
+              <!-- Virtual Display & Screen Mode (capability-gated, e.g. Windows VDD) -->
+              <div v-if="serverConfig.capabilities.virtualDisplay" class="row g-3 mb-4 align-items-center">
+                <div class="col-md-6">
+                  <label for="play-screen-mode" class="form-label">{{ $t('play.screen_mode') }}</label>
+                  <select id="play-screen-mode" class="form-select" v-model.number="form.customScreenMode" :disabled="connecting">
+                    <option :value="-1">{{ $t('play.screen_mode_follow_host') }}</option>
+                    <option :value="0">{{ $t('play.screen_mode_no_change') }}</option>
+                    <option :value="1">{{ $t('play.screen_mode_activate') }}</option>
+                    <option :value="2">{{ $t('play.screen_mode_primary') }}</option>
+                    <option :value="3">{{ $t('play.screen_mode_only') }}</option>
+                    <option :value="4">{{ $t('play.screen_mode_secondary') }}</option>
+                  </select>
+                </div>
+
+                <div class="col-md-6 pt-md-4">
+                  <div class="form-check form-switch">
+                    <input
+                      id="play-use-vdd"
+                      class="form-check-input"
+                      type="checkbox"
+                      v-model="form.useVdd"
+                      :disabled="connecting"
+                    />
+                    <label class="form-check-label" for="play-use-vdd">{{ $t('play.use_vdd') }}</label>
+                  </div>
+                  <div class="form-text">{{ $t('play.use_vdd_hint') }}</div>
                 </div>
               </div>
 
@@ -383,7 +413,7 @@
               <!-- Section 3: Input Settings -->
               <div class="play-section-title">{{ $t('play.section_input') }}</div>
               <div class="row g-3 mb-3">
-                <div class="col-md-3">
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-mouse-mode" class="form-label">{{ $t('play.mouse_mode') }}</label>
                   <select id="play-mouse-mode" class="form-select" v-model="form.mouseMode" :disabled="connecting">
                     <option value="desktop">{{ $t('play.mouse_desktop') }}</option>
@@ -391,7 +421,7 @@
                   </select>
                 </div>
 
-                <div class="col-md-3">
+                <div v-if="serverConfig.capabilities.localCursor" class="col-md-3">
                   <label for="play-cursor-mode" class="form-label">{{ $t('play.cursor_mode') }}</label>
                   <select
                     id="play-cursor-mode"
@@ -405,7 +435,7 @@
                   </select>
                 </div>
 
-                <div class="col-md-3">
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-shortcuts" class="form-label">{{ $t('play.capture_shortcuts') }}</label>
                   <select id="play-shortcuts" class="form-select" v-model="form.captureShortcuts" :disabled="connecting">
                     <option value="fullscreen">{{ $t('play.shortcuts_fullscreen') }}</option>
@@ -414,7 +444,7 @@
                   </select>
                 </div>
 
-                <div class="col-md-3">
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-touch-mode" class="form-label">{{ $t('play.touch_mode') }}</label>
                   <select id="play-touch-mode" class="form-select" v-model="form.touchMode" :disabled="connecting">
                     <option value="ios">{{ $t('play.touch_ios') }}</option>
@@ -425,6 +455,11 @@
               </div>
 
               <div class="d-flex flex-wrap gap-4 mb-4">
+                <div v-if="!serverConfig.capabilities.localCursor" class="form-check form-switch">
+                  <input id="play-hide-local-cursor" class="form-check-input" type="checkbox" v-model="form.hideLocalCursor" :disabled="connecting" />
+                  <label class="form-check-label" for="play-hide-local-cursor">{{ $t('play.hide_local_cursor') }}</label>
+                </div>
+
                 <div class="form-check form-switch">
                   <input id="play-swap-ctrl-meta" class="form-check-input" type="checkbox" v-model="form.swapCtrlMeta" :disabled="connecting" />
                   <label class="form-check-label" for="play-swap-ctrl-meta">{{ $t('play.swap_ctrl_meta') }}</label>
@@ -541,8 +576,10 @@
       ref="stageRef"
       class="play-stage"
       :class="{
-        'play-hide-cursor': effectiveCursorMode === 'remote',
-        'play-local-cursor': effectiveCursorMode === 'local',
+        'play-hide-cursor': serverConfig.capabilities.localCursor
+          ? effectiveCursorMode === 'remote'
+          : form.hideLocalCursor || isPointerLocked,
+        'play-local-cursor': serverConfig.capabilities.localCursor && effectiveCursorMode === 'local',
       }"
       :style="stageCursorStyle"
       tabindex="0"
@@ -738,7 +775,7 @@
             </button>
 
             <button
-              v-else-if="btnId === 'fileTransfer'"
+              v-else-if="btnId === 'fileTransfer' && serverConfig.capabilities.fileTransfer"
               type="button"
               class="play-hud-btn play-hud-file-btn"
               :class="{ active: fileDrawerOpen || activeFileUploads > 0 }"
@@ -1005,6 +1042,7 @@
             />
             <div class="play-drawer-chips">
               <button
+                v-if="serverConfig.capabilities.adaptiveResolution"
                 type="button"
                 class="play-chip"
                 :class="{ active: form.enableAdaptiveResolution }"
@@ -1032,7 +1070,7 @@
               <span>{{ $t('play.sharpness') }}: <strong>{{ Math.round(form.sharpness * 100) }}%</strong></span>
               <input type="range" class="form-range w-50" min="0" max="0.75" step="0.05" v-model.number="form.sharpness" @input="onSharpnessChange" />
             </div>
-            <div class="mt-2">
+            <div v-if="serverConfig.capabilities.hidpiScale" class="mt-2">
               <div class="play-drawer-row mb-1">
                 <span>
                   {{ $t('play.scale') }}: <strong>{{ formatScaleLabel(liveScale) }}</strong>
@@ -1076,23 +1114,38 @@
               </div>
             </div>
             <div class="play-drawer-chips">
-              <button
-                type="button"
-                class="play-chip"
-                :class="{ active: effectiveCursorMode === 'remote' }"
-                @click="selectCursorMode('remote')"
-              >
-                <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_remote') }}
-              </button>
-              <button
-                type="button"
-                class="play-chip"
-                :class="{ active: effectiveCursorMode === 'local' }"
-                :title="localCursorSupported ? '' : $t('play.cursor_local_touch_hint')"
-                @click="selectCursorMode('local')"
-              >
-                <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_local_short') }}
-              </button>
+              <template v-if="serverConfig.capabilities.localCursor">
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: effectiveCursorMode === 'remote' }"
+                  @click="selectCursorMode('remote')"
+                >
+                  <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_remote') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: effectiveCursorMode === 'local' }"
+                  :title="localCursorSupported ? '' : $t('play.cursor_local_touch_hint')"
+                  @click="selectCursorMode('local')"
+                >
+                  <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_local_short') }}
+                </button>
+              </template>
+              <template v-else>
+                <button type="button" class="play-chip" :class="{ active: hostCursorEnabled }" @click="toggleHostCursor">
+                  {{ $t('play.host_cursor') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: form.hideLocalCursor }"
+                  @click="form.hideLocalCursor = !form.hideLocalCursor"
+                >
+                  {{ $t('play.hide_local_cursor') }}
+                </button>
+              </template>
             </div>
           </div>
 
@@ -1305,11 +1358,17 @@
             </div>
           </div>
 
-          <!-- macOS Shortcuts -->
+          <!-- Host Platform Shortcuts -->
           <div class="play-drawer-section">
             <div class="play-drawer-chips">
-              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x20, 0x08)">⌘ Space</button>
-              <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
+              <template v-if="isMacHost">
+                <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x20, 0x08)">⌘ Space</button>
+                <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x09, 0x08)">⌘ Tab</button>
+              </template>
+              <template v-else>
+                <button type="button" class="play-chip" @click="sendMacCombo([0x5b], 0x44, 0x08)">Win+D</button>
+                <button type="button" class="play-chip" @click="sendMacCombo([0xa4], 0x09, 0x04)">Alt+Tab</button>
+              </template>
               <button type="button" class="play-chip" @click="tapKey(0x1b)">Esc</button>
               <button type="button" class="play-chip" @click="tapKey(0x09)">Tab</button>
               <button type="button" class="play-chip play-chip-danger" @click="disconnectStream">
@@ -1353,6 +1412,7 @@
         :is-streaming="isStreaming"
         :soft-keyboard-open="softKeyboardOpen"
         :keyboard-lift-y="keyboardLiftY"
+        :host-platform="serverConfig.platform"
         @client-action="handleCustomClientAction"
         @update-kb-anchor="handleCustomKbAnchorUpdate"
         @toast="showHudToast"
@@ -1474,12 +1534,18 @@ import {
   VolumeX,
 } from 'lucide-vue-next';
 import './play_ui.css';
-import Navbar from '../Navbar.vue';
 import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
 import FileTransferDrawer from './FileTransferDrawer.vue';
 import HudCustomizerDrawer from './HudCustomizerDrawer.vue';
 import PlayDrawer from './PlayDrawer.vue';
-import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
+import {
+  CUSTOM_BUTTONS_STORAGE_KEY,
+  getHostClipboardCombo,
+  getRecommendedProfileId,
+  isMacHostPlatform,
+  loadCustomButtonsState,
+  saveCustomButtonsState,
+} from './custom_buttons.js';
 import {
   CURSOR_MODE_LOCAL,
   CURSOR_MODE_REMOTE,
@@ -1504,7 +1570,7 @@ import {
   loadHudConfig,
   saveHudConfig,
 } from './hud_config.js';
-import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
+import { fetchWebRtcConfig, normalizeServerCapabilities, WebRtcStreamSession } from './webrtc_session.js';
 import { ReconnectController } from './reconnect_controller.js';
 import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
@@ -1515,6 +1581,7 @@ const HUD_POS_STORAGE_KEY = 'lumen.play.hudPos.v1';
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
 const serverConfig = reactive({
+  platform: '',
   apps: [],
   codecs: ['hevc', 'h264'],
   displays: [],
@@ -1525,7 +1592,10 @@ const serverConfig = reactive({
   defaultPacketsize: 1200,
   iceServers: [],
   hasTurnRelay: false,
+  capabilities: normalizeServerCapabilities(),
 });
+
+const isMacHost = computed(() => !serverConfig.platform || isMacHostPlatform(serverConfig.platform));
 
 const HIDPI_SCALE_OPTIONS = [
   { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
@@ -1563,6 +1633,8 @@ const DEFAULT_FORM = {
   enableAdaptiveResolution: false,
   forceRelay: false,
   dynamicResize: true,
+  useVdd: false,
+  customScreenMode: -1,
   rendererMode: 'native',
   sharpness: 0.35,
   scaleMode: 'fit',
@@ -1581,6 +1653,7 @@ const DEFAULT_FORM = {
   enableMic: false,
   mouseMode: 'desktop',
   cursorMode: CURSOR_MODE_REMOTE,
+  hideLocalCursor: true,
   captureShortcuts: 'fullscreen',
   touchMode: isCoarsePointer ? 'ios' : 'direct',
   trackpadSensitivity: 1.5,
@@ -1843,15 +1916,20 @@ const { t } = useI18n();
 const localCursorCss = ref('auto');
 const cursorShapeCache = createCursorShapeCache(64);
 const localCursorSupported = supportsLocalCursorMode();
-const effectiveCursorMode = computed(() =>
-  resolveEffectiveCursorMode({
+const effectiveCursorMode = computed(() => {
+  if (!serverConfig.capabilities.localCursor) {
+    return CURSOR_MODE_REMOTE;
+  }
+  return resolveEffectiveCursorMode({
     mode: form.cursorMode,
     mouseMode: form.mouseMode,
     pointerLocked: isPointerLocked.value,
-  }),
-);
+  });
+});
 const stageCursorStyle = computed(() =>
-  effectiveCursorMode.value === CURSOR_MODE_LOCAL ? { '--play-synced-cursor': localCursorCss.value } : {},
+  serverConfig.capabilities.localCursor && effectiveCursorMode.value === CURSOR_MODE_LOCAL
+    ? { '--play-synced-cursor': localCursorCss.value }
+    : {},
 );
 const activeDisplayIndex = ref(0);
 const stickyMods = reactive({ cmd: false, ctrl: false, alt: false, shift: false });
@@ -1898,6 +1976,13 @@ const fileDrawerRef = ref(null);
 const hudCustomizerRef = ref(null);
 const customOverlayRef = ref(null);
 const reconnectRef = ref(null);
+const hadSavedCustomButtons = (() => {
+  try {
+    return Boolean(typeof localStorage !== 'undefined' && localStorage.getItem(CUSTOM_BUTTONS_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+})();
 const customButtonsState = reactive(loadCustomButtonsState({ isTouch: isCoarsePointer }));
 const customButtonsEditing = ref(false);
 const activeSession = shallowRef(null);
@@ -2073,6 +2158,8 @@ function loadSavedSettings() {
     if (typeof saved.enableAdaptiveResolution === 'boolean') form.enableAdaptiveResolution = saved.enableAdaptiveResolution;
     if (typeof saved.forceRelay === 'boolean') form.forceRelay = saved.forceRelay;
     if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
+    if (typeof saved.useVdd === 'boolean') form.useVdd = saved.useVdd;
+    if ([-1, 0, 1, 2, 3, 4].includes(saved.customScreenMode)) form.customScreenMode = saved.customScreenMode;
     if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
     if (
       typeof saved.sharpness === 'number' &&
@@ -2098,6 +2185,7 @@ function loadSavedSettings() {
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
     form.cursorMode = normalizeCursorMode(saved.cursorMode, saved.hideLocalCursor);
+    if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
     if (['ios', 'direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
     if (typeof saved.trackpadSensitivity === 'number' && saved.trackpadSensitivity >= 0.6 && saved.trackpadSensitivity <= 3.0) {
@@ -2176,14 +2264,22 @@ async function loadConfig() {
   errorMsg.value = '';
   try {
     const cfg = await fetchWebRtcConfig();
+    serverConfig.platform = typeof cfg.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
+    serverConfig.capabilities = normalizeServerCapabilities(cfg);
+    if (!hadSavedCustomButtons && serverConfig.platform) {
+      customButtonsState.activeProfileId = getRecommendedProfileId(customButtonsState.profiles, {
+        isTouch: isCoarsePointer,
+        hostPlatform: serverConfig.platform,
+      });
+    }
     serverConfig.apps = Array.isArray(cfg.apps) ? cfg.apps : [];
     serverConfig.codecs = Array.isArray(cfg.codecs) && cfg.codecs.length > 0 ? cfg.codecs : ['h264'];
     serverConfig.displays = Array.isArray(cfg.displays) ? cfg.displays : [];
     serverConfig.hostCursor = cfg.hostCursor !== false;
     hostCursorEnabled.value = serverConfig.hostCursor;
     serverConfig.activeSessions = Number(cfg.activeSessions) || 0;
-    serverConfig.micEnabled = Boolean(cfg.micEnabled);
-    serverConfig.clipboardEnabled = Boolean(cfg.clipboardEnabled);
+    serverConfig.micEnabled = serverConfig.capabilities.mic;
+    serverConfig.clipboardEnabled = serverConfig.capabilities.clipboard;
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
     serverConfig.iceServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
     serverConfig.hasTurnRelay = Boolean(cfg.hasTurnRelay);
@@ -2531,7 +2627,7 @@ function onWindowPaste(e) {
     clearTimeout(activePending.fallbackTimer);
   }
 
-  const combo = activePending?.combo || { modifierVks: [0x5b], keyVk: 0x56, modifiersMask: 0x08 };
+  const combo = activePending?.combo || getHostClipboardCombo('paste', serverConfig.platform || 'macos');
   const token = activePending ? activePending.token : ++pasteToken;
 
   if (!form.enableClipboard) {
@@ -2578,9 +2674,10 @@ function onWindowCopy(e) {
   }
 
   // If the browser intercepted Cmd/Ctrl+C or Edit -> Copy before keydown reached the stage,
-  // synthesize macOS Cmd+C on the host so the copy still executes remotely.
+  // synthesize the host platform copy shortcut (Ctrl+C on Windows/Linux, Cmd+C on macOS).
   if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
-    inputHandler.sendKeyCombo([0x5b], 0x43, 0x08);
+    const copyCombo = getHostClipboardCombo('copy', serverConfig.platform || 'macos');
+    inputHandler.sendKeyCombo(copyCombo.modifierVks, copyCombo.keyVk, copyCombo.modifiersMask);
   }
 }
 
@@ -2589,7 +2686,8 @@ function onWindowCut(e) {
   e.preventDefault();
 
   if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
-    inputHandler.sendKeyCombo([0x5b], 0x58, 0x08);
+    const cutCombo = getHostClipboardCombo('cut', serverConfig.platform || 'macos');
+    inputHandler.sendKeyCombo(cutCombo.modifierVks, cutCombo.keyVk, cutCombo.modifiersMask);
   }
 }
 
@@ -2824,10 +2922,12 @@ async function startStream(opts = {}) {
       if (label === 'control') {
         cursorShapeCache.clear();
         localCursorCss.value = 'auto';
-        newSession.setCursorMode(
-          effectiveCursorMode.value,
-          effectiveCursorMode.value === CURSOR_MODE_LOCAL && localCursorSupported,
-        );
+        if (serverConfig.capabilities.localCursor) {
+          newSession.setCursorMode(
+            effectiveCursorMode.value,
+            effectiveCursorMode.value === CURSOR_MODE_LOCAL && localCursorSupported,
+          );
+        }
       }
     },
     onHostCursorChanged: (msg) => {
@@ -2901,9 +3001,11 @@ async function startStream(opts = {}) {
         height,
         fps: form.fps,
         bitrateKbps: bitrateMbps * 1000,
-        scale: form.scale,
+        scale: serverConfig.capabilities.hidpiScale ? form.scale : 1.0,
         codec: form.codec,
         appid: form.appid,
+        useVdd: serverConfig.capabilities.virtualDisplay ? Boolean(form.useVdd) : false,
+        customScreenMode: serverConfig.capabilities.virtualDisplay ? form.customScreenMode : -1,
         enableMic: form.enableMic && serverConfig.micEnabled,
         enableClipboard: form.enableClipboard && serverConfig.clipboardEnabled,
         hostAudio: form.hostAudio,
@@ -2914,7 +3016,7 @@ async function startStream(opts = {}) {
         audioSilenceSuppression: form.audioSilenceSuppression,
         fullRange: form.fullRange,
         enableAbr: form.enableAbr,
-      enableAdaptiveResolution: form.enableAdaptiveResolution,
+        enableAdaptiveResolution: serverConfig.capabilities.adaptiveResolution && form.enableAdaptiveResolution,
         forceRelay: form.forceRelay && activeHasTurn,
         iceServers: activeIceServers,
         packetsize: form.packetsize,
@@ -3260,7 +3362,14 @@ function switchHostDisplay(idx) {
   }
 }
 
+function toggleHostCursor() {
+  const next = !hostCursorEnabled.value;
+  hostCursorEnabled.value = next;
+  session?.setHostCursor(next);
+}
+
 function selectCursorMode(mode) {
+  if (!serverConfig.capabilities.localCursor) return;
   const next = normalizeCursorMode(mode);
   form.cursorMode = next;
   if (next === CURSOR_MODE_LOCAL && (form.mouseMode === 'gaming' || isPointerLocked.value)) {
@@ -3279,7 +3388,7 @@ watch(effectiveCursorMode, (next) => {
     cursorShapeCache.clear();
     localCursorCss.value = 'auto';
   }
-  if (isStreaming.value && session) {
+  if (isStreaming.value && session && serverConfig.capabilities.localCursor) {
     session.setCursorMode(next, next === CURSOR_MODE_LOCAL && localCursorSupported);
   }
 });

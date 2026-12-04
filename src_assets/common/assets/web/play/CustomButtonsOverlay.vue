@@ -1420,6 +1420,7 @@ const props = defineProps({
   isStreaming: { type: Boolean, default: false },
   softKeyboardOpen: { type: Boolean, default: false },
   keyboardLiftY: { type: Number, default: 0 },
+  hostPlatform: { type: String, default: '' },
 });
 
 const emit = defineEmits(['update:editing', 'client-action', 'update-kb-anchor', 'toast']);
@@ -2805,11 +2806,27 @@ function addButtonFromTemplate(tpl) {
   const count = activeProfile.value.buttons.length;
   const offsetX = ((count % 5) - 2) * 6;
   const offsetY = (Math.floor(count / 5) % 3) * 6 - 4;
-  const btn = createNewButton({
-    ...tpl,
-    xPct: Math.max(10, Math.min(90, 50 + offsetX)),
-    yPct: Math.max(18, Math.min(82, 48 + offsetY)),
-  });
+  const adjustedTpl =
+    tpl?.type === 'macro' &&
+    tpl?.label === '全选复制' &&
+    Array.isArray(tpl.macroSteps) &&
+    String(props.hostPlatform || '').trim().toLowerCase() !== 'macos' &&
+    String(props.hostPlatform || '').trim().toLowerCase() !== 'darwin'
+      ? {
+          ...tpl,
+          macroSteps: tpl.macroSteps.map((step) =>
+            step?.kind === 'combo' ? { ...step, modifiers: [0xa2] } : step
+          ),
+        }
+      : tpl;
+  const btn = createNewButton(
+    {
+      ...adjustedTpl,
+      xPct: Math.max(10, Math.min(90, 50 + offsetX)),
+      yPct: Math.max(18, Math.min(82, 48 + offsetY)),
+    },
+    { hostPlatform: props.hostPlatform }
+  );
   activeProfile.value.buttons.push(btn);
   selectedIds.clear();
   selectedIds.add(btn.id);
@@ -3288,7 +3305,10 @@ function resetPresets() {
   if (!props.state.profiles.some((p) => p.id === props.state.activeProfileId)) {
     const isTouch =
       typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-    props.state.activeProfileId = getRecommendedProfileId(props.state.profiles, { isTouch });
+    props.state.activeProfileId = getRecommendedProfileId(props.state.profiles, {
+      isTouch,
+      hostPlatform: props.hostPlatform,
+    });
   }
   clearSelection();
   emit('toast', t('play.custom_presets_restored'));

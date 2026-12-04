@@ -10,7 +10,7 @@
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
-export const BUILTIN_PRESETS_VERSION = 2;
+export const BUILTIN_PRESETS_VERSION = 3;
 export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
 export const MAX_PROFILES_COUNT = 30;
 export const MAX_BUTTONS_PER_PROFILE = 80;
@@ -185,6 +185,32 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', width: 52, height: 38 },
       { label: '⌃→', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', width: 52, height: 38 },
       { label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', tone: 'red', width: 52, height: 38 },
+    ],
+  },
+  {
+    id: 'windows',
+    labelKey: 'play.custom_pal_windows',
+    items: [
+      { label: 'Win', type: 'key', vk: 0x5b, trigger: 'toggle', tone: 'blue', width: 54, height: 40, fontSize: 13 },
+      { label: 'Ctrl', type: 'key', vk: 0xa2, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
+      { label: 'Alt', type: 'key', vk: 0xa4, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
+      { label: 'Ctrl+C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+V', type: 'combo', modifiers: [0xa2], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+X', type: 'combo', modifiers: [0xa2], vk: 0x58, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+Z', type: 'combo', modifiers: [0xa2], vk: 0x5a, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+⇧Z', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x5a, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
+      { label: 'Ctrl+S', type: 'combo', modifiers: [0xa2], vk: 0x53, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+F', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap', tone: 'blue', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', tone: 'amber', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+T', type: 'combo', modifiers: [0xa2], vk: 0x54, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Alt+Tab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
+      { label: 'Alt+F4', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', tone: 'red', width: 64, height: 38, fontSize: 12 },
+      { label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
+      { label: 'Win+E', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+⇧S', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x53, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
+      { label: 'TaskMgr', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x1b, trigger: 'tap', tone: 'red', width: 70, height: 38, fontSize: 11 },
     ],
   },
   {
@@ -523,11 +549,77 @@ export function createBuiltinProfiles() {
         { id: 'mt-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 92.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
       ].map(sanitizeButton),
     },
+    {
+      id: 'desktop-windows-shortcuts',
+      name: '桌面 · Windows 快捷键',
+      device: 'desktop',
+      builtin: true,
+      buttons: [
+        { id: 'win-tab', label: 'WinTab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 11, locked: true },
+        { id: 'win-d', label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', xPct: 95.5, yPct: 49.5, width: 58, height: 34, shape: 'rounded', tone: 'green', fontSize: 11, locked: true },
+        { id: 'win-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 56, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'win-e', label: 'Win+E', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', xPct: 95.5, yPct: 62.5, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'win-v', label: 'Win+V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'win-close', label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 75.5, width: 58, height: 34, shape: 'rounded', tone: 'amber', fontSize: 11, locked: true },
+        { id: 'win-taskmgr', label: 'TaskMgr', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x1b, trigger: 'tap', xPct: 95.5, yPct: 82, width: 58, height: 34, shape: 'rounded', tone: 'red', fontSize: 10, locked: true },
+        { id: 'win-altf4', label: 'Alt+F4', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', xPct: 95.5, yPct: 88.5, width: 58, height: 34, shape: 'rounded', tone: 'red', fontSize: 11, locked: true },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'mobile-windows-office',
+      name: '移动 · Windows 办公全键',
+      device: 'mobile',
+      builtin: true,
+      buttons: [
+        { id: 'mwin-win', label: 'Win', type: 'key', vk: 0x5b, trigger: 'toggle', xPct: 7.5, yPct: 48, width: 50, height: 38, shape: 'rounded', tone: 'blue', fontSize: 13, locked: true },
+        { id: 'mwin-ctrl', label: 'Ctrl', type: 'key', vk: 0xa2, trigger: 'toggle', xPct: 7.5, yPct: 61, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mwin-alt', label: 'Alt', type: 'key', vk: 0xa4, trigger: 'toggle', xPct: 7.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mwin-shift', label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle', xPct: 7.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mwin-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', xPct: 16.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+        { id: 'mwin-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', xPct: 16.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
+
+        { id: 'mwin-d', label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', xPct: 83.5, yPct: 48, width: 54, height: 36, shape: 'rounded', tone: 'green', fontSize: 11, locked: true },
+        { id: 'mwin-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', xPct: 92.5, yPct: 48, width: 48, height: 36, shape: 'pill', tone: 'default', fontSize: 15, locked: false },
+        { id: 'mwin-copy', label: 'Ctrl+C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', xPct: 83.5, yPct: 61, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mwin-paste', label: 'Ctrl+V', type: 'combo', modifiers: [0xa2], vk: 0x56, trigger: 'tap', xPct: 92.5, yPct: 61, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mwin-undo', label: 'Ctrl+Z', type: 'combo', modifiers: [0xa2], vk: 0x5a, trigger: 'tap', xPct: 74.5, yPct: 74, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mwin-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold', xPct: 83.5, yPct: 74, width: 50, height: 40, shape: 'rounded', tone: 'blue', fontSize: 14, locked: true },
+        { id: 'mwin-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap', xPct: 92.5, yPct: 74, width: 50, height: 40, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mwin-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap', xPct: 74.5, yPct: 88, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'mwin-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', xPct: 83.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true },
+        { id: 'mwin-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', xPct: 92.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true },
+      ].map(sanitizeButton),
+    },
   ];
 }
 
-export function getRecommendedProfileId(profiles = [], { isTouch = false } = {}) {
-  const preferredId = isTouch ? 'mobile-onehand' : 'desktop-shortcuts';
+export function isMacHostPlatform(hostPlatform = '') {
+  const norm = String(hostPlatform || '').trim().toLowerCase();
+  return norm === 'macos' || norm === 'darwin';
+}
+
+export function isWindowsHostPlatform(hostPlatform = '') {
+  const norm = String(hostPlatform || '').trim().toLowerCase();
+  return norm === 'windows' || norm === 'win32';
+}
+
+export function getHostClipboardCombo(action, hostPlatform = '') {
+  const vkMap = {
+    copy: 0x43,
+    paste: 0x56,
+    cut: 0x58,
+  };
+  const keyVk = vkMap[action] || 0x56;
+  if (isMacHostPlatform(hostPlatform)) {
+    return { modifierVks: [0x5b], keyVk, modifiersMask: MODIFIER.META };
+  }
+  return { modifierVks: [0xa2], keyVk, modifiersMask: MODIFIER.CTRL };
+}
+
+export function getRecommendedProfileId(profiles = [], { isTouch = false, hostPlatform = '' } = {}) {
+  const preferredId = isWindowsHostPlatform(hostPlatform)
+    ? (isTouch ? 'mobile-windows-office' : 'desktop-windows-shortcuts')
+    : (isTouch ? 'mobile-onehand' : 'desktop-shortcuts');
   if (profiles.some((p) => p.id === preferredId)) return preferredId;
   const preferredDevice = isTouch ? 'mobile' : 'desktop';
   const deviceMatch = profiles.find((p) => p.device === preferredDevice);
@@ -544,7 +636,7 @@ function isUnmodifiedLegacyBuiltin(profile) {
   return expectedIds.every((id, idx) => profile.buttons[idx]?.id === id);
 }
 
-export function createDefaultCustomButtonsState({ isTouch = false } = {}) {
+export function createDefaultCustomButtonsState({ isTouch = false, hostPlatform = '' } = {}) {
   const profiles = createBuiltinProfiles();
   return {
     version: 1,
@@ -555,7 +647,7 @@ export function createDefaultCustomButtonsState({ isTouch = false } = {}) {
     fabPos: { xPct: 95, yPct: 32 },
     globalOpacity: 0.85,
     snapToGrid: true,
-    activeProfileId: getRecommendedProfileId(profiles, { isTouch }),
+    activeProfileId: getRecommendedProfileId(profiles, { isTouch, hostPlatform }),
     profiles,
   };
 }
@@ -586,8 +678,8 @@ export function sanitizeProfile(raw = {}) {
   };
 }
 
-export function loadCustomButtonsState({ isTouch = false } = {}) {
-  const fallback = createDefaultCustomButtonsState({ isTouch });
+export function loadCustomButtonsState({ isTouch = false, hostPlatform = '' } = {}) {
+  const fallback = createDefaultCustomButtonsState({ isTouch, hostPlatform });
   try {
     const raw = localStorage.getItem(CUSTOM_BUTTONS_STORAGE_KEY);
     if (!raw) return fallback;
@@ -613,8 +705,9 @@ export function loadCustomButtonsState({ isTouch = false } = {}) {
     const storedPresetVer = Number(parsed.builtinPresetsVersion) || 1;
     let activeProfileId = parsed.activeProfileId;
 
-    // Smoothly upgrade legacy v1 built-in profiles while preserving any user edits or custom profiles.
+    // Smoothly upgrade legacy v1/v2 built-in profiles while preserving any user edits or custom profiles.
     if (storedPresetVer < BUILTIN_PRESETS_VERSION) {
+      const freshBuiltins = createBuiltinProfiles();
       const hasLegacyBuiltin = profiles.some(
         (p) => p.builtin && Object.prototype.hasOwnProperty.call(LEGACY_BUILTIN_BUTTON_IDS, p.id)
       );
@@ -642,16 +735,22 @@ export function loadCustomButtonsState({ isTouch = false } = {}) {
             preserved.push(p);
           }
         }
-        const freshBuiltins = createBuiltinProfiles();
         profiles = [...freshBuiltins, ...preserved].slice(0, MAX_PROFILES_COUNT);
         if (replacedActiveId || !profiles.some((p) => p.id === activeProfileId)) {
-          activeProfileId = getRecommendedProfileId(profiles, { isTouch });
+          activeProfileId = getRecommendedProfileId(profiles, { isTouch, hostPlatform });
+        }
+      } else if (profiles.some((p) => p.builtin)) {
+        // v2 -> v3 upgrade: append newly introduced built-in Windows presets if absent.
+        const existingIds = new Set(profiles.map((p) => p.id));
+        const additions = freshBuiltins.filter((p) => !existingIds.has(p.id));
+        if (additions.length > 0) {
+          profiles = [...profiles, ...additions].slice(0, MAX_PROFILES_COUNT);
         }
       }
     }
 
     if (!profiles.some((p) => p.id === activeProfileId)) {
-      activeProfileId = getRecommendedProfileId(profiles, { isTouch });
+      activeProfileId = getRecommendedProfileId(profiles, { isTouch, hostPlatform });
     }
 
     const fabPos = isPlainObject(parsed.fabPos)
@@ -817,12 +916,13 @@ export function parseImportedProfileJson(jsonText) {
   return parseImportedProfilesJson(jsonText).profiles[0];
 }
 
-export function createNewButton(overrides = {}) {
+export function createNewButton(overrides = {}, { hostPlatform = '' } = {}) {
+  const isWindows = isWindowsHostPlatform(hostPlatform);
   return sanitizeButton({
     id: createButtonId(),
-    label: '⌘C',
+    label: isWindows ? 'Ctrl+C' : '⌘C',
     type: 'combo',
-    modifiers: [0x5b],
+    modifiers: [isWindows ? 0xa2 : 0x5b],
     vk: 0x43,
     trigger: 'tap',
     xPct: 50,

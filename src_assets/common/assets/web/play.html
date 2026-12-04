@@ -14,16 +14,20 @@
 </head>
 
 <body id="app" v-cloak>
-  <play-app></play-app>
+  <play-app>
+    <template #navbar><navbar></navbar></template>
+  </play-app>
 </body>
 
 <script type="module">
   import { createApp } from 'vue'
   import { initApp } from './init'
+  import Navbar from './Navbar.vue'
   import PlayApp from './play/PlayApp.vue'
 
   const app = createApp({
     components: {
+      Navbar,
       PlayApp,
     },
   })

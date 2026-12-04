@@ -19,6 +19,173 @@ const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
 const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
 const DEFAULT_MAX_SCTP_MESSAGE_SIZE = 256 * 1024;
+const CSRF_HEADER = 'X-CSRF-Token';
+export const CLIENT_ID_STORAGE_KEY = 'lumen.play.clientId.v1';
+const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+let memoryFallbackClientId = '';
+let csrfHeadersProvider = null;
+
+export function setCsrfHeadersProvider(provider) {
+  csrfHeadersProvider = typeof provider === 'function' ? provider : null;
+}
+
+function readCookieValue(cookieHeader, name) {
+  if (!cookieHeader || !name) return '';
+  const pairs = String(cookieHeader).split(';');
+  for (const rawPair of pairs) {
+    const idx = rawPair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = rawPair.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(rawPair.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function readFallbackCsrfHeaders() {
+  const cookieHeader = globalThis.document?.cookie;
+  if (!cookieHeader) return {};
+  const locationPort = globalThis.window?.location?.port;
+  const candidates = [];
+  if (locationPort) {
+    const p = Number(locationPort);
+    if (Number.isInteger(p) && p > 1) {
+      candidates.push(`__Host-sunshine_csrf_${p - 1}`);
+      candidates.push(`__Host-sunshine_csrf_${p}`);
+    }
+  }
+  candidates.push('__Host-sunshine_csrf');
+  for (const name of candidates) {
+    const value = readCookieValue(cookieHeader, name);
+    if (value) return { [CSRF_HEADER]: value };
+  }
+  for (const rawPair of String(cookieHeader).split(';')) {
+    const idx = rawPair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = rawPair.slice(0, idx).trim();
+    if (key === '__Host-sunshine_csrf' || key.startsWith('__Host-sunshine_csrf_')) {
+      const value = decodeURIComponent(rawPair.slice(idx + 1).trim());
+      if (value) return { [CSRF_HEADER]: value };
+    }
+  }
+  return {};
+}
+
+export function getCsrfHeaders() {
+  if (csrfHeadersProvider) {
+    try {
+      const provided = csrfHeadersProvider();
+      if (provided && typeof provided === 'object') {
+        return { ...provided };
+      }
+    } catch (_) {
+      // Fall back to cookie extraction
+    }
+  }
+  return readFallbackCsrfHeaders();
+}
+
+function generateClientUuid() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function getOrCreateClientId(storage) {
+  let targetStorage = storage;
+  if (targetStorage === undefined && typeof globalThis.localStorage !== 'undefined') {
+    targetStorage = globalThis.localStorage;
+  }
+  if (targetStorage && typeof targetStorage.getItem === 'function') {
+    try {
+      const existing = String(targetStorage.getItem(CLIENT_ID_STORAGE_KEY) || '').trim();
+      if (CLIENT_ID_RE.test(existing)) {
+        return existing;
+      }
+      const created = generateClientUuid();
+      if (typeof targetStorage.setItem === 'function') {
+        targetStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
+      }
+      return created;
+    } catch (_) {
+      // Fall through to in-memory session clientId when storage is blocked
+    }
+  }
+  if (!CLIENT_ID_RE.test(memoryFallbackClientId)) {
+    memoryFallbackClientId = generateClientUuid();
+  }
+  return memoryFallbackClientId;
+}
+
+export function normalizeCustomScreenMode(value) {
+  const num = Number(value);
+  if (Number.isInteger(num) && num >= 0 && num <= 4) {
+    return num;
+  }
+  return -1;
+}
+
+export function normalizeServerCapabilities(cfg = {}) {
+  const platform = typeof cfg?.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
+  const isWin = platform === 'windows' || platform === 'win32';
+  const isMac = platform === 'macos' || platform === 'darwin' || platform === '';
+  const caps = cfg && typeof cfg.capabilities === 'object' && cfg.capabilities !== null ? cfg.capabilities : null;
+  const pick = (key, fallback) => (caps && typeof caps[key] === 'boolean' ? caps[key] : fallback);
+  return {
+    hidpiScale: pick('hidpiScale', isMac || isWin),
+    localCursor: pick('localCursor', isMac && !isWin),
+    adaptiveResolution: pick('adaptiveResolution', isMac && !isWin),
+    virtualDisplay: pick('virtualDisplay', isWin),
+    mic: pick('mic', Boolean(cfg?.micEnabled)),
+    clipboard: pick('clipboard', Boolean(cfg?.clipboardEnabled)),
+    fileTransfer: pick('fileTransfer', true),
+  };
+}
+
+export function buildOfferPayload(options = {}, sdp = '', { micActive = false, effectiveForceRelay = false, clientId } = {}) {
+  const resolvedClientId = CLIENT_ID_RE.test(String(clientId || '').trim())
+    ? String(clientId).trim()
+    : getOrCreateClientId();
+  return {
+    sdp,
+    type: 'offer',
+    clientId: resolvedClientId,
+    width: options.width,
+    height: options.height,
+    fps: options.fps,
+    bitrateKbps: options.bitrateKbps,
+    scale: options.scale,
+    codec: options.codec,
+    appid: options.appid,
+    useVdd: Boolean(options.useVdd),
+    customScreenMode: normalizeCustomScreenMode(options.customScreenMode),
+    enableMic: Boolean(micActive),
+    enableClipboard: Boolean(options.enableClipboard),
+    hostAudio: Boolean(options.hostAudio),
+    audioBitrateKbps: Number(options.audioBitrateKbps) || 64,
+    audioPacketDurationMs: Number(options.audioPacketDurationMs) || 20,
+    audioVbr: options.audioVbr !== false,
+    audioSilenceSuppression: options.audioSilenceSuppression !== false,
+    fullRange: Boolean(options.fullRange),
+    enableAbr: Boolean(options.enableAbr),
+    enableAdaptiveResolution: Boolean(options.enableAdaptiveResolution),
+    forceRelay: Boolean(effectiveForceRelay),
+    packetsize: Number(options.packetsize) || 0,
+  };
+}
 
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
@@ -253,34 +420,26 @@ export class WebRtcStreamSession {
   async _notifyServerStop(sessionId, { beacon = false } = {}) {
     if (!sessionId) return;
     const body = JSON.stringify({ sessionId });
+    const headers = { 'Content-Type': 'application/json', ...getCsrfHeaders() };
     if (beacon) {
-      let sent = false;
-      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        try {
-          const blob = new Blob([body], { type: 'application/json' });
-          sent = navigator.sendBeacon('/api/webrtc/stop', blob);
-        } catch (_) {
-          sent = false;
-        }
-      }
-      if (!sent) {
-        try {
-          fetch('/api/webrtc/stop', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body,
-            keepalive: true,
-          }).catch(() => {});
-        } catch (_) {}
-      }
+      try {
+        // navigator.sendBeacon cannot attach CSRF headers (e.g. Foundation Sunshine X-CSRF-Token);
+        // fetch(..., { keepalive: true }) preserves page-unload delivery with CSRF headers intact.
+        fetch('/api/webrtc/stop', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+          body,
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_) {}
       return;
     }
     try {
       await fetch('/api/webrtc/stop', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body,
       });
     } catch (_) {
@@ -482,29 +641,11 @@ export class WebRtcStreamSession {
     }
 
     // 5. Exchange SDP with Lumen signaling endpoint
-    const payload = {
-      sdp: pc.localDescription.sdp,
-      type: 'offer',
-      width: options.width,
-      height: options.height,
-      fps: options.fps,
-      bitrateKbps: options.bitrateKbps,
-      scale: options.scale,
-      codec: options.codec,
-      appid: options.appid,
-      enableMic: micActive,
-      enableClipboard: Boolean(options.enableClipboard),
-      hostAudio: Boolean(options.hostAudio),
-      audioBitrateKbps: Number(options.audioBitrateKbps) || 64,
-      audioPacketDurationMs: Number(options.audioPacketDurationMs) || 20,
-      audioVbr: options.audioVbr !== false,
-      audioSilenceSuppression: options.audioSilenceSuppression !== false,
-      fullRange: Boolean(options.fullRange),
-      enableAbr: Boolean(options.enableAbr),
-      enableAdaptiveResolution: Boolean(options.enableAdaptiveResolution),
-      forceRelay: effectiveForceRelay,
-      packetsize: Number(options.packetsize) || 0,
-    };
+    const payload = buildOfferPayload(options, pc.localDescription.sdp, {
+      micActive,
+      effectiveForceRelay,
+      clientId: options.clientId,
+    });
 
     const res = await fetch('/api/webrtc/offer', {
       method: 'POST',
@@ -512,6 +653,7 @@ export class WebRtcStreamSession {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
+        ...getCsrfHeaders(),
       },
       body: JSON.stringify(payload),
     });

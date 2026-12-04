@@ -8,8 +8,13 @@ import {
   MAX_PROFILES_COUNT,
   createBuiltinProfiles,
   createDefaultCustomButtonsState,
+  createNewButton,
   exportAllProfilesJson,
   exportProfileJson,
+  getHostClipboardCombo,
+  getRecommendedProfileId,
+  isMacHostPlatform,
+  isWindowsHostPlatform,
   loadCustomButtonsState,
   parseImportedProfileJson,
   parseImportedProfilesJson,
@@ -188,13 +193,17 @@ test('built-in desktop and mobile presets are device-aware and have zero button 
   assert.ok(byId.has('mobile-onehand'));
   assert.ok(byId.has('mobile-office'));
   assert.ok(byId.has('mobile-terminal'));
+  assert.ok(byId.has('desktop-windows-shortcuts'));
+  assert.ok(byId.has('mobile-windows-office'));
 
   const viewportMatrix = [
     ['desktop-shortcuts', [[1024, 720], [1280, 720], [1440, 900], [1920, 1080]]],
     ['desktop-minimal', [[1024, 720], [1440, 900]]],
+    ['desktop-windows-shortcuts', [[1024, 720], [1280, 720], [1440, 900], [1920, 1080]]],
     ['mobile-onehand', [[390, 844], [844, 390], [667, 375], [1024, 768]]],
     ['mobile-office', [[667, 375], [844, 390], [1024, 768]]],
     ['mobile-terminal', [[667, 375], [844, 390], [1024, 768]]],
+    ['mobile-windows-office', [[667, 375], [844, 390], [1024, 768]]],
   ];
 
   for (const [profileId, viewports] of viewportMatrix) {
@@ -269,9 +278,9 @@ test('loadCustomButtonsState smoothly upgrades legacy v1 built-ins while preserv
     const upgradedDesktop = loadCustomButtonsState({ isTouch: false });
     assert.equal(upgradedDesktop.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
     assert.equal(upgradedDesktop.activeProfileId, 'desktop-shortcuts');
-    // 5 fresh built-ins + 1 modified legacy built-in preserved as custom + 1 user custom profile
-    assert.equal(upgradedDesktop.profiles.length, 7);
-    assert.equal(upgradedDesktop.profiles.filter((p) => p.builtin).length, 5);
+    // 7 fresh built-ins (5 base + 2 Windows) + 1 modified legacy built-in preserved as custom + 1 user custom profile
+    assert.equal(upgradedDesktop.profiles.length, 9);
+    assert.equal(upgradedDesktop.profiles.filter((p) => p.builtin).length, 7);
     assert.ok(upgradedDesktop.profiles.some((p) => p.id === 'my-custom' && !p.builtin));
     assert.ok(upgradedDesktop.profiles.some((p) => p.name.includes('极简高频键') && !p.builtin));
 
@@ -279,4 +288,57 @@ test('loadCustomButtonsState smoothly upgrades legacy v1 built-ins while preserv
     const upgradedMobile = loadCustomButtonsState({ isTouch: true });
     assert.equal(upgradedMobile.activeProfileId, 'mobile-onehand');
   });
+});
+
+test('host platform helpers switch recommended presets, default buttons, and clipboard combos', () => {
+  const profiles = createBuiltinProfiles();
+  assert.equal(isWindowsHostPlatform('windows'), true);
+  assert.equal(isMacHostPlatform('macos'), true);
+  assert.equal(isMacHostPlatform('windows'), false);
+
+  assert.equal(
+    getRecommendedProfileId(profiles, { isTouch: false, hostPlatform: 'windows' }),
+    'desktop-windows-shortcuts'
+  );
+  assert.equal(
+    getRecommendedProfileId(profiles, { isTouch: true, hostPlatform: 'windows' }),
+    'mobile-windows-office'
+  );
+  assert.equal(
+    getRecommendedProfileId(profiles, { isTouch: false, hostPlatform: 'macos' }),
+    'desktop-shortcuts'
+  );
+  assert.equal(
+    getRecommendedProfileId(profiles, { isTouch: true, hostPlatform: 'macos' }),
+    'mobile-onehand'
+  );
+
+  // Windows/Linux hosts must use Ctrl (0xa2 / 0x02), never Win/Meta (0x5b / 0x08)
+  assert.deepEqual(getHostClipboardCombo('paste', 'windows'), {
+    modifierVks: [0xa2],
+    keyVk: 0x56,
+    modifiersMask: 0x02,
+  });
+  assert.deepEqual(getHostClipboardCombo('copy', 'windows'), {
+    modifierVks: [0xa2],
+    keyVk: 0x43,
+    modifiersMask: 0x02,
+  });
+  assert.deepEqual(getHostClipboardCombo('cut', 'linux'), {
+    modifierVks: [0xa2],
+    keyVk: 0x58,
+    modifiersMask: 0x02,
+  });
+  assert.deepEqual(getHostClipboardCombo('paste', 'macos'), {
+    modifierVks: [0x5b],
+    keyVk: 0x56,
+    modifiersMask: 0x08,
+  });
+
+  const winBtn = createNewButton({}, { hostPlatform: 'windows' });
+  assert.equal(winBtn.label, 'Ctrl+C');
+  assert.deepEqual(winBtn.modifiers, [0xa2]);
+  const macBtn = createNewButton({}, { hostPlatform: 'macos' });
+  assert.equal(macBtn.label, '⌘C');
+  assert.deepEqual(macBtn.modifiers, [0x5b]);
 });
