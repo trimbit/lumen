@@ -660,6 +660,7 @@
     "cursor_local": "Local Cursor (Synced)",
     "cursor_local_short": "Local Cursor",
     "cursor_gaming_locked_hint": "Gaming / Pointer Lock uses Remote Cursor",
+    "cursor_local_unsupported": "Local cursor is only available on desktop browsers; using Remote Cursor on iOS / touch devices",
     "renderer_mode": "Video Renderer",
     "renderer_webgl": "WebGL2 Crisp (1:1 DPR + Bicubic)",
     "renderer_native": "Native <video>",

@@ -22,12 +22,52 @@ export function normalizeCursorMode(mode, legacyHideLocalCursor) {
   return CURSOR_MODE_REMOTE;
 }
 
+export function supportsLocalCursorMode(env = {}) {
+  const ua =
+    typeof env.userAgent === 'string'
+      ? env.userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  const platform =
+    typeof env.platform === 'string'
+      ? env.platform
+      : typeof navigator !== 'undefined'
+        ? navigator.platform || ''
+        : '';
+  const maxTouchPoints =
+    typeof env.maxTouchPoints === 'number'
+      ? env.maxTouchPoints
+      : typeof navigator !== 'undefined'
+        ? navigator.maxTouchPoints || 0
+        : 0;
+
+  // iPhone / iPad / iPod (including iPadOS desktop-mode Safari: MacIntel + maxTouchPoints > 1)
+  // do not render custom CSS cursor images and rely on the remote host cursor.
+  if (/iPhone|iPad|iPod/i.test(ua) || (platform === 'MacIntel' && maxTouchPoints > 1)) {
+    return false;
+  }
+
+  if (typeof env.hasFineHoverPointer === 'boolean') {
+    return env.hasFineHoverPointer;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+      return true;
+    }
+    if (window.matchMedia('(pointer: coarse)').matches) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Resolve effective cursor mode. Gaming / pointer-lock forces remote host cursor
- * so the user is never left with both cursors invisible.
+ * Resolve effective cursor mode. Gaming / pointer-lock / unsupported devices (iOS & touchscreens)
+ * force remote host cursor so the user is never left with both cursors invisible.
  */
-export function resolveEffectiveCursorMode({ mode, mouseMode, pointerLocked }) {
-  if (pointerLocked || mouseMode === 'gaming') {
+export function resolveEffectiveCursorMode({ mode, mouseMode, pointerLocked, localCursorSupported = true }) {
+  if (!localCursorSupported || pointerLocked || mouseMode === 'gaming') {
     return CURSOR_MODE_REMOTE;
   }
   return normalizeCursorMode(mode);

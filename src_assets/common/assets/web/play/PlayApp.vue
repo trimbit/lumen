@@ -393,9 +393,16 @@
 
                 <div class="col-md-3">
                   <label for="play-cursor-mode" class="form-label">{{ $t('play.cursor_mode') }}</label>
-                  <select id="play-cursor-mode" class="form-select" v-model="form.cursorMode" :disabled="connecting || form.mouseMode === 'gaming'">
+                  <select
+                    id="play-cursor-mode"
+                    class="form-select"
+                    :value="effectiveCursorMode"
+                    :disabled="connecting || form.mouseMode === 'gaming' || !localCursorSupported"
+                    :title="localCursorSupported ? '' : $t('play.cursor_local_unsupported')"
+                    @change="selectCursorMode($event.target.value)"
+                  >
                     <option value="remote">{{ $t('play.cursor_remote') }}</option>
-                    <option value="local">{{ $t('play.cursor_local') }}</option>
+                    <option value="local" :disabled="!localCursorSupported">{{ $t('play.cursor_local') }}</option>
                   </select>
                 </div>
 
@@ -1082,6 +1089,7 @@
                 type="button"
                 class="play-chip"
                 :class="{ active: effectiveCursorMode === 'local' }"
+                :title="localCursorSupported ? '' : $t('play.cursor_local_unsupported')"
                 @click="selectCursorMode('local')"
               >
                 <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_local_short') }}
@@ -1479,6 +1487,7 @@ import {
   createCursorShapeCache,
   normalizeCursorMode,
   resolveEffectiveCursorMode,
+  supportsLocalCursorMode,
 } from './cursor_controller.js';
 import {
   HUD_OPACITY_MAX,
@@ -1834,11 +1843,13 @@ const hostCursorEnabled = ref(true);
 const { t } = useI18n();
 const localCursorCss = ref('auto');
 const cursorShapeCache = createCursorShapeCache(64);
+const localCursorSupported = supportsLocalCursorMode();
 const effectiveCursorMode = computed(() =>
   resolveEffectiveCursorMode({
     mode: form.cursorMode,
     mouseMode: form.mouseMode,
     pointerLocked: isPointerLocked.value,
+    localCursorSupported,
   }),
 );
 const stageCursorStyle = computed(() =>
@@ -3250,6 +3261,11 @@ function switchHostDisplay(idx) {
 
 function selectCursorMode(mode) {
   const next = normalizeCursorMode(mode);
+  if (next === CURSOR_MODE_LOCAL && !localCursorSupported) {
+    form.cursorMode = CURSOR_MODE_REMOTE;
+    showHudToast(t('play.cursor_local_unsupported'));
+    return;
+  }
   form.cursorMode = next;
   if (next === CURSOR_MODE_LOCAL && (form.mouseMode === 'gaming' || isPointerLocked.value)) {
     showHudToast(t('play.cursor_gaming_locked_hint'));

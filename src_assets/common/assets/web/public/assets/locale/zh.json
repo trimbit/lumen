@@ -660,6 +660,7 @@
     "cursor_local": "本地鼠标（同步样式）",
     "cursor_local_short": "本地鼠标",
     "cursor_gaming_locked_hint": "游戏 / 锁鼠标模式下自动使用远程鼠标",
+    "cursor_local_unsupported": "iOS / 触屏设备不支持本地系统光标，已自动使用远程鼠标",
     "renderer_mode": "视频渲染器",
     "renderer_webgl": "WebGL2 清晰渲染（物理像素 1:1 + Bicubic）",
     "renderer_native": "浏览器原生 <video>",

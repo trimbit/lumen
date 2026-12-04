@@ -8,6 +8,7 @@ import {
   createCursorShapeCache,
   normalizeCursorMode,
   resolveEffectiveCursorMode,
+  supportsLocalCursorMode,
 } from '../../src_assets/common/assets/web/play/cursor_controller.js';
 
 const SAMPLE_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -20,10 +21,19 @@ test('normalizeCursorMode handles explicit values and legacy hideLocalCursor mig
   assert.equal(normalizeCursorMode('bogus', undefined), CURSOR_MODE_REMOTE);
 });
 
-test('resolveEffectiveCursorMode forces remote cursor during gaming or pointer lock', () => {
+test('resolveEffectiveCursorMode forces remote cursor during gaming, pointer lock, or unsupported devices', () => {
   assert.equal(
     resolveEffectiveCursorMode({ mode: CURSOR_MODE_LOCAL, mouseMode: 'desktop', pointerLocked: false }),
     CURSOR_MODE_LOCAL,
+  );
+  assert.equal(
+    resolveEffectiveCursorMode({
+      mode: CURSOR_MODE_LOCAL,
+      mouseMode: 'desktop',
+      pointerLocked: false,
+      localCursorSupported: false,
+    }),
+    CURSOR_MODE_REMOTE,
   );
   assert.equal(
     resolveEffectiveCursorMode({ mode: CURSOR_MODE_LOCAL, mouseMode: 'gaming', pointerLocked: false }),
@@ -36,6 +46,46 @@ test('resolveEffectiveCursorMode forces remote cursor during gaming or pointer l
   assert.equal(
     resolveEffectiveCursorMode({ mode: CURSOR_MODE_REMOTE, mouseMode: 'desktop', pointerLocked: false }),
     CURSOR_MODE_REMOTE,
+  );
+});
+
+test('supportsLocalCursorMode disables local cursor on iPhone, iPadOS desktop UA, and touch-only devices', () => {
+  assert.equal(
+    supportsLocalCursorMode({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      hasFineHoverPointer: false,
+    }),
+    false,
+  );
+  // iPadOS Safari reports MacIntel with maxTouchPoints > 1
+  assert.equal(
+    supportsLocalCursorMode({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+      hasFineHoverPointer: true,
+    }),
+    false,
+  );
+  assert.equal(
+    supportsLocalCursorMode({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+      hasFineHoverPointer: true,
+    }),
+    true,
+  );
+  assert.equal(
+    supportsLocalCursorMode({
+      userAgent: 'Mozilla/5.0 (Linux; Android 15)',
+      platform: 'Linux armv8l',
+      maxTouchPoints: 5,
+      hasFineHoverPointer: false,
+    }),
+    false,
   );
 });
 
