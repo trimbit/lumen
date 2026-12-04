@@ -40,6 +40,7 @@ namespace webrtc {
     bool audio_silence_suppression = true;
     bool full_range = false;
     bool enable_abr = false;
+    bool enable_adaptive_resolution = false;
     bool force_relay = false;
     int packetsize = 0;  // 0 = default (kDefaultPacketsize)
     std::string remote_address;
@@ -347,6 +348,88 @@ namespace webrtc {
     bool has_saved_base_ = false;
     bool saved_base_cursor_ = true;
     std::unordered_map<std::string, session_cursor_pref_e> prefs_;
+  };
+
+  struct resolution_step_t {
+    int width = 0;
+    int height = 0;
+    bool operator==(const resolution_step_t &) const = default;
+  };
+
+  struct adaptive_resolution_sample_t {
+    int current_bitrate_kbps = 0;
+    int configured_bitrate_kbps = 0;
+    int remb_cap_kbps = 0;
+    double packet_loss_pct = 0.0;
+    double jitter_ms = 0.0;
+    double fps = 0.0;
+    int target_fps = 60;
+    bool is_hevc = false;
+  };
+
+  struct adaptive_resolution_decision_t {
+    bool changed = false;
+    int width = 0;
+    int height = 0;
+    int base_width = 0;
+    int base_height = 0;
+    bool scaled = false;
+    std::string reason;
+  };
+
+  /**
+   * @brief Builds an aspect-preserving, even-aligned descending resolution ladder down to 720p short edge.
+   */
+  std::vector<resolution_step_t> build_resolution_ladder(int base_width, int base_height);
+
+  /**
+   * @brief Minimum bitrate budget (kbps) recommended to keep a resolution step legible without heavy macroblocking.
+   */
+  int min_bitrate_kbps_for_resolution(int width, int height, int fps, bool is_hevc) noexcept;
+
+  /**
+   * @brief Weak-network adaptive resolution controller tailored for mobile / VPN links.
+   *
+   * Uses bitrate-per-pixel budget + sustained congestion signals with 45% upscale hysteresis
+   * and asymmetric hold windows (fast downscale, conservative upscale) to prevent oscillation.
+   */
+  class adaptive_resolution_controller_t {
+  public:
+    adaptive_resolution_controller_t(
+      int base_width,
+      int base_height,
+      std::chrono::milliseconds down_hold = std::chrono::milliseconds(3000),
+      std::chrono::milliseconds up_hold = std::chrono::milliseconds(10000),
+      std::chrono::milliseconds cooldown = std::chrono::milliseconds(5000)
+    );
+
+    void set_base_resolution(int base_width, int base_height);
+    void reset_to_base() noexcept;
+
+    [[nodiscard]] adaptive_resolution_decision_t evaluate(
+      const adaptive_resolution_sample_t &sample,
+      std::chrono::steady_clock::time_point now
+    );
+
+    [[nodiscard]] resolution_step_t current_step() const noexcept;
+    [[nodiscard]] resolution_step_t base_step() const noexcept;
+    [[nodiscard]] bool is_scaled() const noexcept {
+      return current_index_ > 0;
+    }
+    [[nodiscard]] const std::vector<resolution_step_t> &ladder() const noexcept {
+      return ladder_;
+    }
+
+  private:
+    std::chrono::milliseconds down_hold_;
+    std::chrono::milliseconds up_hold_;
+    std::chrono::milliseconds cooldown_;
+    std::vector<resolution_step_t> ladder_;
+    std::size_t current_index_ = 0;
+    int pending_dir_ = 0;  // -1 = downscale, +1 = upscale, 0 = none
+    std::chrono::steady_clock::time_point dir_since_ {};
+    std::chrono::steady_clock::time_point last_sample_ {};
+    std::chrono::steady_clock::time_point last_change_ {};
   };
 
   /**

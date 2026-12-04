@@ -501,6 +501,7 @@ export class WebRtcStreamSession {
       audioSilenceSuppression: options.audioSilenceSuppression !== false,
       fullRange: Boolean(options.fullRange),
       enableAbr: Boolean(options.enableAbr),
+      enableAdaptiveResolution: Boolean(options.enableAdaptiveResolution),
       forceRelay: effectiveForceRelay,
       packetsize: Number(options.packetsize) || 0,
     };
@@ -609,6 +610,8 @@ export class WebRtcStreamSession {
       this.callbacks.onBitrateChanged?.(msg);
     } else if (msg.type === 'abr') {
       this.callbacks.onAbrChanged?.(msg);
+    } else if (msg.type === 'adaptive_resolution') {
+      this.callbacks.onAdaptiveResolutionChanged?.(msg);
     } else if (msg.type === 'display_switched') {
       this.callbacks.onDisplaySwitched?.(msg);
     } else if (msg.type === 'host_cursor') {
@@ -707,6 +710,10 @@ export class WebRtcStreamSession {
 
   setAbr(enabled) {
     return this.sendControlJson({ type: 'set_abr', enabled: Boolean(enabled) });
+  }
+
+  setAdaptiveResolution(enabled) {
+    return this.sendControlJson({ type: 'set_adaptive_resolution', enabled: Boolean(enabled) });
   }
 
   switchDisplay(index) {

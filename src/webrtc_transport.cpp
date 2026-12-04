@@ -749,6 +749,10 @@ namespace webrtc {
         bool enable_mic = false;
         bool enable_clipboard = true;
         bool enable_abr = false;
+        bool enable_adaptive_resolution = false;
+        int initial_width = 1920;
+        int initial_height = 1080;
+        int target_fps = 60;
         double scale = 1.0;
         int packetsize = 1120;
         int initial_video_bitrate_kbps = 15000;
@@ -778,7 +782,9 @@ namespace webrtc {
             rtc::RtpPacketizer::VideoClockRate
           )},
           rtx_cache_ {512, 30ms},
-          enable_abr_ {cfg_.enable_abr || config::stream.auto_bitrate} {
+          enable_abr_ {cfg_.enable_abr || config::stream.auto_bitrate},
+          enable_adaptive_resolution_ {cfg_.enable_adaptive_resolution},
+          adaptive_res_ {cfg_.initial_width, cfg_.initial_height} {
         video_rtp_config_->playoutDelayId = cfg_.playout_delay_ext_id;
         video_rtp_config_->playoutDelayMin = 0;
         video_rtp_config_->playoutDelayMax = 0;  // min=0/max=0 enables Chromium zero-latency render path
@@ -1564,6 +1570,37 @@ namespace webrtc {
               {"type", "abr"},
               {"enabled", enabled},
             });
+          } else if (type == "set_adaptive_resolution") {
+            const bool enabled = json_bool_or(msg, "enabled", false);
+            enable_adaptive_resolution_.store(enabled, std::memory_order_release);
+            resolution_step_t cur {};
+            resolution_step_t base {};
+            bool was_scaled = false;
+            {
+              std::lock_guard lg {adaptive_res_mutex_};
+              base = adaptive_res_.base_step();
+              was_scaled = adaptive_res_.is_scaled();
+              if (!enabled && was_scaled) {
+                adaptive_res_.reset_to_base();
+              }
+              cur = adaptive_res_.current_step();
+            }
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: adaptive resolution="sv
+                            << (enabled ? "on"sv : "off"sv);
+            if (!enabled && was_scaled) {
+              schedule_adaptive_scale(base.width, base.height, base.width, base.height, false, "disabled");
+            } else {
+              send_control_json({
+                {"type", "adaptive_resolution"},
+                {"enabled", enabled},
+                {"scaled", enabled && cur != base},
+                {"width", cur.width},
+                {"height", cur.height},
+                {"baseWidth", base.width},
+                {"baseHeight", base.height},
+                {"reason", enabled ? "enabled" : "disabled"},
+              });
+            }
           } else if (type == "switch_display") {
             const int idx = json_int_or(msg, "index", -1);
             if (idx >= 0) {
@@ -1642,9 +1679,9 @@ namespace webrtc {
                               << " vid="sv << stats.video_width << 'x' << stats.video_height
                               << " ren="sv << stats.render_width << 'x' << stats.render_height << '@' << stats.dpr << 'x';
             }
+            int effective_bitrate_kbps = stream::session::current_total_bitrate_kbps(*ss);
             if (enable_abr_.load(std::memory_order_acquire)) {
               const auto key = stream::session::client_key(*ss);
-              const auto cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
               const auto action = abr::process_feedback(
                 key,
                 abr::network_feedback_t {
@@ -1652,12 +1689,13 @@ namespace webrtc {
                   .rtt_ms = stats.rtt_ms,
                   .decode_fps = stats.fps,
                   .dropped_frames = 0,
-                  .current_bitrate_kbps = cur_bitrate,
+                  .current_bitrate_kbps = effective_bitrate_kbps,
                   .remb_cap_kbps = remb_cap_kbps,
                 },
                 now
               );
               if (action.new_bitrate_kbps > 0) {
+                effective_bitrate_kbps = action.new_bitrate_kbps;
                 BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
                                 << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
                 stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false, false);
@@ -1667,6 +1705,38 @@ namespace webrtc {
                   {"bitrateKbps", action.new_bitrate_kbps},
                   {"reason", action.reason},
                 });
+              }
+            }
+            if (enable_adaptive_resolution_.load(std::memory_order_acquire)) {
+              adaptive_resolution_decision_t res_decision {};
+              {
+                std::lock_guard lg {adaptive_res_mutex_};
+                res_decision = adaptive_res_.evaluate(
+                  adaptive_resolution_sample_t {
+                    .current_bitrate_kbps = effective_bitrate_kbps,
+                    .configured_bitrate_kbps = configured_total_bitrate_kbps_.load(std::memory_order_relaxed),
+                    .remb_cap_kbps = remb_cap_kbps,
+                    .packet_loss_pct = stats.loss_pct,
+                    .jitter_ms = stats.jitter_ms,
+                    .fps = stats.fps,
+                    .target_fps = cfg_.target_fps,
+                    .is_hevc = cfg_.use_hevc,
+                  },
+                  now
+                );
+              }
+              if (res_decision.changed) {
+                BOOST_LOG(info) << "WebRTC AdaptiveRes ["sv << cfg_.session_id << "] ("sv << res_decision.reason
+                                << ") -> "sv << res_decision.width << 'x' << res_decision.height
+                                << " (base "sv << res_decision.base_width << 'x' << res_decision.base_height << ')';
+                schedule_adaptive_scale(
+                  res_decision.width,
+                  res_decision.height,
+                  res_decision.base_width,
+                  res_decision.base_height,
+                  res_decision.scaled,
+                  res_decision.reason
+                );
               }
             }
           } else if (type == "clipboard_text") {
@@ -2002,6 +2072,11 @@ namespace webrtc {
           int w = 0;
           int h = 0;
           double target_scale = 1.0;
+          bool is_adaptive_scale = false;
+          int adaptive_base_w = 0;
+          int adaptive_base_h = 0;
+          bool adaptive_scaled = false;
+          std::string adaptive_reason;
           {
             std::unique_lock lk {resize_mutex_};
             resize_cv_.wait(lk, [this]() {
@@ -2013,9 +2088,16 @@ namespace webrtc {
             w = pending_resize_w_;
             h = pending_resize_h_;
             target_scale = pending_resize_scale_.value_or(cfg_.scale);
+            is_adaptive_scale = pending_resize_is_adaptive_;
+            adaptive_base_w = pending_adaptive_base_w_;
+            adaptive_base_h = pending_adaptive_base_h_;
+            adaptive_scaled = pending_adaptive_scaled_;
+            adaptive_reason = std::move(pending_adaptive_reason_);
             pending_resize_w_ = 0;
             pending_resize_h_ = 0;
             pending_resize_scale_.reset();
+            pending_resize_is_adaptive_ = false;
+            pending_adaptive_reason_.clear();
             has_pending_resize_ = false;
           }
           auto ss = lock_stream_session();
@@ -2025,10 +2107,42 @@ namespace webrtc {
           if (!ss) {
             continue;
           }
+          if (is_adaptive_scale) {
+            const bool ok = stream::session::scale_encode_resolution(*ss, w, h);
+            if (!ok) {
+              std::lock_guard alg {adaptive_res_mutex_};
+              adaptive_res_.reset_to_base();
+              const auto base = adaptive_res_.base_step();
+              w = base.width;
+              h = base.height;
+              adaptive_scaled = false;
+            }
+            if (closed_.load(std::memory_order_acquire)) {
+              return;
+            }
+            send_control_json({
+              {"type", "adaptive_resolution"},
+              {"ok", ok},
+              {"enabled", enable_adaptive_resolution_.load(std::memory_order_acquire)},
+              {"scaled", ok && adaptive_scaled},
+              {"width", w},
+              {"height", h},
+              {"baseWidth", adaptive_base_w},
+              {"baseHeight", adaptive_base_h},
+              {"reason", adaptive_reason},
+            });
+            continue;
+          }
           const bool ok = stream::session::resize_session(*ss, w, h, target_scale);
           if (ok) {
-            std::lock_guard lg {resize_mutex_};
-            cfg_.scale = target_scale;
+            {
+              std::lock_guard lg {resize_mutex_};
+              cfg_.scale = target_scale;
+            }
+            {
+              std::lock_guard alg {adaptive_res_mutex_};
+              adaptive_res_.set_base_resolution(w, h);
+            }
           }
           if (closed_.load(std::memory_order_acquire)) {
             return;
@@ -2063,6 +2177,42 @@ namespace webrtc {
           if (scale.has_value()) {
             pending_resize_scale_ = *scale;
           }
+          pending_resize_is_adaptive_ = false;
+          has_pending_resize_ = true;
+          if (!resize_thread_.joinable()) {
+            resize_thread_ = std::thread([this]() {
+              resize_loop();
+            });
+          }
+        }
+        resize_cv_.notify_one();
+      }
+
+      void schedule_adaptive_scale(
+        int width,
+        int height,
+        int base_width,
+        int base_height,
+        bool scaled,
+        std::string reason
+      ) {
+        {
+          std::lock_guard lg {resize_mutex_};
+          if (resize_stopping_ || closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+          // Never overwrite an explicit user virtual-display resize that is already queued.
+          if (has_pending_resize_ && !pending_resize_is_adaptive_) {
+            return;
+          }
+          pending_resize_w_ = width;
+          pending_resize_h_ = height;
+          pending_resize_scale_.reset();
+          pending_resize_is_adaptive_ = true;
+          pending_adaptive_base_w_ = base_width;
+          pending_adaptive_base_h_ = base_height;
+          pending_adaptive_scaled_ = scaled;
+          pending_adaptive_reason_ = std::move(reason);
           has_pending_resize_ = true;
           if (!resize_thread_.joinable()) {
             resize_thread_ = std::thread([this]() {
@@ -2166,6 +2316,11 @@ namespace webrtc {
       int pending_resize_w_ {0};
       int pending_resize_h_ {0};
       std::optional<double> pending_resize_scale_;
+      bool pending_resize_is_adaptive_ {false};
+      int pending_adaptive_base_w_ {0};
+      int pending_adaptive_base_h_ {0};
+      bool pending_adaptive_scaled_ {false};
+      std::string pending_adaptive_reason_;
       bool has_pending_resize_ {false};
       bool resize_stopping_ {false};
       std::thread resize_thread_;
@@ -2193,6 +2348,9 @@ namespace webrtc {
       std::chrono::steady_clock::time_point last_stats_log_ {};
 
       std::atomic<bool> enable_abr_ {false};
+      std::atomic<bool> enable_adaptive_resolution_ {false};
+      std::mutex adaptive_res_mutex_;
+      adaptive_resolution_controller_t adaptive_res_;
       std::atomic<std::uint64_t> disconnect_gen_ {0};
 
       void set_cursor_shape_sync(bool enabled) {
@@ -2347,6 +2505,176 @@ namespace webrtc {
       return base;
     }
     return compute_effective_locked();
+  }
+
+  std::vector<resolution_step_t> build_resolution_ladder(int base_width, int base_height) {
+    const int bw = std::clamp(base_width, 640, 7680) & ~1;
+    const int bh = std::clamp(base_height, 360, 4320) & ~1;
+    std::vector<resolution_step_t> ladder;
+    ladder.push_back(resolution_step_t {bw, bh});
+
+    const int base_short = std::min(bw, bh);
+    if (base_short <= 720) {
+      return ladder;
+    }
+
+    // Standard short-edge anchors keep 16:9, 16:10, ultrawide, and portrait aspect ratios clean
+    // while keeping text legible down to a 720p short-edge floor.
+    constexpr std::array<int, 4> kShortEdgeAnchors {1440, 1080, 900, 720};
+    int prev_short = base_short;
+    for (const int anchor : kShortEdgeAnchors) {
+      if (anchor >= prev_short) {
+        continue;
+      }
+      // Require at least ~15% short-edge reduction so adjacent steps are meaningfully distinct.
+      if (static_cast<double>(anchor) > static_cast<double>(prev_short) * 0.86) {
+        continue;
+      }
+      const double ratio = static_cast<double>(anchor) / static_cast<double>(base_short);
+      const int w = std::max(640, static_cast<int>(std::lround(static_cast<double>(bw) * ratio)) & ~1);
+      const int h = std::max(360, static_cast<int>(std::lround(static_cast<double>(bh) * ratio)) & ~1);
+      if (w >= ladder.back().width && h >= ladder.back().height) {
+        continue;
+      }
+      ladder.push_back(resolution_step_t {w, h});
+      prev_short = std::min(w, h);
+    }
+    return ladder;
+  }
+
+  int min_bitrate_kbps_for_resolution(int width, int height, int fps, bool is_hevc) noexcept {
+    const double mp = (static_cast<double>(std::max(width, 1)) * static_cast<double>(std::max(height, 1))) / 1'000'000.0;
+    const double fps_factor = std::clamp(static_cast<double>(std::max(fps, 1)) / 60.0, 0.65, 1.45);
+    const double codec_factor = is_hevc ? 0.72 : 1.0;
+    const int kbps = static_cast<int>(std::lround(mp * 1550.0 * fps_factor * codec_factor));
+    return std::max(1500, kbps);
+  }
+
+  adaptive_resolution_controller_t::adaptive_resolution_controller_t(
+    int base_width,
+    int base_height,
+    std::chrono::milliseconds down_hold,
+    std::chrono::milliseconds up_hold,
+    std::chrono::milliseconds cooldown
+  ):
+      down_hold_(down_hold),
+      up_hold_(up_hold),
+      cooldown_(cooldown),
+      ladder_(build_resolution_ladder(base_width, base_height)) {}
+
+  void adaptive_resolution_controller_t::set_base_resolution(int base_width, int base_height) {
+    ladder_ = build_resolution_ladder(base_width, base_height);
+    current_index_ = 0;
+    pending_dir_ = 0;
+    dir_since_ = {};
+    last_sample_ = {};
+    last_change_ = {};
+  }
+
+  void adaptive_resolution_controller_t::reset_to_base() noexcept {
+    current_index_ = 0;
+    pending_dir_ = 0;
+    dir_since_ = {};
+  }
+
+  resolution_step_t adaptive_resolution_controller_t::current_step() const noexcept {
+    if (ladder_.empty()) {
+      return {};
+    }
+    return ladder_[std::min(current_index_, ladder_.size() - 1)];
+  }
+
+  resolution_step_t adaptive_resolution_controller_t::base_step() const noexcept {
+    return ladder_.empty() ? resolution_step_t {} : ladder_.front();
+  }
+
+  adaptive_resolution_decision_t adaptive_resolution_controller_t::evaluate(
+    const adaptive_resolution_sample_t &sample,
+    std::chrono::steady_clock::time_point now
+  ) {
+    adaptive_resolution_decision_t out {};
+    const auto base = base_step();
+    const auto cur = current_step();
+    out.width = cur.width;
+    out.height = cur.height;
+    out.base_width = base.width;
+    out.base_height = base.height;
+    out.scaled = current_index_ > 0;
+
+    if (ladder_.size() <= 1) {
+      return out;
+    }
+
+    const int eff_kbps = (sample.remb_cap_kbps > 0 && sample.current_bitrate_kbps > 0) ?
+                           std::min(sample.current_bitrate_kbps, sample.remb_cap_kbps) :
+                           (sample.remb_cap_kbps > 0 ? sample.remb_cap_kbps : sample.current_bitrate_kbps);
+    const int down_threshold = min_bitrate_kbps_for_resolution(cur.width, cur.height, sample.target_fps, sample.is_hevc);
+    const bool bitrate_starved = eff_kbps > 0 && eff_kbps < down_threshold;
+    const bool bitrate_already_reduced =
+      sample.configured_bitrate_kbps <= 0 ||
+      sample.current_bitrate_kbps <= static_cast<int>(sample.configured_bitrate_kbps * 0.78);
+    const bool severe_congestion =
+      bitrate_already_reduced &&
+      (sample.packet_loss_pct >= 5.0 || (sample.jitter_ms >= 60.0 && sample.packet_loss_pct >= 2.0));
+    const bool can_downscale = current_index_ + 1 < ladder_.size();
+    const bool strained = can_downscale && (bitrate_starved || severe_congestion);
+
+    bool clear = false;
+    if (current_index_ > 0) {
+      const auto &higher = ladder_[current_index_ - 1];
+      const int higher_min = min_bitrate_kbps_for_resolution(higher.width, higher.height, sample.target_fps, sample.is_hevc);
+      // 45% hysteresis buffer above the higher tier's floor prevents fuzzy/sharp oscillation.
+      const int up_threshold = static_cast<int>(std::lround(static_cast<double>(higher_min) * 1.45));
+      const bool active_video = sample.fps >= std::min(15.0, static_cast<double>(std::max(sample.target_fps, 1)) * 0.4);
+      const bool clean_link = sample.packet_loss_pct <= 1.0 && sample.jitter_ms <= 35.0;
+      const bool plenty_budget = eff_kbps >= up_threshold;
+      clear = active_video && clean_link && plenty_budget;
+    }
+
+    const int dir = strained ? -1 : (clear ? 1 : 0);
+    // Reset timer if direction changed or feedback had a long gap (>4s) so idle gaps do not accumulate hold time.
+    const bool stale_gap = last_sample_ != std::chrono::steady_clock::time_point {} && (now - last_sample_) > 4s;
+    if (dir != pending_dir_ || dir == 0 || stale_gap || dir_since_ == std::chrono::steady_clock::time_point {}) {
+      pending_dir_ = dir;
+      dir_since_ = (dir != 0) ? now : std::chrono::steady_clock::time_point {};
+    }
+    last_sample_ = now;
+
+    if (dir == 0) {
+      return out;
+    }
+
+    const auto required_hold = (dir < 0) ? down_hold_ : up_hold_;
+    if ((now - dir_since_) < required_hold) {
+      return out;
+    }
+    if (last_change_ != std::chrono::steady_clock::time_point {}) {
+      const auto required_cooldown = (dir < 0) ? cooldown_ : std::max(cooldown_, up_hold_);
+      if ((now - last_change_) < required_cooldown) {
+        return out;
+      }
+    }
+
+    if (dir < 0 && current_index_ + 1 < ladder_.size()) {
+      ++current_index_;
+      out.reason = bitrate_starved ? "low_bitrate_downscale" : "congestion_downscale";
+    } else if (dir > 0 && current_index_ > 0) {
+      --current_index_;
+      out.reason = "network_recovered_upscale";
+    } else {
+      return out;
+    }
+
+    last_change_ = now;
+    pending_dir_ = 0;
+    dir_since_ = {};
+
+    const auto next = current_step();
+    out.changed = true;
+    out.width = next.width;
+    out.height = next.height;
+    out.scaled = current_index_ > 0;
+    return out;
   }
 
   audio_settings_t normalize_audio_settings(
@@ -3450,6 +3778,10 @@ namespace webrtc {
     sink_cfg.enable_mic = enable_mic_track;
     sink_cfg.enable_clipboard = req.enable_clipboard;
     sink_cfg.enable_abr = req.enable_abr;
+    sink_cfg.enable_adaptive_resolution = req.enable_adaptive_resolution;
+    sink_cfg.initial_width = width;
+    sink_cfg.initial_height = height;
+    sink_cfg.target_fps = fps;
     sink_cfg.scale = scale;
     sink_cfg.packetsize = packetsize;
     sink_cfg.initial_video_bitrate_kbps = stream_cfg.monitor.bitrate;

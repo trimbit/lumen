@@ -139,6 +139,12 @@ namespace stream {
     std::shared_ptr<input::input_t> get_input(session_t &session);
     void request_idr(session_t &session);
     bool resize_session(session_t &session, int &width_io, int &height_io, double &scale_io);
+    /**
+     * @brief Adjust capture/encode stream output dimensions without modifying the host virtual display mode.
+     *
+     * Used by weak-network adaptive resolution downscaling so desktop window layout never shifts.
+     */
+    bool scale_encode_resolution(session_t &session, int &width_io, int &height_io);
     std::string client_key(const session_t &session);
     std::optional<std::string> session_client_uuid(std::uint64_t launch_session_id);
     int current_total_bitrate_kbps(const session_t &session);

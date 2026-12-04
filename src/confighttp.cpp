@@ -1238,6 +1238,7 @@ namespace confighttp {
       offer_req.audio_silence_suppression = body.value("audioSilenceSuppression", true);
       offer_req.full_range = body.value("fullRange", false);
       offer_req.enable_abr = body.value("enableAbr", false);
+      offer_req.enable_adaptive_resolution = body.value("enableAdaptiveResolution", false);
       offer_req.force_relay = body.value("forceRelay", false);
       offer_req.packetsize = body.value("packetsize", 0);
     } catch (const std::exception &e) {

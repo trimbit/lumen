@@ -283,6 +283,17 @@
                   <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
                 </div>
 
+                <div class="form-check form-switch">
+                  <input
+                    id="play-enable-adaptive-res"
+                    class="form-check-input"
+                    type="checkbox"
+                    v-model="form.enableAdaptiveResolution"
+                    :disabled="connecting"
+                  />
+                  <label class="form-check-label" for="play-enable-adaptive-res">{{ $t('play.enable_adaptive_resolution') }}</label>
+                </div>
+
                 <div class="form-check form-switch" :title="serverConfig.hasTurnRelay ? '' : $t('play.force_relay_no_turn')">
                   <input
                     id="play-force-relay"
@@ -987,6 +998,14 @@
               @change="commitLiveBitrate"
             />
             <div class="play-drawer-chips">
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: form.enableAdaptiveResolution }"
+                @click="toggleLiveAdaptiveResolution(!form.enableAdaptiveResolution)"
+              >
+                {{ $t('play.adaptive_resolution_chip') }}
+              </button>
               <button type="button" class="play-chip" :class="{ active: form.dynamicResize }" @click="form.dynamicResize = !form.dynamicResize">
                 {{ $t('play.dynamic_resize') }}
               </button>
@@ -1533,6 +1552,7 @@ const DEFAULT_FORM = {
   codec: 'auto',
   fullRange: true,
   enableAbr: false,
+  enableAdaptiveResolution: false,
   forceRelay: false,
   dynamicResize: true,
   rendererMode: 'native',
@@ -1589,10 +1609,22 @@ const hudPos = reactive({ custom: false, x: 0, y: 10 });
 const hudDragging = ref(false);
 let hudDragSession = null;
 
+const adaptiveResState = reactive({
+  scaled: false,
+  width: 0,
+  height: 0,
+  baseWidth: 0,
+  baseHeight: 0,
+});
+
 const hudResolutionLabel = computed(() => {
   const w = stats.videoWidth || negotiated.value?.width || 0;
   const h = stats.videoHeight || negotiated.value?.height || 0;
-  return w && h ? `${w}×${h}` : '';
+  if (!w || !h) return '';
+  if (adaptiveResState.scaled && adaptiveResState.baseWidth > 0 && adaptiveResState.baseHeight > 0) {
+    return `${w}×${h} (↓${adaptiveResState.baseWidth}×${adaptiveResState.baseHeight})`;
+  }
+  return `${w}×${h}`;
 });
 
 const hudHasVisibleStats = computed(() => {
@@ -2029,6 +2061,7 @@ function loadSavedSettings() {
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
     if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
+    if (typeof saved.enableAdaptiveResolution === 'boolean') form.enableAdaptiveResolution = saved.enableAdaptiveResolution;
     if (typeof saved.forceRelay === 'boolean') form.forceRelay = saved.forceRelay;
     if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
     if (['webgl', 'native'].includes(saved.rendererMode)) form.rendererMode = saved.rendererMode;
@@ -2693,6 +2726,7 @@ async function startStream(opts = {}) {
       const prevScale = liveScale.value;
       const hasScale = typeof msg?.scale === 'number' && msg.scale >= 1.0 && msg.scale <= 2.0;
       if (msg?.ok) {
+        adaptiveResState.scaled = false;
         if (negotiated.value) {
           const next = { ...negotiated.value };
           if (msg.width > 0 && msg.height > 0) {
@@ -2743,6 +2777,31 @@ async function startStream(opts = {}) {
     onAbrChanged: (msg) => {
       if (typeof msg?.enabled === 'boolean') {
         form.enableAbr = msg.enabled;
+      }
+    },
+    onAdaptiveResolutionChanged: (msg) => {
+      if (typeof msg?.enabled === 'boolean') {
+        form.enableAdaptiveResolution = msg.enabled;
+      }
+      if (typeof msg?.scaled === 'boolean') {
+        const wasScaled = adaptiveResState.scaled;
+        adaptiveResState.scaled = msg.scaled;
+        adaptiveResState.width = msg.width || 0;
+        adaptiveResState.height = msg.height || 0;
+        adaptiveResState.baseWidth = msg.baseWidth || 0;
+        adaptiveResState.baseHeight = msg.baseHeight || 0;
+        if (msg.scaled && msg.width > 0 && msg.height > 0 && msg.baseWidth > 0 && msg.baseHeight > 0) {
+          showHudToast(
+            t('play.adaptive_resolution_scaled', {
+              w: msg.width,
+              h: msg.height,
+              bw: msg.baseWidth,
+              bh: msg.baseHeight,
+            }),
+          );
+        } else if (wasScaled && !msg.scaled && msg.width > 0 && msg.height > 0) {
+          showHudToast(t('play.adaptive_resolution_restored', { w: msg.width, h: msg.height }));
+        }
       }
     },
     onDisplaySwitched: (msg) => {
@@ -2843,6 +2902,7 @@ async function startStream(opts = {}) {
         audioSilenceSuppression: form.audioSilenceSuppression,
         fullRange: form.fullRange,
         enableAbr: form.enableAbr,
+      enableAdaptiveResolution: form.enableAdaptiveResolution,
         forceRelay: form.forceRelay && activeHasTurn,
         iceServers: activeIceServers,
         packetsize: form.packetsize,
@@ -3138,6 +3198,13 @@ function toggleLiveAbr(enabled) {
   form.enableAbr = Boolean(enabled);
   if (session?.setAbr(form.enableAbr)) {
     showHudToast(`ABR: ${form.enableAbr ? 'ON' : 'OFF'}`);
+  }
+}
+
+function toggleLiveAdaptiveResolution(enabled) {
+  form.enableAdaptiveResolution = Boolean(enabled);
+  if (session?.setAdaptiveResolution(form.enableAdaptiveResolution)) {
+    showHudToast(`${t('play.adaptive_resolution_chip')}: ${form.enableAdaptiveResolution ? 'ON' : 'OFF'}`);
   }
 }
 
@@ -3639,6 +3706,11 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   customOverlayRef.value?.releaseAllVirtualInputs();
   cursorShapeCache.clear();
   localCursorCss.value = 'auto';
+  adaptiveResState.scaled = false;
+  adaptiveResState.width = 0;
+  adaptiveResState.height = 0;
+  adaptiveResState.baseWidth = 0;
+  adaptiveResState.baseHeight = 0;
   if (session) {
     const active = session;
     session = null;

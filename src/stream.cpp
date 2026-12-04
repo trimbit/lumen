@@ -3839,6 +3839,41 @@ namespace stream {
       return true;
     }
 
+    bool scale_encode_resolution(session_t &session, int &width_io, int &height_io) {
+      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        return false;
+      }
+      // Coexistence safety: never alter shared capture dimensions while other clients are active.
+      if (stream::total_active_session_count() > 1) {
+        BOOST_LOG(info) << "Skipping adaptive encode resolution scale while multiple sessions are active"sv;
+        width_io = session.config.monitor.width;
+        height_io = session.config.monitor.height;
+        return false;
+      }
+
+      const int requested_w = (width_io > 0) ? width_io : session.config.monitor.width;
+      const int requested_h = (height_io > 0) ? height_io : session.config.monitor.height;
+      int width = std::clamp(requested_w, 640, 7680) & ~1;
+      int height = std::clamp(requested_h, 360, 4320) & ~1;
+      config::cap_stream_resolution(width, height);
+
+      if (width == session.config.monitor.width && height == session.config.monitor.height) {
+        width_io = width;
+        height_io = height;
+        return true;
+      }
+
+      session.config.monitor.width = width;
+      session.config.monitor.height = height;
+      width_io = width;
+      height_io = height;
+      session.mail->event<video::resize_t>(mail::video_resize)->raise(video::resize_t {width, height});
+      mail::man->event<video::resize_t>(mail::reinit_capture)->raise(video::resize_t {width, height});
+      return true;
+    }
+
     std::string client_key(const session_t &session) {
       return session.client_key;
     }

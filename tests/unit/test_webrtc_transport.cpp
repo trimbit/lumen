@@ -709,3 +709,145 @@ TEST(WebRtcTransportTest, HostCursorOverrideRestoresBaselineAndRespectsMultiSess
   EXPECT_FALSE(*after_s3);
 }
 
+TEST(WebRtcTransportTest, BuildResolutionLadderPreservesAspectAndFloor) {
+  const auto uhd = webrtc::build_resolution_ladder(3840, 2160);
+  ASSERT_EQ(uhd.size(), 5u);
+  EXPECT_EQ(uhd[0], (webrtc::resolution_step_t {3840, 2160}));
+  EXPECT_EQ(uhd[1], (webrtc::resolution_step_t {2560, 1440}));
+  EXPECT_EQ(uhd[2], (webrtc::resolution_step_t {1920, 1080}));
+  EXPECT_EQ(uhd[3], (webrtc::resolution_step_t {1600, 900}));
+  EXPECT_EQ(uhd[4], (webrtc::resolution_step_t {1280, 720}));
+
+  // 16:10 laptop/monitor preserves 16:10 aspect ratio down to 720p short edge
+  const auto qhd1610 = webrtc::build_resolution_ladder(2560, 1600);
+  ASSERT_GE(qhd1610.size(), 3u);
+  EXPECT_EQ(qhd1610.front(), (webrtc::resolution_step_t {2560, 1600}));
+  EXPECT_EQ(qhd1610.back(), (webrtc::resolution_step_t {1152, 720}));
+
+  // Portrait mobile screen scales by short edge cleanly
+  const auto portrait = webrtc::build_resolution_ladder(1080, 1920);
+  ASSERT_EQ(portrait.size(), 3u);
+  EXPECT_EQ(portrait[0], (webrtc::resolution_step_t {1080, 1920}));
+  EXPECT_EQ(portrait[1], (webrtc::resolution_step_t {900, 1600}));
+  EXPECT_EQ(portrait[2], (webrtc::resolution_step_t {720, 1280}));
+
+  // 720p base stays single step (does not downscale below legible text floor)
+  const auto hd = webrtc::build_resolution_ladder(1280, 720);
+  ASSERT_EQ(hd.size(), 1u);
+}
+
+TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWithHysteresis) {
+  using namespace std::chrono_literals;
+  webrtc::adaptive_resolution_controller_t ctrl(2560, 1440, 3000ms, 10000ms, 5000ms);
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Normal mobile/VPN jitter (30ms) with plenty of bitrate must NOT trigger downscale.
+  for (int sec = 0; sec <= 5; ++sec) {
+    const auto d = ctrl.evaluate(
+      webrtc::adaptive_resolution_sample_t {
+        .current_bitrate_kbps = 12000,
+        .configured_bitrate_kbps = 20000,
+        .remb_cap_kbps = 15000,
+        .packet_loss_pct = 0.5,
+        .jitter_ms = 30.0,
+        .fps = 60.0,
+        .target_fps = 60,
+        .is_hevc = true,
+      },
+      t0 + std::chrono::seconds(sec)
+    );
+    EXPECT_FALSE(d.changed);
+    EXPECT_FALSE(ctrl.is_scaled());
+  }
+
+  // Sustained low bitrate (2.5 Mbps for 1440p HEVC) for >= 3s triggers downscale to 1080p.
+  webrtc::adaptive_resolution_decision_t down {};
+  for (int sec = 6; sec <= 10; ++sec) {
+    down = ctrl.evaluate(
+      webrtc::adaptive_resolution_sample_t {
+        .current_bitrate_kbps = 2500,
+        .configured_bitrate_kbps = 20000,
+        .remb_cap_kbps = 2500,
+        .packet_loss_pct = 1.0,
+        .jitter_ms = 20.0,
+        .fps = 58.0,
+        .target_fps = 60,
+        .is_hevc = true,
+      },
+      t0 + std::chrono::seconds(sec)
+    );
+    if (down.changed) {
+      break;
+    }
+  }
+  ASSERT_TRUE(down.changed);
+  EXPECT_TRUE(down.scaled);
+  EXPECT_EQ(down.width, 1920);
+  EXPECT_EQ(down.height, 1080);
+  EXPECT_EQ(down.base_width, 2560);
+  EXPECT_EQ(down.base_height, 1440);
+
+  // Bitrate hovering right at 1440p floor (4.5 Mbps) must NOT bounce back up due to 45% hysteresis.
+  for (int sec = 15; sec <= 30; ++sec) {
+    const auto stay = ctrl.evaluate(
+      webrtc::adaptive_resolution_sample_t {
+        .current_bitrate_kbps = 4500,
+        .configured_bitrate_kbps = 20000,
+        .remb_cap_kbps = 4500,
+        .packet_loss_pct = 0.0,
+        .jitter_ms = 15.0,
+        .fps = 60.0,
+        .target_fps = 60,
+        .is_hevc = true,
+      },
+      t0 + std::chrono::seconds(sec)
+    );
+    EXPECT_FALSE(stay.changed);
+  }
+  EXPECT_TRUE(ctrl.is_scaled());
+
+  // Idle screen (0 fps) with high bitrate must NOT upscale prematurely.
+  for (int sec = 31; sec <= 45; ++sec) {
+    const auto idle = ctrl.evaluate(
+      webrtc::adaptive_resolution_sample_t {
+        .current_bitrate_kbps = 18000,
+        .configured_bitrate_kbps = 20000,
+        .remb_cap_kbps = 18000,
+        .packet_loss_pct = 0.0,
+        .jitter_ms = 10.0,
+        .fps = 1.0,
+        .target_fps = 60,
+        .is_hevc = true,
+      },
+      t0 + std::chrono::seconds(sec)
+    );
+    EXPECT_FALSE(idle.changed);
+  }
+
+  // Active clean stream with ample bandwidth (>= 1.45x 1440p floor) for >= 10s recovers to 2560x1440.
+  webrtc::adaptive_resolution_decision_t up {};
+  for (int sec = 46; sec <= 60; ++sec) {
+    up = ctrl.evaluate(
+      webrtc::adaptive_resolution_sample_t {
+        .current_bitrate_kbps = 12000,
+        .configured_bitrate_kbps = 20000,
+        .remb_cap_kbps = 12000,
+        .packet_loss_pct = 0.2,
+        .jitter_ms = 22.0,
+        .fps = 60.0,
+        .target_fps = 60,
+        .is_hevc = true,
+      },
+      t0 + std::chrono::seconds(sec)
+    );
+    if (up.changed) {
+      break;
+    }
+  }
+  ASSERT_TRUE(up.changed);
+  EXPECT_FALSE(up.scaled);
+  EXPECT_EQ(up.width, 2560);
+  EXPECT_EQ(up.height, 1440);
+}
+
+
