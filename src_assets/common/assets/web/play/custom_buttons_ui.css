@@ -1,0 +1,230 @@
+/* Shared controls & floating-panel primitives for CustomButtonsOverlay subcomponents.
+ * Imported once by CustomButtonsOverlay.vue; panel-specific layout stays scoped inside each child SFC.
+ */
+
+.cb-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(203, 213, 225, 0.62);
+  padding: 2px 1px;
+  cursor: grab !important;
+  flex-shrink: 0;
+  transition: color 120ms ease;
+}
+
+.cb-drag-handle:hover {
+  color: #f8fafc;
+}
+
+.cb-drag-header {
+  cursor: grab !important;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cb-drag-icon {
+  color: rgba(203, 213, 225, 0.6);
+  flex-shrink: 0;
+}
+
+.cb-panel-dragging {
+  opacity: 0.82 !important;
+  border-color: var(--play-border-accent-strong) !important;
+  cursor: grabbing !important;
+}
+
+.cb-panel-dragging .cb-drag-handle,
+.cb-panel-dragging .cb-drag-header {
+  cursor: grabbing !important;
+}
+
+.cb-bar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--play-border);
+}
+
+.cb-tbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 27px;
+  min-width: 27px;
+  padding: 0 7px;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border);
+  background: var(--play-surface-control);
+  color: var(--play-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer !important;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cb-tbtn:hover:not(:disabled) {
+  background: var(--play-surface-control-hover);
+}
+
+.cb-tbtn.active {
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-text);
+}
+
+.cb-tbtn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed !important;
+}
+
+.cb-tbtn-accent {
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
+}
+
+.cb-tbtn-done {
+  background: rgba(22, 163, 74, 0.85);
+  border-color: rgba(134, 239, 172, 0.55);
+  color: #ffffff;
+}
+
+.cb-tbtn-cancel {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(203, 213, 225, 0.28);
+  color: #e2e8f0;
+}
+
+.cb-tbtn-cancel:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(252, 165, 165, 0.55);
+  color: #ffffff;
+}
+
+.cb-tbtn-danger {
+  color: #fca5a5;
+}
+
+.cb-tbtn-danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.7);
+  color: #ffffff;
+}
+
+.cb-select,
+.cb-input {
+  height: 27px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-input);
+  color: var(--play-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.cb-select:focus,
+.cb-input:focus {
+  border-color: var(--play-accent);
+}
+
+.cb-range {
+  width: 110px;
+  accent-color: var(--play-accent);
+  cursor: pointer !important;
+}
+
+.cb-range-sm {
+  width: 62px;
+}
+
+.cb-ins-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.cb-ins-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.cb-ins-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cb-ins-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cb-ins-row .cb-input,
+.cb-ins-row .cb-select {
+  width: 150px;
+}
+
+.cb-ins-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-ins-section .cb-input {
+  width: 100%;
+}
+
+.cb-ins-label {
+  color: #cbd5e1;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.cb-seg-wrap {
+  flex-wrap: wrap;
+}
+
+.cb-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer !important;
+}
+
+.cb-seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed !important;
+}
+
+.cb-seg-btn.active {
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
+}
+
+@media (max-width: 768px) {
+  .cb-tbtn-text {
+    display: none;
+  }
+}
