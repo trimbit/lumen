@@ -465,3 +465,127 @@ export function hasAnyVisibleStat(config) {
   if (!config || !config.stats) return false;
   return ALL_STAT_IDS.some((id) => Boolean(config.stats[id]));
 }
+
+export const HUD_STAT_DIGIT_BOUNDS = {
+  fps: { min: 3, max: 4 },
+  bitrate: { min: 2, max: 4 },
+  bitrateTarget: { min: 2, max: 3 },
+  rtt: { min: 2, max: 4 },
+  decode: { min: 2, max: 3 },
+  loss: { min: 2, max: 3 },
+};
+
+function finiteOrZero(val) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function integerCharLength(formatted) {
+  if (typeof formatted !== 'string' || !formatted.length) return 1;
+  const dotIdx = formatted.indexOf('.');
+  return dotIdx >= 0 ? dotIdx : formatted.length;
+}
+
+function clampDigits(val, bounds) {
+  return clamp(Math.trunc(val), bounds.min, bounds.max);
+}
+
+export function formatHudStats(stats = {}, liveBitrateMbps = 0) {
+  const fps = Math.round(finiteOrZero(stats.fps));
+  const bitrateMbps = finiteOrZero(stats.bitrateMbps);
+  const liveBitrate = Math.round(finiteOrZero(liveBitrateMbps));
+  const rttMs = finiteOrZero(stats.rttMs);
+  const decodeMs = finiteOrZero(stats.decodeMs);
+  const lossPct = finiteOrZero(stats.lossPct);
+  return {
+    fps: String(fps),
+    bitrate: bitrateMbps.toFixed(1),
+    bitrateTarget: String(liveBitrate),
+    rttCompact: rttMs.toFixed(0),
+    rttExpanded: rttMs.toFixed(1),
+    decode: decodeMs.toFixed(1),
+    loss: lossPct.toFixed(1),
+  };
+}
+
+export function createHudStatWidthState() {
+  return {
+    fps: HUD_STAT_DIGIT_BOUNDS.fps.min,
+    bitrate: HUD_STAT_DIGIT_BOUNDS.bitrate.min,
+    bitrateTarget: HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min,
+    rtt: HUD_STAT_DIGIT_BOUNDS.rtt.min,
+    decode: HUD_STAT_DIGIT_BOUNDS.decode.min,
+    loss: HUD_STAT_DIGIT_BOUNDS.loss.min,
+  };
+}
+
+export function updateHudStatWidthState(
+  state,
+  formatted,
+  { configuredBitrateMbps = 0, liveBitrateMbps = 0 } = {}
+) {
+  if (!state || !formatted) return state;
+  const peakTarget = Math.max(finiteOrZero(configuredBitrateMbps), finiteOrZero(liveBitrateMbps));
+  const bitrateFloor = peakTarget >= 80 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrate.min;
+  const targetFloor = peakTarget >= 100 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min;
+
+  state.fps = clampDigits(
+    Math.max(state.fps, integerCharLength(formatted.fps)),
+    HUD_STAT_DIGIT_BOUNDS.fps
+  );
+  state.bitrate = clampDigits(
+    Math.max(state.bitrate, bitrateFloor, integerCharLength(formatted.bitrate)),
+    HUD_STAT_DIGIT_BOUNDS.bitrate
+  );
+  state.bitrateTarget = clampDigits(
+    Math.max(state.bitrateTarget, targetFloor, integerCharLength(formatted.bitrateTarget)),
+    HUD_STAT_DIGIT_BOUNDS.bitrateTarget
+  );
+  state.rtt = clampDigits(
+    Math.max(
+      state.rtt,
+      integerCharLength(formatted.rttCompact),
+      integerCharLength(formatted.rttExpanded)
+    ),
+    HUD_STAT_DIGIT_BOUNDS.rtt
+  );
+  state.decode = clampDigits(
+    Math.max(state.decode, integerCharLength(formatted.decode)),
+    HUD_STAT_DIGIT_BOUNDS.decode
+  );
+  state.loss = clampDigits(
+    Math.max(state.loss, integerCharLength(formatted.loss)),
+    HUD_STAT_DIGIT_BOUNDS.loss
+  );
+  return state;
+}
+
+export function buildHudStatReserves(
+  state,
+  { configuredBitrateMbps = 0, liveBitrateMbps = 0 } = {}
+) {
+  const s = state || createHudStatWidthState();
+  const peakTarget = Math.max(finiteOrZero(configuredBitrateMbps), finiteOrZero(liveBitrateMbps));
+  const fpsDigits = clampDigits(s.fps, HUD_STAT_DIGIT_BOUNDS.fps);
+  const bitrateDigits = clampDigits(
+    Math.max(s.bitrate, peakTarget >= 80 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrate.min),
+    HUD_STAT_DIGIT_BOUNDS.bitrate
+  );
+  const targetDigits = clampDigits(
+    Math.max(s.bitrateTarget, peakTarget >= 100 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min),
+    HUD_STAT_DIGIT_BOUNDS.bitrateTarget
+  );
+  const rttDigits = clampDigits(s.rtt, HUD_STAT_DIGIT_BOUNDS.rtt);
+  const decodeDigits = clampDigits(s.decode, HUD_STAT_DIGIT_BOUNDS.decode);
+  const lossDigits = clampDigits(s.loss, HUD_STAT_DIGIT_BOUNDS.loss);
+
+  return {
+    fps: '8'.repeat(fpsDigits),
+    bitrate: `${'8'.repeat(bitrateDigits)}.8`,
+    bitrateTarget: '8'.repeat(targetDigits),
+    rttCompact: '8'.repeat(rttDigits),
+    rttExpanded: `${'8'.repeat(rttDigits)}.8`,
+    decode: `${'8'.repeat(decodeDigits)}.8`,
+    loss: `${'8'.repeat(lossDigits)}.8`,
+  };
+}

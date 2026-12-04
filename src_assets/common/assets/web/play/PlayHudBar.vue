@@ -45,13 +45,32 @@
       <span v-if="hudConfig.showStatusDot" class="play-status-dot" :class="connectionDotClass"></span>
       <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
       <span v-if="hudConfig.stats.resolution && hudResolutionLabel" class="play-hud-stat-mini">{{ hudResolutionLabel }}</span>
-      <span v-if="hudConfig.stats.fps" class="play-hud-stat-mini">{{ Math.round(stats.fps) }} fps</span>
-      <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-mini">
-        {{ stats.bitrateMbps.toFixed(1) }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
+      <span v-if="hudConfig.stats.fps" class="play-hud-stat-mini play-hud-stat-slot">
+        <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.fps }} fps</span>
+        <span>{{ formattedStats.fps }} fps</span>
       </span>
-      <span v-if="hudConfig.stats.rtt" class="play-hud-stat-mini">{{ stats.rttMs.toFixed(0) }} ms</span>
-      <span v-if="hudConfig.stats.decode" class="play-hud-stat-mini">dec {{ stats.decodeMs.toFixed(1) }} ms</span>
-      <span v-if="hudConfig.stats.loss" class="play-hud-stat-mini">loss {{ stats.lossPct.toFixed(1) }}%</span>
+      <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-mini play-hud-stat-slot">
+        <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.bitrate }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target">/{{ hudStatReserves.bitrateTarget }}</span> Mbps</span>
+        <span>{{ formattedStats.bitrate }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps</span>
+      </span>
+      <span v-if="hudConfig.stats.rtt" class="play-hud-stat-mini play-hud-stat-slot">
+        <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.rttCompact }} ms</span>
+        <span>{{ formattedStats.rttCompact }} ms</span>
+      </span>
+      <span v-if="hudConfig.stats.decode" class="play-hud-stat-mini play-hud-stat-prefixed">
+        <span>dec</span>
+        <span class="play-hud-stat-slot">
+          <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.decode }} ms</span>
+          <span>{{ formattedStats.decode }} ms</span>
+        </span>
+      </span>
+      <span v-if="hudConfig.stats.loss" class="play-hud-stat-mini play-hud-stat-prefixed">
+        <span>loss</span>
+        <span class="play-hud-stat-slot">
+          <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.loss }}%</span>
+          <span>{{ formattedStats.loss }}%</span>
+        </span>
+      </span>
       <button
         v-if="viewportScale > 1.02"
         type="button"
@@ -109,13 +128,32 @@
       <div v-if="hudHasVisibleStats" class="play-hud-stats" :title="negotiatedSummary">
         <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
         <span v-if="hudConfig.stats.resolution && hudResolutionLabel"><strong>{{ hudResolutionLabel }}</strong></span>
-        <span v-if="hudConfig.stats.fps"><strong>{{ Math.round(stats.fps) }}</strong> fps</span>
-        <span v-if="hudConfig.stats.bitrate">
-          <strong>{{ stats.bitrateMbps.toFixed(1) }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ liveBitrateMbps }}</span> Mbps
+        <span v-if="hudConfig.stats.fps" class="play-hud-stat-slot">
+          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.fps }}</strong> fps</span>
+          <span><strong>{{ formattedStats.fps }}</strong> fps</span>
         </span>
-        <span v-if="hudConfig.stats.rtt"><strong>{{ stats.rttMs.toFixed(1) }}</strong> ms</span>
-        <span v-if="hudConfig.stats.decode">dec <strong>{{ stats.decodeMs.toFixed(1) }}</strong> ms</span>
-        <span v-if="hudConfig.stats.loss">loss <strong>{{ stats.lossPct.toFixed(1) }}</strong>%</span>
+        <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-slot">
+          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.bitrate }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target">/{{ hudStatReserves.bitrateTarget }}</span> Mbps</span>
+          <span><strong>{{ formattedStats.bitrate }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps</span>
+        </span>
+        <span v-if="hudConfig.stats.rtt" class="play-hud-stat-slot">
+          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.rttExpanded }}</strong> ms</span>
+          <span><strong>{{ formattedStats.rttExpanded }}</strong> ms</span>
+        </span>
+        <span v-if="hudConfig.stats.decode" class="play-hud-stat-prefixed">
+          <span>dec</span>
+          <span class="play-hud-stat-slot">
+            <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.decode }}</strong> ms</span>
+            <span><strong>{{ formattedStats.decode }}</strong> ms</span>
+          </span>
+        </span>
+        <span v-if="hudConfig.stats.loss" class="play-hud-stat-prefixed">
+          <span>loss</span>
+          <span class="play-hud-stat-slot">
+            <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.loss }}</strong>%</span>
+            <span><strong>{{ formattedStats.loss }}</strong>%</span>
+          </span>
+        </span>
       </div>
 
       <span v-if="hudHasVisibleStats" class="play-hud-sep"></span>
@@ -366,7 +404,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   Activity,
   ChevronDown,
@@ -389,7 +427,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-vue-next';
-import { hasAnyVisibleStat } from './hud_config.js';
+import {
+  buildHudStatReserves,
+  createHudStatWidthState,
+  formatHudStats,
+  hasAnyVisibleStat,
+  updateHudStatWidthState,
+} from './hud_config.js';
 import { clampHudRectPosition } from './play_settings.js';
 
 const props = defineProps({
@@ -455,6 +499,28 @@ const emit = defineEmits([
 const hudRef = ref(null);
 const hudDragging = ref(false);
 let hudDragSession = null;
+
+const statWidthState = reactive(createHudStatWidthState());
+
+const formattedStats = computed(() => formatHudStats(props.stats, props.liveBitrateMbps));
+
+watch(
+  [formattedStats, () => props.form?.bitrateMbps, () => props.liveBitrateMbps],
+  ([formatted, configuredBitrateMbps, liveBitrateMbps]) => {
+    updateHudStatWidthState(statWidthState, formatted, {
+      configuredBitrateMbps,
+      liveBitrateMbps,
+    });
+  },
+  { immediate: true }
+);
+
+const hudStatReserves = computed(() =>
+  buildHudStatReserves(statWidthState, {
+    configuredBitrateMbps: props.form?.bitrateMbps,
+    liveBitrateMbps: props.liveBitrateMbps,
+  })
+);
 
 const hudResolutionLabel = computed(() => {
   const w = props.stats.videoWidth || props.negotiated?.width || 0;
@@ -773,6 +839,33 @@ defineExpose({
   white-space: nowrap;
 }
 
+.play-hud-stat-slot {
+  display: inline-grid;
+  align-items: baseline;
+  justify-items: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.play-hud-stat-slot > * {
+  grid-area: 1 / 1;
+}
+
+.play-hud-stat-ghost {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.play-hud-stat-prefixed {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.3em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .play-hud-target {
   color: rgba(248, 250, 252, 0.48);
   font-weight: 400;
@@ -917,6 +1010,7 @@ defineExpose({
   font-size: 11px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
+  min-width: min(54ch, calc(100vw - 24px));
 }
 
 .play-hud-vkeys-bar {

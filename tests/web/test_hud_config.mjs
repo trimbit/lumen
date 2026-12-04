@@ -15,14 +15,18 @@ import {
   PANEL_OPACITY_MIN,
   PLAY_ACCENT_THEMES,
   applyHudPreset,
+  buildHudStatReserves,
   buildPlayThemeVars,
   createDefaultHudConfig,
+  createHudStatWidthState,
+  formatHudStats,
   hasAnyVisibleStat,
   loadHudConfig,
   moveHudButton,
   normalizeHudConfig,
   resolveAccentHex,
   saveHudConfig,
+  updateHudStatWidthState,
 } from '../../src_assets/common/assets/web/play/hud_config.js';
 
 function createMemoryStorage() {
@@ -208,4 +212,116 @@ test('persistence round-trip and corrupt localStorage recovery', () => {
   storage.setItem(HUD_CONFIG_STORAGE_KEY, '{corrupt json');
   const recovered = loadHudConfig(storage);
   assert.deepEqual(recovered, createDefaultHudConfig());
+});
+
+test('HUD stat width reserves prevent jitter across digit transitions and ratchet monotonically', () => {
+  const widthState = createHudStatWidthState();
+
+  // Normal LAN/Wi-Fi fluctuations between 1-digit and 2/3-digit values keep identical reserves
+  const lowSample = formatHudStats(
+    { fps: 9, bitrateMbps: 0.4, rttMs: 2.3, decodeMs: 1.5, lossPct: 0.0 },
+    8
+  );
+  updateHudStatWidthState(widthState, lowSample, { configuredBitrateMbps: 20, liveBitrateMbps: 8 });
+  const reservesLow = buildHudStatReserves(widthState, {
+    configuredBitrateMbps: 20,
+    liveBitrateMbps: 8,
+  });
+
+  const midSample = formatHudStats(
+    { fps: 120, bitrateMbps: 24.8, rttMs: 18.7, decodeMs: 14.2, lossPct: 12.5 },
+    20
+  );
+  updateHudStatWidthState(widthState, midSample, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
+  const reservesMid = buildHudStatReserves(widthState, {
+    configuredBitrateMbps: 20,
+    liveBitrateMbps: 20,
+  });
+
+  assert.deepEqual(reservesLow, {
+    fps: '888',
+    bitrate: '88.8',
+    bitrateTarget: '88',
+    rttCompact: '88',
+    rttExpanded: '88.8',
+    decode: '88.8',
+    loss: '88.8',
+  });
+  assert.deepEqual(reservesMid, reservesLow);
+
+  // Rounding boundary (99.6 -> "100" in compact RTT) expands RTT once and latches
+  const rttBoundary = formatHudStats(
+    { fps: 60, bitrateMbps: 15.0, rttMs: 99.6, decodeMs: 2.0, lossPct: 0.0 },
+    20
+  );
+  assert.equal(rttBoundary.rttCompact, '100');
+  updateHudStatWidthState(widthState, rttBoundary, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
+  assert.equal(
+    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttCompact,
+    '888'
+  );
+  assert.equal(
+    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttExpanded,
+    '888.8'
+  );
+
+  // Dropping back below 100ms does NOT shrink the slot (no oscillation at 95 <-> 105 ms)
+  const rttBackDown = formatHudStats(
+    { fps: 60, bitrateMbps: 15.0, rttMs: 82.4, decodeMs: 2.0, lossPct: 0.0 },
+    20
+  );
+  updateHudStatWidthState(widthState, rttBackDown, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
+  assert.equal(
+    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttExpanded,
+    '888.8'
+  );
+});
+
+test('HUD stat reserves handle high bitrate configs, extreme spikes, and non-finite inputs', () => {
+  const highBitrateState = createHudStatWidthState();
+  const initialHighReserves = buildHudStatReserves(highBitrateState, {
+    configuredBitrateMbps: 120,
+    liveBitrateMbps: 120,
+  });
+  assert.equal(initialHighReserves.bitrate, '888.8');
+  assert.equal(initialHighReserves.bitrateTarget, '888');
+
+  // Extreme bogus spike is capped so the bar never permanently blows up
+  const glitchSample = formatHudStats(
+    { fps: 99999, bitrateMbps: 99999.9, rttMs: 99999.9, decodeMs: 99999.9, lossPct: 99999.9 },
+    99999
+  );
+  updateHudStatWidthState(highBitrateState, glitchSample, {
+    configuredBitrateMbps: 120,
+    liveBitrateMbps: 99999,
+  });
+  assert.deepEqual(
+    buildHudStatReserves(highBitrateState, { configuredBitrateMbps: 120, liveBitrateMbps: 120 }),
+    {
+      fps: '8888',
+      bitrate: '8888.8',
+      bitrateTarget: '888',
+      rttCompact: '8888',
+      rttExpanded: '8888.8',
+      decode: '888.8',
+      loss: '888.8',
+    }
+  );
+
+  // Non-finite values format safely to zero
+  assert.deepEqual(
+    formatHudStats(
+      { fps: NaN, bitrateMbps: Infinity, rttMs: undefined, decodeMs: null, lossPct: NaN },
+      NaN
+    ),
+    {
+      fps: '0',
+      bitrate: '0.0',
+      bitrateTarget: '0',
+      rttCompact: '0',
+      rttExpanded: '0.0',
+      decode: '0.0',
+      loss: '0.0',
+    }
+  );
 });
