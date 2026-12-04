@@ -33,7 +33,7 @@
 
 ### 各自维护、严禁覆盖的隔离边界
 - **Mac 独有**：`src_assets/common/assets/web/play.html`（通过 `<template #navbar><navbar /></template>` 挂载导航栏，保住单一 Vite 与 ~1.5s `--web-only` 构建）、`src/webrtc/webrtc_host.{h,cpp}`、macOS 虚拟屏 / VideoToolbox / Core Audio / 微动降帧 / 自研 ABR。
-- **Win 独有（脚本硬保护）**：`src_assets/common/play/src/{main.js,PlayNavbar.vue,play_base.css,play_i18n.js,play_session_guard.js}`、`tests/web/test_play_shell.mjs`、`src/webrtc/webrtc_host.{h,cpp}`、`src/webrtc/webrtc_abr.{h,cpp}`、`src/webrtc/clipboard_wire.{h,cpp}`、`src/confighttp/{webrtc,web_files,play}.{h,cpp}`、上游 NVENC / VDD / VRR 降帧与 `streaming/abr`。
+- **Win 独有（脚本硬保护）**：`src_assets/common/play/src/{main.js,PlayNavbar.vue,play_base.css,play_i18n.js,play_session_guard.js}`、`tests/web/test_play_shell.mjs`、`src/webrtc/webrtc_host.{h,cpp}`、`src/webrtc/clipboard_wire.{h,cpp}`、`src/confighttp/{webrtc,web_files,play}.{h,cpp}`、上游 NVENC / VDD / VRR 降帧与 `streaming/abr`。
 
 ---
 

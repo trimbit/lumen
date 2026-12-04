@@ -86,7 +86,6 @@ namespace webrtc {
   struct adaptive_resolution_sample_t {
     int current_bitrate_kbps = 0;
     int configured_bitrate_kbps = 0;
-    int remb_cap_kbps = 0;
     double packet_loss_pct = 0.0;
     double jitter_ms = 0.0;
     double fps = 0.0;

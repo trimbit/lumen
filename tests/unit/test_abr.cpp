@@ -74,26 +74,28 @@ TEST(AbrEngine, HandlesEmergencyDropCooldownProbeUpAndCleanup) {
   EXPECT_EQ(a3.new_bitrate_kbps, 25200);
   EXPECT_EQ(a3.reason, "fallback: emergency_drop");
 
-  // Clean feedback starts probing up only after cooldown (3s) and 2 stable ticks.
-  auto p1 = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 6s);
-  EXPECT_EQ(p1.new_bitrate_kbps, 0);
-  auto p2 = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 7s);
-  EXPECT_EQ(p2.new_bitrate_kbps, static_cast<int>(25200 * 1.05));
-  EXPECT_EQ(p2.reason, "fallback: probe_up");
+  // Clean feedback starts probing up after cooldown (3s) and 5 stable ticks (aligned with Foundation).
+  for (int i = 0; i < 4; ++i) {
+    auto p = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + std::chrono::seconds(6 + i * 3));
+    EXPECT_EQ(p.new_bitrate_kbps, 0);
+  }
+  auto p5 = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 18s);
+  EXPECT_EQ(p5.new_bitrate_kbps, static_cast<int>(25200 * 1.05));
+  EXPECT_EQ(p5.reason, "fallback: probe_up");
 
   // Manual slider update UP syncs state and raises ceiling up to host cap (60000).
   abr::update_current_bitrate(client, 80000, 60000);
-  auto at_cap = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 15s);
+  auto at_cap = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 25s);
   EXPECT_EQ(at_cap.new_bitrate_kbps, 0);
 
   // Drop from new manual ceiling (60000) reflects updated 60000 baseline rather than old 50000.
-  auto drop_from_new = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 16s);
+  auto drop_from_new = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 26s);
   EXPECT_EQ(drop_from_new.new_bitrate_kbps, static_cast<int>(60000 * 0.70));
 
   // Manual slider update DOWN (12000) lowers ceiling to 12000 so ABR does not override user downward.
   abr::update_current_bitrate(client, 12000, 60000);
-  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 25s).new_bitrate_kbps, 0);
-  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 26s).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 35s).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 38s).new_bitrate_kbps, 0);
 
   abr::cleanup(client);
   EXPECT_FALSE(abr::is_enabled(client));
@@ -111,9 +113,17 @@ TEST(AbrEngine, RespectsModesAndMinFloor) {
   abr::enable(client, cfg, 2500, 0);
 
   const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
-  // Emergency drop in low_latency (>3.5%): 2500 * 0.65 = 1625 -> clamped to 2000.
-  auto action = abr::process_feedback(client, {.packet_loss = 4.5}, t0);
+  // Emergency drop (>5%): 2500 * 0.70 = 1750 -> clamped to 2000.
+  auto action = abr::process_feedback(client, {.packet_loss = 6.0}, t0);
   EXPECT_EQ(action.new_bitrate_kbps, 2000);
+
+  // Low-bitrate +5% probe up (2000 -> 2100) must advance without deadlocking.
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0}, t0 + std::chrono::seconds(4 + i * 3)).new_bitrate_kbps, 0);
+  }
+  auto probe = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 16s);
+  EXPECT_EQ(probe.new_bitrate_kbps, 2100);
+  EXPECT_EQ(probe.reason, "fallback: probe_up");
 
   abr::cleanup(client);
 }
@@ -176,9 +186,11 @@ TEST(AbrHostCeiling, RecomputesAndRestoresClientRangeWhenHostCeilingChanges) {
   EXPECT_EQ(abr::current_bitrate(client), 30000);
   EXPECT_EQ(abr::current_range(omitted_client), (abr::bitrate_range_t {2000, 50000}));
 
-  // Clean feedback now probes up above the old 20000 ceiling.
-  (void) abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 8s);
-  const auto probe_after_raise = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 12s);
+  // Clean feedback now probes up above the old 20000 ceiling after 5 stable ticks.
+  for (int i = 0; i < 4; ++i) {
+    (void) abr::process_feedback(client, {.packet_loss = 0.0}, t0 + std::chrono::seconds(8 + i * 3));
+  }
+  const auto probe_after_raise = abr::process_feedback(client, {.packet_loss = 0.0}, t0 + 20s);
   EXPECT_GT(probe_after_raise.new_bitrate_kbps, 30000);
   EXPECT_LE(probe_after_raise.new_bitrate_kbps, 50000);
 
@@ -205,40 +217,30 @@ TEST(AbrHostCeiling, RecomputesAndRestoresClientRangeWhenHostCeilingChanges) {
   EXPECT_EQ(abr::current_bitrate(client), 70000);
   abr::apply_host_ceiling(45000);
   EXPECT_EQ(abr::current_bitrate(client), 45000);
-  const auto drop_after_cap = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 20s);
+  const auto drop_after_cap = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 30s);
   EXPECT_EQ(drop_after_cap.new_bitrate_kbps, static_cast<int>(45000 * 0.70));
 
   abr::cleanup(client);
   abr::cleanup(omitted_client);
 }
 
-TEST(AbrHostCeiling, PreservesWebRtcRembCapAcrossHostCeilingChanges) {
-  const std::string client = "test-remb-with-host-ceiling";
+TEST(AbrHostCeiling, IgnoresRttJitterWhenPacketLossIsZero) {
+  const std::string client = "test-rtt-jitter-ignored";
   abr::cleanup(client);
 
   abr::config_t cfg;
   cfg.enabled = true;
   cfg.min_bitrate_kbps = 2000;
-  cfg.max_bitrate_kbps = 20000;
-  cfg.client_min_kbps = 2000;
-  cfg.client_max_kbps = 50000;
+  cfg.max_bitrate_kbps = 50000;
   cfg.mode = abr::mode_e::balanced;
-  abr::enable(client, cfg, 20000, 20000);
-  abr::sync_bitrate(client, 11600, std::chrono::steady_clock::time_point {} + 5s);
+  abr::enable(client, cfg, 20000, 50000);
 
   const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
-  // Host raises ceiling to 50000, but browser REMB still caps probe_up at 12000.
-  abr::apply_host_ceiling(50000);
-  EXPECT_EQ(abr::current_range(client), (abr::bitrate_range_t {2000, 50000}));
-
-  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 12000}, t0);
-  const auto capped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 12000}, t0 + 4s);
-  EXPECT_EQ(capped.new_bitrate_kbps, 12000);
-
-  // When REMB recovers (0 / disabled), probe_up climbs freely above 12000 toward restored 50000 ceiling.
-  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 0}, t0 + 8s);
-  const auto uncapped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 0}, t0 + 12s);
-  EXPECT_GT(uncapped.new_bitrate_kbps, 12000);
+  // Wireless RTT spikes without packet loss must NOT drop bitrate (aligned with Foundation).
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 10.0}, t0).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 65.0}, t0 + 3s).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 140.0}, t0 + 6s).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::current_bitrate(client), 20000);
 
   abr::cleanup(client);
 }

@@ -76,7 +76,6 @@ namespace abr {
     double decode_fps = 0.0;
     int dropped_frames = 0;
     int current_bitrate_kbps = 0;
-    int remb_cap_kbps = 0;  ///< Optional browser RTCP REMB ceiling (kbps); 0 disables capping probe_up.
   };
 
   struct action_t {

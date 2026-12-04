@@ -219,38 +219,33 @@ TEST(WebRtcTransportTest, AbsSendTimeStampsAndUpdatesInPlace) {
   EXPECT_EQ(std::to_integer<std::uint8_t>(pkt[21]), 0x02u);
 }
 
-TEST(WebRtcTransportTest, AbrRttInflationTriggersBitrateReduction) {
-  const std::string client = "test-webrtc-rtt-client";
+TEST(WebRtcTransportTest, AbrFollowsFoundationPacketLossPolicyNotRttJitter) {
+  const std::string client = "test-webrtc-loss-abr-client";
   abr::cleanup(client);
 
   abr::config_t cfg;
   cfg.enabled = true;
   cfg.min_bitrate_kbps = 2000;
   cfg.max_bitrate_kbps = 40000;
-  cfg.mode = abr::mode_e::low_latency;
+  cfg.mode = abr::mode_e::balanced;
   abr::enable(client, cfg, 30000, 50000);
 
   const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
 
-  // Establish 10ms baseline RTT with 0% loss.
-  auto base = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 10.0}, t0);
-  EXPECT_EQ(base.new_bitrate_kbps, 0);
+  // Wireless RTT spikes with 0% loss must NOT trigger false bitrate drops.
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 10.0}, t0).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 60.0}, t0 + 3s).new_bitrate_kbps, 0);
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 120.0}, t0 + 6s).new_bitrate_kbps, 0);
 
-  // First inflated RTT tick (40ms): holds steady without probing up.
-  auto spike1 = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 40.0}, t0 + 1s);
-  EXPECT_EQ(spike1.new_bitrate_kbps, 0);
+  // Moderate packet loss (>2%) drops by 10% -> 27000 Kbps.
+  const auto mod = abr::process_feedback(client, {.packet_loss = 3.0, .rtt_ms = 25.0}, t0 + 9s);
+  EXPECT_EQ(mod.new_bitrate_kbps, 27000);
+  EXPECT_EQ(mod.reason, "fallback: moderate_drop");
 
-  // Second consecutive inflated RTT tick (42ms): triggers RTT inflation bitrate drop.
-  auto spike2 = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 42.0}, t0 + 2s);
-  EXPECT_LT(spike2.new_bitrate_kbps, 30000);
-  EXPECT_GT(spike2.new_bitrate_kbps, 0);
-  EXPECT_EQ(spike2.reason, "fallback: rtt_inflation");
-
-  // Severe RTT spike (120ms) bypasses cooldown with emergency drop.
-  auto severe = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 120.0}, t0 + 3s);
-  EXPECT_LT(severe.new_bitrate_kbps, spike2.new_bitrate_kbps);
-  EXPECT_GT(severe.new_bitrate_kbps, 0);
-  EXPECT_EQ(severe.reason, "fallback: rtt_emergency_drop");
+  // Emergency packet loss (>5%) drops immediately by 30% -> 18900 Kbps.
+  const auto emerg = abr::process_feedback(client, {.packet_loss = 6.0, .rtt_ms = 25.0}, t0 + 10s);
+  EXPECT_EQ(emerg.new_bitrate_kbps, 18900);
+  EXPECT_EQ(emerg.reason, "fallback: emergency_drop");
 
   abr::cleanup(client);
 }
@@ -415,48 +410,6 @@ TEST(WebRtcTransportTest, ParseRtcpRembBpsDecodesStandardPacketAndValidatesSsrc)
   const auto clamped = webrtc::parse_rtcp_remb_bps(huge.data(), huge.size(), 0x11223344u);
   ASSERT_TRUE(clamped.has_value());
   EXPECT_EQ(*clamped, 10'000'000'000ULL);
-}
-
-TEST(WebRtcTransportTest, RembControllerAndAbrCoordination) {
-  const auto t0 = std::chrono::steady_clock::now();
-  webrtc::remb_controller_t ctrl(3000ms, 500ms);
-  ctrl.mark_started(t0);
-
-  // During 3s warmup, even low REMB must not drop bitrate.
-  const auto d_warm = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 15000.0, t0 + 1000ms);
-  EXPECT_EQ(d_warm.new_bitrate_kbps, 0);
-  EXPECT_EQ(ctrl.fresh_cap_kbps(t0 + 1000ms), 0);
-
-  // After warmup, idle screen (low actual send rate) must not falsely drop bitrate.
-  const auto d_idle = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 400.0, t0 + 3500ms);
-  EXPECT_EQ(d_idle.new_bitrate_kbps, 0);
-
-  // Under real load (sending near REMB ceiling), REMB immediately cuts bitrate with 10% headroom.
-  const auto d_drop = ctrl.on_remb(4'000'000ULL, 20000, 2000, 20000, 4500.0, t0 + 4000ms);
-  EXPECT_EQ(d_drop.new_bitrate_kbps, 3600);
-
-  // Within 500ms cooldown, another REMB is suppressed.
-  const auto d_cool = ctrl.on_remb(3'000'000ULL, 3600, 2000, 20000, 3500.0, t0 + 4200ms);
-  EXPECT_EQ(d_cool.new_bitrate_kbps, 0);
-
-  // Verify ABR sync_bitrate preserves original ceiling (20 Mbps) while respecting fresh REMB cap.
-  const std::string client = "webrtc-remb-abr-test";
-  abr::cleanup(client);
-  abr::enable(client, {.enabled = true, .min_bitrate_kbps = 2000, .max_bitrate_kbps = 20000, .mode = abr::mode_e::balanced}, 20000, 20000);
-  abr::sync_bitrate(client, d_drop.new_bitrate_kbps, t0 + 4000ms);
-
-  // Stable ticks with low REMB cap (4000 kbps) should not overshoot the REMB cap.
-  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 4000}, t0 + 8000ms);
-  const auto probe_capped = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 4000}, t0 + 12000ms);
-  EXPECT_GT(probe_capped.new_bitrate_kbps, d_drop.new_bitrate_kbps);
-  EXPECT_LE(probe_capped.new_bitrate_kbps, 4000);
-
-  // Once REMB recovers (cap removed / high), ABR can climb back above 4000 kbps because max_bitrate_kbps stayed 20000.
-  (void) abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 20000}, t0 + 16000ms);
-  const auto probe_recover = abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 20.0, .remb_cap_kbps = 20000}, t0 + 20000ms);
-  EXPECT_GT(probe_recover.new_bitrate_kbps, probe_capped.new_bitrate_kbps);
-
-  abr::cleanup(client);
 }
 
 TEST(WebRtcTransportTest, AudioRtpClockPreservesCadenceAndResyncsAfterSilenceGap) {
@@ -747,7 +700,6 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
       webrtc::adaptive_resolution_sample_t {
         .current_bitrate_kbps = 12000,
         .configured_bitrate_kbps = 20000,
-        .remb_cap_kbps = 15000,
         .packet_loss_pct = 0.5,
         .jitter_ms = 30.0,
         .fps = 60.0,
@@ -767,7 +719,6 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
       webrtc::adaptive_resolution_sample_t {
         .current_bitrate_kbps = 2500,
         .configured_bitrate_kbps = 20000,
-        .remb_cap_kbps = 2500,
         .packet_loss_pct = 1.0,
         .jitter_ms = 20.0,
         .fps = 58.0,
@@ -793,7 +744,6 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
       webrtc::adaptive_resolution_sample_t {
         .current_bitrate_kbps = 4500,
         .configured_bitrate_kbps = 20000,
-        .remb_cap_kbps = 4500,
         .packet_loss_pct = 0.0,
         .jitter_ms = 15.0,
         .fps = 60.0,
@@ -812,7 +762,6 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
       webrtc::adaptive_resolution_sample_t {
         .current_bitrate_kbps = 18000,
         .configured_bitrate_kbps = 20000,
-        .remb_cap_kbps = 18000,
         .packet_loss_pct = 0.0,
         .jitter_ms = 10.0,
         .fps = 1.0,
@@ -831,7 +780,6 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
       webrtc::adaptive_resolution_sample_t {
         .current_bitrate_kbps = 12000,
         .configured_bitrate_kbps = 20000,
-        .remb_cap_kbps = 12000,
         .packet_loss_pct = 0.2,
         .jitter_ms = 22.0,
         .fps = 60.0,

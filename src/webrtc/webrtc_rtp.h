@@ -115,55 +115,6 @@ namespace webrtc {
     std::size_t size
   );
 
-  struct remb_decision_t {
-    int new_bitrate_kbps = 0;
-    int smoothed_remb_kbps = 0;
-  };
-
-  /**
-   * @brief Congestion-aware REMB controller that reacts rapidly to real bandwidth drops
-   *        while guarding against cold-start ramp-up and idle-screen false positives.
-   */
-  class remb_controller_t {
-  public:
-    explicit remb_controller_t(
-      std::chrono::milliseconds warmup = std::chrono::milliseconds(3000),
-      std::chrono::milliseconds cooldown = std::chrono::milliseconds(500)
-    );
-
-    void mark_started(std::chrono::steady_clock::time_point now);
-
-    remb_decision_t on_remb(
-      std::uint64_t remb_bps,
-      int current_bitrate_kbps,
-      int min_bitrate_kbps,
-      int max_bitrate_kbps,
-      double recent_send_kbps,
-      std::chrono::steady_clock::time_point now
-    );
-
-    [[nodiscard]] int fresh_cap_kbps(
-      std::chrono::steady_clock::time_point now,
-      std::chrono::milliseconds max_age = std::chrono::milliseconds(3000)
-    ) const;
-
-    [[nodiscard]] int last_remb_kbps() const noexcept {
-      return last_raw_kbps_;
-    }
-
-  private:
-    std::chrono::milliseconds warmup_;
-    std::chrono::milliseconds cooldown_;
-    bool started_ = false;
-    std::chrono::steady_clock::time_point start_time_ {};
-    bool has_remb_ = false;
-    std::chrono::steady_clock::time_point last_remb_time_ {};
-    bool has_adjusted_ = false;
-    std::chrono::steady_clock::time_point last_adjust_time_ {};
-    double smoothed_kbps_ = 0.0;
-    int last_raw_kbps_ = 0;
-  };
-
   /**
    * @brief Pre-sequence frame admission decision.
    */

@@ -3460,7 +3460,7 @@ namespace stream {
         cfg.max_bitrate_kbps = raw_client_kbps;
         cfg.client_min_kbps = 0;
         cfg.client_max_kbps = raw_client_kbps;
-        cfg.mode = session.webrtc ? abr::mode_e::low_latency : abr::mode_e::balanced;
+        cfg.mode = abr::mode_e::balanced;
         abr::enable(
           session.client_key,
           cfg,

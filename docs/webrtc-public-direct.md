@@ -1,7 +1,7 @@
 # WebRTC (`/play`) 公网直连设计备忘
 
 > **状态：核心传输层已落地，公网安全隔离与路由部署按需启用**
-> - ✅ **已落地**：后端可配置 `webrtc_ice_servers` / `webrtc_turn_username` / `webrtc_turn_password` / `webrtc_turn_secret`（Coturn HMAC-SHA1 动态临时凭据）/ `webrtc_port_range`；前端 `/play` 动态消费 `iceServers`、`Force Relay` 开关、ICE 路径类型（`LAN`/`P2P`/`Relay`）展示；以及 **RTCP REMB** 毫秒级带宽估计接入 ABR。
+> - ✅ **已落地**：后端可配置 `webrtc_ice_servers` / `webrtc_turn_username` / `webrtc_turn_password` / `webrtc_turn_secret`（Coturn HMAC-SHA1 动态临时凭据）/ `webrtc_port_range`；前端 `/play` 动态消费 `iceServers`、`Force Relay` 开关、ICE 路径类型（`LAN`/`P2P`/`Relay`）展示；以及被动 RTCP REMB 统计日志（ABR 由丢包率驱动，默认关闭）。
 > - ⏳ **规划留档（待有公网免 VPN 需求时再做）**：公网 `/play` 独立安全隔离入口、Trickle ICE 与路由器端端口映射落地。
 > - ⚠️ **安全警告（切勿直接裸奔公网）**：当前 `/play`、WebRTC 信令与完整管理后台（`/api/config`、`/api/apps`、`/api/pin`、`/api/files/*` 等）共用同一 HTTPS 端口（`:47990`）与同一套 Web UI 登录凭据（持久化 Session Cookie / Basic Auth）。**在独立的公网安全隔离入口尚未落地前，严禁将 `:47990` 直接暴露到不受信任的公网**；如确需公网访问，请务必置于 VPN（Tailscale / WireGuard）之后，或在反向代理层严格限制仅放行 `/play` 及 `/api/webrtc/*` 并叠加独立强认证与限流。
 
@@ -13,7 +13,7 @@
 - **已完成（传输层具备公网穿透基础）**：
   - 后端 [src/webrtc_transport.cpp](../src/webrtc_transport.cpp)（纯协议/ICE/TURN 凭据解析位于双端共用的 [src/webrtc/webrtc_protocol.cpp](../src/webrtc/webrtc_protocol.cpp)，RTCP REMB/RTX 位于 [src/webrtc/webrtc_rtp.cpp](../src/webrtc/webrtc_rtp.cpp)）已支持通过 `webrtc_ice_servers`、`webrtc_turn_username`、`webrtc_turn_password`、`webrtc_turn_secret`（Coturn REST HMAC-SHA1 动态临时凭据）及 `webrtc_port_range` 配置 STUN/TURN 与固定 ICE UDP 端口段；
   - 前端 [src_assets/common/assets/web/play/webrtc_session.js](../src_assets/common/assets/web/play/webrtc_session.js) 与 [PlayApp.vue](../src_assets/common/assets/web/play/PlayApp.vue) 已通过 `GET /api/webrtc/config` 动态消费 `iceServers`，支持 `Force Relay`（`iceTransportPolicy: 'relay'`）开关与实时 ICE 候选类型（`host` / `srflx` / `relay`）展示；
-  - 后端已接入 **RTCP REMB** 带宽估计并与 ABR 联动。
+  - 后端支持被动解析 **RTCP REMB** 仅用于日志观测；ABR 默认关闭，开启后按丢包率驱动（与基地版一致）。
 - **剩余局限（待后续按需补齐）**：
   - 默认未配置公网 STUN/TURN 时仍以局域网 / VPN（Tailscale、WireGuard）为主，且无独立公网 `/play` 权限隔离入口（`:47990` 同时提供管理后台与文件传输接口）；
   - `POST /api/webrtc/offer` 仍采用 Non-Trickle 模式等待 ICE gathering 完成后再返回 SDP Answer，公网 STUN/TURN 场景下首次建连耗时较长；
@@ -51,10 +51,10 @@
 ### 3.1 Lumen 后端改动
 - ✅ **固定 ICE UDP 端口范围**（`src/config.h`、`src/config.cpp`、`src/webrtc/webrtc_protocol.cpp`、`src/webrtc_transport.cpp`）：
   - 已落地 `webrtc_port_range`（如 `48100-48120`），传入 `libdatachannel` 的 `rtc::Configuration::portRangeBegin` / `portRangeEnd`。
-- ✅ **动态 ICE / STUN / TURN 配置与 RTCP REMB**：
+- ✅ **动态 ICE / STUN / TURN 配置与 RTCP REMB 解析**：
   - 已落地 `webrtc_ice_servers`、`webrtc_turn_username`、`webrtc_turn_password`、`webrtc_turn_secret`（Coturn HMAC-SHA1 共享密钥）；
   - 后端 `/api/webrtc/config` 按会话动态签发短期有效（带过期时间戳）的临时 TURN 凭据给前端，不在前端静态暴露共享密钥（`GET /api/config` 对敏感 TURN 密钥做脱敏处理）；
-  - 后端 `rtc::Configuration::iceServers` 同步应用 STUN/TURN 配置及 `force_relay` 策略，并接入 RTCP REMB 联动 ABR。
+  - 后端 `rtc::Configuration::iceServers` 同步应用 STUN/TURN 配置及 `force_relay` 策略，并被动解析 RTCP REMB 用于诊断日志。
 - ⏳ **公网安全隔离（待做）**（`src/confighttp.cpp`）：
   - 区分内网管理入口与公网 `/play` 入口（仅开放 `/play` 静态资源与 `/api/webrtc/*`，配合独立访问口令与速率限制，禁止通过公网入口访问 `/api/config`、`/api/apps`、`/api/pin`、`/api/files/*` 等高敏接口）。
 - ⏳ **（进阶优化）Trickle ICE（待做）**：

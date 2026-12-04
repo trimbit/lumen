@@ -86,32 +86,16 @@ namespace dynamic_param {
 
 namespace abr {
   namespace {
-    struct mode_policy_t {
-      double emergency_loss;
-      double emergency_factor;
-      double moderate_loss;
-      double moderate_factor;
-      double probe_loss;
-      double probe_factor;
-      int cooldown_seconds;
-      int probe_stable_ticks;
-      double rtt_moderate_delta_ms;
-      double rtt_moderate_ratio;
-      double rtt_emergency_delta_ms;
-      double rtt_emergency_ratio;
-    };
-
-    mode_policy_t policy_for(mode_e mode) {
-      switch (mode) {
-        case mode_e::quality:
-          return {6.0, 0.75, 3.0, 0.92, 0.5, 1.08, 3, 2, 30.0, 2.0, 90.0, 3.5};
-        case mode_e::low_latency:
-          return {3.5, 0.65, 1.2, 0.88, 0.3, 1.04, 2, 3, 18.0, 1.6, 60.0, 2.8};
-        case mode_e::balanced:
-        default:
-          return {5.0, 0.70, 2.0, 0.90, 0.5, 1.05, 3, 2, 22.0, 1.8, 75.0, 3.0};
-      }
-    }
+    // Aligned with Foundation Sunshine's src/streaming/abr.cpp fallback_decision:
+    // pure packet-loss driven (no RTT-inflation false drops, no browser REMB cap).
+    constexpr double kEmergencyLossPct = 5.0;
+    constexpr double kEmergencyDropFactor = 0.70;
+    constexpr double kModerateLossPct = 2.0;
+    constexpr double kModerateDropFactor = 0.90;
+    constexpr double kProbeLossPct = 0.5;
+    constexpr double kProbeUpFactor = 1.05;
+    constexpr int kFallbackIntervalSeconds = 3;
+    constexpr int kProbeStableTicks = 5;
 
     struct session_state_t {
       config_t config;
@@ -122,14 +106,10 @@ namespace abr {
       int current_bitrate_kbps = 0;
       int stable_ticks = 0;
       std::optional<std::chrono::steady_clock::time_point> last_adjust_time;
-      double baseline_rtt_ms = 0.0;
-      int rtt_inflated_ticks = 0;
     };
 
     std::mutex g_mutex;
     std::unordered_map<std::string, session_state_t> g_sessions;
-
-    constexpr int min_step_kbps = 250;
 
     void apply_range(session_state_t &state, int host_max_bitrate_kbps) {
       auto range = range_under_ceiling(
@@ -350,101 +330,80 @@ namespace abr {
 
     auto &state = it->second;
     const auto &cfg = state.config;
-    const auto policy = policy_for(cfg.mode);
+
+    if (raw_feedback.current_bitrate_kbps > 0) {
+      state.current_bitrate_kbps = std::clamp(
+        raw_feedback.current_bitrate_kbps,
+        cfg.min_bitrate_kbps,
+        cfg.max_bitrate_kbps
+      );
+    }
 
     const double loss = std::isfinite(raw_feedback.packet_loss) ?
                           std::clamp(raw_feedback.packet_loss, 0.0, 100.0) :
                           0.0;
-    const double rtt_ms = (std::isfinite(raw_feedback.rtt_ms) && raw_feedback.rtt_ms > 0.0) ?
-                            raw_feedback.rtt_ms :
-                            0.0;
     const int current = state.current_bitrate_kbps;
 
-    bool rtt_emergency = false;
-    bool rtt_moderate = false;
-    bool rtt_elevated = false;
-    if (rtt_ms > 0.0) {
-      if (state.baseline_rtt_ms <= 0.0) {
-        state.baseline_rtt_ms = rtt_ms;
-      } else {
-        const double rtt_delta = rtt_ms - state.baseline_rtt_ms;
-        rtt_emergency = (rtt_delta >= policy.rtt_emergency_delta_ms) &&
-                        (rtt_ms >= state.baseline_rtt_ms * policy.rtt_emergency_ratio);
-        rtt_moderate = (rtt_delta >= policy.rtt_moderate_delta_ms) &&
-                       (rtt_ms >= state.baseline_rtt_ms * policy.rtt_moderate_ratio);
-        rtt_elevated = rtt_moderate ||
-                       (rtt_delta >= policy.rtt_moderate_delta_ms * 0.6 &&
-                        rtt_ms >= state.baseline_rtt_ms * 1.4);
+    const bool cooldown_elapsed = !state.last_adjust_time ||
+                                  (now - *state.last_adjust_time) >= std::chrono::seconds(kFallbackIntervalSeconds);
 
-        if (rtt_ms < state.baseline_rtt_ms) {
-          state.baseline_rtt_ms = state.baseline_rtt_ms * 0.80 + rtt_ms * 0.20;
-        } else if (!rtt_elevated) {
-          state.baseline_rtt_ms = state.baseline_rtt_ms * 0.98 + rtt_ms * 0.02;
-        }
+    // Emergency: high packet loss (>5%) — immediate, no cooldown (matches Foundation abr.cpp).
+    if (loss > kEmergencyLossPct) {
+      state.stable_ticks = 0;
+      const int target = std::clamp(
+        static_cast<int>(current * kEmergencyDropFactor),
+        cfg.min_bitrate_kbps,
+        cfg.max_bitrate_kbps
+      );
+      if (target == current) {
+        return {0, "stable"};
       }
-
-      if (rtt_moderate || rtt_emergency) {
-        ++state.rtt_inflated_ticks;
-      } else {
-        state.rtt_inflated_ticks = 0;
-      }
-    } else {
-      state.rtt_inflated_ticks = 0;
+      state.current_bitrate_kbps = target;
+      state.last_adjust_time = now;
+      return {target, "fallback: emergency_drop"};
     }
 
-    const bool cooldown_elapsed = !state.last_adjust_time ||
-                                  (now - *state.last_adjust_time) >= std::chrono::seconds(policy.cooldown_seconds);
+    if (!cooldown_elapsed) {
+      if (loss > kModerateLossPct) {
+        state.stable_ticks = 0;
+      }
+      return {0, "cooldown"};
+    }
 
     int target = 0;
     std::string reason = "stable";
 
-    if (loss > policy.emergency_loss) {
+    if (loss > kModerateLossPct) {
       state.stable_ticks = 0;
-      target = std::clamp(static_cast<int>(current * policy.emergency_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-      reason = "fallback: emergency_drop";
-    } else if (rtt_emergency && state.rtt_inflated_ticks >= 2) {
-      state.stable_ticks = 0;
-      target = std::clamp(static_cast<int>(current * policy.emergency_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-      reason = "fallback: rtt_emergency_drop";
-    } else if (loss > policy.moderate_loss) {
-      state.stable_ticks = 0;
-      if (!cooldown_elapsed) {
-        return {0, "cooldown"};
-      }
-      target = std::clamp(static_cast<int>(current * policy.moderate_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+      target = std::clamp(
+        static_cast<int>(current * kModerateDropFactor),
+        cfg.min_bitrate_kbps,
+        cfg.max_bitrate_kbps
+      );
       reason = "fallback: moderate_drop";
-    } else if (rtt_moderate && state.rtt_inflated_ticks >= 2) {
-      state.stable_ticks = 0;
-      if (!cooldown_elapsed) {
-        return {0, "cooldown"};
-      }
-      target = std::clamp(static_cast<int>(current * policy.moderate_factor), cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-      reason = "fallback: rtt_inflation";
-    } else if (loss < policy.probe_loss && !rtt_elevated) {
+    } else if (loss < kProbeLossPct) {
       ++state.stable_ticks;
-      const int effective_max = (raw_feedback.remb_cap_kbps > 0) ?
-                                  std::clamp(raw_feedback.remb_cap_kbps, cfg.min_bitrate_kbps, cfg.max_bitrate_kbps) :
-                                  cfg.max_bitrate_kbps;
-      if (state.stable_ticks < policy.probe_stable_ticks || !cooldown_elapsed || current >= effective_max) {
-        return {0, "stable"};
+      if (state.stable_ticks >= kProbeStableTicks) {
+        target = std::clamp(
+          static_cast<int>(current * kProbeUpFactor),
+          cfg.min_bitrate_kbps,
+          cfg.max_bitrate_kbps
+        );
+        if (target != current) {
+          reason = "fallback: probe_up";
+        }
       }
-      const int scaled = std::max(current + min_step_kbps, static_cast<int>(current * policy.probe_factor));
-      target = std::clamp(scaled, cfg.min_bitrate_kbps, effective_max);
-      reason = "fallback: probe_up";
     } else {
       state.stable_ticks = 0;
       return {0, "stable"};
     }
 
-    if (target == current || (std::abs(target - current) < min_step_kbps && target != cfg.min_bitrate_kbps && target != cfg.max_bitrate_kbps)) {
+    if (target <= 0 || target == current) {
       return {0, "stable"};
     }
 
     state.current_bitrate_kbps = target;
     state.last_adjust_time = now;
-    if (reason != "fallback: probe_up") {
-      state.stable_ticks = 0;
-    }
     return {target, std::move(reason)};
   }
 }  // namespace abr
