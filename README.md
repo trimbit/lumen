@@ -502,7 +502,10 @@ Moonlight Client connects (e.g. 1920x1080@60Hz)
 
 | File | Change |
 |------|--------|
-| `src/audio.h` / `.cpp` | Added `silence_gate_t` in `encodeThread` with 1000ms initial warmup, 500ms silence hangover, and 4-packet audio FEC block alignment (`CONTINUOUS_AUDIO` bypass) |
+| `src/audio_silence_gate.h` & `src/audio.h` / `.cpp` | Extracted cross-platform `silence_gate_t` (`1000 ms` initial warmup, `500 ms` silence hangover, 4-packet audio FEC block alignment, `CONTINUOUS_AUDIO` bypass) wired into `encodeThread` |
+| `src/web_files/web_files.h` / `.cpp` | Zero-host-dependency sandboxed HTTPS `/api/files/*` transfer core (chunked upload/download, Windows reserved-name filtering, injected sensitive-path blacklist), shared byte-for-byte with Win |
+| `src/webrtc/webrtc_protocol.*`, `webrtc_rtp.*`, `webrtc_host.*` & `src/webrtc_transport.*` | Browser WebRTC (`/play`) transport split into byte-for-byte shared pure protocol/SDP/ICE/TURN & RTP/RTCP/RTX cores (`webrtc_protocol.*`, `webrtc_rtp.*`) plus a thin macOS host session layer (`webrtc_host.*`) |
+| `src_assets/common/assets/web/play/*` & `scripts/sync_lumen_shared.py` | Modular `/play` web client (`PlayApp.vue`, `CustomButtonsOverlay.vue`, sub-panels, auto-reconnect, cursor mode, adaptive resolution) plus one-way Mac → Win sync tool and `.lumen-shared.lock.json` |
 | `src/platform/macos/microphone.mm` | Unified audio source selection: Core Audio System Tap (`av_audio.mm`) → ScreenCaptureKit (`sc_audio.m`) → AVFoundation fallback chain, plus client-mic AUHAL mixer output |
 | `src/platform/macos/display.mm` & `sc_capture.h` / `.m` | Virtual display detection, zero-copy `CVPixelBuffer` delivery to native VT encoder, optional 10-bit EDR/HDR10 capture, and idle frame filtering |
 | `src/platform/macos/input.mm` | Dynamic virtual display targeting, native Caps Lock toggle/input switching, and volume/media keys |
@@ -606,7 +609,7 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 ### Idle Bandwidth & Power Optimizations
 
 - **Staged Idle FPS Ramp-Down, SCK Idle Filtering & Micro-Motion Throttling (`src/video.cpp`, `src/input.cpp`, `src/platform/macos/sc_capture.m`, `display.mm`, `vt_encoder.mm`):** When `minimum_fps_target` is `0` (default), static screens step down smoothly from active keep-alive to 5 FPS after 2 seconds and to 0.25 FPS (1 frame every 4 seconds) after 10 seconds, while preserving `Complete` ScreenCaptureKit frames and ignoring idle callbacks without new frame content. Sporadic low-frequency repaints (such as a blinking text caret) are encoded without pulling duplicate pacing back to 40 FPS, and when user input is idle, high-frequency tiny-area animations (e.g. a sidebar spinner detected via `SCStreamFrameInfoDirtyRects` or tiny non-IDR P-frame size) stay throttled at the idle cadence while waking immediately on user input or substantial visual change.
-- **FEC-Aligned Audio Silence Gate (`src/audio.{h,cpp}`):** Unless the client requests `CONTINUOUS_AUDIO`, `silence_gate_t` in `encodeThread` holds a `1000 ms` initial warmup window (clearing the client's 500 ms initial audio sync drop window) and a `500 ms` trailing hangover (`1e-4f` / ~`-80 dBFS` threshold), then stops Opus encoding and UDP/4:2 RS FEC transmission cleanly on a 4-packet `RTPA_DATA_SHARDS` boundary and wakes immediately with zero delay on non-silent audio.
+- **FEC-Aligned Audio Silence Gate (`src/audio_silence_gate.h`, `src/audio.{h,cpp}`):** Unless the client requests `CONTINUOUS_AUDIO`, `silence_gate_t` in `encodeThread` holds a `1000 ms` initial warmup window (clearing the client's 500 ms initial audio sync drop window) and a `500 ms` trailing hangover (`1e-4f` / ~`-80 dBFS` threshold), then stops Opus encoding and UDP/4:2 RS FEC transmission cleanly on a 4-packet `RTPA_DATA_SHARDS` boundary and wakes immediately with zero delay on non-silent audio.
 
 ### Client Microphone Streaming & Mixer
 
@@ -615,6 +618,17 @@ Lumen supports mid-stream **Adaptive Bitrate** and **Dynamic/Auto Forward Error 
 ### Bidirectional Clipboard Sync & Cross-Device File Transfer
 
 - **Foundation `0x5508` Clipboard & File Offer/Pull Protocol (`src/clipboard.*`, `src/clipboard_file_offer.*`, `src/clipboard_file_pull.*`, `src/platform/macos/clipboard.mm`, `src/nvhttp.cpp`):** Controlled by `clipboard_sync` (default `enabled`). Synchronizes UTF-8 text, PNG images, and Finder `Cmd+C` / `Cmd+V` file/folder offers (`kind 4` / `kind 5`) between the macOS pasteboard and paired Moonlight clients. Host-copied files and folders are offered via `kind_e::file_offer` (`kind 4`) and served directly over paired mTLS HTTPS (`GET /api/v1/file-transfer/<id>/<index>` and single-file compatibility `GET /api/v1/file-transfer/<id>`) with `Range: bytes=N-` (`206 Partial Content`) resume and inode/mtime/size integrity checks; inbound client file offers are pulled chunk-by-chunk (`kind 5` + `POST /api/v1/file-transfer/chunk/<ticket>`), validated against path traversal, and staged safely for Finder paste with echo suppression.
+
+### Browser WebRTC Streaming (`/play`) & Sandboxed Web File Transfer
+
+- **WebRTC Protocol/RTP Core & Host Boundary (`src/webrtc/webrtc_protocol.*`, `src/webrtc/webrtc_rtp.*`, `src/webrtc/webrtc_host.*`, `src/webrtc_transport.*`):** Native `libdatachannel` WebRTC streaming with SDP/ICE/TURN credential negotiation, RTX retransmission cache, RTCP NACK/PLI/FIR/RR/REMB feedback, Opus audio, low-latency input/clipboard channels, weak-network adaptive resolution, and local cursor shape sync. Zero-host-dependency protocol and RTP/RTCP/RTX logic lives under `src/webrtc/` and is shared byte-for-byte with the Windows build.
+- **Modular `/play` Web Client (`src_assets/common/assets/web/play/*`, `src_assets/common/assets/web/play.html`):** Capability-driven Vue 3 client consuming `/api/webrtc/config` (`platform`, integer `apps[].id`, and `capabilities` feature flags) with `<slot name="navbar" />` shell isolation, modular settings/HUD/quick-drawer/custom-buttons components, auto-reconnect, touch & local cursor modes, and `node --test tests/web/*.mjs` unit coverage.
+- **Sandboxed HTTPS File Transfer (`src/web_files/web_files.*`, `src/confighttp.cpp`):** Rooted at `$HOME` with canonical path enforcement, symlink/reparse checks, Windows reserved-name filtering, and host-injected sensitive-path blacklists (`sunshine_state.json`, TLS keys/certs, config/credentials).
+
+### Mac / Win Dual-Platform Shared Sync
+
+- This repository (`lumen`) is the single source of truth for shared modules synced to the sibling Windows fork (`../foundation-sunshine`, branch `lumen-main`).
+- Sync, drift checks, and `play.*` locale merging are automated via `scripts/sync_lumen_shared.py` (`--check`, `--diff-win`, `--sync`) and locked by `.lumen-shared.lock.json` (51 managed entries). See [docs/dual-platform-sync.md](docs/dual-platform-sync.md) for the exact architecture boundary and workflow.
 
 ---
 

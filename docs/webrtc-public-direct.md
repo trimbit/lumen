@@ -11,7 +11,7 @@
 
 ### 当前现状与剩余局限
 - **已完成（传输层具备公网穿透基础）**：
-  - 后端 [src/webrtc_transport.cpp](../src/webrtc_transport.cpp) 已支持通过 `webrtc_ice_servers`、`webrtc_turn_username`、`webrtc_turn_password`、`webrtc_turn_secret`（Coturn REST HMAC-SHA1 动态临时凭据）及 `webrtc_port_range` 配置 STUN/TURN 与固定 ICE UDP 端口段；
+  - 后端 [src/webrtc_transport.cpp](../src/webrtc_transport.cpp)（纯协议/ICE/TURN 凭据解析位于双端共用的 [src/webrtc/webrtc_protocol.cpp](../src/webrtc/webrtc_protocol.cpp)，RTCP REMB/RTX 位于 [src/webrtc/webrtc_rtp.cpp](../src/webrtc/webrtc_rtp.cpp)）已支持通过 `webrtc_ice_servers`、`webrtc_turn_username`、`webrtc_turn_password`、`webrtc_turn_secret`（Coturn REST HMAC-SHA1 动态临时凭据）及 `webrtc_port_range` 配置 STUN/TURN 与固定 ICE UDP 端口段；
   - 前端 [src_assets/common/assets/web/play/webrtc_session.js](../src_assets/common/assets/web/play/webrtc_session.js) 与 [PlayApp.vue](../src_assets/common/assets/web/play/PlayApp.vue) 已通过 `GET /api/webrtc/config` 动态消费 `iceServers`，支持 `Force Relay`（`iceTransportPolicy: 'relay'`）开关与实时 ICE 候选类型（`host` / `srflx` / `relay`）展示；
   - 后端已接入 **RTCP REMB** 带宽估计并与 ABR 联动。
 - **剩余局限（待后续按需补齐）**：
@@ -49,7 +49,7 @@
 ## 3. 实施清单与进度
 
 ### 3.1 Lumen 后端改动
-- ✅ **固定 ICE UDP 端口范围**（`src/config.h`、`src/config.cpp`、`src/webrtc_transport.cpp`）：
+- ✅ **固定 ICE UDP 端口范围**（`src/config.h`、`src/config.cpp`、`src/webrtc/webrtc_protocol.cpp`、`src/webrtc_transport.cpp`）：
   - 已落地 `webrtc_port_range`（如 `48100-48120`），传入 `libdatachannel` 的 `rtc::Configuration::portRangeBegin` / `portRangeEnd`。
 - ✅ **动态 ICE / STUN / TURN 配置与 RTCP REMB**：
   - 已落地 `webrtc_ice_servers`、`webrtc_turn_username`、`webrtc_turn_password`、`webrtc_turn_secret`（Coturn HMAC-SHA1 共享密钥）；
