@@ -27,7 +27,7 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
-#include <src/file_transfer.h>
+#include <src/web_files/web_files.h>
 #include <src/httpcommon.h>
 #include <src/network.h>
 #include <src/process.h>
@@ -43,6 +43,7 @@ namespace confighttp {
   void redirectPlayTrailingSlash(resp_https_t response, req_https_t request);
   void getConfig(resp_https_t response, req_https_t request);
   void saveConfig(resp_https_t response, req_https_t request);
+  void getWebRtcConfig(resp_https_t response, req_https_t request);
   void setFileTransferConfig(resp_https_t response, req_https_t request);
   void listFiles(resp_https_t response, req_https_t request);
   void downloadFile(resp_https_t response, req_https_t request);
@@ -156,7 +157,7 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       server->config.reuse_address = true;
       server->config.timeout_request = 5;
       server->config.timeout_content = 30;
-      server->config.max_request_streambuf_size = file_transfer::MAX_CHUNK_SIZE + 64 * 1024;
+      server->config.max_request_streambuf_size = web_files::MAX_CHUNK_SIZE + 64 * 1024;
       server->resource["^/login/?$"]["GET"] = confighttp::getLoginPage;
       server->resource["^/api/login$"]["POST"] = confighttp::postLogin;
       server->resource["^/api/logout$"]["POST"] = confighttp::postLogout;
@@ -165,6 +166,7 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
       server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
       server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
+      server->resource["^/api/webrtc/config$"]["GET"] = confighttp::getWebRtcConfig;
       server->resource["^/api/files/config$"]["POST"] = confighttp::setFileTransferConfig;
       server->resource["^/api/files/list$"]["GET"] = confighttp::listFiles;
       server->resource["^/api/files/download$"]["GET"] = confighttp::downloadFile;
@@ -546,7 +548,7 @@ TEST_F(ConfigHttpTest, FileTransferHttpUploadOffsetValidationDownloadAndConfigIn
   using json = nlohmann::json;
 
   const std::string same_origin = std::format("https://localhost:{}", port);
-  const auto &ft_root = file_transfer::default_service().root_dir();
+  const auto &ft_root = web_files::default_service().root_dir();
   const auto subdir_rel = std::format("Downloads/lumen_confighttp_test_{}", port);
   const auto subdir_full = ft_root / subdir_rel;
   std::filesystem::create_directories(subdir_full);
@@ -943,4 +945,39 @@ TEST_F(ConfigHttpTest, PasswordChangeInvalidatesSessionsAndWriteEndpointsEnforce
     const auto api_resp = client->request("GET", "/api/config", "", auth_headers);
     EXPECT_EQ(api_resp->status_code, "200 OK");
   }
+}
+
+TEST_F(ConfigHttpTest, WebRtcConfigReturnsPlatformCapabilitiesAndIntegerAppIds) {
+  using json = nlohmann::json;
+
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  headers.emplace("Sec-Fetch-Site", "same-origin");
+
+  const auto resp = client->request("GET", "/api/webrtc/config", "", headers);
+  ASSERT_EQ(resp->status_code, "200 OK");
+  const auto body = json::parse(resp->content.string());
+
+  EXPECT_TRUE(body.at("status").get<bool>());
+  EXPECT_EQ(body.at("platform").get<std::string>(), "macos");
+
+  ASSERT_TRUE(body.contains("apps") && body.at("apps").is_array());
+  for (const auto &app : body.at("apps")) {
+    ASSERT_TRUE(app.is_object());
+    EXPECT_TRUE(app.contains("name") && app.at("name").is_string());
+    EXPECT_TRUE(app.contains("index") && app.at("index").is_number_integer());
+    if (app.contains("id")) {
+      EXPECT_TRUE(app.at("id").is_number_integer());
+    }
+  }
+
+  ASSERT_TRUE(body.contains("capabilities") && body.at("capabilities").is_object());
+  const auto &caps = body.at("capabilities");
+  EXPECT_TRUE(caps.at("hidpiScale").get<bool>());
+  EXPECT_TRUE(caps.at("localCursor").get<bool>());
+  EXPECT_TRUE(caps.at("adaptiveResolution").get<bool>());
+  EXPECT_FALSE(caps.at("virtualDisplay").get<bool>());
+  EXPECT_TRUE(caps.at("fileTransfer").get<bool>());
+  EXPECT_EQ(caps.at("mic").get<bool>(), body.at("micEnabled").get<bool>());
+  EXPECT_EQ(caps.at("clipboard").get<bool>(), body.at("clipboardEnabled").get<bool>());
 }

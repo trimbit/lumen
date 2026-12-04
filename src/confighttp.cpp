@@ -53,7 +53,7 @@
 #include "crypto.h"
 #include "display_device.h"
 #include "file_handler.h"
-#include "file_transfer.h"
+#include "web_files/web_files.h"
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
@@ -253,6 +253,7 @@ namespace confighttp {
   }
 
   bool check_same_origin(resp_https_t response, req_https_t request);
+  web_files::transfer_service_t &web_files_service();
 
   namespace {
     constexpr std::string_view SESSION_COOKIE_NAME = "lumen_session";
@@ -1143,7 +1144,11 @@ namespace confighttp {
         {"index", static_cast<int>(i)},
       };
       try {
-        app_obj["id"] = std::stoi(apps[i].id);
+        std::size_t pos = 0;
+        const int parsed_id = std::stoi(apps[i].id, &pos);
+        if (pos == apps[i].id.size()) {
+          app_obj["id"] = parsed_id;
+        }
       } catch (...) {
       }
       apps_json.push_back(std::move(app_obj));
@@ -1182,17 +1187,37 @@ namespace confighttp {
       ice_servers_json.push_back(std::move(ice_obj));
     }
 
+    const bool mic_enabled = config::audio.stream_mic;
+    const bool clipboard_enabled = config::input.clipboard_sync && clipboard::available();
+
+    nlohmann::json capabilities {
+      {"hidpiScale", true},
+      {"localCursor", true},
+      {"adaptiveResolution", true},
+      {"virtualDisplay", false},
+      {"mic", mic_enabled},
+      {"clipboard", clipboard_enabled},
+      {"fileTransfer", true},
+    };
+
     nlohmann::json out {
+      {"status", true},
+#ifdef SUNSHINE_PLATFORM
+      {"platform", SUNSHINE_PLATFORM},
+#else
+      {"platform", "unknown"},
+#endif
       {"apps", std::move(apps_json)},
       {"codecs", std::move(codecs)},
       {"displays", std::move(displays)},
       {"hostCursor", display_cursor},
       {"activeSessions", stream::total_active_session_count()},
-      {"micEnabled", config::audio.stream_mic},
-      {"clipboardEnabled", config::input.clipboard_sync && clipboard::available()},
+      {"micEnabled", mic_enabled},
+      {"clipboardEnabled", clipboard_enabled},
       {"defaultPacketsize", webrtc::kDefaultPacketsize},
       {"iceServers", std::move(ice_servers_json)},
       {"hasTurnRelay", has_turn_relay},
+      {"capabilities", std::move(capabilities)},
     };
     send_response(response, out);
   }
@@ -2413,13 +2438,16 @@ namespace confighttp {
 
         std::string effective_ft_dir = config::stream.web_file_transfer_dir;
         if (requested_ft_dir != config::stream.web_file_transfer_dir) {
-          const auto ft_res = file_transfer::default_service().set_default_dir(requested_ft_dir);
+          auto &wf_svc = web_files_service();
+          const std::string prev_default_dir = wf_svc.configured_default_dir();
+          const auto ft_res = wf_svc.set_default_dir(requested_ft_dir);
           if (ft_res.http_status != 200) {
             bad_request(response, request, ft_res.body.value("error", "Invalid web_file_transfer_dir"));
             return;
           }
           effective_ft_dir = ft_res.body.value("configValue", std::string {});
           if (has_config_value_injection(effective_ft_dir)) {
+            wf_svc.restore_configured_default_dir(prev_default_dir);
             bad_request(response, request, "Invalid characters in web_file_transfer_dir");
             return;
           }
@@ -3007,7 +3035,28 @@ namespace confighttp {
     }
   }
 
-  void send_file_transfer_result(resp_https_t response, const file_transfer::api_result_t &result) {
+  std::vector<std::filesystem::path> host_web_files_blocked_paths() {
+    return {
+      web_files::path_from_utf8(config::sunshine.credentials_file),
+      session_store_path(),
+      web_files::path_from_utf8(config::sunshine.config_file),
+      web_files::path_from_utf8(config::nvhttp.file_state),
+      web_files::path_from_utf8(config::nvhttp.pkey),
+      web_files::path_from_utf8(config::nvhttp.cert),
+      web_files::path_from_utf8(config::nvhttp.web_pkey),
+      web_files::path_from_utf8(config::nvhttp.web_cert),
+    };
+  }
+
+  web_files::transfer_service_t &web_files_service() {
+    auto &svc = web_files::default_service();
+    if (!svc.has_extra_blocked_paths_provider()) {
+      svc.set_extra_blocked_paths_provider(host_web_files_blocked_paths);
+    }
+    return svc;
+  }
+
+  void send_file_transfer_result(resp_https_t response, const web_files::api_result_t &result) {
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/json");
     headers.emplace("X-Content-Type-Options", "nosniff");
@@ -3047,10 +3096,13 @@ namespace confighttp {
       }
 
       std::lock_guard<std::mutex> lock(config_file_mutex);
-      const auto res = file_transfer::default_service().set_default_dir(requested_dir);
+      auto &svc = web_files_service();
+      const std::string prev_default_dir = svc.configured_default_dir();
+      const auto res = svc.set_default_dir(requested_dir);
       if (res.http_status == 200) {
         const std::string config_val = res.body.value("configValue", std::string {});
         if (has_config_value_injection(config_val)) {
+          svc.restore_configured_default_dir(prev_default_dir);
           bad_request(response, request, "Invalid characters in resolved directory path");
           return;
         }
@@ -3094,7 +3146,7 @@ namespace confighttp {
       if (auto it = query.find("hidden"); it != query.end()) {
         include_hidden = (it->second == "1" || it->second == "true");
       }
-      send_file_transfer_result(response, file_transfer::default_service().list_directory(raw_path, include_hidden));
+      send_file_transfer_result(response, web_files_service().list_directory(raw_path, include_hidden));
     } catch (const std::exception &e) {
       bad_request(response, request, e.what());
     }
@@ -3113,11 +3165,11 @@ namespace confighttp {
       raw_path = it->second;
     }
 
-    const auto info = file_transfer::default_service().prepare_download(raw_path);
+    auto info = web_files_service().prepare_download(raw_path);
     if (!info.ok) {
       send_file_transfer_result(
         response,
-        file_transfer::api_result_t {
+        web_files::api_result_t {
           info.http_status,
           nlohmann::json {
             {"status", false},
@@ -3140,10 +3192,11 @@ namespace confighttp {
 
     auto state = std::make_shared<stream_state_t>();
 #ifndef _WIN32
-    if (!info.fd || *info.fd < 0) {
+    const int raw_fd = info.release_native_handle();
+    if (raw_fd < 0) {
       send_file_transfer_result(
         response,
-        file_transfer::api_result_t {
+        web_files::api_result_t {
           500,
           nlohmann::json {
             {"status", false},
@@ -3153,13 +3206,20 @@ namespace confighttp {
       );
       return;
     }
-    state->fd = info.fd;
+    state->fd = std::shared_ptr<int>(new int(raw_fd), [](int *fd_ptr) {
+      if (fd_ptr) {
+        if (*fd_ptr >= 0) {
+          ::close(*fd_ptr);
+        }
+        delete fd_ptr;
+      }
+    });
 #else
     state->ifs.open(info.full_path, std::ios::binary);
     if (!state->ifs.is_open()) {
       send_file_transfer_result(
         response,
-        file_transfer::api_result_t {
+        web_files::api_result_t {
           500,
           nlohmann::json {
             {"status", false},
@@ -3170,13 +3230,13 @@ namespace confighttp {
       return;
     }
 #endif
-    state->buffer.resize(file_transfer::DOWNLOAD_CHUNK_SIZE);
+    state->buffer.resize(web_files::DOWNLOAD_CHUNK_SIZE);
     state->remaining = info.size;
 
     *response << "HTTP/1.1 200 OK\r\n"
               << "Content-Type: application/octet-stream\r\n"
               << "Content-Length: " << info.size << "\r\n"
-              << "Content-Disposition: " << file_transfer::content_disposition_attachment(info.filename) << "\r\n"
+              << "Content-Disposition: " << web_files::content_disposition_attachment(info.filename) << "\r\n"
               << "X-Content-Type-Options: nosniff\r\n"
               << "Cache-Control: no-store\r\n"
               << "X-Frame-Options: DENY\r\n"
@@ -3258,7 +3318,7 @@ namespace confighttp {
         return;
       }
       const auto size = input["size"].get<std::uint64_t>();
-      send_file_transfer_result(response, file_transfer::default_service().init_upload(dir, filename, size));
+      send_file_transfer_result(response, web_files_service().init_upload(dir, filename, size));
     } catch (const std::exception &e) {
       bad_request(response, request, e.what());
     }
@@ -3305,10 +3365,10 @@ namespace confighttp {
     }
 
     const auto content_size = request->content.size();
-    if (content_size > file_transfer::MAX_CHUNK_SIZE) {
+    if (content_size > web_files::MAX_CHUNK_SIZE) {
       send_file_transfer_result(
         response,
-        file_transfer::api_result_t {
+        web_files::api_result_t {
           413,
           nlohmann::json {
             {"status", false},
@@ -3329,7 +3389,7 @@ namespace confighttp {
 
     send_file_transfer_result(
       response,
-      file_transfer::default_service().write_chunk(id_it->second, offset, chunk.data(), chunk.size())
+      web_files_service().write_chunk(id_it->second, offset, chunk.data(), chunk.size())
     );
   }
 
@@ -3349,7 +3409,7 @@ namespace confighttp {
       ss << request->content.rdbuf();
       const auto input = nlohmann::json::parse(ss);
       const std::string upload_id = input.value("uploadId", "");
-      send_file_transfer_result(response, file_transfer::default_service().finish_upload(upload_id));
+      send_file_transfer_result(response, web_files_service().finish_upload(upload_id));
     } catch (const std::exception &e) {
       bad_request(response, request, e.what());
     }
@@ -3371,7 +3431,7 @@ namespace confighttp {
       ss << request->content.rdbuf();
       const auto input = nlohmann::json::parse(ss);
       const std::string upload_id = input.value("uploadId", "");
-      send_file_transfer_result(response, file_transfer::default_service().abort_upload(upload_id));
+      send_file_transfer_result(response, web_files_service().abort_upload(upload_id));
     } catch (const std::exception &e) {
       bad_request(response, request, e.what());
     }
@@ -3462,15 +3522,16 @@ namespace confighttp {
     server.resource["^/api/files/upload/finish$"]["POST"] = finishFileUpload;
     server.resource["^/api/files/upload/abort$"]["POST"] = abortFileUpload;
 
+    auto &wf_svc = web_files_service();
     if (!config::stream.web_file_transfer_dir.empty()) {
-      const auto init_dir_res = file_transfer::default_service().set_default_dir(config::stream.web_file_transfer_dir);
+      const auto init_dir_res = wf_svc.set_default_dir(config::stream.web_file_transfer_dir);
       if (init_dir_res.http_status != 200) {
         BOOST_LOG(warning) << "FileTransfer: ignoring invalid web_file_transfer_dir ["sv
                            << config::stream.web_file_transfer_dir << "]: "sv
                            << init_dir_res.body.value("error", "unknown error");
       }
     }
-    const auto orphans_removed = file_transfer::default_service().cleanup_orphaned_part_files();
+    const auto orphans_removed = wf_svc.cleanup_orphaned_part_files();
     if (orphans_removed > 0) {
       BOOST_LOG(info) << "FileTransfer: cleaned up "sv << orphans_removed << " orphaned .part staging file(s)"sv;
     }
@@ -3481,7 +3542,7 @@ namespace confighttp {
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
     server.config.thread_pool_size = 4;
-    server.config.max_request_streambuf_size = file_transfer::MAX_CHUNK_SIZE + 64 * 1024;
+    server.config.max_request_streambuf_size = web_files::MAX_CHUNK_SIZE + 64 * 1024;
     const auto bind_address = net::get_bind_address(address_family);
     server.config.address = bind_address;
     server.config.port = port_https;
@@ -3510,7 +3571,7 @@ namespace confighttp {
     shutdown_event->view();
 
     webrtc::terminate_sessions();
-    file_transfer::default_service().cleanup_all();
+    wf_svc.cleanup_all();
     server.stop();
 
     tcp.join();

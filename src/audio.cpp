@@ -86,53 +86,6 @@ namespace audio {
     },
   };
 
-  silence_gate_t::silence_gate_t(
-    bool continuous_audio,
-    int packet_duration_ms,
-    float threshold,
-    int hangover_ms,
-    int initial_warmup_ms
-  ):
-      _continuous_audio {continuous_audio},
-      _hangover_frames {static_cast<std::size_t>(std::max(1, hangover_ms / std::max(1, packet_duration_ms)))},
-      _initial_warmup_frames {static_cast<std::size_t>(std::max(0, initial_warmup_ms / std::max(1, packet_duration_ms)))},
-      _threshold {threshold} {
-  }
-
-  bool silence_gate_t::should_send(const std::vector<float> &samples) {
-    if (_continuous_audio) {
-      return true;
-    }
-
-    const bool is_silent = std::none_of(samples.begin(), samples.end(), [this](float s) {
-      return std::fabs(s) >= _threshold;
-    });
-
-    if (!is_silent) {
-      _consecutive_silent_frames = 0;
-      _suppressed = false;
-      _frames_in_block = (_frames_in_block + 1) % fec_block_size;
-      ++_total_sent_frames;
-      return true;
-    }
-
-    if (_suppressed) {
-      return false;
-    }
-
-    ++_consecutive_silent_frames;
-    if (_total_sent_frames >= _initial_warmup_frames &&
-        _consecutive_silent_frames > _hangover_frames &&
-        _frames_in_block == 0) {
-      _suppressed = true;
-      return false;
-    }
-
-    _frames_in_block = (_frames_in_block + 1) % fec_block_size;
-    ++_total_sent_frames;
-    return true;
-  }
-
   void encodeThread(sample_queue_t samples, config_t config, void *channel_data) {
     auto packets = mail::man->queue<packet_t>(mail::audio_packets);
     auto stream = stream_configs[map_stream(config.channels, config.flags[config_t::HIGH_QUALITY])];
