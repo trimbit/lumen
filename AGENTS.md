@@ -200,8 +200,8 @@ python3 scripts/sync_lumen_shared.py --sync      # 单向同步共用模块与 p
 python3 -m unittest tests/scripts/test_sync_lumen_shared.py
 ```
 
-- **共用范围**：`src/audio_silence_gate.h`、`src/web_files/web_files.{h,cpp}`、`tests/unit/test_web_files.cpp`、`src_assets/common/assets/web/play/*`、`tests/web/*.mjs` 及 `locale/{en,zh}.json` 中的 `play` 节点。
-- **隔离边界**：Mac 薄壳（`play.html`）与 Win 薄壳（`main.js`、`PlayNavbar.vue`、`play_base.css`、`play_i18n.js`、`play_session_guard.js` 及 `locale` 非 `play` 键）各自维护，同步脚本严禁覆盖。
+- **共用范围**：`src/audio_silence_gate.h`、`src/web_files/web_files.{h,cpp}`、`src/webrtc/webrtc_protocol.{h,cpp}`、`src/webrtc/webrtc_rtp.{h,cpp}`、`tests/unit/test_web_files.cpp`、`tests/unit/test_webrtc_protocol.cpp`、`src_assets/common/assets/web/play/*`、`tests/web/*.mjs` 及 `locale/{en,zh}.json` 中的 `play` 节点。
+- **隔离边界**：Mac 薄壳（`play.html`、`src/webrtc/webrtc_host.{h,cpp}`）与 Win 薄壳（`main.js`、`PlayNavbar.vue`、`play_base.css`、`play_i18n.js`、`play_session_guard.js`、`src/webrtc/webrtc_host.{h,cpp}` 及 `locale` 非 `play` 键）各自维护，同步脚本严禁覆盖。
 
 ## Agent 操作红线（破坏性操作清单）
 
