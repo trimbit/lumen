@@ -122,7 +122,7 @@ namespace webrtc {
           target_video_bitrate_kbps_ {std::max(1000, cfg_.initial_video_bitrate_kbps)},
           configured_total_bitrate_kbps_ {std::max(dynamic_param::min_bitrate_kbps, cfg_.configured_total_bitrate_kbps)},
           rtx_cache_ {512, 30ms},
-          enable_abr_ {cfg_.enable_abr || config::stream.auto_bitrate},
+          enable_abr_ {cfg_.enable_abr},
           enable_adaptive_resolution_ {cfg_.enable_adaptive_resolution},
           adaptive_res_ {cfg_.initial_width, cfg_.initial_height} {
         auto built = create_video_rtp_packetizer(video_rtp_packetizer_config_t {

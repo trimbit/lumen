@@ -3451,7 +3451,7 @@ namespace stream {
       session.client_key = !session.client_name.empty() ? session.client_name : normalized_addr;
       session.started_at = std::chrono::steady_clock::now();
 
-      if (config::stream.auto_bitrate || (session.webrtc && session.webrtc->abr_enabled())) {
+      if (session.webrtc ? session.webrtc->abr_enabled() : config::stream.auto_bitrate) {
         const int raw_client_kbps = session.wanted_total_bitrate_kbps.load(std::memory_order_relaxed);
         const int initial_kbps = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
         abr::config_t cfg;
