@@ -1059,7 +1059,7 @@ namespace webrtc {
             }
             clipboard::item_t item;
             item.text = clipboard::payload_t(content.begin(), content.end());
-            const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+            const auto frames = clipboard::encode_item_frames(std::move(item), 0);
             for (auto &frame : frames) {
               clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
             }
@@ -1078,7 +1078,7 @@ namespace webrtc {
             }
             clipboard::item_t item;
             item.png = std::move(*decoded);
-            const auto frames = clipboard::encode_item_frames(std::move(item), clipboard_token_++);
+            const auto frames = clipboard::encode_item_frames(std::move(item), 0);
             for (auto &frame : frames) {
               clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
             }
@@ -1652,7 +1652,6 @@ namespace webrtc {
 
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
       audio_rtp_clock_t audio_rtp_clock_ {random_u32()};
-      std::atomic<std::uint32_t> clipboard_token_ {1};
     };
   }  // namespace
 

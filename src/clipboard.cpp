@@ -622,6 +622,8 @@ namespace clipboard {
 
   std::vector<payload_t>
     encode_item_frames(item_t item, std::uint32_t token) {
+    // Non-zero tokens pair a compound (text + PNG) clipboard item; single-flavor items must use token 0.
+    const std::uint32_t effective_token = (item.text.has_value() && item.png.has_value()) ? token : 0;
     std::vector<payload_t> frames;
     frames.reserve(static_cast<std::size_t>(item.text.has_value()) + static_cast<std::size_t>(item.png.has_value()));
 
@@ -630,7 +632,7 @@ namespace clipboard {
         return true;
       }
       if (flavor->size() <= inline_threshold_bytes) {
-        auto frame = encode_frame(kind, token, *flavor);
+        auto frame = encode_frame(kind, effective_token, *flavor);
         if (frame.empty()) {
           return false;
         }
@@ -649,7 +651,7 @@ namespace clipboard {
         {"size", size},
       };
       const auto json = ref.dump();
-      auto frame = encode_frame(kind_e::ref, token, payload_t(json.begin(), json.end()));
+      auto frame = encode_frame(kind_e::ref, effective_token, payload_t(json.begin(), json.end()));
       if (frame.empty()) {
         return false;
       }

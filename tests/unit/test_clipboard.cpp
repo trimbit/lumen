@@ -162,6 +162,44 @@ TEST(ClipboardCompound, PreservesLargeTextWithImageUsingRef) {
   EXPECT_EQ(blob.bytes, large_text);
 }
 
+TEST(ClipboardCompound, SingleFlavorForcesZeroToken) {
+  auto decode = [](const clipboard::payload_t &bytes) {
+    return clipboard::decode_frame(
+      std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size())
+    );
+  };
+
+  const clipboard::payload_t text {'h', 'i'};
+  auto text_frames = clipboard::encode_item_frames({text, std::nullopt}, 7);
+  ASSERT_EQ(text_frames.size(), 1U);
+  auto decoded_text = decode(text_frames[0]);
+  ASSERT_TRUE(decoded_text.has_value());
+  EXPECT_EQ(decoded_text->kind, clipboard::kind_e::text);
+  EXPECT_EQ(decoded_text->token, 0U);
+  EXPECT_EQ(decoded_text->payload, text);
+
+  const clipboard::payload_t png {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  auto png_frames = clipboard::encode_item_frames({std::nullopt, png}, 9);
+  ASSERT_EQ(png_frames.size(), 1U);
+  auto decoded_png = decode(png_frames[0]);
+  ASSERT_TRUE(decoded_png.has_value());
+  EXPECT_EQ(decoded_png->kind, clipboard::kind_e::png);
+  EXPECT_EQ(decoded_png->token, 0U);
+  EXPECT_EQ(decoded_png->payload, png);
+
+  clipboard::payload_t large_text(clipboard::inline_threshold_bytes + 1, 'z');
+  auto ref_frames = clipboard::encode_item_frames({large_text, std::nullopt}, 11);
+  ASSERT_EQ(ref_frames.size(), 1U);
+  auto decoded_ref = decode(ref_frames[0]);
+  ASSERT_TRUE(decoded_ref.has_value());
+  EXPECT_EQ(decoded_ref->kind, clipboard::kind_e::ref);
+  EXPECT_EQ(decoded_ref->token, 0U);
+  auto metadata = nlohmann::json::parse(decoded_ref->payload);
+  auto blob = clipboard::get_blob(metadata.at("id").get<std::string>(), true);
+  ASSERT_TRUE(blob.found);
+  EXPECT_EQ(blob.bytes, large_text);
+}
+
 TEST(ClipboardCompound, SameTokenIsIsolatedBySession) {
   clipboard::compound_store_t store(8, 1024, std::chrono::seconds(5));
   const clipboard::payload_t text_a {'A'};
