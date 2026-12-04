@@ -21,6 +21,8 @@
 #import <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <ImageIO/ImageIO.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <IOKit/hidsystem/ev_keymap.h>
 #include <mach/mach.h>
@@ -1957,5 +1959,222 @@ const KeyCodeMap kKeyCodesMap[] = {
       caps |= platform_caps::pen_touch;
     }
     return caps;
+  }
+
+  namespace {
+    constexpr std::uint16_t kMaxCursorCssDimension = 64;
+    constexpr std::size_t kMaxCursorPngBytes = 24 * 1024;
+
+    std::uint64_t fnv1a_cursor_hash(
+      std::uint16_t width,
+      std::uint16_t height,
+      std::uint16_t hot_x,
+      std::uint16_t hot_y,
+      const std::vector<std::uint8_t> &png
+    ) noexcept {
+      std::uint64_t h = 14695981039346656037ULL;
+      const auto mix = [&h](std::uint8_t byte) {
+        h ^= byte;
+        h *= 1099511628211ULL;
+      };
+      const auto mix16 = [&mix](std::uint16_t v) {
+        mix(static_cast<std::uint8_t>(v & 0xFFU));
+        mix(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+      };
+      mix16(width);
+      mix16(height);
+      mix16(hot_x);
+      mix16(hot_y);
+      for (const auto b : png) {
+        mix(b);
+      }
+      return h;
+    }
+
+    std::optional<system_cursor_shape_t> capture_cursor_on_main_thread() {
+      @autoreleasepool {
+        NSCursor *cursor = [NSCursor currentSystemCursor];
+        if (!cursor) {
+          cursor = [NSCursor arrowCursor];
+        }
+        NSImage *image = cursor ? cursor.image : nil;
+        if (!image) {
+          return std::nullopt;
+        }
+        const NSSize size = image.size;
+        if (!std::isfinite(size.width) || !std::isfinite(size.height) || size.width <= 0.0 || size.height <= 0.0) {
+          return std::nullopt;
+        }
+
+        const double longest = std::max<double>(size.width, size.height);
+        const double scale = longest > kMaxCursorCssDimension ? (static_cast<double>(kMaxCursorCssDimension) / longest) : 1.0;
+        const int px_w = std::max(1, static_cast<int>(std::lround(size.width * scale)));
+        const int px_h = std::max(1, static_cast<int>(std::lround(size.height * scale)));
+
+        CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!color_space) {
+          return std::nullopt;
+        }
+        auto release_cs = util::fail_guard([color_space]() {
+          CGColorSpaceRelease(color_space);
+        });
+
+        const CGBitmapInfo bitmap_info =
+          static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Host) | static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(
+          nullptr,
+          static_cast<std::size_t>(px_w),
+          static_cast<std::size_t>(px_h),
+          8,
+          static_cast<std::size_t>(px_w) * 4,
+          color_space,
+          bitmap_info
+        );
+        if (!ctx) {
+          return std::nullopt;
+        }
+        auto release_ctx = util::fail_guard([ctx]() {
+          CGContextRelease(ctx);
+        });
+
+        CGContextClearRect(ctx, CGRectMake(0, 0, px_w, px_h));
+        CGContextScaleCTM(ctx, static_cast<CGFloat>(px_w) / size.width, static_cast<CGFloat>(px_h) / size.height);
+
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext *ns_ctx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        if (!ns_ctx) {
+          [NSGraphicsContext restoreGraphicsState];
+          return std::nullopt;
+        }
+        [NSGraphicsContext setCurrentContext:ns_ctx];
+        [image drawInRect:NSMakeRect(0, 0, size.width, size.height)
+                 fromRect:NSZeroRect
+                operation:NSCompositingOperationCopy
+                 fraction:1.0
+           respectFlipped:NO
+                    hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+
+        CGImageRef cg_img = CGBitmapContextCreateImage(ctx);
+        if (!cg_img) {
+          return std::nullopt;
+        }
+        auto release_img = util::fail_guard([cg_img]() {
+          CGImageRelease(cg_img);
+        });
+
+        CFMutableDataRef png_data = CFDataCreateMutable(kCFAllocatorDefault, 0);
+        if (!png_data) {
+          return std::nullopt;
+        }
+        auto release_png = util::fail_guard([png_data]() {
+          CFRelease(png_data);
+        });
+
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(png_data, CFSTR("public.png"), 1, nullptr);
+        if (!dest) {
+          return std::nullopt;
+        }
+        CGImageDestinationAddImage(dest, cg_img, nullptr);
+        const bool finalized = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        if (!finalized) {
+          return std::nullopt;
+        }
+
+        const CFIndex png_len = CFDataGetLength(png_data);
+        if (png_len <= 0 || static_cast<std::size_t>(png_len) > kMaxCursorPngBytes) {
+          return std::nullopt;
+        }
+
+        const NSPoint hot = cursor.hotSpot;
+        if (!std::isfinite(hot.x) || !std::isfinite(hot.y)) {
+          return std::nullopt;
+        }
+
+        system_cursor_shape_t shape;
+        shape.visible = true;
+        shape.width = static_cast<std::uint16_t>(px_w);
+        shape.height = static_cast<std::uint16_t>(px_h);
+        const double scaled_hx = std::clamp(hot.x * static_cast<double>(px_w) / size.width, 0.0, static_cast<double>(px_w - 1));
+        const double scaled_hy = std::clamp(hot.y * static_cast<double>(px_h) / size.height, 0.0, static_cast<double>(px_h - 1));
+        shape.hot_x = static_cast<std::uint16_t>(std::lround(scaled_hx));
+        shape.hot_y = static_cast<std::uint16_t>(std::lround(scaled_hy));
+        const auto *bytes = CFDataGetBytePtr(png_data);
+        shape.png.assign(bytes, bytes + png_len);
+        shape.hash = fnv1a_cursor_hash(shape.width, shape.height, shape.hot_x, shape.hot_y, shape.png);
+        return shape;
+      }
+    }
+  }  // namespace
+
+  std::optional<system_cursor_shape_t> capture_system_cursor(std::uint64_t &last_token) {
+    static const auto is_visible_fn =
+      reinterpret_cast<boolean_t (*)()>(dlsym(RTLD_DEFAULT, "CGCursorIsVisible"));
+    static const auto read_seed_fn =
+      reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed"));
+
+    const bool visible = !is_visible_fn || is_visible_fn();
+    if (!visible) {
+      if (last_token == 1) {
+        return std::nullopt;
+      }
+      last_token = 1;
+      system_cursor_shape_t hidden;
+      hidden.visible = false;
+      return hidden;
+    }
+
+    const std::uint64_t seed_token =
+      read_seed_fn ? (2ULL + static_cast<std::uint64_t>(static_cast<std::uint32_t>(read_seed_fn())) * 2ULL) : 0ULL;
+    if (seed_token != 0 && last_token == seed_token) {
+      return std::nullopt;
+    }
+
+    std::optional<system_cursor_shape_t> captured;
+    if ([NSThread isMainThread]) {
+      captured = capture_cursor_on_main_thread();
+    } else {
+      struct main_capture_state_t {
+        std::mutex mtx;
+        std::optional<system_cursor_shape_t> result;
+        dispatch_semaphore_t sem = nullptr;
+        main_capture_state_t() {
+          sem = dispatch_semaphore_create(0);
+        }
+        ~main_capture_state_t() {
+          if (sem) {
+            dispatch_release(sem);
+          }
+        }
+      };
+      auto state = std::make_shared<main_capture_state_t>();
+      dispatch_async(dispatch_get_main_queue(), ^{
+        auto local = capture_cursor_on_main_thread();
+        {
+          std::lock_guard lg {state->mtx};
+          state->result = std::move(local);
+        }
+        if (state->sem) {
+          dispatch_semaphore_signal(state->sem);
+        }
+      });
+      if (state->sem &&
+          dispatch_semaphore_wait(state->sem, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC)) == 0) {
+        std::lock_guard lg {state->mtx};
+        captured = std::move(state->result);
+      }
+    }
+
+    if (!captured) {
+      return std::nullopt;
+    }
+
+    const std::uint64_t token = seed_token ? seed_token : (captured->hash < 2 ? captured->hash + 2 : captured->hash);
+    if (last_token == token) {
+      return std::nullopt;
+    }
+    last_token = token;
+    return captured;
   }
 }  // namespace platf

@@ -372,7 +372,7 @@
               <!-- Section 3: Input Settings -->
               <div class="play-section-title">{{ $t('play.section_input') }}</div>
               <div class="row g-3 mb-3">
-                <div class="col-md-4">
+                <div class="col-md-3">
                   <label for="play-mouse-mode" class="form-label">{{ $t('play.mouse_mode') }}</label>
                   <select id="play-mouse-mode" class="form-select" v-model="form.mouseMode" :disabled="connecting">
                     <option value="desktop">{{ $t('play.mouse_desktop') }}</option>
@@ -380,7 +380,15 @@
                   </select>
                 </div>
 
-                <div class="col-md-4">
+                <div class="col-md-3">
+                  <label for="play-cursor-mode" class="form-label">{{ $t('play.cursor_mode') }}</label>
+                  <select id="play-cursor-mode" class="form-select" v-model="form.cursorMode" :disabled="connecting || form.mouseMode === 'gaming'">
+                    <option value="remote">{{ $t('play.cursor_remote') }}</option>
+                    <option value="local">{{ $t('play.cursor_local') }}</option>
+                  </select>
+                </div>
+
+                <div class="col-md-3">
                   <label for="play-shortcuts" class="form-label">{{ $t('play.capture_shortcuts') }}</label>
                   <select id="play-shortcuts" class="form-select" v-model="form.captureShortcuts" :disabled="connecting">
                     <option value="fullscreen">{{ $t('play.shortcuts_fullscreen') }}</option>
@@ -389,7 +397,7 @@
                   </select>
                 </div>
 
-                <div class="col-md-4">
+                <div class="col-md-3">
                   <label for="play-touch-mode" class="form-label">{{ $t('play.touch_mode') }}</label>
                   <select id="play-touch-mode" class="form-select" v-model="form.touchMode" :disabled="connecting">
                     <option value="ios">{{ $t('play.touch_ios') }}</option>
@@ -400,11 +408,6 @@
               </div>
 
               <div class="d-flex flex-wrap gap-4 mb-4">
-                <div class="form-check form-switch">
-                  <input id="play-hide-local-cursor" class="form-check-input" type="checkbox" v-model="form.hideLocalCursor" :disabled="connecting" />
-                  <label class="form-check-label" for="play-hide-local-cursor">{{ $t('play.hide_local_cursor') }}</label>
-                </div>
-
                 <div class="form-check form-switch">
                   <input id="play-swap-ctrl-meta" class="form-check-input" type="checkbox" v-model="form.swapCtrlMeta" :disabled="connecting" />
                   <label class="form-check-label" for="play-swap-ctrl-meta">{{ $t('play.swap_ctrl_meta') }}</label>
@@ -520,7 +523,11 @@
       v-show="isStreaming"
       ref="stageRef"
       class="play-stage"
-      :class="{ 'play-hide-cursor': form.hideLocalCursor || isPointerLocked }"
+      :class="{
+        'play-hide-cursor': effectiveCursorMode === 'remote',
+        'play-local-cursor': effectiveCursorMode === 'local',
+      }"
+      :style="stageCursorStyle"
       tabindex="0"
       @dragenter.prevent="onStageDragEnter"
       @dragover.prevent="onStageDragOver"
@@ -1044,11 +1051,21 @@
               </div>
             </div>
             <div class="play-drawer-chips">
-              <button type="button" class="play-chip" :class="{ active: hostCursorEnabled }" @click="toggleHostCursor">
-                {{ $t('play.host_cursor') }}
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: effectiveCursorMode === 'remote' }"
+                @click="selectCursorMode('remote')"
+              >
+                <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_remote') }}
               </button>
-              <button type="button" class="play-chip" :class="{ active: form.hideLocalCursor }" @click="form.hideLocalCursor = !form.hideLocalCursor">
-                {{ $t('play.hide_local_cursor') }}
+              <button
+                type="button"
+                class="play-chip"
+                :class="{ active: effectiveCursorMode === 'local' }"
+                @click="selectCursorMode('local')"
+              >
+                <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_local_short') }}
               </button>
             </div>
           </div>
@@ -1402,6 +1419,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import {
   Activity,
   ChevronDown,
@@ -1436,6 +1454,13 @@ import FileTransferDrawer from './FileTransferDrawer.vue';
 import HudCustomizerDrawer from './HudCustomizerDrawer.vue';
 import PlayDrawer from './PlayDrawer.vue';
 import { loadCustomButtonsState, saveCustomButtonsState } from './custom_buttons.js';
+import {
+  CURSOR_MODE_LOCAL,
+  CURSOR_MODE_REMOTE,
+  createCursorShapeCache,
+  normalizeCursorMode,
+  resolveEffectiveCursorMode,
+} from './cursor_controller.js';
 import {
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
@@ -1527,7 +1552,7 @@ const DEFAULT_FORM = {
   autoReconnect: true,
   enableMic: false,
   mouseMode: 'desktop',
-  hideLocalCursor: true,
+  cursorMode: CURSOR_MODE_REMOTE,
   captureShortcuts: 'fullscreen',
   touchMode: isCoarsePointer ? 'ios' : 'direct',
   trackpadSensitivity: 1.5,
@@ -1774,6 +1799,19 @@ const abrPulse = ref(false);
 const micMuted = ref(false);
 const hasActiveMic = ref(false);
 const hostCursorEnabled = ref(true);
+const { t } = useI18n();
+const localCursorCss = ref('auto');
+const cursorShapeCache = createCursorShapeCache(64);
+const effectiveCursorMode = computed(() =>
+  resolveEffectiveCursorMode({
+    mode: form.cursorMode,
+    mouseMode: form.mouseMode,
+    pointerLocked: isPointerLocked.value,
+  }),
+);
+const stageCursorStyle = computed(() =>
+  effectiveCursorMode.value === CURSOR_MODE_LOCAL ? { '--play-synced-cursor': localCursorCss.value } : {},
+);
 const activeDisplayIndex = ref(0);
 const stickyMods = reactive({ cmd: false, ctrl: false, alt: false, shift: false });
 const isFullscreen = ref(false);
@@ -2017,7 +2055,7 @@ function loadSavedSettings() {
     if (typeof saved.autoReconnect === 'boolean') form.autoReconnect = saved.autoReconnect;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
-    if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
+    form.cursorMode = normalizeCursorMode(saved.cursorMode, saved.hideLocalCursor);
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
     if (['ios', 'direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
     if (typeof saved.trackpadSensitivity === 'number' && saved.trackpadSensitivity >= 0.6 && saved.trackpadSensitivity <= 3.0) {
@@ -2713,10 +2751,33 @@ async function startStream(opts = {}) {
         showHudToast(`Display #${msg.index + 1}`);
       }
     },
+    onChannelReady: (label) => {
+      if (session !== newSession) return;
+      if (label === 'control') {
+        cursorShapeCache.clear();
+        localCursorCss.value = 'auto';
+        newSession.setCursorMode(effectiveCursorMode.value);
+      }
+    },
     onHostCursorChanged: (msg) => {
       if (typeof msg?.enabled === 'boolean') {
         hostCursorEnabled.value = msg.enabled;
-        showHudToast(`Host cursor: ${msg.enabled ? 'ON' : 'OFF'}`);
+      }
+    },
+    onCursorModeChanged: (msg) => {
+      if (typeof msg?.hostCursor === 'boolean') {
+        hostCursorEnabled.value = msg.hostCursor;
+      }
+      if (msg?.mode === CURSOR_MODE_REMOTE) {
+        cursorShapeCache.clear();
+        localCursorCss.value = 'auto';
+      }
+    },
+    onCursorShape: (msg) => {
+      if (session !== newSession || effectiveCursorMode.value !== CURSOR_MODE_LOCAL) return;
+      const applied = cursorShapeCache.applyMessage(msg);
+      if (applied) {
+        localCursorCss.value = applied.cssValue;
       }
     },
     onAutoplayMuted: () => {
@@ -3120,11 +3181,25 @@ function switchHostDisplay(idx) {
   }
 }
 
-function toggleHostCursor() {
-  const next = !hostCursorEnabled.value;
-  hostCursorEnabled.value = next;
-  session?.setHostCursor(next);
+function selectCursorMode(mode) {
+  const next = normalizeCursorMode(mode);
+  form.cursorMode = next;
+  if (next === CURSOR_MODE_LOCAL && (form.mouseMode === 'gaming' || isPointerLocked.value)) {
+    showHudToast(t('play.cursor_gaming_locked_hint'));
+    return;
+  }
+  showHudToast(next === CURSOR_MODE_LOCAL ? t('play.cursor_local') : t('play.cursor_remote'));
 }
+
+watch(effectiveCursorMode, (next) => {
+  if (next !== CURSOR_MODE_LOCAL) {
+    cursorShapeCache.clear();
+    localCursorCss.value = 'auto';
+  }
+  if (isStreaming.value && session) {
+    session.setCursorMode(next);
+  }
+});
 
 function toggleTouchMode() {
   if (form.touchMode === 'ios') {
@@ -3562,6 +3637,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   }
   customButtonsEditing.value = false;
   customOverlayRef.value?.releaseAllVirtualInputs();
+  cursorShapeCache.clear();
+  localCursorCss.value = 'auto';
   if (session) {
     const active = session;
     session = null;
@@ -3908,6 +3985,12 @@ onBeforeUnmount(() => {
 .play-stage.play-hide-cursor .play-video,
 .play-stage.play-hide-cursor .play-canvas {
   cursor: none !important;
+}
+
+.play-stage.play-local-cursor,
+.play-stage.play-local-cursor .play-video,
+.play-stage.play-local-cursor .play-canvas {
+  cursor: var(--play-synced-cursor, auto);
 }
 
 .play-viewport {

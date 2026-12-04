@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // local includes
@@ -307,6 +308,46 @@ namespace webrtc {
    * @brief Compute the 24-bit WebRTC abs-send-time value (6.18 fixed-point seconds mod 64s).
    */
   std::uint32_t current_abs_send_time_24bit();
+
+  enum class session_cursor_pref_e {
+    none,  ///< Session has not requested a host cursor override.
+    show,  ///< Session explicitly wants the remote host cursor visible in video.
+    hide,  ///< Session uses local synced cursor and wants host cursor hidden in video.
+  };
+
+  /**
+   * @brief Coordinates temporary per-session host cursor visibility overrides across WebRTC sessions.
+   *
+   * Never mutates persistent sunshine.conf settings; restores the original host cursor state
+   * as soon as all overriding WebRTC sessions disconnect or clear their override.
+   */
+  class host_cursor_override_t {
+  public:
+    /**
+     * @brief Update or clear a session's host cursor preference.
+     * @param session_id Unique WebRTC session identifier.
+     * @param pref Desired preference (`none` clears the session's override).
+     * @param current_display_cursor Current global `display_cursor` value before this update.
+     * @return The resulting effective `display_cursor` value.
+     */
+    bool set_session_pref(std::string_view session_id, session_cursor_pref_e pref, bool current_display_cursor);
+
+    /**
+     * @brief Remove a session when it closes, restoring the baseline host cursor if no overrides remain.
+     */
+    std::optional<bool> clear_session(std::string_view session_id, bool current_display_cursor);
+
+    [[nodiscard]] std::size_t active_override_count() const noexcept {
+      return prefs_.size();
+    }
+
+  private:
+    [[nodiscard]] bool compute_effective_locked() const noexcept;
+
+    bool has_saved_base_ = false;
+    bool saved_base_cursor_ = true;
+    std::unordered_map<std::string, session_cursor_pref_e> prefs_;
+  };
 
   /**
    * @brief Stamp or insert a 1-byte RTP header extension for abs-send-time (3 bytes) in-place.

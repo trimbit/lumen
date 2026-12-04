@@ -613,6 +613,10 @@ export class WebRtcStreamSession {
       this.callbacks.onDisplaySwitched?.(msg);
     } else if (msg.type === 'host_cursor') {
       this.callbacks.onHostCursorChanged?.(msg);
+    } else if (msg.type === 'cursor_mode') {
+      this.callbacks.onCursorModeChanged?.(msg);
+    } else if (msg.type === 'cursor_shape') {
+      this.callbacks.onCursorShape?.(msg);
     }
   }
 
@@ -711,6 +715,15 @@ export class WebRtcStreamSession {
 
   setHostCursor(enabled) {
     return this.sendControlJson({ type: 'set_host_cursor', enabled: Boolean(enabled) });
+  }
+
+  setCursorMode(mode, syncShape = mode === 'local') {
+    const normalized = mode === 'local' ? 'local' : 'remote';
+    return this.sendControlJson({
+      type: 'set_cursor_mode',
+      mode: normalized,
+      syncShape: Boolean(syncShape),
+    });
   }
 
   hasMic() {

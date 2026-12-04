@@ -519,6 +519,53 @@ namespace webrtc {
       }
     }
 
+    host_cursor_override_t g_host_cursor_override;
+
+    std::string format_cursor_hash_hex(std::uint64_t value) {
+      static constexpr char kHex[] = "0123456789abcdef";
+      std::string out(16, '0');
+      for (int i = 15; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = kHex[value & 0xFU];
+        value >>= 4U;
+      }
+      return out;
+    }
+
+    bool apply_session_host_cursor_pref(std::string_view session_id, session_cursor_pref_e pref) {
+      bool effective = true;
+      bool changed = false;
+      {
+        std::lock_guard lg {display_cursor_mutex};
+        const bool prev = display_cursor;
+        effective = g_host_cursor_override.set_session_pref(session_id, pref, prev);
+        display_cursor = effective;
+        changed = (effective != prev);
+      }
+      if (changed) {
+        mail::man->event<bool>(mail::switch_cursor)->raise(effective);
+      }
+      return effective;
+    }
+
+    void release_session_host_cursor_pref(std::string_view session_id) {
+      std::optional<bool> restored;
+      bool changed = false;
+      {
+        std::lock_guard lg {display_cursor_mutex};
+        const bool prev = display_cursor;
+        restored = g_host_cursor_override.clear_session(session_id, prev);
+        if (restored.has_value()) {
+          display_cursor = *restored;
+          changed = (*restored != prev);
+        }
+      }
+      if (changed && restored.has_value()) {
+        BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: restored host cursor="sv
+                        << (*restored ? "on"sv : "off"sv);
+        mail::man->event<bool>(mail::switch_cursor)->raise(*restored);
+      }
+    }
+
     class webrtc_session_sink_t;
 
     struct managed_session_t {
@@ -1239,6 +1286,17 @@ namespace webrtc {
           resize_thread_.join();
         }
 
+        {
+          std::lock_guard lg {cursor_sync_mutex_};
+          cursor_sync_stopping_ = true;
+          cursor_sync_enabled_ = false;
+        }
+        cursor_sync_cv_.notify_all();
+        if (cursor_sync_thread_.joinable() && cursor_sync_thread_.get_id() != std::this_thread::get_id()) {
+          cursor_sync_thread_.join();
+        }
+        release_session_host_cursor_pref(cfg_.session_id);
+
         if (pc_) {
           try {
             pc_->resetCallbacks();
@@ -1516,15 +1574,44 @@ namespace webrtc {
                 {"index", idx},
               });
             }
+          } else if (type == "set_cursor_mode") {
+            const auto mode_str = msg.contains("mode") && msg["mode"].is_string() ? msg["mode"].get<std::string>() : std::string("remote");
+            const bool local_mode = (mode_str == "local");
+            const bool sync_shape = msg.contains("syncShape") ? json_bool_or(msg, "syncShape", local_mode) : local_mode;
+            const bool show = apply_session_host_cursor_pref(
+              cfg_.session_id,
+              local_mode ? session_cursor_pref_e::hide : session_cursor_pref_e::show
+            );
+            set_cursor_shape_sync(local_mode && sync_shape);
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: cursor mode="sv
+                            << (local_mode ? "local"sv : "remote"sv)
+                            << " host_cursor="sv << (show ? "on"sv : "off"sv)
+                            << " sync_shape="sv << ((local_mode && sync_shape) ? "on"sv : "off"sv);
+            send_control_json({
+              {"type", "host_cursor"},
+              {"enabled", show},
+            });
+            send_control_json({
+              {"type", "cursor_mode"},
+              {"mode", local_mode ? "local" : "remote"},
+              {"hostCursor", show},
+              {"syncShape", local_mode && sync_shape},
+            });
           } else if (type == "set_host_cursor") {
-            bool show = true;
+            bool requested = true;
             {
               std::lock_guard lg {display_cursor_mutex};
-              show = msg.contains("enabled") ? json_bool_or(msg, "enabled", display_cursor) : !display_cursor;
-              display_cursor = show;
+              requested = msg.contains("enabled") ? json_bool_or(msg, "enabled", display_cursor) : !display_cursor;
             }
-            config::save_show_cursor(show);
-            mail::man->event<bool>(mail::switch_cursor)->raise(true);
+            const bool show = apply_session_host_cursor_pref(
+              cfg_.session_id,
+              requested ? session_cursor_pref_e::show : session_cursor_pref_e::hide
+            );
+            if (msg.contains("syncShape")) {
+              set_cursor_shape_sync(json_bool_or(msg, "syncShape", !requested));
+            } else if (requested) {
+              set_cursor_shape_sync(false);
+            }
             BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host cursor="sv << (show ? "on"sv : "off"sv);
             send_control_json({
               {"type", "host_cursor"},
@@ -2108,11 +2195,159 @@ namespace webrtc {
       std::atomic<bool> enable_abr_ {false};
       std::atomic<std::uint64_t> disconnect_gen_ {0};
 
+      void set_cursor_shape_sync(bool enabled) {
+        {
+          std::lock_guard lg {cursor_sync_mutex_};
+          if (cursor_sync_stopping_ || closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+          cursor_sync_enabled_ = enabled;
+          if (enabled) {
+            ++cursor_sync_epoch_;
+            if (!cursor_sync_thread_.joinable()) {
+              cursor_sync_thread_ = std::thread([this]() {
+                cursor_sync_loop();
+              });
+            }
+          }
+        }
+        cursor_sync_cv_.notify_all();
+      }
+
+      void cursor_sync_loop() {
+        platf::set_thread_name("webrtc::cursor");
+        std::uint64_t last_token = 0;
+        std::uint64_t seen_epoch = 0;
+        std::unordered_map<std::uint64_t, bool> sent_hashes;
+
+        while (true) {
+          std::uint64_t active_epoch = 0;
+          {
+            std::unique_lock lk {cursor_sync_mutex_};
+            cursor_sync_cv_.wait(lk, [this]() {
+              return cursor_sync_stopping_ || closed_.load(std::memory_order_acquire) || cursor_sync_enabled_;
+            });
+            if (cursor_sync_stopping_ || closed_.load(std::memory_order_acquire)) {
+              return;
+            }
+            active_epoch = cursor_sync_epoch_;
+          }
+
+          if (active_epoch != seen_epoch) {
+            seen_epoch = active_epoch;
+            last_token = 0;
+            sent_hashes.clear();
+          }
+
+          auto dc = get_control_dc();
+          if (dc && dc->isOpen()) {
+            if (auto shape = platf::capture_system_cursor(last_token)) {
+              if (!shape->visible) {
+                send_control_json({
+                  {"type", "cursor_shape"},
+                  {"visible", false},
+                });
+              } else if (!shape->png.empty() && shape->width > 0 && shape->height > 0) {
+                const auto hash_hex = format_cursor_hash_hex(shape->hash);
+                const bool cached = sent_hashes.find(shape->hash) != sent_hashes.end();
+                if (cached) {
+                  send_control_json({
+                    {"type", "cursor_shape"},
+                    {"visible", true},
+                    {"hash", hash_hex},
+                  });
+                } else {
+                  if (sent_hashes.size() >= 64) {
+                    sent_hashes.clear();
+                  }
+                  sent_hashes.emplace(shape->hash, true);
+                  send_control_json({
+                    {"type", "cursor_shape"},
+                    {"visible", true},
+                    {"hash", hash_hex},
+                    {"width", shape->width},
+                    {"height", shape->height},
+                    {"hotX", shape->hot_x},
+                    {"hotY", shape->hot_y},
+                    {"pngBase64", base64_encode(shape->png.data(), shape->png.size())},
+                  });
+                }
+              }
+            }
+          }
+
+          std::unique_lock lk {cursor_sync_mutex_};
+          cursor_sync_cv_.wait_for(lk, 33ms, [this, active_epoch]() {
+            return cursor_sync_stopping_ ||
+                   closed_.load(std::memory_order_acquire) ||
+                   !cursor_sync_enabled_ ||
+                   cursor_sync_epoch_ != active_epoch;
+          });
+          if (cursor_sync_stopping_ || closed_.load(std::memory_order_acquire)) {
+            return;
+          }
+        }
+      }
+
+      std::mutex cursor_sync_mutex_;
+      std::condition_variable cursor_sync_cv_;
+      bool cursor_sync_enabled_ {false};
+      bool cursor_sync_stopping_ {false};
+      std::uint64_t cursor_sync_epoch_ {0};
+      std::thread cursor_sync_thread_;
+
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
       audio_rtp_clock_t audio_rtp_clock_ {random_u32()};
       std::atomic<std::uint32_t> clipboard_token_ {1};
     };
   }  // namespace
+
+  bool host_cursor_override_t::compute_effective_locked() const noexcept {
+    bool any_hide = false;
+    for (const auto &[_, pref] : prefs_) {
+      if (pref == session_cursor_pref_e::show) {
+        return true;
+      }
+      if (pref == session_cursor_pref_e::hide) {
+        any_hide = true;
+      }
+    }
+    return any_hide ? false : saved_base_cursor_;
+  }
+
+  bool host_cursor_override_t::set_session_pref(
+    std::string_view session_id,
+    session_cursor_pref_e pref,
+    bool current_display_cursor
+  ) {
+    if (pref == session_cursor_pref_e::none) {
+      const auto restored = clear_session(session_id, current_display_cursor);
+      return restored.value_or(current_display_cursor);
+    }
+    if (!has_saved_base_) {
+      has_saved_base_ = true;
+      saved_base_cursor_ = current_display_cursor;
+    }
+    prefs_[std::string(session_id)] = pref;
+    return compute_effective_locked();
+  }
+
+  std::optional<bool> host_cursor_override_t::clear_session(
+    std::string_view session_id,
+    bool current_display_cursor
+  ) {
+    const auto it = prefs_.find(std::string(session_id));
+    if (it == prefs_.end()) {
+      return std::nullopt;
+    }
+    prefs_.erase(it);
+    if (prefs_.empty()) {
+      const bool base = has_saved_base_ ? saved_base_cursor_ : current_display_cursor;
+      has_saved_base_ = false;
+      return base;
+    }
+    return compute_effective_locked();
+  }
 
   audio_settings_t normalize_audio_settings(
     int bitrate_kbps,

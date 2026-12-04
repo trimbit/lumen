@@ -9,6 +9,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/macos/av_img_t.h"
@@ -514,8 +515,14 @@ namespace platf {
       auto next_idle_report = std::chrono::steady_clock::now() + idle_report_interval;
 
       while (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
-        // If cursor toggle occurred, stop capture cleanly so video loop reinitializes with new setting
-        if (sc_capture.showsCursor != *cursor) {
+        // If cursor toggle occurred (even while screen is idle), stop capture cleanly so video loop reinitializes
+        bool desired_cursor = *cursor;
+        {
+          std::lock_guard lg {display_cursor_mutex};
+          desired_cursor = display_cursor;
+        }
+        if (sc_capture.showsCursor != desired_cursor) {
+          *cursor = desired_cursor;
           [sc_capture stopCapture];
           return capture_e::reinit;
         }

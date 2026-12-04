@@ -1580,7 +1580,11 @@ namespace video {
 
         if (switch_cursor_event->peek()) {
           // Consume the event and trigger reinit to restart capture with new cursor setting
-          capture_cursor = switch_cursor_event->pop();
+          (void) switch_cursor_event->pop();
+          {
+            std::lock_guard lg {display_cursor_mutex};
+            capture_cursor = display_cursor;
+          }
           artificial_reinit = true;
           return false;
         }

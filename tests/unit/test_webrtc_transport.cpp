@@ -675,3 +675,37 @@ TEST(WebRtcTransportTest, VirtualDisplayScaleOverridesThreadSafeAccess) {
   EXPECT_DOUBLE_EQ(config::virtual_display_scale_for_client(key), 1.75);
   config::erase_virtual_display_scale_override(key);
 }
+
+TEST(WebRtcTransportTest, HostCursorOverrideRestoresBaselineAndRespectsMultiSession) {
+  webrtc::host_cursor_override_t mgr;
+
+  // Baseline host cursor is ON (true). Session A switches to local cursor (hides host cursor).
+  EXPECT_FALSE(mgr.set_session_pref("s1", webrtc::session_cursor_pref_e::hide, true));
+  EXPECT_EQ(mgr.active_override_count(), 1u);
+
+  // Session B joins in remote cursor mode: host cursor must become visible so B is not blinded.
+  EXPECT_TRUE(mgr.set_session_pref("s2", webrtc::session_cursor_pref_e::show, false));
+  EXPECT_EQ(mgr.active_override_count(), 2u);
+
+  // Session B leaves: Session A is still hiding host cursor -> effective returns to false.
+  const auto after_b = mgr.clear_session("s2", true);
+  ASSERT_TRUE(after_b.has_value());
+  EXPECT_FALSE(*after_b);
+  EXPECT_EQ(mgr.active_override_count(), 1u);
+
+  // Session A leaves: all WebRTC overrides cleared -> baseline (true) is restored for Moonlight.
+  const auto after_a = mgr.clear_session("s1", false);
+  ASSERT_TRUE(after_a.has_value());
+  EXPECT_TRUE(*after_a);
+  EXPECT_EQ(mgr.active_override_count(), 0u);
+
+  // Clearing an unknown session is a no-op.
+  EXPECT_FALSE(mgr.clear_session("unknown", true).has_value());
+
+  // Preserves false baseline as well if host config originally had cursor disabled.
+  EXPECT_TRUE(mgr.set_session_pref("s3", webrtc::session_cursor_pref_e::show, false));
+  const auto after_s3 = mgr.clear_session("s3", true);
+  ASSERT_TRUE(after_s3.has_value());
+  EXPECT_FALSE(*after_s3);
+}
+

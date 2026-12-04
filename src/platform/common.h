@@ -982,6 +982,32 @@ namespace platf {
    */
   std::uint32_t virtual_display_get_id();
 
+  /**
+   * @brief Snapshot of the host operating system's current mouse cursor shape.
+   */
+  struct system_cursor_shape_t {
+    bool visible = true;
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::uint16_t hot_x = 0;
+    std::uint16_t hot_y = 0;
+    std::uint64_t hash = 0;
+    std::vector<std::uint8_t> png;
+  };
+
+  /**
+   * @brief Capture the current host OS cursor shape if it has changed since `last_token`.
+   * @param last_token Opaque change token maintained by the caller (initialize to 0).
+   * @return A cursor shape update when the cursor changed, or `std::nullopt` when unchanged or unavailable.
+   */
+#ifdef __APPLE__
+  std::optional<system_cursor_shape_t> capture_system_cursor(std::uint64_t &last_token);
+#else
+  inline std::optional<system_cursor_shape_t> capture_system_cursor(std::uint64_t &) {
+    return std::nullopt;
+  }
+#endif
+
 #ifdef __APPLE__
   /**
    * @brief Get the potential EDR headroom measured by vd_helper for the active virtual display.
