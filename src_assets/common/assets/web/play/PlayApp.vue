@@ -258,8 +258,13 @@
         :reconnect-state="reconnectState"
         :stage-drag-active="stageDragActive"
         :file-default-dir-label="fileDefaultDirLabel"
+        :clipboard-file-offer="clipboardFileOffer"
+        :clipboard-file-offer-countdown="clipboardFileOfferCountdown"
         @reconnect="reconnectStream"
         @disconnect="disconnectStream"
+        @download-file-offer="downloadClipboardFileOffer"
+        @dismiss-file-offer="dismissClipboardFileOffer"
+        @mute-file-offers="muteClipboardFileOffers"
       />
     </div>
 
@@ -351,6 +356,7 @@ import {
   snapScaleOption,
 } from './play_settings.js';
 import {
+  buildClipboardFileDownloadUrl,
   disconnectAllHostSessions,
   fetchWebRtcConfig,
   normalizeServerCapabilities,
@@ -376,6 +382,7 @@ const serverConfig = reactive({
   activeResolution: null,
   micEnabled: false,
   clipboardEnabled: false,
+  clipboardBlobSupported: false,
   defaultPacketsize: 1200,
   iceServers: [],
   hasTurnRelay: false,
@@ -810,6 +817,7 @@ async function loadConfig() {
         : null;
     serverConfig.micEnabled = serverConfig.capabilities.mic;
     serverConfig.clipboardEnabled = serverConfig.capabilities.clipboard;
+    serverConfig.clipboardBlobSupported = Boolean(cfg?.capabilities?.clipboardBlob);
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
     serverConfig.iceServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
     serverConfig.hasTurnRelay = Boolean(cfg.hasTurnRelay);
@@ -832,6 +840,67 @@ function isHudElement(el) {
       customOverlayRef.value?.containsNode?.(el) ||
       statusOverlaysRef.value?.containsNode?.(el)
   );
+}
+
+const clipboardFileOffer = ref(null);
+const clipboardFileOfferCountdown = ref(10);
+const clipboardFileOffersMuted = ref(false);
+let clipboardFileOfferTimer = null;
+
+function dismissClipboardFileOffer() {
+  if (clipboardFileOfferTimer) {
+    clearInterval(clipboardFileOfferTimer);
+    clipboardFileOfferTimer = null;
+  }
+  clipboardFileOffer.value = null;
+}
+
+function muteClipboardFileOffers() {
+  clipboardFileOffersMuted.value = true;
+  dismissClipboardFileOffer();
+  showHudToast(t('play.cb_file_offer_muted_toast'));
+}
+
+function handleIncomingClipboardFileOffer(offer) {
+  if (!isStreaming.value || !form.enableClipboard || clipboardFileOffersMuted.value || !offer) {
+    return;
+  }
+  dismissClipboardFileOffer();
+  clipboardFileOffer.value = offer;
+  clipboardFileOfferCountdown.value = 10;
+  clipboardFileOfferTimer = setInterval(() => {
+    clipboardFileOfferCountdown.value -= 1;
+    if (clipboardFileOfferCountdown.value <= 0) {
+      dismissClipboardFileOffer();
+    }
+  }, 1000);
+}
+
+function downloadClipboardFileOffer() {
+  const offer = clipboardFileOffer.value;
+  dismissClipboardFileOffer();
+  if (!offer || !Array.isArray(offer.downloadableFiles) || offer.downloadableFiles.length === 0) {
+    return;
+  }
+  const files = offer.downloadableFiles;
+  showHudToast(t('play.cb_file_offer_downloading', { count: files.length }));
+  files.forEach((file, idx) => {
+    const trigger = () => {
+      const a = document.createElement('a');
+      a.href = buildClipboardFileDownloadUrl(offer.id, file.index, offer.legacy);
+      a.download = file.name || `file-${file.index}`;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    };
+    if (idx === 0) {
+      trigger();
+    } else {
+      setTimeout(trigger, idx * 180);
+    }
+  });
 }
 
 function syncClipboardToHost(explicit = false) {
@@ -957,8 +1026,10 @@ async function startStream(opts = {}) {
       applySessionStats(stats, s);
     },
     getRenderDimensions: () => (webglActive.value && webglRenderer ? webglRenderer.getRenderDimensions() : null),
-    onClipboardText: (text) => clipboardController.handleIncomingText(text),
-    onClipboardPng: (base64) => clipboardController.handleIncomingPng(base64),
+    onClipboardText: (text, token) => clipboardController.handleIncomingText(text, token),
+    onClipboardPng: (base64, token) => clipboardController.handleIncomingPng(base64, token),
+    onClipboardPngBlob: (blob, token) => clipboardController.handleIncomingPngBlob(blob, token),
+    onClipboardFileOffer: (offer) => handleIncomingClipboardFileOffer(offer),
     onResized: (msg) => {
       clearTimeout(scaleUpdateTimer);
       scaleUpdateTimer = null;
@@ -1140,6 +1211,7 @@ async function startStream(opts = {}) {
       iceServers: activeIceServers,
       hasTurnRelay: activeHasTurn,
     });
+    connectOptions.clipboardBlob = serverConfig.clipboardBlobSupported;
     liveBitrateMbps.value = bitrateMbps;
     const result = await newSession.connect(connectOptions, videoRef.value);
 
@@ -1912,6 +1984,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   scaleUpdateTimer = null;
   scaleUpdating.value = false;
   clipboardController.resetSessionState();
+  dismissClipboardFileOffer();
+  clipboardFileOffersMuted.value = false;
   releaseWakeLock();
   stopRenderer();
   if (inputHandler) {
@@ -2218,6 +2292,7 @@ onBeforeUnmount(() => {
   isUnmounted = true;
   reconnectController.destroy();
   clipboardController.destroy();
+  dismissClipboardFileOffer();
   clearTimeout(toastTimer);
   clearTimeout(resizeTimer);
   clearTimeout(orientationTimer);

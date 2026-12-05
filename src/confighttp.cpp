@@ -48,6 +48,7 @@
 
 // local includes
 #include "clipboard.h"
+#include "clipboard_file_offer.h"
 #include "config.h"
 #include "confighttp.h"
 #include "crypto.h"
@@ -1240,6 +1241,8 @@ namespace confighttp {
       {"virtualDisplay", false},
       {"mic", mic_enabled},
       {"clipboard", clipboard_enabled},
+      {"clipboardBlob", clipboard_enabled},
+      {"clipboardFiles", clipboard_enabled},
       {"fileTransfer", true},
       {"disconnectAll", true},
     };
@@ -1454,6 +1457,126 @@ namespace confighttp {
       {"status", true},
     };
     send_response(response, out);
+  }
+
+  void postWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+
+    const auto content_length_it = request->header.find("Content-Length");
+    const auto mime_it = request->header.find("X-Clipboard-Mime");
+    const auto validation = clipboard::validate_blob_upload_headers(
+      config::input.clipboard_sync,
+      content_length_it == request->header.end() ? std::nullopt : std::optional<std::string_view>(content_length_it->second),
+      mime_it == request->header.end() ? std::nullopt : std::optional<std::string_view>(mime_it->second)
+    );
+    if (validation != clipboard::blob_upload_error_e::none) {
+      auto status = SimpleWeb::StatusCode::client_error_bad_request;
+      std::string_view error = "bad_content_length";
+      switch (validation) {
+        case clipboard::blob_upload_error_e::disabled:
+          status = SimpleWeb::StatusCode::client_error_forbidden;
+          error = "clipboard_sync_disabled";
+          break;
+        case clipboard::blob_upload_error_e::payload_too_large:
+          status = SimpleWeb::StatusCode::client_error_payload_too_large;
+          error = "payload_too_large";
+          break;
+        case clipboard::blob_upload_error_e::missing_mime:
+          error = "missing_mime";
+          break;
+        case clipboard::blob_upload_error_e::bad_mime:
+          error = "bad_mime";
+          break;
+        case clipboard::blob_upload_error_e::bad_content_length:
+        case clipboard::blob_upload_error_e::none:
+          break;
+      }
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(status, nlohmann::json({{"error", error}}).dump(), headers);
+      return;
+    }
+
+    std::stringstream stream;
+    stream << request->content.rdbuf();
+    auto body = stream.str();
+    if (body.empty()) {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(SimpleWeb::StatusCode::client_error_bad_request, R"({"error":"empty_body"})", headers);
+      return;
+    }
+    if (body.size() > clipboard::max_blob_bytes) {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(SimpleWeb::StatusCode::client_error_payload_too_large, R"({"error":"payload_too_large"})", headers);
+      return;
+    }
+
+    clipboard::payload_t bytes(body.begin(), body.end());
+    auto result = clipboard::put_blob(std::move(bytes), mime_it->second);
+    if (!result.ok) {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error, R"({"error":"blob_store_failed"})", headers);
+      return;
+    }
+
+    nlohmann::json reply {
+      {"id", result.id},
+      {"size", body.size()},
+      {"expires_in", clipboard::blob_ttl_seconds},
+    };
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    response->write(SimpleWeb::StatusCode::success_ok, reply.dump(), headers);
+  }
+
+  void getWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!config::input.clipboard_sync) {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(SimpleWeb::StatusCode::client_error_forbidden, R"({"error":"clipboard_sync_disabled"})", headers);
+      return;
+    }
+
+    const auto id = request->path_match.size() >= 2 ? request->path_match[1].str() : std::string {};
+    auto result = clipboard::get_blob(id);
+    if (!result.found) {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(SimpleWeb::StatusCode::client_error_not_found, R"({"error":"not_found"})", headers);
+      return;
+    }
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", result.mime);
+    headers.emplace("X-Content-Type-Options", "nosniff");
+    headers.emplace("Cache-Control", "no-store");
+    const std::string body(result.bytes.begin(), result.bytes.end());
+    response->write(SimpleWeb::StatusCode::success_ok, body, headers);
+  }
+
+  void getWebRtcClipboardFileDownload(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    clipboard_file_offer::serve_download(std::move(response), std::move(request));
   }
 
   /**
@@ -3600,6 +3723,10 @@ namespace confighttp {
     server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
     server.resource["^/api/webrtc/disconnect-all$"]["POST"] = postWebRtcDisconnectAll;
+    server.resource["^/api/webrtc/clipboard/blob$"]["POST"] = postWebRtcClipboardBlob;
+    server.resource["^/api/webrtc/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = getWebRtcClipboardBlob;
+    server.resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})/([0-9]{1,6})$"]["GET"] = getWebRtcClipboardFileDownload;
+    server.resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})$"]["GET"] = getWebRtcClipboardFileDownload;
     server.resource["^/api/files/config$"]["POST"] = setFileTransferConfig;
     server.resource["^/api/files/list$"]["GET"] = listFiles;
     server.resource["^/api/files/download$"]["GET"] = downloadFile;
@@ -3628,7 +3755,10 @@ namespace confighttp {
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
     server.config.thread_pool_size = 4;
-    server.config.max_request_streambuf_size = web_files::MAX_CHUNK_SIZE + 64 * 1024;
+    server.config.max_request_streambuf_size = std::max<std::size_t>(
+      web_files::MAX_CHUNK_SIZE + 64 * 1024,
+      clipboard::max_blob_bytes
+    );
     const auto bind_address = net::get_bind_address(address_family);
     server.config.address = bind_address;
     server.config.port = port_https;

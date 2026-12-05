@@ -33,6 +33,19 @@ export function pngSignature(base64) {
   return `${base64.length}:${base64.slice(0, 32)}:${base64.slice(-32)}`;
 }
 
+export async function pngBlobSignature(blob) {
+  if (!blob || typeof blob.size !== 'number' || blob.size <= 0) return '';
+  if (typeof blob.slice !== 'function' || typeof blob.arrayBuffer !== 'function') {
+    return `blob:${blob.size}`;
+  }
+  const toHex = (buf) =>
+    Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  const head = await blob.slice(0, 32).arrayBuffer();
+  const tailStart = Math.max(0, blob.size - 32);
+  const tail = await blob.slice(tailStart, blob.size).arrayBuffer();
+  return `blob:${blob.size}:${toHex(head)}:${toHex(tail)}`;
+}
+
 export function isNativeClientPasteEvent(e, isMacClient) {
   if (!e) return false;
   if (isMacClient) {
@@ -59,6 +72,7 @@ export class PlayClipboardController {
     pasteFallbackDelayMs = 90,
     syncSettleDelayTextMs = 45,
     syncSettleDelayPngMs = 60,
+    compoundCoalesceMs = 80,
   } = {}) {
     this._isStreaming = isStreaming || (() => false);
     this._isEnabled = isEnabled || (() => false);
@@ -72,6 +86,7 @@ export class PlayClipboardController {
     this._pasteFallbackDelayMs = pasteFallbackDelayMs;
     this._syncSettleDelayTextMs = syncSettleDelayTextMs;
     this._syncSettleDelayPngMs = syncSettleDelayPngMs;
+    this._compoundCoalesceMs = compoundCoalesceMs;
 
     const nav = this._getNavigator();
     this.isMacClient =
@@ -82,6 +97,8 @@ export class PlayClipboardController {
     this.lastClipboardText = '';
     this.lastClipboardPngSig = '';
     this.pendingRemoteClipboardText = null;
+    this.pendingRemoteClipboardPngBlob = null;
+    this._compoundPending = null;
     this.clipboardReadState = 'unknown';
     this.clipboardPermissionStatus = null;
     this.pasteToken = 0;
@@ -131,67 +148,160 @@ export class PlayClipboardController {
     this.pendingPaste = null;
   }
 
+  _clearCompoundPending() {
+    if (this._compoundPending?.timer) {
+      clearTimeout(this._compoundPending.timer);
+    }
+    this._compoundPending = null;
+  }
+
   resetSessionState() {
     this.cancelPendingPaste();
+    this._clearCompoundPending();
     this.pendingRemoteClipboardText = null;
+    this.pendingRemoteClipboardPngBlob = null;
   }
 
   destroy() {
     this.cancelPendingPaste();
+    this._clearCompoundPending();
     if (this.clipboardPermissionStatus) {
       this.clipboardPermissionStatus.onchange = null;
       this.clipboardPermissionStatus = null;
     }
   }
 
-  async flushPendingRemoteClipboard() {
+  hasPendingRemoteClipboard() {
+    return Boolean(this.pendingRemoteClipboardText || this.pendingRemoteClipboardPngBlob);
+  }
+
+  async _writeClipboardPayload({ text = null, pngBlob = null }) {
     const nav = this._getNavigator();
-    if (!this.pendingRemoteClipboardText || !this._isEnabled() || !nav?.clipboard?.writeText) {
+    if (!nav?.clipboard) return false;
+    if (pngBlob && typeof ClipboardItem !== 'undefined' && nav.clipboard.write) {
+      const itemData = { 'image/png': pngBlob };
+      if (text && typeof Blob !== 'undefined') {
+        itemData['text/plain'] = new Blob([text], { type: 'text/plain' });
+      }
+      await nav.clipboard.write([new ClipboardItem(itemData)]);
+      return true;
+    }
+    if (text && nav.clipboard.writeText) {
+      await nav.clipboard.writeText(text);
+      return true;
+    }
+    return false;
+  }
+
+  async flushPendingRemoteClipboard() {
+    if (!this.hasPendingRemoteClipboard() || !this._isEnabled()) {
       return;
     }
     const text = this.pendingRemoteClipboardText;
+    const pngBlob = this.pendingRemoteClipboardPngBlob;
     try {
-      await nav.clipboard.writeText(text);
-      if (this.pendingRemoteClipboardText === text) {
-        this.pendingRemoteClipboardText = null;
-      }
-    } catch (_) {
-      // Keep pendingRemoteClipboardText for next user gesture or copy event
-    }
-  }
-
-  async handleIncomingText(text) {
-    if (!this._isEnabled()) return;
-    this.lastClipboardText = text;
-    this.lastClipboardPngSig = '';
-    this.pendingRemoteClipboardText = text;
-    const nav = this._getNavigator();
-    if (nav?.clipboard?.writeText) {
-      try {
-        await nav.clipboard.writeText(text);
+      const wrote = await this._writeClipboardPayload({ text, pngBlob });
+      if (wrote) {
         if (this.pendingRemoteClipboardText === text) {
           this.pendingRemoteClipboardText = null;
         }
-      } catch (_) {
-        // Browser may block async clipboard write when document lacks focus or gesture
+        if (this.pendingRemoteClipboardPngBlob === pngBlob) {
+          this.pendingRemoteClipboardPngBlob = null;
+        }
       }
+    } catch (_) {
+      // Keep pending remote clipboard payload for next user gesture or copy event
     }
   }
 
-  async handleIncomingPng(base64) {
+  async _commitRemoteClipboard({ text = null, pngBlob = null, pngSig = '' }) {
     if (!this._isEnabled()) return;
-    this.lastClipboardPngSig = pngSignature(base64);
-    this.lastClipboardText = '';
-    this.pendingRemoteClipboardText = null;
-    const nav = this._getNavigator();
-    if (typeof ClipboardItem !== 'undefined' && nav?.clipboard?.write) {
-      try {
-        const blob = base64ToBlob(base64, 'image/png');
-        await nav.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      } catch (_) {
-        // Ignore permission errors
+    this.lastClipboardText = text || '';
+    this.lastClipboardPngSig = pngSig || '';
+    this.pendingRemoteClipboardText = text || null;
+    this.pendingRemoteClipboardPngBlob = pngBlob || null;
+    try {
+      const wrote = await this._writeClipboardPayload({ text, pngBlob });
+      if (wrote) {
+        if (this.pendingRemoteClipboardText === (text || null)) {
+          this.pendingRemoteClipboardText = null;
+        }
+        if (this.pendingRemoteClipboardPngBlob === (pngBlob || null)) {
+          this.pendingRemoteClipboardPngBlob = null;
+        }
       }
+    } catch (_) {
+      // Browser may block async clipboard write when document lacks focus or gesture
     }
+  }
+
+  _enqueueCompoundFlavor(token, patch) {
+    if (this._compoundPending && this._compoundPending.token !== token) {
+      const prev = this._compoundPending;
+      this._clearCompoundPending();
+      void this._commitRemoteClipboard(prev);
+    }
+    if (!this._compoundPending) {
+      this._compoundPending = {
+        token,
+        text: null,
+        pngBlob: null,
+        pngSig: '',
+        timer: null,
+      };
+    }
+    const pending = this._compoundPending;
+    if (patch.text !== undefined) pending.text = patch.text;
+    if (patch.pngBlob !== undefined) pending.pngBlob = patch.pngBlob;
+    if (patch.pngSig !== undefined) pending.pngSig = patch.pngSig;
+
+    if (pending.text && pending.pngBlob) {
+      this._clearCompoundPending();
+      return this._commitRemoteClipboard(pending);
+    }
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    pending.timer = setTimeout(() => {
+      if (this._compoundPending === pending) {
+        this._compoundPending = null;
+        void this._commitRemoteClipboard(pending);
+      }
+    }, this._compoundCoalesceMs);
+    return Promise.resolve();
+  }
+
+  async handleIncomingText(text, token = 0) {
+    if (!this._isEnabled()) return;
+    if (token) {
+      await this._enqueueCompoundFlavor(token, { text });
+      return;
+    }
+    this._clearCompoundPending();
+    await this._commitRemoteClipboard({ text, pngBlob: null, pngSig: '' });
+  }
+
+  async handleIncomingPng(base64, token = 0) {
+    if (!this._isEnabled()) return;
+    const pngSig = pngSignature(base64);
+    const pngBlob = base64ToBlob(base64, 'image/png');
+    if (token) {
+      await this._enqueueCompoundFlavor(token, { pngBlob, pngSig });
+      return;
+    }
+    this._clearCompoundPending();
+    await this._commitRemoteClipboard({ text: null, pngBlob, pngSig });
+  }
+
+  async handleIncomingPngBlob(blob, token = 0) {
+    if (!this._isEnabled() || !blob) return;
+    const pngSig = await pngBlobSignature(blob);
+    if (token) {
+      await this._enqueueCompoundFlavor(token, { pngBlob: blob, pngSig });
+      return;
+    }
+    this._clearCompoundPending();
+    await this._commitRemoteClipboard({ text: null, pngBlob: blob, pngSig });
   }
 
   async readLocalPayload(includeImages = true) {
@@ -202,8 +312,10 @@ export class PlayClipboardController {
         for (const item of items) {
           if (item.types.includes('image/png')) {
             const blob = await item.getType('image/png');
-            const base64 = await blobToBase64(blob);
-            if (base64) return { kind: 'png', base64 };
+            if (blob) {
+              const sig = await pngBlobSignature(blob);
+              return { kind: 'png', blob, sig };
+            }
           }
           if (item.types.includes('text/plain')) {
             const blob = await item.getType('text/plain');
@@ -253,20 +365,27 @@ export class PlayClipboardController {
     }
 
     let didSync = false;
-    if (payload?.kind === 'png' && payload.base64) {
-      const sig = pngSignature(payload.base64);
-      if (sig !== this.lastClipboardPngSig) {
+    if (payload?.kind === 'png' && (payload.blob || payload.base64)) {
+      const sig = payload.sig || (payload.base64 ? pngSignature(payload.base64) : await pngBlobSignature(payload.blob));
+      if (sig && sig !== this.lastClipboardPngSig) {
         this.lastClipboardPngSig = sig;
         this.lastClipboardText = '';
         this.pendingRemoteClipboardText = null;
-        didSync = Boolean(session.sendClipboardPng(payload.base64));
+        this.pendingRemoteClipboardPngBlob = null;
+        if (payload.blob && typeof session.sendClipboardPngBlob === 'function') {
+          didSync = Boolean(await session.sendClipboardPngBlob(payload.blob));
+        } else {
+          const base64 = payload.base64 || (payload.blob ? await blobToBase64(payload.blob) : '');
+          didSync = base64 ? Boolean(await session.sendClipboardPng(base64)) : false;
+        }
       }
     } else if (payload?.kind === 'text' && payload.text) {
       if (payload.text !== this.lastClipboardText) {
         this.lastClipboardText = payload.text;
         this.lastClipboardPngSig = '';
         this.pendingRemoteClipboardText = null;
-        didSync = Boolean(session.sendClipboardText(payload.text));
+        this.pendingRemoteClipboardPngBlob = null;
+        didSync = Boolean(await session.sendClipboardText(payload.text));
       }
     }
 
@@ -351,12 +470,20 @@ export class PlayClipboardController {
         for (const item of items) {
           if (item.types.includes('image/png')) {
             const blob = await item.getType('image/png');
-            const base64 = await blobToBase64(blob);
-            this.lastClipboardPngSig = pngSignature(base64);
-            this.lastClipboardText = '';
-            session.sendClipboardPng(base64);
-            this._onToast('Clipboard image synced');
-            return;
+            if (blob) {
+              this.lastClipboardPngSig = await pngBlobSignature(blob);
+              this.lastClipboardText = '';
+              this.pendingRemoteClipboardText = null;
+              this.pendingRemoteClipboardPngBlob = null;
+              if (typeof session.sendClipboardPngBlob === 'function') {
+                await session.sendClipboardPngBlob(blob);
+              } else {
+                const base64 = await blobToBase64(blob);
+                await session.sendClipboardPng(base64);
+              }
+              this._onToast('Clipboard image synced');
+              return;
+            }
           }
           if (item.types.includes('text/plain')) {
             const blob = await item.getType('text/plain');
@@ -364,7 +491,9 @@ export class PlayClipboardController {
             if (text) {
               this.lastClipboardText = text;
               this.lastClipboardPngSig = '';
-              session.sendClipboardText(text);
+              this.pendingRemoteClipboardText = null;
+              this.pendingRemoteClipboardPngBlob = null;
+              await session.sendClipboardText(text);
               this._onToast('Clipboard text synced');
               return;
             }
@@ -422,8 +551,8 @@ export class PlayClipboardController {
     const text = dt ? dt.getData('text/plain') : '';
 
     if (pngBlob) {
-      blobToBase64(pngBlob)
-        .then((base64) => this.syncAndTriggerRemotePaste(base64 ? { kind: 'png', base64 } : null, combo, token))
+      pngBlobSignature(pngBlob)
+        .then((sig) => this.syncAndTriggerRemotePaste({ kind: 'png', blob: pngBlob, sig }, combo, token))
         .catch(() => {
           if (token === this.pasteToken) {
             this.sendRemotePasteCombo(combo);
@@ -467,14 +596,14 @@ export class PlayClipboardController {
   }
 
   onWindowPointerDown() {
-    if (this._isStreaming() && this.pendingRemoteClipboardText) {
+    if (this._isStreaming() && this.hasPendingRemoteClipboard()) {
       this.flushPendingRemoteClipboard();
     }
   }
 
   onFocusSync() {
     if (!this._isStreaming() || !this._isEnabled()) return;
-    if (this.pendingRemoteClipboardText) {
+    if (this.hasPendingRemoteClipboard()) {
       this.flushPendingRemoteClipboard();
     } else if (this.clipboardReadState === 'granted') {
       this.syncToHost(false);

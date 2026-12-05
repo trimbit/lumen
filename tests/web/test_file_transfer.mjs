@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   abortUploadSession,
   buildDownloadUrl,
+  computePacingDelayMs,
   formatFileSize,
   listFiles,
   setDefaultUploadDir,
@@ -144,6 +145,40 @@ test('abortUploadSession sends keepalive POST', async () => {
       assert.equal(seen.url, '/api/files/upload/abort');
       assert.equal(seen.opts.keepalive, true);
       assert.deepEqual(JSON.parse(seen.opts.body), { uploadId: 'sid-99' });
+    }
+  );
+});
+
+test('computePacingDelayMs and uploadFileChunked throttle inter-chunk uploads when maxBytesPerSecond is set', async () => {
+  assert.equal(computePacingDelayMs(1_000_000, 10, 0), 0);
+  assert.equal(computePacingDelayMs(1_000_000, 10, -5), 0);
+  assert.equal(computePacingDelayMs(1_000_000, 20, 10_000_000), 80);
+  assert.equal(computePacingDelayMs(1_000_000, 150, 10_000_000), 0);
+
+  let fakeNow = 1000;
+  const startedAt = Date.now();
+  await withMockFetch(
+    async (url) => {
+      if (url === '/api/files/upload/init') {
+        return makeJsonRes({ status: true, uploadId: 'u-pace', chunkSize: 256 * 1024 });
+      }
+      if (url.startsWith('/api/files/upload/chunk')) {
+        fakeNow += 5;
+        return makeJsonRes({ status: true });
+      }
+      if (url === '/api/files/upload/finish') {
+        return makeJsonRes({ status: true, filename: 'paced.bin' });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+    async () => {
+      const res = await uploadFileChunked(makeFakeFile('paced.bin', 300 * 1024), {
+        // 256 KiB at 8 MiB/s ~= 32ms target - 5ms elapsed => ~27ms inter-chunk sleep
+        maxBytesPerSecond: 8 * 1024 * 1024,
+        now: () => fakeNow,
+      });
+      assert.equal(res.filename, 'paced.bin');
+      assert.ok(Date.now() - startedAt >= 15);
     }
   );
 });

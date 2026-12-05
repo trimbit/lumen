@@ -99,6 +99,21 @@
         </button>
       </div>
       <div class="ft-dir-config-hint">{{ $t('play.ft_default_dir_hint') }}</div>
+      <div class="ft-speed-row">
+        <span class="ft-speed-label">{{ $t('play.ft_speed_limit_label') }}</span>
+        <div class="ft-speed-pills">
+          <button
+            v-for="opt in SPEED_LIMIT_OPTIONS"
+            :key="opt.mbps"
+            type="button"
+            class="ft-speed-pill"
+            :class="{ active: uploadSpeedLimitMbps === opt.mbps }"
+            @click="setUploadSpeedLimit(opt.mbps)"
+          >
+            {{ opt.mbps === 0 ? $t('play.ft_speed_limit_unlimited') : `${opt.mbps} MB/s` }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Upload Queue Strip -->
@@ -374,6 +389,36 @@ const isCustomDefaultDir = ref(false);
 const dirConfigOpen = ref(false);
 const defaultDirDraft = ref('');
 const savingDefaultDir = ref(false);
+const SPEED_LIMIT_STORAGE_KEY = 'lumen_play_ft_speed_limit_mbps';
+const SPEED_LIMIT_OPTIONS = [
+  { mbps: 0 },
+  { mbps: 5 },
+  { mbps: 10 },
+  { mbps: 25 },
+];
+
+function loadUploadSpeedLimitMbps() {
+  try {
+    const raw = window.localStorage.getItem(SPEED_LIMIT_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (SPEED_LIMIT_OPTIONS.some((o) => o.mbps === parsed)) {
+        return parsed;
+      }
+    }
+  } catch (_) {}
+  return 10;
+}
+
+const uploadSpeedLimitMbps = ref(loadUploadSpeedLimitMbps());
+
+function setUploadSpeedLimit(mbps) {
+  uploadSpeedLimitMbps.value = mbps;
+  try {
+    window.localStorage.setItem(SPEED_LIMIT_STORAGE_KEY, String(mbps));
+  } catch (_) {}
+}
+
 const maxFileSize = ref(MAX_FILE_SIZE_BYTES);
 const shortcuts = ref([]);
 const entries = ref([]);
@@ -693,9 +738,11 @@ async function processQueue() {
       nextItem.pct = 0;
 
       try {
+        const maxBytesPerSecond = uploadSpeedLimitMbps.value > 0 ? uploadSpeedLimitMbps.value * 1000 * 1000 : 0;
         const res = await uploadFileChunked(nextItem.file, {
           dir: nextItem.dir,
           maxFileSize: maxFileSize.value,
+          maxBytesPerSecond,
           signal: controller.signal,
           onProgress: ({ loaded, pct }) => {
             nextItem.loaded = loaded;
@@ -894,6 +941,45 @@ defineExpose({
 .ft-dir-config-hint {
   font-size: 11px;
   color: var(--play-text-muted);
+}
+
+.ft-speed-row {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--play-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ft-speed-label {
+  font-size: 12px;
+  color: var(--play-text-muted);
+}
+
+.ft-speed-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ft-speed-pill {
+  border: 1px solid var(--play-border-subtle);
+  background: transparent;
+  color: var(--play-text-muted);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ft-speed-pill.active {
+  border-color: var(--play-border-accent-strong);
+  background: var(--play-accent-soft);
+  color: var(--play-accent-text);
 }
 
 .ft-pin-btn {

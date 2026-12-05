@@ -19,6 +19,77 @@ const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
 const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
 const DEFAULT_MAX_SCTP_MESSAGE_SIZE = 256 * 1024;
+export const CLIPBOARD_INLINE_THRESHOLD_BYTES = 60_000;
+export const CLIPBOARD_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+export const CLIPBOARD_FILE_OFFER_MIME = 'application/vnd.sunshine.file-offer+json';
+const CLIPBOARD_OFFER_ID_RE = /^[0-9a-f]{64}$/;
+const CLIPBOARD_BLOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function parseClipboardFileOffer(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  if (!CLIPBOARD_OFFER_ID_RE.test(id)) return null;
+
+  let entries = [];
+  let legacy = false;
+  if (Array.isArray(raw.files)) {
+    entries = raw.files
+      .map((entry, idx) => {
+        if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path) {
+          return null;
+        }
+        return {
+          index: idx,
+          path: entry.path,
+          name: entry.path.split('/').pop() || entry.path,
+          size: Number.isFinite(Number(entry.size)) && Number(entry.size) >= 0 ? Number(entry.size) : 0,
+          dir: Boolean(entry.dir),
+        };
+      })
+      .filter(Boolean);
+  } else if (typeof raw.name === 'string' && raw.name && !raw.name.includes('/')) {
+    legacy = true;
+    entries = [
+      {
+        index: 0,
+        path: raw.name,
+        name: raw.name,
+        size: Number.isFinite(Number(raw.size)) && Number(raw.size) >= 0 ? Number(raw.size) : 0,
+        dir: false,
+      },
+    ];
+  }
+
+  const downloadableFiles = entries.filter((e) => !e.dir);
+  if (downloadableFiles.length === 0) return null;
+
+  const computedTotal = downloadableFiles.reduce((acc, e) => acc + e.size, 0);
+  const totalSize =
+    Number.isFinite(Number(raw.total_size)) && Number(raw.total_size) >= 0
+      ? Number(raw.total_size)
+      : computedTotal;
+  const expiresIn =
+    Number.isFinite(Number(raw.expires_in)) && Number(raw.expires_in) > 0
+      ? Math.min(3600, Math.round(Number(raw.expires_in)))
+      : 3600;
+
+  return {
+    id,
+    legacy,
+    entries,
+    downloadableFiles,
+    totalSize,
+    expiresIn,
+  };
+}
+
+export function buildClipboardFileDownloadUrl(offerId, index, legacy = false) {
+  const safeId = encodeURIComponent(String(offerId || ''));
+  if (legacy) {
+    return `/api/webrtc/clipboard/file-transfer/${safeId}`;
+  }
+  return `/api/webrtc/clipboard/file-transfer/${safeId}/${encodeURIComponent(String(index))}`;
+}
 const CSRF_HEADER = 'X-CSRF-Token';
 export const CLIENT_ID_STORAGE_KEY = 'lumen.play.clientId.v1';
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -392,6 +463,7 @@ export class WebRtcStreamSession {
     this.videoEl = null;
     this.sessionId = null;
     this.negotiated = null;
+    this.clipboardBlobSupported = false;
     this.statsTimer = null;
     this.statsInFlight = false;
     this.prevVideoStats = null;
@@ -475,6 +547,7 @@ export class WebRtcStreamSession {
 
   async connect(options, videoEl) {
     this.closed = false;
+    this.clipboardBlobSupported = Boolean(options?.clipboardBlob);
     this.videoEl = videoEl;
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
@@ -755,9 +828,16 @@ export class WebRtcStreamSession {
     if (!msg || typeof msg.type !== 'string') return;
 
     if (msg.type === 'clipboard_text' && typeof msg.text === 'string') {
-      this.callbacks.onClipboardText?.(msg.text);
+      this.callbacks.onClipboardText?.(msg.text, Number(msg.token) || 0);
     } else if (msg.type === 'clipboard_png' && typeof msg.base64 === 'string') {
-      this.callbacks.onClipboardPng?.(msg.base64);
+      this.callbacks.onClipboardPng?.(msg.base64, Number(msg.token) || 0);
+    } else if (msg.type === 'clipboard_file_offer') {
+      const offer = parseClipboardFileOffer(msg.offer);
+      if (offer) {
+        this.callbacks.onClipboardFileOffer?.(offer);
+      }
+    } else if (msg.type === 'clipboard_ref') {
+      void this._handleClipboardRef(msg);
     } else if (msg.type === 'resized') {
       if (msg.ok && this.negotiated) {
         const next = { ...this.negotiated };
@@ -913,14 +993,175 @@ export class WebRtcStreamSession {
     return tracks.length > 0;
   }
 
+  async _handleClipboardRef(msg) {
+    if (this.closed) return;
+    const id = typeof msg?.id === 'string' ? msg.id : '';
+    const mime = typeof msg?.mime === 'string' ? msg.mime : '';
+    const size = Number(msg?.size) || 0;
+    const token = Number(msg?.token) || 0;
+    if (!CLIPBOARD_BLOB_ID_RE.test(id) || !mime || size <= 0 || size > CLIPBOARD_MAX_BLOB_BYTES) {
+      return;
+    }
+    const essence = mime.split(';')[0].trim().toLowerCase();
+    const isText = essence.startsWith('text/');
+    const isPng = essence === 'image/png';
+    const isOffer = essence === CLIPBOARD_FILE_OFFER_MIME;
+    if (!isText && !isPng && !isOffer) return;
+
+    try {
+      const res = await fetch(`/api/webrtc/clipboard/blob/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok || this.closed) return;
+      if (isText) {
+        const text = await res.text();
+        if (!this.closed) {
+          this.callbacks.onClipboardText?.(text, token);
+        }
+      } else if (isPng) {
+        const blob = await res.blob();
+        if (this.closed) return;
+        if (this.callbacks.onClipboardPngBlob) {
+          this.callbacks.onClipboardPngBlob(blob, token);
+        } else if (this.callbacks.onClipboardPng && typeof FileReader !== 'undefined') {
+          const base64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const s = String(reader.result || '');
+              const idx = s.indexOf(',');
+              resolve(idx >= 0 ? s.slice(idx + 1) : s);
+            };
+            reader.onerror = reject;
+            reader.readAsDataURL(blob);
+          });
+          if (!this.closed && base64) {
+            this.callbacks.onClipboardPng(base64, token);
+          }
+        }
+      } else if (isOffer) {
+        const rawOffer = await res.json();
+        const offer = parseClipboardFileOffer(rawOffer);
+        if (!this.closed && offer) {
+          this.callbacks.onClipboardFileOffer?.(offer);
+        }
+      }
+    } catch (err) {
+      console.warn('[play] Failed to fetch clipboard blob ref:', err);
+    }
+  }
+
+  async _uploadClipboardBlob(body, mime) {
+    const res = await fetch('/api/webrtc/clipboard/blob', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Clipboard-Mime': mime,
+      },
+      body,
+    });
+    if (!res.ok) {
+      throw new Error(`Clipboard blob upload failed (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    const id = typeof data?.id === 'string' ? data.id : '';
+    const size = Number(data?.size) || 0;
+    if (!CLIPBOARD_BLOB_ID_RE.test(id) || size <= 0) {
+      throw new Error('Invalid clipboard blob upload response');
+    }
+    return { id, size };
+  }
+
   sendClipboardText(text) {
     if (typeof text !== 'string') return false;
-    return this.sendControlJson({ type: 'clipboard_text', text });
+    const byteLen = utf8ByteLength(text);
+    if (byteLen <= CLIPBOARD_INLINE_THRESHOLD_BYTES || !this.clipboardBlobSupported) {
+      return this.sendControlJson({ type: 'clipboard_text', text });
+    }
+    if (byteLen > CLIPBOARD_MAX_BLOB_BYTES) return false;
+    const body = utf8Encoder ? utf8Encoder.encode(text) : text;
+    return this._uploadClipboardBlob(body, 'text/plain;charset=utf-8')
+      .then(({ id, size }) => {
+        if (this.closed) return false;
+        return this.sendControlJson({
+          type: 'clipboard_ref',
+          id,
+          mime: 'text/plain;charset=utf-8',
+          size,
+        });
+      })
+      .catch((err) => {
+        console.warn('[play] Clipboard text blob offload failed:', err);
+        return false;
+      });
+  }
+
+  sendClipboardPngBlob(blob) {
+    if (!blob || typeof blob.size !== 'number' || blob.size <= 0 || blob.size > CLIPBOARD_MAX_BLOB_BYTES) {
+      return false;
+    }
+    if (blob.size > CLIPBOARD_INLINE_THRESHOLD_BYTES && this.clipboardBlobSupported) {
+      return this._uploadClipboardBlob(blob, 'image/png')
+        .then(({ id, size }) => {
+          if (this.closed) return false;
+          return this.sendControlJson({
+            type: 'clipboard_ref',
+            id,
+            mime: 'image/png',
+            size,
+          });
+        })
+        .catch((err) => {
+          console.warn('[play] Clipboard PNG blob offload failed:', err);
+          return false;
+        });
+    }
+    if (typeof FileReader === 'undefined') return false;
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const s = String(reader.result || '');
+        const idx = s.indexOf(',');
+        const base64 = idx >= 0 ? s.slice(idx + 1) : s;
+        resolve(base64 ? this.sendControlJson({ type: 'clipboard_png', base64 }) : false);
+      };
+      reader.onerror = () => resolve(false);
+      reader.readAsDataURL(blob);
+    });
   }
 
   sendClipboardPng(base64) {
     if (typeof base64 !== 'string' || base64.length === 0) return false;
-    return this.sendControlJson({ type: 'clipboard_png', base64 });
+    const approxBytes = Math.floor((base64.length * 3) / 4);
+    if (approxBytes <= CLIPBOARD_INLINE_THRESHOLD_BYTES || !this.clipboardBlobSupported) {
+      return this.sendControlJson({ type: 'clipboard_png', base64 });
+    }
+    if (approxBytes > CLIPBOARD_MAX_BLOB_BYTES || typeof atob !== 'function') return false;
+    try {
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return this._uploadClipboardBlob(bytes, 'image/png')
+        .then(({ id, size }) => {
+          if (this.closed) return false;
+          return this.sendControlJson({
+            type: 'clipboard_ref',
+            id,
+            mime: 'image/png',
+            size,
+          });
+        })
+        .catch((err) => {
+          console.warn('[play] Clipboard PNG base64 blob offload failed:', err);
+          return false;
+        });
+    } catch (_) {
+      return false;
+    }
   }
 
   getConnectionHealth() {

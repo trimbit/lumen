@@ -50,26 +50,97 @@
       <div class="play-drop-sub">{{ $t('play.ft_stage_drop_sub', { dir: fileDefaultDirLabel }) }}</div>
     </div>
   </div>
+
+  <!-- Host Clipboard File Offer Floating Card (auto-dismisses after countdown) -->
+  <div
+    v-if="clipboardFileOffer"
+    ref="fileOfferRef"
+    class="play-file-offer-card"
+    role="region"
+    :aria-label="$t('play.cb_file_offer_title')"
+    @pointerdown.stop
+    @mousedown.stop
+  >
+    <div class="play-file-offer-head">
+      <div class="play-file-offer-title-wrap">
+        <FileDown :size="16" class="play-file-offer-icon" />
+        <span class="play-file-offer-title">{{ $t('play.cb_file_offer_title') }}</span>
+      </div>
+      <span class="play-file-offer-timer">{{ $t('play.cb_file_offer_countdown', { seconds: Math.max(1, clipboardFileOfferCountdown) }) }}</span>
+    </div>
+    <div class="play-file-offer-meta" :title="offerSummaryTitle">
+      <span class="play-file-offer-name">{{ offerPrimaryLabel }}</span>
+      <span class="play-file-offer-size">{{ formatFileSize(clipboardFileOffer.totalSize) }}</span>
+    </div>
+    <div class="play-file-offer-actions">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm play-file-offer-btn"
+        @click="emit('download-file-offer')"
+      >
+        <Download :size="13" />
+        <span>{{ $t('play.cb_file_offer_download') }}</span>
+      </button>
+      <button
+        type="button"
+        class="btn btn-outline-light btn-sm play-file-offer-btn"
+        @click="emit('dismiss-file-offer')"
+      >
+        {{ $t('play.cb_file_offer_dismiss') }}
+      </button>
+      <button
+        type="button"
+        class="play-file-offer-mute"
+        :title="$t('play.cb_file_offer_mute_hint')"
+        @click="emit('mute-file-offers')"
+      >
+        {{ $t('play.cb_file_offer_mute') }}
+      </button>
+    </div>
+  </div>
 </template>
 
 <script setup>
-import { ref } from 'vue';
-import { FolderUp, RotateCcw } from 'lucide-vue-next';
+import { computed, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { Download, FileDown, FolderUp, RotateCcw } from 'lucide-vue-next';
+import { formatFileSize } from './file_transfer.js';
 
-defineProps({
+const { t } = useI18n();
+
+const props = defineProps({
   connectionLost: { type: Boolean, default: false },
   reconnecting: { type: Boolean, default: false },
   reconnectState: { type: Object, required: true },
   stageDragActive: { type: Boolean, default: false },
   fileDefaultDirLabel: { type: String, default: '' },
+  clipboardFileOffer: { type: Object, default: null },
+  clipboardFileOfferCountdown: { type: Number, default: 10 },
 });
 
-const emit = defineEmits(['reconnect', 'disconnect']);
+const emit = defineEmits(['reconnect', 'disconnect', 'download-file-offer', 'dismiss-file-offer', 'mute-file-offers']);
 
 const reconnectRef = ref(null);
+const fileOfferRef = ref(null);
+
+const offerPrimaryLabel = computed(() => {
+  const files = props.clipboardFileOffer?.downloadableFiles || [];
+  if (files.length === 0) return '';
+  if (files.length === 1) return files[0].name;
+  return t('play.cb_file_offer_count', { count: files.length, first: files[0].name });
+});
+
+const offerSummaryTitle = computed(() => {
+  const files = props.clipboardFileOffer?.downloadableFiles || [];
+  return files.slice(0, 5).map((f) => f.path).join('\n');
+});
 
 function containsNode(node) {
-  return Boolean(reconnectRef.value && node instanceof Node && reconnectRef.value.contains(node));
+  if (!(node instanceof Node)) return false;
+  return Boolean(
+    (reconnectRef.value && reconnectRef.value.contains(node)) ||
+      (fileOfferRef.value && fileOfferRef.value.contains(node))
+  );
 }
 
 defineExpose({
@@ -149,5 +220,101 @@ defineExpose({
 .play-drop-sub {
   font-size: 12px;
   color: var(--play-accent-text);
+}
+
+.play-file-offer-card {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: var(--play-z-drop);
+  width: min(320px, calc(100vw - 32px));
+  padding: 12px 14px;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-drawer);
+  border: 1px solid var(--play-border-strong);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
+  color: var(--play-text);
+  box-shadow: var(--play-shadow-drawer);
+  cursor: default !important;
+  pointer-events: auto;
+}
+
+.play-file-offer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.play-file-offer-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.play-file-offer-icon {
+  color: var(--play-accent-text);
+  flex-shrink: 0;
+}
+
+.play-file-offer-timer {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--play-text-muted);
+}
+
+.play-file-offer-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.play-file-offer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--play-text);
+}
+
+.play-file-offer-size {
+  flex-shrink: 0;
+  color: var(--play-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.play-file-offer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.play-file-offer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.play-file-offer-mute {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--play-text-muted);
+  cursor: pointer;
+}
+
+.play-file-offer-mute:hover {
+  color: var(--play-text);
+  text-decoration: underline;
 }
 </style>

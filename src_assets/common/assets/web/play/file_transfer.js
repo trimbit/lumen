@@ -84,9 +84,25 @@ async function sleepMs(ms, signal) {
 }
 
 /**
+ * Compute pacing delay (ms) needed to keep chunk upload throughput within maxBytesPerSecond.
+ */
+export function computePacingDelayMs(bytesSent, elapsedMs, maxBytesPerSecond) {
+  const rate = Number(maxBytesPerSecond);
+  if (!Number.isFinite(rate) || rate <= 0 || !Number.isFinite(bytesSent) || bytesSent <= 0) {
+    return 0;
+  }
+  const targetMs = (bytesSent / rate) * 1000;
+  const elapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+  return Math.max(0, Math.round(targetMs - elapsed));
+}
+
+/**
  * Upload a browser File object in sequential binary chunks with per-chunk retry and abort cleanup.
  */
-export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE_SIZE_BYTES, onProgress, signal } = {}) {
+export async function uploadFileChunked(
+  file,
+  { dir = '', maxFileSize = MAX_FILE_SIZE_BYTES, maxBytesPerSecond = 0, now = () => Date.now(), onProgress, signal } = {}
+) {
   if (!file) {
     throw new Error('No file provided');
   }
@@ -135,6 +151,8 @@ export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE
       }
       const end = Math.min(file.size, offset + chunkSize);
       const slice = file.slice(offset, end);
+      const chunkBytes = end - offset;
+      const chunkStartedAt = now();
 
       let attempt = 0;
       const maxAttempts = 3;
@@ -166,6 +184,13 @@ export async function uploadFileChunked(file, { dir = '', maxFileSize = MAX_FILE
       offset = end;
       const pct = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
       onProgress?.({ loaded: offset, total: file.size, pct });
+
+      if (offset < file.size && maxBytesPerSecond > 0) {
+        const delayMs = computePacingDelayMs(chunkBytes, now() - chunkStartedAt, maxBytesPerSecond);
+        if (delayMs > 0) {
+          await sleepMs(delayMs, signal);
+        }
+      }
     }
 
     const finishRes = await fetch('/api/files/upload/finish', {

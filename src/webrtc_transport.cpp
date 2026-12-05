@@ -513,31 +513,51 @@ namespace webrtc {
         if (decoded->kind == clipboard::kind_e::text) {
           msg["type"] = "clipboard_text";
           msg["text"] = std::string(reinterpret_cast<const char *>(decoded->payload.data()), decoded->payload.size());
+          if (decoded->token != 0) {
+            msg["token"] = decoded->token;
+          }
         } else if (decoded->kind == clipboard::kind_e::png) {
           msg["type"] = "clipboard_png";
           msg["base64"] = base64_encode(decoded->payload.data(), decoded->payload.size());
+          if (decoded->token != 0) {
+            msg["token"] = decoded->token;
+          }
+        } else if (decoded->kind == clipboard::kind_e::file_offer) {
+          try {
+            auto offer = nlohmann::json::parse(
+              reinterpret_cast<const char *>(decoded->payload.data()),
+              reinterpret_cast<const char *>(decoded->payload.data()) + decoded->payload.size()
+            );
+            if (!offer.is_object()) {
+              return;
+            }
+            msg["type"] = "clipboard_file_offer";
+            msg["offer"] = std::move(offer);
+          } catch (...) {
+            return;
+          }
         } else if (decoded->kind == clipboard::kind_e::ref) {
           try {
             const auto ref = nlohmann::json::parse(
               reinterpret_cast<const char *>(decoded->payload.data()),
               reinterpret_cast<const char *>(decoded->payload.data()) + decoded->payload.size()
             );
+            if (!ref.is_object()) {
+              return;
+            }
             const auto id = ref.value("id", std::string {});
-            if (id.empty()) {
+            const auto mime = ref.value("mime", std::string {});
+            const auto size = ref.value("size", std::uint64_t {0});
+            if (id.empty() || id.size() > 128 || !clipboard::valid_mime(mime) ||
+                size == 0 || size > clipboard::max_blob_bytes) {
               return;
             }
-            const auto blob = clipboard::get_blob(id, false);
-            if (!blob.found) {
-              return;
-            }
-            if (blob.mime == "image/png" || blob.mime.rfind("image/png;", 0) == 0) {
-              msg["type"] = "clipboard_png";
-              msg["base64"] = base64_encode(blob.bytes.data(), blob.bytes.size());
-            } else if (blob.mime.rfind("text/", 0) == 0) {
-              msg["type"] = "clipboard_text";
-              msg["text"] = std::string(reinterpret_cast<const char *>(blob.bytes.data()), blob.bytes.size());
-            } else {
-              return;
+            msg["type"] = "clipboard_ref";
+            msg["id"] = id;
+            msg["mime"] = mime;
+            msg["size"] = size;
+            if (decoded->token != 0) {
+              msg["token"] = decoded->token;
             }
           } catch (...) {
             return;
@@ -1080,6 +1100,36 @@ namespace webrtc {
             item.png = std::move(*decoded);
             const auto frames = clipboard::encode_item_frames(std::move(item), 0);
             for (auto &frame : frames) {
+              clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+            }
+          } else if (type == "clipboard_ref") {
+            if (!cfg_.enable_clipboard || !config::input.clipboard_sync || !clipboard::available()) {
+              return;
+            }
+            const auto id = json_string_or(msg, "id");
+            const auto mime = json_string_or(msg, "mime");
+            const auto size = msg.contains("size") && msg["size"].is_number_unsigned() ?
+                                msg["size"].get<std::uint64_t>() :
+                                std::uint64_t {0};
+            const auto token = msg.contains("token") && msg["token"].is_number_unsigned() ?
+                                 static_cast<std::uint32_t>(msg["token"].get<std::uint64_t>()) :
+                                 std::uint32_t {0};
+            if (id.empty() || id.size() > 128 || !clipboard::valid_mime(mime) ||
+                size == 0 || size > clipboard::max_blob_bytes) {
+              return;
+            }
+            nlohmann::json ref {
+              {"id", id},
+              {"mime", mime},
+              {"size", size},
+            };
+            const auto ref_str = ref.dump();
+            auto frame = clipboard::encode_frame(
+              clipboard::kind_e::ref,
+              token,
+              clipboard::payload_t(ref_str.begin(), ref_str.end())
+            );
+            if (!frame.empty()) {
               clipboard::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
             }
           }
