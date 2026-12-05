@@ -32,6 +32,7 @@
       ref="stageRef"
       class="play-stage"
       :class="{
+        'play-stage-portrait-split': isPortraitSplitActive,
         'play-hide-cursor':
           !customButtonsEditing &&
           (serverConfig.capabilities.localCursor
@@ -94,7 +95,7 @@
         :negotiated-summary="negotiatedSummary"
         :stats="stats"
         :adaptive-res-state="adaptiveResState"
-        :live-bitrate-mbps="liveBitrateMbps"
+        v-model:live-bitrate-mbps="liveBitrateMbps"
         :abr-pulse="abrPulse"
         :viewport-scale="viewport.scale"
         :soft-keyboard-open="softKeyboardOpen"
@@ -108,14 +109,18 @@
         :webgl-active="webglActive"
         :custom-buttons-enabled="customButtonsState.enabled"
         :custom-buttons-editing="customButtonsEditing"
+        :custom-buttons-state="customButtonsState"
+        :has-active-mic="hasActiveMic"
+        :mic-muted="micMuted"
         :show-perf-overlay="showPerfOverlay"
         :drawer-open="drawerOpen"
         :hud-customizer-open="hudCustomizerOpen"
         :sticky-mods="stickyMods"
         :window-size="windowSize"
+        :is-coarse-pointer="isCoarsePointer"
         @set-hud-state="setHudState"
         @reset-hud-position="resetHudPosition"
-        @save-hud-position="saveHudPosition(hudPos)"
+        @save-hud-position="onSaveHudPosition"
         @open-hud-customizer="openHudCustomizer"
         @reset-viewport-zoom="resetViewportZoom"
         @toggle-soft-keyboard="toggleSoftKeyboard()"
@@ -126,10 +131,17 @@
         @toggle-scale-mode="toggleScaleMode"
         @toggle-renderer="toggleRenderer"
         @toggle-audio-mute="toggleAudioMute"
+        @toggle-mic-mute="toggleMicMute"
+        @volume-change="onVolumeChange"
+        @commit-live-bitrate="commitLiveBitrate"
+        @toggle-live-abr="toggleLiveAbr"
+        @toggle-live-adaptive-resolution="toggleLiveAdaptiveResolution"
         @toggle-touch-mode="toggleTouchMode"
+        @select-touch-mode="selectTouchMode"
         @toggle-hud-keys="hudKeysOpen = !hudKeysOpen"
         @toggle-custom-buttons="toggleCustomButtons"
         @toggle-custom-buttons-edit="toggleCustomButtonsEdit"
+        @select-custom-profile="selectCustomProfile"
         @toggle-perf-overlay="showPerfOverlay = !showPerfOverlay"
         @request-idr="requestIdr"
         @disconnect="disconnectStream"
@@ -176,6 +188,7 @@
         @toggle-scale-mode="toggleScaleMode"
         @toggle-renderer="toggleRenderer"
         @toggle-perf-overlay="showPerfOverlay = !showPerfOverlay"
+        @request-idr="requestIdr"
         @sharpness-change="onSharpnessChange"
         @select-live-scale="selectLiveScale"
         @switch-host-display="switchHostDisplay"
@@ -188,6 +201,7 @@
         @open-custom-profile-manager="openCustomProfileManagerFromDrawer"
         @open-custom-transfer="openCustomTransferFromDrawer"
         @reset-hud-position="resetHudPosition"
+        @reset-hud-defaults="resetHudConfig"
         @open-hud-customizer="openHudCustomizer"
         @set-hud-state="setHudState"
         @send-host-combo="sendMacCombo"
@@ -226,6 +240,7 @@
         :soft-keyboard-open="softKeyboardOpen"
         :keyboard-lift-y="keyboardLiftY"
         :host-platform="serverConfig.platform"
+        :viewport-size="windowSize"
         @client-action="handleCustomClientAction"
         @update-kb-anchor="handleCustomKbAnchorUpdate"
         @toast="showHudToast"
@@ -321,6 +336,7 @@ import {
   createDefaultPlayForm,
   createInitialStats,
   formatScaleLabel,
+  getViewportOrientation,
   loadHudPosition,
   loadPlaySettings,
   mapHudModeToHudState,
@@ -372,8 +388,16 @@ const reconnectState = reactive({
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
-const hudConfig = reactive(loadHudConfig());
-const hudPos = reactive({ custom: false, x: 0, y: 10 });
+const hudConfig = reactive(loadHudConfig(undefined, { isTouch: isCoarsePointer }));
+const hudPos = reactive({
+  custom: false,
+  x: 0,
+  y: 10,
+  rx: undefined,
+  ry: undefined,
+  dock: 'none',
+  orientations: null,
+});
 
 const adaptiveResState = reactive({
   scaled: false,
@@ -397,7 +421,7 @@ watch(
 );
 
 function resetHudConfig() {
-  applyHudPreset(hudConfig, 'full', { includeTheme: true });
+  applyHudPreset(hudConfig, isCoarsePointer ? 'mobile' : 'full', { includeTheme: true });
 }
 
 function clampHudPosition() {
@@ -415,11 +439,23 @@ function setHudState(nextState) {
   });
 }
 
+function onSaveHudPosition(payload) {
+  const orientation = payload?.orientation || getViewportOrientation(windowSize.width, windowSize.height);
+  saveHudPosition(hudPos, { orientation });
+}
+
 function resetHudPosition() {
+  const orientation = getViewportOrientation(windowSize.width, windowSize.height);
   hudPos.custom = false;
   hudPos.x = 0;
   hudPos.y = 10;
-  saveHudPosition(hudPos);
+  hudPos.rx = undefined;
+  hudPos.ry = undefined;
+  hudPos.dock = 'none';
+  if (hudPos.orientations && typeof hudPos.orientations === 'object') {
+    delete hudPos.orientations[orientation];
+  }
+  saveHudPosition(hudPos, { orientation });
 }
 
 const touchRipples = ref([]);
@@ -582,6 +618,19 @@ watch(isStreaming, (streaming) => {
   applyStreamingDocumentChrome(streaming);
 });
 
+const isPortraitSplitActive = computed(
+  () => isStreaming.value && Boolean(form.portraitSplitLayout) && windowSize.width < windowSize.height
+);
+
+watch(isPortraitSplitActive, () => {
+  nextTick(() => {
+    if (webglRenderer) {
+      webglRenderer.syncSize(true);
+      webglRenderer.renderOnce();
+    }
+  });
+});
+
 const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
     return {};
@@ -590,9 +639,19 @@ const videoStyle = computed(() => {
   const vh = stats.videoHeight || negotiated.value?.height || 0;
   if (!vw || !vh) return {};
   const dpr = Number(windowSize.dpr) || 1;
+  const cssW = vw / dpr;
+  const cssH = vh / dpr;
+  if (isPortraitSplitActive.value) {
+    return {
+      width: `${cssW}px`,
+      height: cssW > windowSize.width ? 'auto' : `${cssH}px`,
+      maxWidth: '100%',
+      maxHeight: '58%',
+    };
+  }
   return {
-    width: `${vw / dpr}px`,
-    height: `${vh / dpr}px`,
+    width: `${cssW}px`,
+    height: `${cssH}px`,
     maxWidth: '100%',
     maxHeight: '100%',
   };
@@ -1254,6 +1313,11 @@ function toggleFileDrawer() {
 }
 
 function openHudCustomizer() {
+  if (isStreaming.value) {
+    quickDrawerRef.value?.setActiveTab?.('toolbar');
+    setActiveDrawer('settings');
+    return;
+  }
   setActiveDrawer('hud');
 }
 
@@ -1306,8 +1370,12 @@ function onStageDrop(e) {
   }
 }
 
-function commitLiveBitrate() {
-  const mbps = Math.max(1, Math.min(150, Math.round(Number(liveBitrateMbps.value) || 20)));
+function commitLiveBitrate(nextMbps) {
+  const candidate =
+    typeof nextMbps === 'number' && Number.isFinite(nextMbps)
+      ? nextMbps
+      : Number(liveBitrateMbps.value);
+  const mbps = Math.max(1, Math.min(150, Math.round(candidate || 20)));
   liveBitrateMbps.value = mbps;
   form.bitrateMbps = mbps;
   if (session?.setBitrate(mbps * 1000)) {
@@ -1400,16 +1468,25 @@ watch(effectiveCursorMode, (next) => {
   }
 });
 
-function toggleTouchMode() {
-  if (form.touchMode === 'ios') {
-    form.touchMode = 'trackpad';
+function selectTouchMode(mode) {
+  if (mode !== 'ios' && mode !== 'trackpad' && mode !== 'direct') return;
+  form.touchMode = mode;
+  if (mode === 'trackpad') {
     showHudToast('Mouse / Trackpad Mode');
-  } else if (form.touchMode === 'trackpad') {
-    form.touchMode = 'direct';
+  } else if (mode === 'direct') {
     showHudToast('Direct Click / Drag Mode');
   } else {
-    form.touchMode = 'ios';
     showHudToast('iOS Native Touch Mode');
+  }
+}
+
+function toggleTouchMode() {
+  if (form.touchMode === 'ios') {
+    selectTouchMode('trackpad');
+  } else if (form.touchMode === 'trackpad') {
+    selectTouchMode('direct');
+  } else {
+    selectTouchMode('ios');
   }
 }
 
@@ -2008,7 +2085,18 @@ watch(hudKeysOpen, () => {
 
 onMounted(() => {
   Object.assign(form, loadPlaySettings({ isCoarsePointer }));
-  Object.assign(hudPos, loadHudPosition());
+  const initialOri = getViewportOrientation(windowSize.width, windowSize.height);
+  const loadedHudPos = loadHudPosition({ orientation: initialOri });
+  hudPos.custom = Boolean(loadedHudPos.custom);
+  hudPos.x = Number.isFinite(loadedHudPos.x) ? loadedHudPos.x : 0;
+  hudPos.y = Number.isFinite(loadedHudPos.y) ? loadedHudPos.y : 10;
+  hudPos.rx = Number.isFinite(loadedHudPos.rx) ? loadedHudPos.rx : undefined;
+  hudPos.ry = Number.isFinite(loadedHudPos.ry) ? loadedHudPos.ry : undefined;
+  hudPos.dock = typeof loadedHudPos.dock === 'string' ? loadedHudPos.dock : 'none';
+  hudPos.orientations =
+    loadedHudPos.orientations && typeof loadedHudPos.orientations === 'object'
+      ? { ...loadedHudPos.orientations }
+      : null;
   loadConfig();
   clipboardController.initPermissionMonitor();
   window.addEventListener('resize', onResize);
@@ -2128,6 +2216,20 @@ onBeforeUnmount(() => {
   display: block;
   pointer-events: none;
   background: #000;
+}
+
+.play-stage-portrait-split .play-viewport {
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: calc(env(safe-area-inset-top, 0px) + 52px);
+  box-sizing: border-box;
+}
+
+.play-stage-portrait-split .play-video {
+  width: 100%;
+  height: auto;
+  max-height: 58%;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .play-global-toast {

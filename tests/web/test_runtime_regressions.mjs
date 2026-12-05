@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   CLIENT_ID_STORAGE_KEY,
   WebRtcStreamSession,
@@ -531,4 +534,120 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
       fileTransfer: true,
     }
   );
+});
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const PLAY_DIR = path.join(REPO_ROOT, 'src_assets/common/assets/web/play');
+const LOCALE_DIR = path.join(REPO_ROOT, 'src_assets/common/assets/web/public/assets/locale');
+
+test('all play.* i18n keys referenced in web/play exist in both en.json and zh.json', () => {
+  const playFiles = fs.readdirSync(PLAY_DIR).filter((f) => /\.(vue|js)$/.test(f));
+  const referencedKeys = new Set();
+  const keyRe = /['"](play\.[a-zA-Z0-9_]+)['"]/g;
+  for (const file of playFiles) {
+    const content = fs.readFileSync(path.join(PLAY_DIR, file), 'utf8');
+    for (const match of content.matchAll(keyRe)) {
+      referencedKeys.add(match[1]);
+    }
+  }
+  assert.ok(referencedKeys.size > 300, `expected >300 play.* keys, found ${referencedKeys.size}`);
+
+  const en = JSON.parse(fs.readFileSync(path.join(LOCALE_DIR, 'en.json'), 'utf8'));
+  const zh = JSON.parse(fs.readFileSync(path.join(LOCALE_DIR, 'zh.json'), 'utf8'));
+  const enPlay = en.play || {};
+  const zhPlay = zh.play || {};
+
+  const missingEn = [...referencedKeys].filter((k) => !(k.slice(5) in enPlay)).sort();
+  const missingZh = [...referencedKeys].filter((k) => !(k.slice(5) in zhPlay)).sort();
+  assert.deepEqual(missingEn, [], `missing keys in en.json: ${missingEn.join(', ')}`);
+  assert.deepEqual(missingZh, [], `missing keys in zh.json: ${missingZh.join(', ')}`);
+
+  const onlyEn = Object.keys(enPlay).filter((k) => !(k in zhPlay)).sort();
+  const onlyZh = Object.keys(zhPlay).filter((k) => !(k in enPlay)).sort();
+  assert.deepEqual(onlyEn, [], `keys only in en.json play: ${onlyEn.join(', ')}`);
+  assert.deepEqual(onlyZh, [], `keys only in zh.json play: ${onlyZh.join(', ')}`);
+});
+
+test('PlayApp.vue wires upgraded HUD, QuickSettings toolbar tab, CustomButtons viewport, and portrait split layout', () => {
+  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+
+  // HUD config & orientation-aware position wiring
+  assert.match(playAppSrc, /loadHudConfig\(undefined,\s*\{\s*isTouch:\s*isCoarsePointer\s*\}\)/);
+  assert.match(playAppSrc, /loadHudPosition\(\{\s*orientation:\s*initialOri\s*\}\)/);
+  assert.match(playAppSrc, /saveHudPosition\(hudPos,\s*\{\s*orientation\s*\}\)/);
+
+  // PlayHudBar new props & emits
+  for (const token of [
+    ':has-active-mic="hasActiveMic"',
+    ':mic-muted="micMuted"',
+    ':custom-buttons-state="customButtonsState"',
+    ':is-coarse-pointer="isCoarsePointer"',
+    'v-model:live-bitrate-mbps="liveBitrateMbps"',
+    '@volume-change="onVolumeChange"',
+    '@toggle-mic-mute="toggleMicMute"',
+    '@commit-live-bitrate="commitLiveBitrate"',
+    '@toggle-live-abr="toggleLiveAbr"',
+    '@toggle-live-adaptive-resolution="toggleLiveAdaptiveResolution"',
+    '@select-touch-mode="selectTouchMode"',
+    '@select-custom-profile="selectCustomProfile"',
+  ]) {
+    assert.ok(playAppSrc.includes(token), `PlayApp.vue missing PlayHudBar binding: ${token}`);
+  }
+
+  // PlayQuickSettingsDrawer emits & streaming toolbar tab routing
+  assert.ok(playAppSrc.includes('ref="quickDrawerRef"'));
+  assert.ok(playAppSrc.includes('@request-idr="requestIdr"'));
+  assert.ok(playAppSrc.includes('@reset-hud-defaults="resetHudConfig"'));
+  assert.match(playAppSrc, /quickDrawerRef\.value\?\.setActiveTab\?\.\('toolbar'\)/);
+
+  // CustomButtonsOverlay viewport-size prop
+  assert.ok(playAppSrc.includes(':viewport-size="windowSize"'));
+
+  // Portrait split control-zone wiring
+  assert.ok(playAppSrc.includes("'play-stage-portrait-split': isPortraitSplitActive"));
+  assert.match(playAppSrc, /form\.portraitSplitLayout/);
+  assert.ok(playAppSrc.includes('.play-stage-portrait-split .play-viewport'));
+});
+
+test('StreamInputHandler preserves accurate direct mapping on top-aligned portrait split video and accepts lower-zone trackpad gestures', () => {
+  const motionSent = [];
+  const controlSent = [];
+  // Simulate 390x844 portrait screen with top-aligned 16:9 video at y=52..271
+  const handler = new StreamInputHandler({
+    targetEl: {},
+    videoEl: {
+      videoWidth: 1920,
+      videoHeight: 1080,
+      getBoundingClientRect: () => ({ left: 0, top: 52, width: 390, height: 219.375 }),
+    },
+    session: {
+      sendMotionBinary: (b) => motionSent.push(b),
+      sendControlBinary: (b) => controlSent.push(b),
+    },
+    options: { touchMode: 'trackpad' },
+  });
+
+  // Direct/absolute coordinate mapping at center of top-aligned video (y = 52 + 219.375/2 = 161.6875)
+  const center = handler._clientToNormalized(195, 52 + 219.375 / 2);
+  assert.ok(Math.abs(center.normX - 0.5) < 1e-4, `expected normX=0.5, got ${center.normX}`);
+  assert.ok(Math.abs(center.normY - 0.5) < 1e-4, `expected normY=0.5, got ${center.normY}`);
+
+  // Top edge of video maps to normY=0
+  const topEdge = handler._clientToNormalized(0, 52);
+  assert.equal(topEdge.normX, 0);
+  assert.equal(topEdge.normY, 0);
+
+  // Lower dark control zone (y=600, well below video bottom y=271) still drives trackpad relative motion
+  const makeTouch = (type, pts) => ({
+    type,
+    target: {},
+    preventDefault() {},
+    touches: pts,
+    changedTouches: pts,
+  });
+  handler._handleTouchStart(makeTouch('touchstart', [{ identifier: 1, clientX: 150, clientY: 600, target: {} }]));
+  handler._handleTouchMove(makeTouch('touchmove', [{ identifier: 1, clientX: 210, clientY: 640, target: {} }]));
+  handler._handleTouchEnd(makeTouch('touchend', []));
+  assert.ok(motionSent.length > 0, 'expected trackpad motion packets from lower portrait control zone');
 });
