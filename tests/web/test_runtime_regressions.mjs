@@ -651,3 +651,30 @@ test('StreamInputHandler preserves accurate direct mapping on top-aligned portra
   handler._handleTouchEnd(makeTouch('touchend', []));
   assert.ok(motionSent.length > 0, 'expected trackpad motion packets from lower portrait control zone');
 });
+
+test('PlayHudBar floats attachments out-of-flow for bottom flip-up and CustomButtonsToolbar clears mobile HUD pill', () => {
+  const hudSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
+  assert.ok(hudSrc.includes('class="play-hud-attachments"'), 'HUD secondary attachments should be wrapped out-of-flow');
+  assert.match(
+    hudSrc,
+    /\.play-hud-attachments\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?top:\s*calc\(100%\s*\+\s*6px\);/,
+    'HUD attachments must be absolutely positioned below the pill by default'
+  );
+  assert.match(
+    hudSrc,
+    /\.play-hud-attachments\.play-hud-attachments-up\s*\{[\s\S]*?top:\s*auto;[\s\S]*?bottom:\s*calc\(100%\s*\+\s*6px\);/,
+    'Bottom-anchored HUD attachments must flip upward via bottom: calc(100% + 6px)'
+  );
+  assert.doesNotMatch(
+    hudSrc,
+    /\.play-hud-wrapper-bottom\s*\{\s*flex-direction:\s*column-reverse;/,
+    'play-hud-wrapper-bottom must not flex-reverse the wrapper and push the pill off-screen'
+  );
+
+  const toolbarSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsToolbar.vue'), 'utf8');
+  assert.match(
+    toolbarSrc,
+    /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*?\.cb-edit-bar\s*\{[\s\S]*?top:\s*max\(58px,\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*56px\)\);/,
+    'Mobile .cb-edit-bar must clear the 45px mobile HUD pill cleanly'
+  );
+});

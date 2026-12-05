@@ -491,21 +491,26 @@
       </button>
     </div>
 
-    <!-- Inline Floating Mini-Popovers (rendered outside scrollable pill so never clipped) -->
-    <Transition name="play-hud-pop">
-      <div
-        v-if="activePopover && hudState !== 'icon'"
-        ref="popoverRef"
-        class="play-hud-popover"
-        :class="{ 'play-hud-popover-up': popoverFlipUp }"
-        :style="popoverAnchorStyle"
-        role="dialog"
-        @mousedown.stop
-        @pointerdown.stop
-        @keydown.stop
-        @keyup.stop
-        @wheel.stop
-      >
+    <!-- Secondary Floating Attachments (absolutely anchored so opening never shifts the pill) -->
+    <div
+      class="play-hud-attachments"
+      :class="{ 'play-hud-attachments-up': hudFlipUp || popoverFlipUp }"
+    >
+      <!-- Inline Floating Mini-Popovers (rendered outside scrollable pill so never clipped) -->
+      <Transition name="play-hud-pop">
+        <div
+          v-if="activePopover && hudState !== 'icon'"
+          ref="popoverRef"
+          class="play-hud-popover"
+          :class="{ 'play-hud-popover-up': popoverFlipUp }"
+          :style="popoverAnchorStyle"
+          role="dialog"
+          @mousedown.stop
+          @pointerdown.stop
+          @keydown.stop
+          @keyup.stop
+          @wheel.stop
+        >
         <!-- 1. Audio Mini-Popover -->
         <template v-if="activePopover === 'audio'">
           <div class="play-pop-head">
@@ -753,10 +758,11 @@
       <button type="button" class="play-mbtn" @click="emit('tap-key', 0x0d)">↵</button>
     </div>
 
-    <div v-if="connectionState === 'disconnected' && !connectionLost" class="play-hud-warn">
-      {{ $t('play.reconnecting_banner') }}
+      <div v-if="connectionState === 'disconnected' && !connectionLost" class="play-hud-warn">
+        {{ $t('play.reconnecting_banner') }}
+      </div>
+      <div v-if="effectiveToast" class="play-hud-toast">{{ effectiveToast }}</div>
     </div>
-    <div v-if="effectiveToast" class="play-hud-toast">{{ effectiveToast }}</div>
   </div>
 
   <!-- Detailed Moonlight-style Performance Overlay (Ctrl+Alt+Shift+S) -->
@@ -1023,9 +1029,13 @@ const hudFlipUp = computed(() => {
 
 const popoverFlipUp = computed(() => {
   if (hudFlipUp.value) return true;
-  if (!hudRef.value || typeof window === 'undefined') return false;
-  const rect = hudRef.value.getBoundingClientRect();
-  return rect.bottom > window.innerHeight * 0.62;
+  const h = props.windowSize?.height || (typeof window !== 'undefined' ? window.innerHeight : 720);
+  if (props.hudPos.custom && props.hudPos.y > h * 0.56) return true;
+  if (activePopover.value && hudRef.value && typeof window !== 'undefined') {
+    const rect = hudRef.value.getBoundingClientRect();
+    return rect.bottom > window.innerHeight * 0.6;
+  }
+  return false;
 });
 
 const popoverAnchorStyle = computed(() => {
@@ -1616,7 +1626,22 @@ defineExpose({
   pointer-events: none;
 }
 
-.play-hud-wrapper-bottom {
+.play-hud-attachments {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--play-z-popover);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.play-hud-attachments.play-hud-attachments-up {
+  top: auto;
+  bottom: calc(100% + 6px);
   flex-direction: column-reverse;
 }
 
@@ -2085,6 +2110,8 @@ defineExpose({
   pointer-events: auto;
   z-index: var(--play-z-popover);
   width: min(264px, calc(100vw - 16px));
+  max-height: calc(100dvh - 80px);
+  overflow-y: auto;
   padding: 10px 12px;
   border-radius: var(--play-radius-panel);
   background: var(--play-surface-drawer);

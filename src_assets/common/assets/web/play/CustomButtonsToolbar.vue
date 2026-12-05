@@ -652,7 +652,7 @@ function onOpacityInput(e) {
 /* Edit Mode Top Floating Toolbar */
 .cb-edit-bar {
   position: fixed;
-  top: max(46px, calc(env(safe-area-inset-top) + 42px));
+  top: max(52px, calc(env(safe-area-inset-top, 0px) + 48px));
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--play-z-floating);
@@ -843,7 +843,7 @@ function onOpacityInput(e) {
 
 @media (max-width: 768px) {
   .cb-edit-bar {
-    top: max(42px, calc(env(safe-area-inset-top, 0px) + 38px));
+    top: max(58px, calc(env(safe-area-inset-top, 0px) + 56px));
     padding: 5px 8px;
     gap: 5px;
     flex-wrap: nowrap;
