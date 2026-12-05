@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
   HUD_CONFIG_STORAGE_KEY,
   HUD_OPACITY_MAX,
@@ -23,6 +24,7 @@ import {
   hasAnyVisibleStat,
   loadHudConfig,
   moveHudButton,
+  moveHudButtonToIndex,
   normalizeHudConfig,
   resolveAccentHex,
   saveHudConfig,
@@ -324,4 +326,58 @@ test('HUD stat reserves handle high bitrate configs, extreme spikes, and non-fin
       loss: '0.0',
     }
   );
+});
+
+test('autoHideSec, edgeDockIcon, touch defaults, mobile preset, and moveHudButtonToIndex work cleanly', () => {
+  const desktop = createDefaultHudConfig();
+  assert.equal(desktop.autoHideSec, 0);
+  assert.equal(desktop.edgeDockIcon, true);
+  assert.equal(desktop.visibleButtons.pointerLock, true);
+  assert.equal(desktop.visibleButtons.renderer, true);
+  assert.deepEqual(HUD_AUTO_HIDE_OPTIONS, [0, 5, 10, 15]);
+
+  const touch = createDefaultHudConfig({ isTouch: true });
+  assert.equal(touch.visibleButtons.pointerLock, false);
+  assert.equal(touch.visibleButtons.renderer, false);
+  assert.equal(touch.visibleButtons.fullscreen, true);
+  assert.equal(touch.visibleButtons.muteAudio, true);
+  assert.equal(touch.visibleButtons.touchMode, true);
+  assert.equal(touch.visibleButtons.softKeyboard, true);
+  assert.equal(touch.visibleButtons.customButtons, true);
+  assert.equal(touch.visibleButtons.disconnect, true);
+  assert.equal(touch.edgeDockIcon, true);
+  assert.equal(touch.autoHideSec, 0);
+
+  const storage = createMemoryStorage();
+  const touchLoadedEmpty = loadHudConfig(storage, { isTouch: true });
+  assert.deepEqual(touchLoadedEmpty, touch);
+
+  const normalizedValid = normalizeHudConfig({ autoHideSec: 10, edgeDockIcon: false });
+  assert.equal(normalizedValid.autoHideSec, 10);
+  assert.equal(normalizedValid.edgeDockIcon, false);
+
+  const normalizedInvalid = normalizeHudConfig({ autoHideSec: 7, edgeDockIcon: 'yes' });
+  assert.equal(normalizedInvalid.autoHideSec, 0);
+  assert.equal(normalizedInvalid.edgeDockIcon, true);
+
+  // Mobile preset exists and applies cleanly
+  assert.ok(HUD_PRESETS.some((p) => p.id === 'mobile'));
+  const target = createDefaultHudConfig();
+  target.autoHideSec = 15;
+  assert.equal(applyHudPreset(target, 'mobile'), true);
+  assert.equal(target.visibleButtons.pointerLock, false);
+  assert.equal(target.visibleButtons.touchMode, true);
+  assert.equal(target.autoHideSec, 15); // includeTheme=false preserves user's autoHideSec
+  assert.equal(applyHudPreset(target, 'full', { includeTheme: true }), true);
+  assert.equal(target.autoHideSec, 0);
+
+  // moveHudButtonToIndex reorders accurately and clamps bounds
+  const orderCfg = createDefaultHudConfig();
+  const lastIdx = orderCfg.buttonOrder.length - 1;
+  assert.equal(moveHudButtonToIndex(orderCfg, 'disconnect', 0), true);
+  assert.equal(orderCfg.buttonOrder[0], 'disconnect');
+  assert.equal(moveHudButtonToIndex(orderCfg, 'disconnect', 0), false);
+  assert.equal(moveHudButtonToIndex(orderCfg, 'disconnect', 999), true);
+  assert.equal(orderCfg.buttonOrder[lastIdx], 'disconnect');
+  assert.equal(moveHudButtonToIndex(orderCfg, 'nonexistent', 2), false);
 });

@@ -63,6 +63,7 @@
   --play-z-guide: 1059;
   --play-z-hud: 1060;
   --play-z-fab: 1061;
+  --play-z-popover: 1063;
   --play-z-drawer: 1065;
   --play-z-floating: 1066;
   --play-z-palette: 1067;
@@ -85,23 +86,29 @@ body.play-streaming-active {
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
 .play-shell-drawer input[type='range'],
 .play-shell-drawer .form-range,
+.play-hud-popover input[type='range'],
+.play-hud-popover .form-range,
 .cb-layer input[type='range'] {
   accent-color: var(--play-accent);
 }
 
-.play-shell-drawer .form-range::-webkit-slider-thumb {
+.play-shell-drawer .form-range::-webkit-slider-thumb,
+.play-hud-popover .form-range::-webkit-slider-thumb {
   background-color: var(--play-accent);
 }
 
-.play-shell-drawer .form-range::-webkit-slider-runnable-track {
+.play-shell-drawer .form-range::-webkit-slider-runnable-track,
+.play-hud-popover .form-range::-webkit-slider-runnable-track {
   background-color: rgba(255, 255, 255, 0.16);
 }
 
-.play-shell-drawer .form-range::-moz-range-thumb {
+.play-shell-drawer .form-range::-moz-range-thumb,
+.play-hud-popover .form-range::-moz-range-thumb {
   background-color: var(--play-accent);
 }
 
-.play-shell-drawer .form-range::-moz-range-track {
+.play-shell-drawer .form-range::-moz-range-track,
+.play-hud-popover .form-range::-moz-range-track {
   background-color: rgba(255, 255, 255, 0.16);
 }
 
@@ -218,4 +225,25 @@ body.play-streaming-active {
 .play-drawer-slide-leave-to {
   opacity: 0;
   transform: translateX(14px);
+}
+
+@media (max-width: 640px) and (orientation: portrait) {
+  .play-drawer-slide-enter-from,
+  .play-drawer-slide-leave-to {
+    opacity: 0;
+    transform: translateY(36px);
+  }
+}
+
+@media (pointer: coarse) {
+  .play-ui-icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .play-ui-chip {
+    min-height: 32px;
+    padding: 5px 11px;
+    font-size: 12px;
+  }
 }

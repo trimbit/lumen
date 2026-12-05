@@ -21,6 +21,8 @@ export const PANEL_BLUR_MIN = 0;
 export const PANEL_BLUR_MAX = 28;
 export const PANEL_BLUR_STEP = 2;
 
+export const HUD_AUTO_HIDE_OPTIONS = [0, 5, 10, 15];
+
 export const PLAY_ACCENT_THEMES = [
   { id: 'violet', i18nKey: 'play.theme_accent_violet', hex: '#7c5cff' },
   { id: 'amber', i18nKey: 'play.theme_accent_amber', hex: '#e59a3a' },
@@ -175,20 +177,32 @@ export function buildPlayThemeVars(config) {
   };
 }
 
-export function createDefaultHudConfig() {
+const MOBILE_DEFAULT_VISIBLE_STATS = new Set(['fps', 'bitrate', 'rtt']);
+const MOBILE_DEFAULT_VISIBLE_BUTTONS = new Set([
+  'fullscreen',
+  'fileTransfer',
+  'muteAudio',
+  'touchMode',
+  'softKeyboard',
+  'vkeys',
+  'customButtons',
+  'disconnect',
+]);
+
+export function createDefaultHudConfig({ isTouch = false } = {}) {
   const stats = {};
   for (const item of HUD_STAT_ITEMS) {
-    stats[item.id] = item.defaultVisible;
+    stats[item.id] = isTouch ? MOBILE_DEFAULT_VISIBLE_STATS.has(item.id) : item.defaultVisible;
   }
 
   const visibleButtons = {};
   for (const item of HUD_BUTTON_ITEMS) {
-    visibleButtons[item.id] = item.defaultVisible;
+    visibleButtons[item.id] = isTouch ? MOBILE_DEFAULT_VISIBLE_BUTTONS.has(item.id) : item.defaultVisible;
   }
 
   return {
     scale: 1.0,
-    opacity: 0.95,
+    opacity: isTouch ? 0.92 : 0.95,
     panelOpacity: 0.82,
     panelBlur: 16,
     accentTheme: 'violet',
@@ -197,7 +211,9 @@ export function createDefaultHudConfig() {
     backdropBlur: true,
     showGrip: true,
     showStatusDot: true,
-    showBitrateTarget: true,
+    showBitrateTarget: !isTouch,
+    autoHideSec: 0,
+    edgeDockIcon: true,
     stats,
     buttonOrder: [...ALL_BUTTON_IDS],
     visibleButtons,
@@ -208,7 +224,12 @@ export const HUD_PRESETS = [
   {
     id: 'full',
     i18nKey: 'play.hud_preset_full',
-    build: () => createDefaultHudConfig(),
+    build: () => createDefaultHudConfig({ isTouch: false }),
+  },
+  {
+    id: 'mobile',
+    i18nKey: 'play.hud_preset_mobile',
+    build: () => createDefaultHudConfig({ isTouch: true }),
   },
   {
     id: 'office',
@@ -329,8 +350,8 @@ export const HUD_PRESETS = [
   },
 ];
 
-export function normalizeHudConfig(raw) {
-  const defaults = createDefaultHudConfig();
+export function normalizeHudConfig(raw, { isTouch = false } = {}) {
+  const defaults = createDefaultHudConfig({ isTouch });
   if (!raw || typeof raw !== 'object') {
     return defaults;
   }
@@ -365,6 +386,11 @@ export function normalizeHudConfig(raw) {
     showGrip: typeof raw.showGrip === 'boolean' ? raw.showGrip : defaults.showGrip,
     showStatusDot: typeof raw.showStatusDot === 'boolean' ? raw.showStatusDot : defaults.showStatusDot,
     showBitrateTarget: typeof raw.showBitrateTarget === 'boolean' ? raw.showBitrateTarget : defaults.showBitrateTarget,
+    autoHideSec:
+      typeof raw.autoHideSec === 'number' && HUD_AUTO_HIDE_OPTIONS.includes(raw.autoHideSec)
+        ? raw.autoHideSec
+        : defaults.autoHideSec,
+    edgeDockIcon: typeof raw.edgeDockIcon === 'boolean' ? raw.edgeDockIcon : defaults.edgeDockIcon,
     stats: { ...defaults.stats },
     buttonOrder: [],
     visibleButtons: { ...defaults.visibleButtons },
@@ -404,14 +430,17 @@ export function normalizeHudConfig(raw) {
   return out;
 }
 
-export function loadHudConfig(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
-  if (!storage) return createDefaultHudConfig();
+export function loadHudConfig(
+  storage = typeof localStorage !== 'undefined' ? localStorage : null,
+  { isTouch = false } = {}
+) {
+  if (!storage) return createDefaultHudConfig({ isTouch });
   try {
     const raw = storage.getItem(HUD_CONFIG_STORAGE_KEY);
-    if (!raw) return createDefaultHudConfig();
-    return normalizeHudConfig(JSON.parse(raw));
+    if (!raw) return createDefaultHudConfig({ isTouch });
+    return normalizeHudConfig(JSON.parse(raw), { isTouch });
   } catch (_) {
-    return createDefaultHudConfig();
+    return createDefaultHudConfig({ isTouch });
   }
 }
 
@@ -433,7 +462,9 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
   target.showGrip = next.showGrip;
   target.showStatusDot = next.showStatusDot;
   target.showBitrateTarget = next.showBitrateTarget;
+  target.edgeDockIcon = next.edgeDockIcon;
   if (includeTheme) {
+    target.autoHideSec = next.autoHideSec;
     target.backdropBlur = next.backdropBlur;
     target.panelOpacity = next.panelOpacity;
     target.panelBlur = next.panelBlur;
@@ -458,6 +489,17 @@ export function moveHudButton(config, buttonId, delta) {
   if (nextIdx < 0 || nextIdx >= config.buttonOrder.length) return false;
   const [item] = config.buttonOrder.splice(idx, 1);
   config.buttonOrder.splice(nextIdx, 0, item);
+  return true;
+}
+
+export function moveHudButtonToIndex(config, buttonId, targetIndex) {
+  if (!config || !Array.isArray(config.buttonOrder)) return false;
+  const idx = config.buttonOrder.indexOf(buttonId);
+  if (idx < 0) return false;
+  const clamped = Math.max(0, Math.min(config.buttonOrder.length - 1, Math.trunc(targetIndex)));
+  if (idx === clamped) return false;
+  const [item] = config.buttonOrder.splice(idx, 1);
+  config.buttonOrder.splice(clamped, 0, item);
   return true;
 }
 

@@ -23,395 +23,434 @@
 
     <!-- Live preview strip when customizing before connecting -->
     <div v-if="!streaming" class="hc-preview-stage">
-        <div class="hc-preview-caption">{{ $t('play.hud_preview') }}</div>
-        <div class="hc-preview-scroll">
-          <div
-            class="hc-preview-pill"
-            :class="{
-              'hc-preview-hover-opaque': config.hoverOpaque,
-              'hc-preview-no-blur': !config.backdropBlur,
-            }"
-            :style="previewStyle"
-          >
-            <span v-if="config.showGrip" class="hc-preview-grip">
-              <GripVertical :size="12" />
+      <div class="hc-preview-caption">{{ $t('play.hud_preview') }}</div>
+      <div class="hc-preview-scroll">
+        <div
+          class="hc-preview-pill"
+          :class="{
+            'hc-preview-hover-opaque': config.hoverOpaque,
+            'hc-preview-no-blur': !config.backdropBlur,
+          }"
+          :style="previewStyle"
+        >
+          <span v-if="config.showGrip" class="hc-preview-grip">
+            <GripVertical :size="12" />
+          </span>
+          <span v-if="config.showStatusDot" class="hc-preview-dot"></span>
+          <div v-if="hasVisibleStats" class="hc-preview-stats">
+            <span v-if="config.stats.codec" class="hc-preview-codec">HEVC</span>
+            <span v-if="config.stats.resolution">1920×1080</span>
+            <span v-if="config.stats.fps"><strong>60</strong> fps</span>
+            <span v-if="config.stats.bitrate">
+              <strong>14.2</strong><span v-if="config.showBitrateTarget" class="hc-preview-target">/20</span> Mbps
             </span>
-            <span v-if="config.showStatusDot" class="hc-preview-dot"></span>
-            <div v-if="hasVisibleStats" class="hc-preview-stats">
-              <span v-if="config.stats.codec" class="hc-preview-codec">HEVC</span>
-              <span v-if="config.stats.resolution">1920×1080</span>
-              <span v-if="config.stats.fps"><strong>60</strong> fps</span>
-              <span v-if="config.stats.bitrate">
-                <strong>14.2</strong><span v-if="config.showBitrateTarget" class="hc-preview-target">/20</span> Mbps
-              </span>
-              <span v-if="config.stats.rtt"><strong>8.4</strong> ms</span>
-              <span v-if="config.stats.decode">dec <strong>2.1</strong> ms</span>
-              <span v-if="config.stats.loss">loss <strong>0.0</strong>%</span>
-            </div>
-            <span v-if="hasVisibleStats" class="hc-preview-sep"></span>
-            <template v-for="btnId in previewButtons" :key="btnId">
-              <span
-                class="hc-preview-btn"
-                :class="{
-                  'hc-preview-btn-text': isTextButton(btnId),
-                  'hc-preview-btn-danger': btnId === 'disconnect',
-                }"
-              >
-                <template v-if="btnId === 'scaleMode'">1:1</template>
-                <template v-else-if="btnId === 'touchMode'">👆</template>
-                <template v-else-if="btnId === 'vkeys'">⌘</template>
-                <component v-else :is="BUTTON_ICONS[btnId]" :size="13" />
-              </span>
-            </template>
-            <span class="hc-preview-btn"><SlidersHorizontal :size="13" /></span>
-            <span class="hc-preview-btn"><ChevronUp :size="13" /></span>
+            <span v-if="config.stats.rtt"><strong>8.4</strong> ms</span>
+            <span v-if="config.stats.decode">dec <strong>2.1</strong> ms</span>
+            <span v-if="config.stats.loss">loss <strong>0.0</strong>%</span>
           </div>
+          <span v-if="hasVisibleStats" class="hc-preview-sep"></span>
+          <template v-for="btnId in previewButtons" :key="btnId">
+            <span
+              class="hc-preview-btn"
+              :class="{
+                'hc-preview-btn-text': isTextButton(btnId),
+                'hc-preview-btn-danger': btnId === 'disconnect',
+              }"
+            >
+              <template v-if="btnId === 'scaleMode'">1:1</template>
+              <template v-else-if="btnId === 'vkeys'">⌘</template>
+              <component v-else :is="BUTTON_ICONS[btnId]" :size="13" />
+            </span>
+          </template>
+          <span class="hc-preview-btn"><SlidersHorizontal :size="13" /></span>
+          <span class="hc-preview-btn"><ChevronUp :size="13" /></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick Presets (includes Mobile preset) -->
+    <div class="hc-section">
+      <div class="hc-section-head">
+        <span class="hc-section-title">{{ $t('play.hud_presets') }}</span>
+      </div>
+      <div class="hc-chips">
+        <button
+          v-for="preset in HUD_PRESETS"
+          :key="preset.id"
+          type="button"
+          class="hc-chip"
+          :class="{ active: activePresetId === preset.id }"
+          @click="onApplyPreset(preset.id)"
+        >
+          {{ $t(preset.i18nKey) }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Display Mode, Position, Edge-Dock & Auto-Hide -->
+    <div class="hc-section">
+      <div class="hc-section-head">
+        <span class="hc-section-title">{{ $t('play.hud_state_and_pos') }}</span>
+        <button
+          v-if="streaming && hasCustomPos"
+          type="button"
+          class="hc-link-btn"
+          @click="emit('reset-position')"
+        >
+          {{ $t('play.hud_reset_position') }}
+        </button>
+      </div>
+      <div v-if="streaming" class="hc-chips mb-2">
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: hudState === 'expanded' }"
+          @click="emit('set-hud-state', 'expanded')"
+        >
+          {{ $t('play.hud_state_expanded') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: hudState === 'compact' }"
+          @click="emit('set-hud-state', 'compact')"
+        >
+          {{ $t('play.hud_state_compact') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: hudState === 'icon' }"
+          @click="emit('set-hud-state', 'icon')"
+        >
+          {{ $t('play.hud_icon') }}
+        </button>
+      </div>
+
+      <div class="hc-row">
+        <span>{{ $t('play.hud_auto_hide') }}</span>
+        <div class="hc-mini-group">
+          <button
+            v-for="sec in HUD_AUTO_HIDE_OPTIONS"
+            :key="sec"
+            type="button"
+            class="hc-mini-chip"
+            :class="{ active: (config.autoHideSec || 0) === sec }"
+            @click="config.autoHideSec = sec"
+          >
+            {{ sec === 0 ? $t('play.off') : `${sec}s` }}
+          </button>
         </div>
       </div>
 
-      <!-- Quick Presets -->
-      <div class="hc-section">
-        <div class="hc-section-head">
-          <span class="hc-section-title">{{ $t('play.hud_presets') }}</span>
+      <div class="hc-chips mt-2">
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.edgeDockIcon !== false }"
+          @click="config.edgeDockIcon = config.edgeDockIcon === false"
+        >
+          {{ $t('play.hud_edge_dock') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Appearance: Theme, Panel Glass, Size & Opacity -->
+    <div class="hc-section">
+      <div class="hc-section-head">
+        <span class="hc-section-title">{{ $t('play.hud_appearance') }}</span>
+      </div>
+
+      <div class="hc-slider-block">
+        <div class="hc-row">
+          <span>{{ $t('play.theme_accent') }}</span>
+          <span class="hc-accent-code">{{ activeAccentHex.toUpperCase() }}</span>
         </div>
-        <div class="hc-chips">
+        <div class="hc-swatches">
           <button
-            v-for="preset in HUD_PRESETS"
-            :key="preset.id"
+            v-for="theme in PLAY_ACCENT_THEMES"
+            :key="theme.id"
             type="button"
-            class="hc-chip"
-            :class="{ active: activePresetId === preset.id }"
-            @click="onApplyPreset(preset.id)"
+            class="hc-swatch"
+            :class="{ active: config.accentTheme === theme.id }"
+            :style="{ '--swatch-color': theme.hex }"
+            :title="$t(theme.i18nKey)"
+            @click="selectAccentTheme(theme.id)"
           >
-            {{ $t(preset.i18nKey) }}
+            <Check v-if="config.accentTheme === theme.id" :size="12" />
           </button>
+          <label
+            class="hc-swatch hc-swatch-custom"
+            :class="{ active: config.accentTheme === 'custom' }"
+            :style="{ '--swatch-color': config.customAccent }"
+            :title="$t('play.theme_accent_custom')"
+          >
+            <input
+              type="color"
+              class="hc-color-input"
+              :value="config.customAccent"
+              @input="onCustomAccentInput"
+            />
+            <span class="hc-swatch-plus">+</span>
+          </label>
         </div>
       </div>
 
-      <!-- Display Mode & Position (in-stream) -->
-      <div v-if="streaming" class="hc-section">
-        <div class="hc-section-head">
-          <span class="hc-section-title">{{ $t('play.hud_state_and_pos') }}</span>
-          <button
-            v-if="hasCustomPos"
-            type="button"
-            class="hc-link-btn"
-            @click="emit('reset-position')"
-          >
-            {{ $t('play.hud_reset_position') }}
-          </button>
-        </div>
-        <div class="hc-chips">
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: hudState === 'expanded' }"
-            @click="emit('set-hud-state', 'expanded')"
-          >
-            {{ $t('play.hud_state_expanded') }}
-          </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: hudState === 'compact' }"
-            @click="emit('set-hud-state', 'compact')"
-          >
-            {{ $t('play.hud_state_compact') }}
-          </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: hudState === 'icon' }"
-            @click="emit('set-hud-state', 'icon')"
-          >
-            {{ $t('play.hud_icon') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Appearance: Theme, Panel Glass, Size & Opacity -->
-      <div class="hc-section">
-        <div class="hc-section-head">
-          <span class="hc-section-title">{{ $t('play.hud_appearance') }}</span>
-        </div>
-
-        <div class="hc-slider-block">
-          <div class="hc-row">
-            <span>{{ $t('play.theme_accent') }}</span>
-            <span class="hc-accent-code">{{ activeAccentHex.toUpperCase() }}</span>
-          </div>
-          <div class="hc-swatches">
+      <div class="hc-slider-block">
+        <div class="hc-row">
+          <span>{{ $t('play.panel_opacity') }}: <strong>{{ Math.round(config.panelOpacity * 100) }}%</strong></span>
+          <div class="hc-mini-group">
             <button
-              v-for="theme in PLAY_ACCENT_THEMES"
-              :key="theme.id"
+              v-for="presetAlpha in PANEL_OPACITY_SHORTCUTS"
+              :key="presetAlpha"
               type="button"
-              class="hc-swatch"
-              :class="{ active: config.accentTheme === theme.id }"
-              :style="{ '--swatch-color': theme.hex }"
-              :title="$t(theme.i18nKey)"
-              @click="selectAccentTheme(theme.id)"
+              class="hc-mini-chip"
+              :class="{ active: Math.abs(config.panelOpacity - presetAlpha) < 0.01 }"
+              @click="config.panelOpacity = presetAlpha"
             >
-              <Check v-if="config.accentTheme === theme.id" :size="12" />
+              {{ Math.round(presetAlpha * 100) }}%
             </button>
-            <label
-              class="hc-swatch hc-swatch-custom"
-              :class="{ active: config.accentTheme === 'custom' }"
-              :style="{ '--swatch-color': config.customAccent }"
-              :title="$t('play.theme_accent_custom')"
+          </div>
+        </div>
+        <input
+          type="range"
+          class="form-range"
+          :min="PANEL_OPACITY_MIN"
+          :max="PANEL_OPACITY_MAX"
+          :step="PANEL_OPACITY_STEP"
+          v-model.number="config.panelOpacity"
+        />
+      </div>
+
+      <div class="hc-slider-block">
+        <div class="hc-row">
+          <span>{{ $t('play.panel_blur') }}: <strong>{{ config.backdropBlur ? `${config.panelBlur}px` : '0px' }}</strong></span>
+          <div class="hc-mini-group">
+            <button
+              v-for="presetBlur in PANEL_BLUR_SHORTCUTS"
+              :key="presetBlur"
+              type="button"
+              class="hc-mini-chip"
+              :class="{ active: (config.backdropBlur ? config.panelBlur : 0) === presetBlur }"
+              @click="setPanelBlur(presetBlur)"
             >
-              <input
-                type="color"
-                class="hc-color-input"
-                :value="config.customAccent"
-                @input="onCustomAccentInput"
-              />
-              <span class="hc-swatch-plus">+</span>
-            </label>
+              {{ presetBlur === 0 ? $t('play.off') : `${presetBlur}` }}
+            </button>
           </div>
         </div>
+        <input
+          type="range"
+          class="form-range"
+          :min="PANEL_BLUR_MIN"
+          :max="PANEL_BLUR_MAX"
+          :step="PANEL_BLUR_STEP"
+          :value="config.backdropBlur ? config.panelBlur : 0"
+          @input="setPanelBlur(Number($event.target.value))"
+        />
+      </div>
 
-        <div class="hc-slider-block">
-          <div class="hc-row">
-            <span>{{ $t('play.panel_opacity') }}: <strong>{{ Math.round(config.panelOpacity * 100) }}%</strong></span>
-            <div class="hc-mini-group">
-              <button
-                v-for="presetAlpha in PANEL_OPACITY_SHORTCUTS"
-                :key="presetAlpha"
-                type="button"
-                class="hc-mini-chip"
-                :class="{ active: Math.abs(config.panelOpacity - presetAlpha) < 0.01 }"
-                @click="config.panelOpacity = presetAlpha"
-              >
-                {{ Math.round(presetAlpha * 100) }}%
-              </button>
-            </div>
+      <div class="hc-slider-block">
+        <div class="hc-row">
+          <span>{{ $t('play.hud_size') }}: <strong>{{ Math.round(config.scale * 100) }}%</strong></span>
+          <div class="hc-mini-group">
+            <button
+              v-for="presetScale in SCALE_SHORTCUTS"
+              :key="presetScale"
+              type="button"
+              class="hc-mini-chip"
+              :class="{ active: Math.abs(config.scale - presetScale) < 0.01 }"
+              @click="config.scale = presetScale"
+            >
+              {{ Math.round(presetScale * 100) }}%
+            </button>
           </div>
-          <input
-            type="range"
-            class="form-range"
-            :min="PANEL_OPACITY_MIN"
-            :max="PANEL_OPACITY_MAX"
-            :step="PANEL_OPACITY_STEP"
-            v-model.number="config.panelOpacity"
-          />
         </div>
+        <input
+          type="range"
+          class="form-range"
+          :min="HUD_SCALE_MIN"
+          :max="HUD_SCALE_MAX"
+          :step="HUD_SCALE_STEP"
+          v-model.number="config.scale"
+        />
+      </div>
 
-        <div class="hc-slider-block">
-          <div class="hc-row">
-            <span>{{ $t('play.panel_blur') }}: <strong>{{ config.backdropBlur ? `${config.panelBlur}px` : '0px' }}</strong></span>
-            <div class="hc-mini-group">
-              <button
-                v-for="presetBlur in PANEL_BLUR_SHORTCUTS"
-                :key="presetBlur"
-                type="button"
-                class="hc-mini-chip"
-                :class="{ active: (config.backdropBlur ? config.panelBlur : 0) === presetBlur }"
-                @click="setPanelBlur(presetBlur)"
-              >
-                {{ presetBlur === 0 ? $t('play.off') : `${presetBlur}` }}
-              </button>
-            </div>
+      <div class="hc-slider-block">
+        <div class="hc-row">
+          <span>{{ $t('play.hud_opacity') }}: <strong>{{ Math.round(config.opacity * 100) }}%</strong></span>
+          <div class="hc-mini-group">
+            <button
+              v-for="presetOpacity in OPACITY_SHORTCUTS"
+              :key="presetOpacity"
+              type="button"
+              class="hc-mini-chip"
+              :class="{ active: Math.abs(config.opacity - presetOpacity) < 0.01 }"
+              @click="config.opacity = presetOpacity"
+            >
+              {{ Math.round(presetOpacity * 100) }}%
+            </button>
           </div>
-          <input
-            type="range"
-            class="form-range"
-            :min="PANEL_BLUR_MIN"
-            :max="PANEL_BLUR_MAX"
-            :step="PANEL_BLUR_STEP"
-            :value="config.backdropBlur ? config.panelBlur : 0"
-            @input="setPanelBlur(Number($event.target.value))"
-          />
         </div>
+        <input
+          type="range"
+          class="form-range"
+          :min="HUD_OPACITY_MIN"
+          :max="HUD_OPACITY_MAX"
+          :step="HUD_OPACITY_STEP"
+          v-model.number="config.opacity"
+        />
+      </div>
 
-        <div class="hc-slider-block">
-          <div class="hc-row">
-            <span>{{ $t('play.hud_size') }}: <strong>{{ Math.round(config.scale * 100) }}%</strong></span>
-            <div class="hc-mini-group">
-              <button
-                v-for="presetScale in SCALE_SHORTCUTS"
-                :key="presetScale"
-                type="button"
-                class="hc-mini-chip"
-                :class="{ active: Math.abs(config.scale - presetScale) < 0.01 }"
-                @click="config.scale = presetScale"
-              >
-                {{ Math.round(presetScale * 100) }}%
-              </button>
-            </div>
-          </div>
-          <input
-            type="range"
-            class="form-range"
-            :min="HUD_SCALE_MIN"
-            :max="HUD_SCALE_MAX"
-            :step="HUD_SCALE_STEP"
-            v-model.number="config.scale"
-          />
-        </div>
+      <div class="hc-chips mt-2">
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.hoverOpaque }"
+          @click="config.hoverOpaque = !config.hoverOpaque"
+        >
+          {{ $t('play.hud_hover_opaque') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.backdropBlur }"
+          @click="toggleBackdropBlur"
+        >
+          {{ $t('play.hud_backdrop_blur') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.showGrip }"
+          @click="config.showGrip = !config.showGrip"
+        >
+          {{ $t('play.hud_show_grip') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.showStatusDot }"
+          @click="config.showStatusDot = !config.showStatusDot"
+        >
+          {{ $t('play.hud_show_status_dot') }}
+        </button>
+        <button
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.showBitrateTarget }"
+          :disabled="!config.stats.bitrate"
+          @click="config.showBitrateTarget = !config.showBitrateTarget"
+        >
+          {{ $t('play.hud_show_bitrate_target') }}
+        </button>
+      </div>
+    </div>
 
-        <div class="hc-slider-block">
-          <div class="hc-row">
-            <span>{{ $t('play.hud_opacity') }}: <strong>{{ Math.round(config.opacity * 100) }}%</strong></span>
-            <div class="hc-mini-group">
-              <button
-                v-for="presetOpacity in OPACITY_SHORTCUTS"
-                :key="presetOpacity"
-                type="button"
-                class="hc-mini-chip"
-                :class="{ active: Math.abs(config.opacity - presetOpacity) < 0.01 }"
-                @click="config.opacity = presetOpacity"
-              >
-                {{ Math.round(presetOpacity * 100) }}%
-              </button>
-            </div>
-          </div>
-          <input
-            type="range"
-            class="form-range"
-            :min="HUD_OPACITY_MIN"
-            :max="HUD_OPACITY_MAX"
-            :step="HUD_OPACITY_STEP"
-            v-model.number="config.opacity"
-          />
-        </div>
-
-        <div class="hc-chips mt-2">
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.hoverOpaque }"
-            @click="config.hoverOpaque = !config.hoverOpaque"
-          >
-            {{ $t('play.hud_hover_opaque') }}
+    <!-- Visible Stats Info -->
+    <div class="hc-section">
+      <div class="hc-section-head">
+        <span class="hc-section-title">{{ $t('play.hud_info_items') }}</span>
+        <div class="hc-head-links">
+          <button type="button" class="hc-link-btn" @click="setAllStats(true)">
+            {{ $t('play.hud_select_all') }}
           </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.backdropBlur }"
-            @click="toggleBackdropBlur"
-          >
-            {{ $t('play.hud_backdrop_blur') }}
-          </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.showGrip }"
-            @click="config.showGrip = !config.showGrip"
-          >
-            {{ $t('play.hud_show_grip') }}
-          </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.showStatusDot }"
-            @click="config.showStatusDot = !config.showStatusDot"
-          >
-            {{ $t('play.hud_show_status_dot') }}
-          </button>
-          <button
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.showBitrateTarget }"
-            :disabled="!config.stats.bitrate"
-            @click="config.showBitrateTarget = !config.showBitrateTarget"
-          >
-            {{ $t('play.hud_show_bitrate_target') }}
+          <button type="button" class="hc-link-btn" @click="setAllStats(false)">
+            {{ $t('play.hud_hide_all') }}
           </button>
         </div>
       </div>
+      <div class="hc-chips">
+        <button
+          v-for="item in HUD_STAT_ITEMS"
+          :key="item.id"
+          type="button"
+          class="hc-chip"
+          :class="{ active: config.stats[item.id] }"
+          @click="config.stats[item.id] = !config.stats[item.id]"
+        >
+          {{ $t(item.i18nKey) }}
+        </button>
+      </div>
+    </div>
 
-      <!-- Visible Stats Info -->
-      <div class="hc-section">
-        <div class="hc-section-head">
-          <span class="hc-section-title">{{ $t('play.hud_info_items') }}</span>
-          <div class="hc-head-links">
-            <button type="button" class="hc-link-btn" @click="setAllStats(true)">
-              {{ $t('play.hud_select_all') }}
-            </button>
-            <button type="button" class="hc-link-btn" @click="setAllStats(false)">
-              {{ $t('play.hud_hide_all') }}
-            </button>
-          </div>
-        </div>
-        <div class="hc-chips">
-          <button
-            v-for="item in HUD_STAT_ITEMS"
-            :key="item.id"
-            type="button"
-            class="hc-chip"
-            :class="{ active: config.stats[item.id] }"
-            @click="config.stats[item.id] = !config.stats[item.id]"
-          >
-            {{ $t(item.i18nKey) }}
+    <!-- Visible & Pointer Drag-to-Reorder Buttons -->
+    <div class="hc-section hc-section-last">
+      <div class="hc-section-head">
+        <span class="hc-section-title">
+          {{ $t('play.hud_button_items') }}
+          <span class="hc-count-badge">{{ enabledButtonCount }}/{{ config.buttonOrder.length }}</span>
+        </span>
+        <div class="hc-head-links">
+          <button type="button" class="hc-link-btn" @click="setAllButtons(true)">
+            {{ $t('play.hud_select_all') }}
+          </button>
+          <button type="button" class="hc-link-btn" @click="setAllButtons(false)">
+            {{ $t('play.hud_hide_all') }}
           </button>
         </div>
       </div>
-
-      <!-- Visible & Ordered Buttons -->
-      <div class="hc-section hc-section-last">
-        <div class="hc-section-head">
-          <span class="hc-section-title">{{ $t('play.hud_button_items') }}</span>
-          <div class="hc-head-links">
-            <button type="button" class="hc-link-btn" @click="setAllButtons(true)">
-              {{ $t('play.hud_select_all') }}
-            </button>
-            <button type="button" class="hc-link-btn" @click="setAllButtons(false)">
-              {{ $t('play.hud_hide_all') }}
-            </button>
-          </div>
-        </div>
-        <div class="hc-btn-list">
-          <div
-            v-for="(btnId, index) in config.buttonOrder"
-            :key="btnId"
-            class="hc-btn-item"
-            :class="{ enabled: config.visibleButtons[btnId] }"
+      <div ref="btnListRef" class="hc-btn-list">
+        <div
+          v-for="(btnId, index) in config.buttonOrder"
+          :key="btnId"
+          :data-btn-id="btnId"
+          class="hc-btn-item"
+          :class="{
+            enabled: config.visibleButtons[btnId],
+            dragging: draggingBtnId === btnId,
+          }"
+        >
+          <span
+            class="hc-drag-handle"
+            :title="$t('play.hud_drag_reorder_hint')"
+            @pointerdown.stop.prevent="onBtnDragStart($event, btnId)"
           >
+            <GripVertical :size="13" />
+          </span>
+          <button
+            type="button"
+            class="hc-btn-toggle"
+            @click="config.visibleButtons[btnId] = !config.visibleButtons[btnId]"
+          >
+            <span class="hc-btn-check" :class="{ checked: config.visibleButtons[btnId] }">
+              <Check v-if="config.visibleButtons[btnId]" :size="11" />
+            </span>
+            <span class="hc-btn-icon">
+              <template v-if="btnId === 'scaleMode'">1:1</template>
+              <template v-else-if="btnId === 'vkeys'">⌘</template>
+              <component v-else :is="BUTTON_ICONS[btnId]" :size="13" />
+            </span>
+            <span class="hc-btn-name">{{ $t(BUTTON_MAP[btnId]?.i18nKey || btnId) }}</span>
+          </button>
+          <div class="hc-btn-order">
             <button
               type="button"
-              class="hc-btn-toggle"
-              @click="config.visibleButtons[btnId] = !config.visibleButtons[btnId]"
+              class="hc-order-btn"
+              :disabled="index === 0"
+              @click="moveButton(btnId, -1)"
+              :title="$t('play.hud_move_up')"
             >
-              <span class="hc-btn-check" :class="{ checked: config.visibleButtons[btnId] }">
-                <Check v-if="config.visibleButtons[btnId]" :size="11" />
-              </span>
-              <span class="hc-btn-icon">
-                <template v-if="btnId === 'scaleMode'">1:1</template>
-                <template v-else-if="btnId === 'touchMode'">👆</template>
-                <template v-else-if="btnId === 'vkeys'">⌘</template>
-                <component v-else :is="BUTTON_ICONS[btnId]" :size="13" />
-              </span>
-              <span class="hc-btn-name">{{ $t(BUTTON_MAP[btnId]?.i18nKey || btnId) }}</span>
+              <ArrowUp :size="12" />
             </button>
-            <div class="hc-btn-order">
-              <button
-                type="button"
-                class="hc-order-btn"
-                :disabled="index === 0"
-                @click="moveButton(btnId, -1)"
-                :title="$t('play.hud_move_up')"
-              >
-                <ArrowUp :size="12" />
-              </button>
-              <button
-                type="button"
-                class="hc-order-btn"
-                :disabled="index === config.buttonOrder.length - 1"
-                @click="moveButton(btnId, 1)"
-                :title="$t('play.hud_move_down')"
-              >
-                <ArrowDown :size="12" />
-              </button>
-            </div>
+            <button
+              type="button"
+              class="hc-order-btn"
+              :disabled="index === config.buttonOrder.length - 1"
+              @click="moveButton(btnId, 1)"
+              :title="$t('play.hud_move_down')"
+            >
+              <ArrowDown :size="12" />
+            </button>
           </div>
         </div>
-        <div class="hc-hint">{{ $t('play.hud_fixed_buttons_hint') }}</div>
       </div>
+      <div class="hc-hint">{{ $t('play.hud_fixed_buttons_hint') }}</div>
+    </div>
   </PlayDrawer>
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import PlayDrawer from './PlayDrawer.vue';
 import {
   Activity,
@@ -431,10 +470,12 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Volume2,
 } from 'lucide-vue-next';
 import {
+  HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
@@ -454,6 +495,7 @@ import {
   applyHudPreset,
   hasAnyVisibleStat,
   moveHudButton,
+  moveHudButtonToIndex,
   resolveAccentHex,
 } from './hud_config.js';
 
@@ -483,6 +525,9 @@ const props = defineProps({
 const emit = defineEmits(['close', 'set-hud-state', 'reset-position', 'reset-defaults']);
 
 const drawerRef = ref(null);
+const btnListRef = ref(null);
+const draggingBtnId = ref(null);
+let btnDragPointerId = null;
 
 const SCALE_SHORTCUTS = [0.85, 1.0, 1.15];
 const OPACITY_SHORTCUTS = [0.45, 0.75, 0.95];
@@ -526,6 +571,7 @@ const BUTTON_ICONS = {
   fileTransfer: FolderUp,
   renderer: Sparkles,
   muteAudio: Volume2,
+  touchMode: Smartphone,
   softKeyboard: Keyboard,
   customButtons: LayoutGrid,
   customButtonsEdit: Pencil,
@@ -538,6 +584,10 @@ const hasVisibleStats = computed(() => hasAnyVisibleStat(props.config));
 
 const previewButtons = computed(() =>
   props.config.buttonOrder.filter((id) => props.config.visibleButtons[id])
+);
+
+const enabledButtonCount = computed(() =>
+  props.config.buttonOrder.filter((id) => Boolean(props.config.visibleButtons[id])).length
 );
 
 const previewStyle = computed(() => ({
@@ -580,7 +630,7 @@ const activePresetId = computed(() => {
 });
 
 function isTextButton(id) {
-  return id === 'scaleMode' || id === 'touchMode' || id === 'vkeys';
+  return id === 'scaleMode' || id === 'vkeys';
 }
 
 function onApplyPreset(presetId) {
@@ -603,6 +653,57 @@ function moveButton(id, delta) {
   moveHudButton(props.config, id, delta);
 }
 
+/* ---------- Pointer Drag-to-Reorder ---------- */
+
+function detachBtnDragListeners() {
+  window.removeEventListener('pointermove', onBtnDragMove);
+  window.removeEventListener('pointerup', onBtnDragEnd);
+  window.removeEventListener('pointercancel', onBtnDragEnd);
+}
+
+function onBtnDragStart(e, btnId) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  draggingBtnId.value = btnId;
+  btnDragPointerId = e.pointerId;
+  window.addEventListener('pointermove', onBtnDragMove);
+  window.addEventListener('pointerup', onBtnDragEnd);
+  window.addEventListener('pointercancel', onBtnDragEnd);
+}
+
+function onBtnDragMove(e) {
+  if (!draggingBtnId.value || e.pointerId !== btnDragPointerId || !btnListRef.value) return;
+  const rows = Array.from(btnListRef.value.querySelectorAll('[data-btn-id]'));
+  if (rows.length <= 1) return;
+
+  let targetIdx = rows.length - 1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const rect = rows[i].getBoundingClientRect();
+    if (e.clientY < rect.top + rect.height / 2) {
+      targetIdx = i;
+      break;
+    }
+  }
+  moveHudButtonToIndex(props.config, draggingBtnId.value, targetIdx);
+
+  // Gently auto-scroll drawer body when dragging near top/bottom edge
+  const scrollContainer = btnListRef.value.closest('.play-shell-drawer-body');
+  if (scrollContainer) {
+    const scRect = scrollContainer.getBoundingClientRect();
+    if (e.clientY < scRect.top + 36) {
+      scrollContainer.scrollTop -= 8;
+    } else if (e.clientY > scRect.bottom - 36) {
+      scrollContainer.scrollTop += 8;
+    }
+  }
+}
+
+function onBtnDragEnd(e) {
+  if (btnDragPointerId !== null && e.pointerId !== btnDragPointerId) return;
+  draggingBtnId.value = null;
+  btnDragPointerId = null;
+  detachBtnDragListeners();
+}
+
 function resetAll() {
   emit('reset-defaults');
 }
@@ -610,6 +711,12 @@ function resetAll() {
 function containsNode(node) {
   return Boolean(drawerRef.value?.containsNode(node));
 }
+
+onBeforeUnmount(() => {
+  detachBtnDragListeners();
+  draggingBtnId.value = null;
+  btnDragPointerId = null;
+});
 
 defineExpose({
   containsNode,
@@ -753,11 +860,23 @@ defineExpose({
 }
 
 .hc-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   font-weight: 600;
   color: var(--play-text-muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
+}
+
+.hc-count-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--play-surface-control);
+  color: var(--play-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 
 .hc-head-links {
@@ -944,12 +1063,37 @@ defineExpose({
   border-radius: var(--play-radius-control);
   background: var(--play-surface-subtle);
   border: 1px solid var(--play-border-subtle);
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .hc-btn-item.enabled {
   background: var(--play-accent-subtle);
   border-color: var(--play-border-accent);
+}
+
+.hc-btn-item.dragging {
+  background: var(--play-accent-soft);
+  border-color: var(--play-border-accent-strong);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  z-index: 2;
+}
+
+.hc-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  color: var(--play-text-muted);
+  cursor: grab !important;
+  touch-action: none;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.hc-drag-handle:active {
+  cursor: grabbing !important;
+  color: var(--play-text);
 }
 
 .hc-btn-toggle {
@@ -1048,5 +1192,34 @@ defineExpose({
   font-size: 10px;
   color: #94a3b8;
   line-height: 1.45;
+}
+
+@media (pointer: coarse) {
+  .hc-chip {
+    min-height: 32px;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .hc-mini-chip {
+    min-height: 26px;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  .hc-swatch {
+    width: 28px;
+    height: 28px;
+  }
+
+  .hc-drag-handle {
+    width: 28px;
+    height: 30px;
+  }
+
+  .hc-order-btn {
+    width: 28px;
+    height: 28px;
+  }
 }
 </style>

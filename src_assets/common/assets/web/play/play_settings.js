@@ -27,6 +27,8 @@ export const AUDIO_BITRATE_OPTIONS = [32, 48, 64, 96, 128, 192];
 export const AUDIO_PTIME_OPTIONS = [10, 20, 40];
 export const SHARPNESS_PRESETS = [0, 0.35, 0.55, 0.75];
 export const SCREEN_MODE_OPTIONS = [-1, 0, 1, 2, 3, 4];
+export const HUD_DOCK_EDGES = ['none', 'left', 'right', 'top', 'bottom'];
+export const HUD_ORIENTATIONS = ['portrait', 'landscape'];
 
 export const STICKY_MOD_VKS = {
   cmd: 0x5b,
@@ -95,6 +97,7 @@ export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
     swapGamepadButtons: false,
     enableClipboard: true,
     hudMode: isCoarsePointer ? 'collapsed' : 'expanded',
+    portraitSplitLayout: false,
   };
 }
 
@@ -166,6 +169,7 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   if (typeof saved.swapGamepadButtons === 'boolean') out.swapGamepadButtons = saved.swapGamepadButtons;
   if (typeof saved.enableClipboard === 'boolean') out.enableClipboard = saved.enableClipboard;
   if (['expanded', 'collapsed', 'icon'].includes(saved.hudMode)) out.hudMode = saved.hudMode;
+  if (typeof saved.portraitSplitLayout === 'boolean') out.portraitSplitLayout = saved.portraitSplitLayout;
   if (typeof saved.appid === 'number' && Number.isFinite(saved.appid)) out.appid = saved.appid;
 
   return out;
@@ -204,7 +208,65 @@ export function savePlaySettings(form, { storage } = {}) {
   }
 }
 
-export function loadHudPosition({ storage } = {}) {
+function clamp01(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+function normalizeSafeArea(safeArea) {
+  if (!safeArea || typeof safeArea !== 'object') {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
+  const toPos = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  return {
+    top: toPos(safeArea.top),
+    right: toPos(safeArea.right),
+    bottom: toPos(safeArea.bottom),
+    left: toPos(safeArea.left),
+  };
+}
+
+export function getViewportOrientation(viewportWidth, viewportHeight) {
+  const w = Number(viewportWidth) || 0;
+  const h = Number(viewportHeight) || 0;
+  return h > w ? 'portrait' : 'landscape';
+}
+
+export function normalizeHudOrientationEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const rx = Number(entry.rx);
+  const ry = Number(entry.ry);
+  const custom = Boolean(entry.custom);
+  if (!custom) {
+    return { custom: false, rx: 0.5, ry: 0, dock: 'none' };
+  }
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+  const dock = HUD_DOCK_EDGES.includes(entry.dock) ? entry.dock : 'none';
+  return {
+    custom: true,
+    rx: Number(clamp01(rx).toFixed(4)),
+    ry: Number(clamp01(ry).toFixed(4)),
+    dock,
+  };
+}
+
+function normalizeHudOrientationsMap(rawOrientations) {
+  const out = {};
+  if (!rawOrientations || typeof rawOrientations !== 'object') return out;
+  for (const ori of HUD_ORIENTATIONS) {
+    const normalized = normalizeHudOrientationEntry(rawOrientations[ori]);
+    if (normalized && normalized.custom) {
+      out[ori] = normalized;
+    }
+  }
+  return out;
+}
+
+export function loadHudPosition({ storage, orientation } = {}) {
   const fallback = { custom: false, x: 0, y: 10 };
   const store = resolveStorage(storage);
   if (!store) return fallback;
@@ -212,40 +274,325 @@ export function loadHudPosition({ storage } = {}) {
     const raw = store.getItem(HUD_POS_STORAGE_KEY);
     if (!raw) return fallback;
     const saved = JSON.parse(raw);
-    if (
-      saved &&
+    if (!saved || typeof saved !== 'object') return fallback;
+
+    const hasFiniteXY =
       typeof saved.x === 'number' &&
       typeof saved.y === 'number' &&
       Number.isFinite(saved.x) &&
-      Number.isFinite(saved.y)
-    ) {
+      Number.isFinite(saved.y);
+
+    // Structured orientation-aware format (v2)
+    if (saved.orientations && typeof saved.orientations === 'object') {
+      const orientations = normalizeHudOrientationsMap(saved.orientations);
+      const validOri = HUD_ORIENTATIONS.includes(orientation) ? orientation : null;
+      const entry = validOri
+        ? orientations[validOri]
+        : orientations.landscape || orientations.portrait || null;
+
+      if (entry && entry.custom) {
+        return {
+          custom: true,
+          x: hasFiniteXY ? saved.x : 0,
+          y: hasFiniteXY ? saved.y : 10,
+          rx: entry.rx,
+          ry: entry.ry,
+          dock: entry.dock,
+          orientations,
+        };
+      }
+      if (validOri) {
+        return {
+          custom: false,
+          x: 0,
+          y: 10,
+          rx: 0.5,
+          ry: 0,
+          dock: 'none',
+          orientations,
+        };
+      }
+      if (Object.keys(orientations).length === 0 && !hasFiniteXY) {
+        return fallback;
+      }
+    }
+
+    // Legacy { x, y } storage format
+    if (hasFiniteXY) {
       return { custom: true, x: saved.x, y: saved.y };
     }
   } catch (_) {}
   return fallback;
 }
 
-export function saveHudPosition(pos, { storage } = {}) {
+export function saveHudPosition(pos, { storage, orientation } = {}) {
   const store = resolveStorage(storage);
   if (!store) return false;
   try {
+    const validOri = HUD_ORIENTATIONS.includes(orientation) ? orientation : null;
+    const hasNormalizedFields =
+      Boolean(pos?.orientations && typeof pos.orientations === 'object') ||
+      (typeof pos?.rx === 'number' && Number.isFinite(pos.rx) && typeof pos?.ry === 'number' && Number.isFinite(pos.ry)) ||
+      Boolean(validOri);
+
     if (!pos?.custom) {
+      if (validOri && pos?.orientations && typeof pos.orientations === 'object') {
+        const nextOrientations = normalizeHudOrientationsMap(pos.orientations);
+        delete nextOrientations[validOri];
+        if (Object.keys(nextOrientations).length === 0) {
+          store.removeItem(HUD_POS_STORAGE_KEY);
+          return true;
+        }
+        store.setItem(
+          HUD_POS_STORAGE_KEY,
+          JSON.stringify({
+            version: 2,
+            x: Math.round(Number(pos.x) || 0),
+            y: Math.round(Number(pos.y) || 10),
+            orientations: nextOrientations,
+          })
+        );
+        return true;
+      }
       store.removeItem(HUD_POS_STORAGE_KEY);
       return true;
     }
-    store.setItem(HUD_POS_STORAGE_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+
+    if (!hasNormalizedFields) {
+      store.setItem(HUD_POS_STORAGE_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+      return true;
+    }
+
+    // Merge with any previously saved orientation entries
+    let existingOrientations = {};
+    try {
+      const prevRaw = store.getItem(HUD_POS_STORAGE_KEY);
+      if (prevRaw) {
+        const prevParsed = JSON.parse(prevRaw);
+        if (prevParsed?.orientations) {
+          existingOrientations = normalizeHudOrientationsMap(prevParsed.orientations);
+        }
+      }
+    } catch (_) {}
+
+    const nextOrientations = {
+      ...existingOrientations,
+      ...normalizeHudOrientationsMap(pos.orientations),
+    };
+
+    if (validOri && Number.isFinite(Number(pos.rx)) && Number.isFinite(Number(pos.ry))) {
+      const normalized = normalizeHudOrientationEntry({
+        custom: true,
+        rx: pos.rx,
+        ry: pos.ry,
+        dock: pos.dock,
+      });
+      if (normalized) {
+        nextOrientations[validOri] = normalized;
+      }
+    }
+
+    const payload = {
+      version: 2,
+      x: Math.round(Number(pos.x) || 0),
+      y: Math.round(Number(pos.y) || 10),
+      orientations: nextOrientations,
+    };
+    store.setItem(HUD_POS_STORAGE_KEY, JSON.stringify(payload));
     return true;
   } catch (_) {
     return false;
   }
 }
 
-export function clampHudRectPosition({ x, y, width, height, viewportWidth, viewportHeight, pad = 6 }) {
-  const maxX = Math.max(pad, viewportWidth - width - pad);
-  const maxY = Math.max(pad, viewportHeight - height - pad);
+export function clampHudRectPosition({
+  x,
+  y,
+  width,
+  height,
+  viewportWidth,
+  viewportHeight,
+  pad = 6,
+  safeArea = null,
+}) {
+  const sa = normalizeSafeArea(safeArea);
+  const minX = pad + sa.left;
+  const minY = pad + sa.top;
+  const maxX = Math.max(minX, viewportWidth - sa.right - width - pad);
+  const maxY = Math.max(minY, viewportHeight - sa.bottom - height - pad);
   return {
-    x: Math.round(Math.max(pad, Math.min(maxX, x))),
-    y: Math.round(Math.max(pad, Math.min(maxY, y))),
+    x: Math.round(Math.max(minX, Math.min(maxX, x))),
+    y: Math.round(Math.max(minY, Math.min(maxY, y))),
+  };
+}
+
+export function computeNormalizedHudPosition({
+  x,
+  y,
+  width,
+  height,
+  viewportWidth,
+  viewportHeight,
+  safeArea = null,
+  pad = 6,
+  allowEdgeDock = false,
+  edgeSnapThreshold = 22,
+  dockEdges = ['left', 'right', 'top'],
+}) {
+  const sa = normalizeSafeArea(safeArea);
+  const minX = pad + sa.left;
+  const minY = pad + sa.top;
+  const maxX = Math.max(minX, viewportWidth - sa.right - width - pad);
+  const maxY = Math.max(minY, viewportHeight - sa.bottom - height - pad);
+
+  let clampedX = Math.round(Math.max(minX, Math.min(maxX, x)));
+  let clampedY = Math.round(Math.max(minY, Math.min(maxY, y)));
+  let dock = 'none';
+
+  if (allowEdgeDock && edgeSnapThreshold > 0) {
+    const candidates = [];
+    if (dockEdges.includes('left')) {
+      const distLeft = Math.max(0, clampedX - minX);
+      if (distLeft <= edgeSnapThreshold) candidates.push({ edge: 'left', dist: distLeft });
+    }
+    if (dockEdges.includes('right')) {
+      const distRight = Math.max(0, maxX - clampedX);
+      if (distRight <= edgeSnapThreshold) candidates.push({ edge: 'right', dist: distRight });
+    }
+    if (dockEdges.includes('top')) {
+      const distTop = Math.max(0, clampedY - minY);
+      if (distTop <= edgeSnapThreshold) candidates.push({ edge: 'top', dist: distTop });
+    }
+    if (dockEdges.includes('bottom')) {
+      const distBottom = Math.max(0, maxY - clampedY);
+      if (distBottom <= edgeSnapThreshold) candidates.push({ edge: 'bottom', dist: distBottom });
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.dist - b.dist);
+      dock = candidates[0].edge;
+    }
+  }
+
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  let rx = spanX > 0 ? clamp01((clampedX - minX) / spanX) : 0.5;
+  let ry = spanY > 0 ? clamp01((clampedY - minY) / spanY) : 0;
+
+  if (dock === 'left') {
+    rx = 0;
+    clampedX = Math.round(sa.left);
+  } else if (dock === 'right') {
+    rx = 1;
+    clampedX = Math.round(Math.max(sa.left, viewportWidth - sa.right - width));
+  } else if (dock === 'top') {
+    ry = 0;
+    clampedY = Math.round(sa.top);
+  } else if (dock === 'bottom') {
+    ry = 1;
+    clampedY = Math.round(Math.max(sa.top, viewportHeight - sa.bottom - height));
+  }
+
+  return {
+    custom: true,
+    x: clampedX,
+    y: clampedY,
+    rx: Number(rx.toFixed(4)),
+    ry: Number(ry.toFixed(4)),
+    dock,
+  };
+}
+
+export function resolveHudPixelPosition(
+  hudPos,
+  {
+    viewportWidth,
+    viewportHeight,
+    width = 0,
+    height = 0,
+    safeArea = null,
+    pad = 6,
+    orientation,
+    applyEdgeDock = false,
+  }
+) {
+  const sa = normalizeSafeArea(safeArea);
+  const ori = HUD_ORIENTATIONS.includes(orientation)
+    ? orientation
+    : getViewportOrientation(viewportWidth, viewportHeight);
+  const minX = pad + sa.left;
+  const minY = pad + sa.top;
+  const maxX = Math.max(minX, viewportWidth - sa.right - width - pad);
+  const maxY = Math.max(minY, viewportHeight - sa.bottom - height - pad);
+
+  const oriEntry = hudPos?.orientations?.[ori];
+  const normalizedEntry =
+    oriEntry && oriEntry.custom
+      ? normalizeHudOrientationEntry(oriEntry)
+      : !hudPos?.orientations &&
+          hudPos?.custom &&
+          typeof hudPos.rx === 'number' &&
+          Number.isFinite(hudPos.rx) &&
+          typeof hudPos.ry === 'number' &&
+          Number.isFinite(hudPos.ry)
+        ? normalizeHudOrientationEntry(hudPos)
+        : null;
+
+  if (normalizedEntry && normalizedEntry.custom) {
+    const dock = normalizedEntry.dock;
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    let x = Math.round(minX + normalizedEntry.rx * spanX);
+    let y = Math.round(minY + normalizedEntry.ry * spanY);
+
+    if (applyEdgeDock) {
+      if (dock === 'left') x = Math.round(sa.left);
+      else if (dock === 'right') x = Math.round(Math.max(sa.left, viewportWidth - sa.right - width));
+      else if (dock === 'top') y = Math.round(sa.top);
+      else if (dock === 'bottom') y = Math.round(Math.max(sa.top, viewportHeight - sa.bottom - height));
+    }
+
+    return {
+      custom: true,
+      x,
+      y,
+      rx: normalizedEntry.rx,
+      ry: normalizedEntry.ry,
+      dock,
+      orientation: ori,
+    };
+  }
+
+  // Legacy fallback when no orientation map exists
+  if (!hudPos?.orientations && hudPos?.custom && Number.isFinite(Number(hudPos.x)) && Number.isFinite(Number(hudPos.y))) {
+    const clamped = clampHudRectPosition({
+      x: Number(hudPos.x),
+      y: Number(hudPos.y),
+      width,
+      height,
+      viewportWidth,
+      viewportHeight,
+      pad,
+      safeArea: sa,
+    });
+    return {
+      custom: true,
+      x: clamped.x,
+      y: clamped.y,
+      rx: maxX > minX ? Number(clamp01((clamped.x - minX) / (maxX - minX)).toFixed(4)) : 0.5,
+      ry: maxY > minY ? Number(clamp01((clamped.y - minY) / (maxY - minY)).toFixed(4)) : 0,
+      dock: 'none',
+      orientation: ori,
+    };
+  }
+
+  return {
+    custom: false,
+    x: Math.round(Math.max(minX, (viewportWidth - width) / 2)),
+    y: Math.round(Math.max(minY, 10 + sa.top)),
+    rx: 0.5,
+    ry: 0,
+    dock: 'none',
+    orientation: ori,
   };
 }
 

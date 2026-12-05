@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   HIDPI_SCALE_OPTIONS,
+  HUD_DOCK_EDGES,
   HUD_POS_STORAGE_KEY,
   PLAY_SETTINGS_STORAGE_KEY,
   applyServerCapabilitiesToForm,
@@ -11,16 +12,19 @@ import {
   clampViewportPan,
   computeKeyboardLift,
   computeLogicalResolution,
+  computeNormalizedHudPosition,
   computeViewportGesture,
   computeWindowResolution,
   createDefaultPlayForm,
   createInitialStats,
   formatScaleLabel,
+  getViewportOrientation,
   loadHudPosition,
   loadPlaySettings,
   mapHudModeToHudState,
   normalizePlaySettings,
   resetStats,
+  resolveHudPixelPosition,
   resolveStreamDimensions,
   saveHudPosition,
   savePlaySettings,
@@ -340,4 +344,122 @@ test('stats helpers, HUD clamping, viewport gesture, and keyboard lift math beha
   });
   assert.equal(lifted.needsFallbackTimer, false);
   assert.equal(lifted.liftY, -130);
+});
+
+test('portraitSplitLayout defaults to false and normalizes strictly as boolean', () => {
+  const defaults = createDefaultPlayForm();
+  assert.equal(defaults.portraitSplitLayout, false);
+  assert.equal(normalizePlaySettings({ portraitSplitLayout: true }, defaults).portraitSplitLayout, true);
+  assert.equal(normalizePlaySettings({ portraitSplitLayout: 'yes' }, defaults).portraitSplitLayout, false);
+});
+
+test('orientation-aware normalized HUD position, safeArea clamping, and edge-docking stay stable across rotations', () => {
+  const storage = createMemoryStorage();
+  assert.equal(getViewportOrientation(390, 844), 'portrait');
+  assert.equal(getViewportOrientation(844, 390), 'landscape');
+  assert.ok(HUD_DOCK_EDGES.includes('left') && HUD_DOCK_EDGES.includes('right') && HUD_DOCK_EDGES.includes('top'));
+
+  // Safe area aware clamping
+  const clampedSafe = clampHudRectPosition({
+    x: 0,
+    y: 0,
+    width: 120,
+    height: 40,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    pad: 6,
+    safeArea: { top: 47, right: 0, bottom: 34, left: 0 },
+  });
+  assert.deepEqual(clampedSafe, { x: 6, y: 53 });
+
+  // Portrait edge-dock to right edge
+  const portraitNorm = computeNormalizedHudPosition({
+    x: 340,
+    y: 420,
+    width: 40,
+    height: 40,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    safeArea: { top: 47, right: 0, bottom: 34, left: 0 },
+    allowEdgeDock: true,
+    edgeSnapThreshold: 24,
+  });
+  assert.equal(portraitNorm.dock, 'right');
+  assert.equal(portraitNorm.rx, 1);
+  assert.equal(portraitNorm.x, 350);
+
+  // Landscape center-bottom free placement (no dock)
+  const landscapeNorm = computeNormalizedHudPosition({
+    x: 400,
+    y: 200,
+    width: 240,
+    height: 40,
+    viewportWidth: 844,
+    viewportHeight: 390,
+    safeArea: { top: 0, right: 47, bottom: 21, left: 47 },
+    allowEdgeDock: false,
+  });
+  assert.equal(landscapeNorm.dock, 'none');
+  assert.ok(landscapeNorm.rx > 0.5 && landscapeNorm.rx < 0.8);
+
+  // Save both orientations independently
+  assert.equal(saveHudPosition(portraitNorm, { storage, orientation: 'portrait' }), true);
+  assert.equal(saveHudPosition(landscapeNorm, { storage, orientation: 'landscape' }), true);
+
+  const loadedPortrait = loadHudPosition({ storage, orientation: 'portrait' });
+  assert.equal(loadedPortrait.custom, true);
+  assert.equal(loadedPortrait.dock, 'right');
+  assert.equal(loadedPortrait.rx, 1);
+
+  const loadedLandscape = loadHudPosition({ storage, orientation: 'landscape' });
+  assert.equal(loadedLandscape.custom, true);
+  assert.equal(loadedLandscape.dock, 'none');
+  assert.equal(loadedLandscape.rx, landscapeNorm.rx);
+
+  // Resolve pixel coords on a larger tablet portrait viewport without drift
+  const resolvedIcon = resolveHudPixelPosition(loadedPortrait, {
+    viewportWidth: 768,
+    viewportHeight: 1024,
+    width: 24,
+    height: 48,
+    safeArea: { top: 24, right: 0, bottom: 20, left: 0 },
+    applyEdgeDock: true,
+  });
+  assert.equal(resolvedIcon.orientation, 'portrait');
+  assert.equal(resolvedIcon.dock, 'right');
+  assert.equal(resolvedIcon.x, 768 - 24);
+  assert.ok(resolvedIcon.y > 400 && resolvedIcon.y < 600);
+
+  // Resolve expanded pill (applyEdgeDock=false) keeps pill inside padded bounds
+  const resolvedExpanded = resolveHudPixelPosition(loadedPortrait, {
+    viewportWidth: 390,
+    viewportHeight: 844,
+    width: 300,
+    height: 42,
+    safeArea: { top: 47, right: 0, bottom: 34, left: 0 },
+    pad: 6,
+    applyEdgeDock: false,
+  });
+  assert.equal(resolvedExpanded.x, 390 - 300 - 6);
+
+  // Rotating to landscape resolves the independent landscape coordinates
+  const resolvedLand = resolveHudPixelPosition(loadedPortrait, {
+    viewportWidth: 844,
+    viewportHeight: 390,
+    width: 240,
+    height: 40,
+    safeArea: { top: 0, right: 47, bottom: 21, left: 47 },
+  });
+  assert.equal(resolvedLand.orientation, 'landscape');
+  assert.equal(resolvedLand.dock, 'none');
+  assert.equal(resolvedLand.x, landscapeNorm.x);
+  assert.equal(resolvedLand.y, landscapeNorm.y);
+
+  // Resetting a single orientation leaves the other intact
+  assert.equal(
+    saveHudPosition({ custom: false, orientations: loadedPortrait.orientations }, { storage, orientation: 'portrait' }),
+    true
+  );
+  assert.equal(loadHudPosition({ storage, orientation: 'portrait' }).custom, false);
+  assert.equal(loadHudPosition({ storage, orientation: 'landscape' }).custom, true);
 });
