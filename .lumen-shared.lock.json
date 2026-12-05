@@ -413,8 +413,8 @@
       "mode": "rewrite",
       "mac_path": "tests/web/test_runtime_regressions.mjs",
       "win_path": "tests/web/test_runtime_regressions.mjs",
-      "mac_sha256": "fd4fe266b8d554d3531a28a8a6aa35e23b55f817382e697898fa7ec9077b67af",
-      "win_sha256": "ea0efbc0a30aa4c1cf8ceabc100c8380f458e413da29eb8cc921c7626dfe2ac1",
+      "mac_sha256": "5e04a925d26a8a85b1deb4ac537a5022fb8779574ce2ccdc5fc69a5e1741a779",
+      "win_sha256": "feed6be9e49375bd1ea995dea2324b8298bf637911e10ef0843a59f1e1abe3da",
       "replacements": [
         [
           "../../src_assets/common/assets/web/play/",

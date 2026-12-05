@@ -538,8 +538,12 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const PLAY_DIR = path.join(REPO_ROOT, 'src_assets/common/assets/web/play');
-const LOCALE_DIR = path.join(REPO_ROOT, 'src_assets/common/assets/web/public/assets/locale');
+const PLAY_DIR = fs.existsSync(path.join(REPO_ROOT, 'src_assets/common/play/src'))
+  ? path.join(REPO_ROOT, 'src_assets/common/play/src')
+  : path.join(REPO_ROOT, 'src_assets/common/assets/web/play');
+const LOCALE_DIR = fs.existsSync(path.join(REPO_ROOT, 'src_assets/common/play/src/locale'))
+  ? path.join(REPO_ROOT, 'src_assets/common/play/src/locale')
+  : path.join(REPO_ROOT, 'src_assets/common/assets/web/public/assets/locale');
 
 test('all play.* i18n keys referenced in web/play exist in both en.json and zh.json', () => {
   const playFiles = fs.readdirSync(PLAY_DIR).filter((f) => /\.(vue|js)$/.test(f));
