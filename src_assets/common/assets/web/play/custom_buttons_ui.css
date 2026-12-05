@@ -61,6 +61,7 @@
   font-size: 11px;
   font-weight: 600;
   cursor: pointer !important;
+  touch-action: manipulation;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
@@ -218,6 +219,7 @@
   color: #e2e8f0;
   font-size: 11px;
   cursor: pointer !important;
+  touch-action: manipulation;
 }
 
 .cb-seg-btn:disabled {
@@ -248,7 +250,7 @@
   .cb-select,
   .cb-input {
     height: 36px;
-    font-size: 12px;
+    font-size: 16px;
   }
 
   .cb-seg-btn {

@@ -594,6 +594,7 @@ let resizeTimer = null;
 let orientationTimer = null;
 let scaleUpdateTimer = null;
 let defaultThemeColor = '#0f172a';
+let defaultViewportContent = '';
 let userInitiatedDisconnect = false;
 let isUnmounted = false;
 
@@ -619,6 +620,16 @@ function syncWindowMetrics() {
   windowSize.dpr = window.devicePixelRatio || 1;
 }
 
+function buildStreamingViewportContent(baseContent) {
+  const tokens = String(baseContent || 'width=device-width, initial-scale=1.0, viewport-fit=cover')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .filter((part) => !/^maximum-scale\s*=/i.test(part) && !/^user-scalable\s*=/i.test(part));
+  tokens.push('maximum-scale=1.0', 'user-scalable=no');
+  return tokens.join(', ');
+}
+
 function applyStreamingDocumentChrome(streaming) {
   if (typeof document === 'undefined') return;
   document.documentElement.classList.toggle('play-streaming-active', Boolean(streaming));
@@ -633,6 +644,18 @@ function applyStreamingDocumentChrome(streaming) {
       themeMeta.setAttribute('content', '#000000');
     } else {
       themeMeta.setAttribute('content', defaultThemeColor || '#0f172a');
+    }
+  }
+  const viewportMeta = document.querySelector('meta[name="viewport"]');
+  if (viewportMeta) {
+    if (streaming) {
+      const current = viewportMeta.getAttribute('content') || '';
+      if (!defaultViewportContent && current) {
+        defaultViewportContent = current;
+      }
+      viewportMeta.setAttribute('content', buildStreamingViewportContent(defaultViewportContent || current));
+    } else if (defaultViewportContent) {
+      viewportMeta.setAttribute('content', defaultViewportContent);
     }
   }
 }
@@ -924,6 +947,37 @@ function onStageSelectOrDragStart(e) {
   if (stageRef.value && stageRef.value.contains(e.target) && !isHudElement(e.target)) {
     e.preventDefault();
   }
+}
+
+function onStreamingGesture(e) {
+  if (!isStreaming.value) return;
+  e.preventDefault();
+}
+
+function onStreamingMultiTouchMove(e) {
+  if (!isStreaming.value) return;
+  if (e.touches && e.touches.length > 1) {
+    e.preventDefault();
+  }
+}
+
+function onStreamingPinchWheel(e) {
+  if (!isStreaming.value || !e.ctrlKey) return;
+  e.preventDefault();
+}
+
+function onStreamingFocusOut(e) {
+  if (!isStreaming.value || typeof window === 'undefined') return;
+  const target = e.target;
+  if (!(target instanceof HTMLElement) || target === softKeyboardRef.value) return;
+  const tag = target.tagName;
+  if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') return;
+  requestAnimationFrame(() => {
+    if (!isStreaming.value) return;
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+  });
 }
 
 function onWindowPointerDown() {
@@ -2285,6 +2339,12 @@ onMounted(() => {
   document.addEventListener('paste', onWindowPaste);
   document.addEventListener('selectstart', onStageSelectOrDragStart);
   document.addEventListener('dragstart', onStageSelectOrDragStart);
+  document.addEventListener('gesturestart', onStreamingGesture, { passive: false });
+  document.addEventListener('gesturechange', onStreamingGesture, { passive: false });
+  document.addEventListener('gestureend', onStreamingGesture, { passive: false });
+  document.addEventListener('touchmove', onStreamingMultiTouchMove, { passive: false });
+  window.addEventListener('wheel', onStreamingPinchWheel, { passive: false });
+  document.addEventListener('focusout', onStreamingFocusOut);
   document.addEventListener('fullscreenchange', onFullscreenChange);
 });
 
@@ -2319,6 +2379,12 @@ onBeforeUnmount(() => {
   document.removeEventListener('paste', onWindowPaste);
   document.removeEventListener('selectstart', onStageSelectOrDragStart);
   document.removeEventListener('dragstart', onStageSelectOrDragStart);
+  document.removeEventListener('gesturestart', onStreamingGesture);
+  document.removeEventListener('gesturechange', onStreamingGesture);
+  document.removeEventListener('gestureend', onStreamingGesture);
+  document.removeEventListener('touchmove', onStreamingMultiTouchMove);
+  window.removeEventListener('wheel', onStreamingPinchWheel);
+  document.removeEventListener('focusout', onStreamingFocusOut);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
   onPageUnload();
 });

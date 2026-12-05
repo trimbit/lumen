@@ -102,6 +102,7 @@ const currentPaletteItems = computed(() => {
   color: var(--play-text);
   z-index: var(--play-z-palette);
   pointer-events: auto;
+  touch-action: manipulation;
   cursor: default !important;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
@@ -120,6 +121,7 @@ const currentPaletteItems = computed(() => {
   flex-wrap: wrap;
   gap: 6px;
   overflow-y: auto;
+  touch-action: pan-y;
 }
 
 .cb-pal-chip {

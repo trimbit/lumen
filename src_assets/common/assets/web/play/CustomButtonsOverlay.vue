@@ -2053,6 +2053,7 @@ defineExpose({
   inset: 0;
   z-index: var(--play-z-perf);
   pointer-events: auto;
+  touch-action: none;
   background-color: rgba(2, 6, 23, 0.22);
   background-image:
     linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),

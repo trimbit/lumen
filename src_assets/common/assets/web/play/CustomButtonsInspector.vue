@@ -860,6 +860,7 @@ function quickPlace(btn, where) {
   color: var(--play-text);
   z-index: var(--play-z-floating);
   pointer-events: auto;
+  touch-action: manipulation;
   cursor: default !important;
   overflow: hidden;
   transition: opacity 140ms ease, border-color 140ms ease;
@@ -899,6 +900,7 @@ function quickPlace(btn, where) {
 .cb-ins-body {
   padding: 10px;
   overflow-y: auto;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1073,6 +1075,13 @@ function quickPlace(btn, where) {
   .cb-inspector {
     width: min(336px, calc(100vw - 20px));
     max-height: min(62vh, calc(100vh - 110px));
+  }
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .cb-macro-num,
+  .cb-macro-grow {
+    height: 36px !important;
   }
 }
 </style>

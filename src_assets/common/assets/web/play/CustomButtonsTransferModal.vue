@@ -414,6 +414,7 @@ function commitImportJson() {
   inset: 0;
   z-index: var(--play-z-modal);
   pointer-events: auto;
+  touch-action: none;
   cursor: default !important;
   background: var(--play-surface-backdrop);
   backdrop-filter: var(--play-blur-subtle);
@@ -433,6 +434,7 @@ function commitImportJson() {
   color: var(--play-text);
   box-shadow: var(--play-shadow-drawer);
   overflow: hidden;
+  touch-action: manipulation;
   transition: opacity 140ms ease, border-color 140ms ease;
 }
 
@@ -518,5 +520,11 @@ function commitImportJson() {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 10px;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .cb-textarea {
+    font-size: 16px;
+  }
 }
 </style>

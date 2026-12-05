@@ -682,3 +682,49 @@ test('PlayHudBar floats attachments out-of-flow for bottom flip-up and CustomBut
     'Mobile .cb-edit-bar must clear the 45px mobile HUD pill cleanly'
   );
 });
+
+test('Custom buttons editor and streaming stage block accidental browser page zoom', () => {
+  const overlaySrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsOverlay.vue'), 'utf8');
+  assert.match(
+    overlaySrc,
+    /\.cb-edit-backdrop\s*\{[\s\S]*?touch-action:\s*none;/,
+    '.cb-edit-backdrop must disable browser pinch/double-tap zoom via touch-action: none'
+  );
+
+  const sharedCss = fs.readFileSync(path.join(PLAY_DIR, 'custom_buttons_ui.css'), 'utf8');
+  assert.match(
+    sharedCss,
+    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.cb-select,\s*\.cb-input\s*\{[\s\S]*?font-size:\s*16px;/,
+    'Touch-device .cb-input and .cb-select must use font-size >= 16px to prevent iOS focus auto-zoom'
+  );
+
+  const modalSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsTransferModal.vue'), 'utf8');
+  assert.match(
+    modalSrc,
+    /\.cb-modal-backdrop\s*\{[\s\S]*?touch-action:\s*none;/,
+    '.cb-modal-backdrop must set touch-action: none'
+  );
+  assert.match(
+    modalSrc,
+    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.cb-textarea\s*\{[\s\S]*?font-size:\s*16px;/,
+    'Touch-device .cb-textarea must use font-size >= 16px to prevent iOS focus auto-zoom'
+  );
+
+  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  assert.ok(
+    playAppSrc.includes("addEventListener('gesturestart', onStreamingGesture, { passive: false })"),
+    'PlayApp must block Safari gesturestart zoom during streaming'
+  );
+  assert.ok(
+    playAppSrc.includes("addEventListener('touchmove', onStreamingMultiTouchMove, { passive: false })"),
+    'PlayApp must block multi-touch browser pinch zoom during streaming'
+  );
+  assert.ok(
+    playAppSrc.includes("addEventListener('wheel', onStreamingPinchWheel, { passive: false })"),
+    'PlayApp must block ctrl+wheel trackpad pinch zoom during streaming'
+  );
+  assert.ok(
+    playAppSrc.includes("tokens.push('maximum-scale=1.0', 'user-scalable=no')"),
+    'PlayApp must lock viewport meta while streaming and restore on disconnect'
+  );
+});

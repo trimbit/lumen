@@ -81,6 +81,7 @@ html.play-streaming-active,
 body.play-streaming-active {
   background-color: #000000 !important;
   overscroll-behavior: none;
+  touch-action: manipulation;
 }
 
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
