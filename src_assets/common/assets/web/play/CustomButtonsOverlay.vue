@@ -126,6 +126,9 @@
       :selected-count="selectedIds.size"
       :single-selected-button="singleSelectedButton"
       :dragging-panel-key="draggingPanelKey"
+      :active-orientation="activeOrientation"
+      :is-orientation-preview="isOrientationPreview"
+      :has-buttons="activeButtons.length > 0"
       :edit-bar-style="panelStyle('editBar')"
       :quick-bar-style="panelStyle('quickBar')"
       :batch-bar-style="panelStyle('batchBar')"
@@ -135,6 +138,9 @@
       @select-profile="selectProfile"
       @toggle-profile-manager="toggleProfileManager"
       @toggle-palette="togglePalette"
+      @toggle-edit-orientation="toggleEditOrientation"
+      @auto-arrange-orientation="autoArrangeActiveOrientation"
+      @copy-other-orientation="copyFromOtherOrientation"
       @undo="undo"
       @redo="redo"
       @toggle-multi-select="toggleMultiSelectMode"
@@ -270,6 +276,9 @@ import {
 import {
   adjustTemplateForPlatform,
   applyDragDeltaToPositions,
+  applyFabPositionForOrientation,
+  applyOrientationLayoutToButton,
+  autoArrangeButtonsForOrientation,
   clampPanelCoords,
   computeAlignedPositions,
   computeButtonAnchor as computeButtonAnchorGeometry,
@@ -278,6 +287,7 @@ import {
   computeDraggedButtonPosition,
   computeDraggedFabPosition,
   computeDuplicateOffsetPosition,
+  computeFabStyle,
   computeMatchedSizes,
   computeNewButtonPlacement,
   computeNudgedPositions,
@@ -285,6 +295,11 @@ import {
   computeResizedDimensions,
   computeSnapDragDeltas,
   getNextTriggerMode,
+  getOppositeOrientation,
+  getViewportOrientation,
+  resolveButtonGeometryForOrientation,
+  resolveFabPositionForOrientation,
+  resolveNonOverlappingLayout,
 } from './custom_buttons_layout.js';
 import { createCustomButtonsRuntime } from './custom_buttons_runtime.js';
 
@@ -300,14 +315,78 @@ const props = defineProps({
   softKeyboardOpen: { type: Boolean, default: false },
   keyboardLiftY: { type: Number, default: 0 },
   hostPlatform: { type: String, default: '' },
+  viewportSize: { type: Object, default: null },
 });
 
 const emit = defineEmits(['update:editing', 'client-action', 'update-kb-anchor', 'toast']);
 const instance = getCurrentInstance();
 
-function t(key, params) {
+function t(key, params, fallback = '') {
   const fn = instance?.proxy?.$t;
-  return typeof fn === 'function' ? fn(key, params) : key;
+  const translated = typeof fn === 'function' ? fn(key, params) : key;
+  if (translated && translated !== key) return translated;
+  if (!fallback) return translated || key;
+  if (!params) return fallback;
+  return fallback.replace(/\{(\w+)\}/g, (_, k) => (params[k] !== undefined ? String(params[k]) : `{${k}}`));
+}
+
+const measuredViewport = reactive({
+  width: typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280,
+  height: typeof window !== 'undefined' ? window.innerHeight || 720 : 720,
+  visualHeight:
+    typeof window !== 'undefined' ? window.visualViewport?.height || window.innerHeight || 720 : 720,
+});
+
+function updateMeasuredViewport() {
+  if (typeof window === 'undefined') return;
+  measuredViewport.width = window.innerWidth || 1280;
+  measuredViewport.height = window.innerHeight || 720;
+  measuredViewport.visualHeight = window.visualViewport?.height || window.innerHeight || 720;
+  clampAllPanelPositions();
+}
+
+const effectiveViewport = computed(() => {
+  const pw = Number(props.viewportSize?.width);
+  const ph = Number(props.viewportSize?.height);
+  if (Number.isFinite(pw) && Number.isFinite(ph) && pw > 0 && ph > 0) {
+    return { width: pw, height: ph };
+  }
+  return { width: measuredViewport.width, height: measuredViewport.height };
+});
+
+const detectedOrientation = computed(() =>
+  getViewportOrientation(effectiveViewport.value.width, effectiveViewport.value.height)
+);
+const editOrientationOverride = ref(null);
+
+watch(detectedOrientation, () => {
+  editOrientationOverride.value = null;
+});
+
+const activeOrientation = computed(() =>
+  props.editing && editOrientationOverride.value ? editOrientationOverride.value : detectedOrientation.value
+);
+
+const isOrientationPreview = computed(() =>
+  Boolean(props.editing && editOrientationOverride.value && editOrientationOverride.value !== detectedOrientation.value)
+);
+
+const layoutViewport = computed(() => {
+  const vw = effectiveViewport.value.width;
+  const vh = effectiveViewport.value.height;
+  if (!isOrientationPreview.value) {
+    return { width: vw, height: vh };
+  }
+  if (activeOrientation.value === 'portrait') {
+    return { width: Math.min(vw, vh), height: Math.max(vw, vh) };
+  }
+  return { width: Math.max(vw, vh), height: Math.min(vw, vh) };
+});
+
+function orientationDisplayName(orient) {
+  return orient === 'portrait'
+    ? t('play.custom_orient_portrait', null, '竖屏')
+    : t('play.custom_orient_landscape', null, '横屏');
 }
 
 const rootRef = ref(null);
@@ -385,6 +464,26 @@ const activeProfile = computed(() => {
 
 const activeButtons = computed(() => activeProfile.value?.buttons || []);
 
+const resolvedLayoutList = computed(() =>
+  resolveNonOverlappingLayout(activeButtons.value, {
+    viewportW: layoutViewport.value.width,
+    viewportH: layoutViewport.value.height,
+    orientation: activeOrientation.value,
+  })
+);
+
+const resolvedGeomMap = computed(() => {
+  const map = new Map();
+  for (const item of resolvedLayoutList.value) {
+    map.set(item.id, item);
+  }
+  return map;
+});
+
+function getButtonGeom(btn) {
+  return resolvedGeomMap.value.get(btn.id) || resolveButtonGeometryForOrientation(btn, activeOrientation.value);
+}
+
 const singleSelectedButton = computed(() => {
   if (selectedIds.size !== 1) return null;
   const onlyId = selectedIds.values().next().value;
@@ -396,12 +495,93 @@ const allButtonsLocked = computed(() => {
 });
 
 const fabStyle = computed(() => {
-  const pos = props.state.fabPos || { xPct: 95, yPct: 32 };
-  return {
-    left: `${pos.xPct}%`,
-    top: `${pos.yPct}%`,
-  };
+  const pos = resolveFabPositionForOrientation(props.state, activeOrientation.value);
+  return computeFabStyle(pos);
 });
+
+let isSyncingInspectorGeom = false;
+let inspectorFallbackOther = null;
+
+function restoreInspectorFallbackIfUnused() {
+  if (!inspectorFallbackOther) return;
+  const { id, geom, activeOrient } = inspectorFallbackOther;
+  inspectorFallbackOther = null;
+  const target = activeButtons.value.find((b) => b.id === id);
+  if (!target || target.layouts?.[activeOrient]) return;
+  isSyncingInspectorGeom = true;
+  target.xPct = geom.xPct;
+  target.yPct = geom.yPct;
+  target.width = geom.width;
+  target.height = geom.height;
+  isSyncingInspectorGeom = false;
+}
+
+function syncSelectedButtonForInspector() {
+  restoreInspectorFallbackIfUnused();
+  const btn = singleSelectedButton.value;
+  if (!props.editing || !inspectorOpen.value || !btn) return;
+  const orient = activeOrientation.value;
+  const other = getOppositeOrientation(orient);
+  const g = getButtonGeom(btn);
+  const needsSync =
+    btn.xPct !== g.xPct || btn.yPct !== g.yPct || btn.width !== g.width || btn.height !== g.height;
+  if (!btn.layouts?.[other]) {
+    inspectorFallbackOther = {
+      id: btn.id,
+      orient: other,
+      activeOrient: orient,
+      geom: { xPct: btn.xPct, yPct: btn.yPct, width: btn.width, height: btn.height },
+    };
+  }
+  if (needsSync) {
+    isSyncingInspectorGeom = true;
+    btn.xPct = g.xPct;
+    btn.yPct = g.yPct;
+    btn.width = g.width;
+    btn.height = g.height;
+    isSyncingInspectorGeom = false;
+  }
+}
+
+watch(
+  () => [props.editing, inspectorOpen.value, singleSelectedButton.value?.id, activeOrientation.value],
+  () => {
+    syncSelectedButtonForInspector();
+  }
+);
+
+watch(
+  () => {
+    const btn = singleSelectedButton.value;
+    return btn ? [btn.id, btn.xPct, btn.yPct, btn.width, btn.height] : null;
+  },
+  (nextVal, prevVal) => {
+    if (!props.editing || !inspectorOpen.value || isSyncingInspectorGeom) return;
+    if (!nextVal || !prevVal || nextVal[0] !== prevVal[0]) return;
+    const btn = singleSelectedButton.value;
+    if (!btn) return;
+    const orient = activeOrientation.value;
+    const other = getOppositeOrientation(orient);
+    if (inspectorFallbackOther && inspectorFallbackOther.id === btn.id) {
+      if (!btn.layouts || typeof btn.layouts !== 'object') {
+        btn.layouts = {};
+      }
+      if (!btn.layouts[other]) {
+        btn.layouts[other] = { ...inspectorFallbackOther.geom };
+      }
+      inspectorFallbackOther = null;
+    }
+    isSyncingInspectorGeom = true;
+    applyOrientationLayoutToButton(btn, orient, {
+      xPct: btn.xPct,
+      yPct: btn.yPct,
+      width: btn.width,
+      height: btn.height,
+    });
+    isSyncingInspectorGeom = false;
+  },
+  { flush: 'sync' }
+);
 
 function panelStyle(key) {
   return computePanelInlineStyle(panelPositions[key]);
@@ -505,6 +685,7 @@ function clearInspectorSession() {
 }
 
 function closeInspector() {
+  restoreInspectorFallbackIfUnused();
   clearInspectorSession();
   inspectorOpen.value = false;
 }
@@ -575,6 +756,8 @@ watch(
         }
       }
     } else {
+      editOrientationOverride.value = null;
+      restoreInspectorFallbackIfUnused();
       pendingInspectBtnId = null;
       pendingOpenAction = null;
       editSessionBaseline = null;
@@ -705,7 +888,12 @@ function isButtonActiveVisual(btn) {
 }
 
 function computeButtonAnchor(btn) {
-  return computeButtonAnchorGeometry(btn, window.innerWidth, window.innerHeight);
+  return computeButtonAnchorGeometry(
+    btn,
+    effectiveViewport.value.width,
+    effectiveViewport.value.height,
+    getButtonGeom(btn)
+  );
 }
 
 function buttonStyle(btn) {
@@ -714,6 +902,9 @@ function buttonStyle(btn) {
     editing: props.editing,
     softKeyboardOpen: props.softKeyboardOpen,
     keyboardLiftY: props.keyboardLiftY,
+    resolvedGeom: getButtonGeom(btn),
+    viewportH: effectiveViewport.value.height,
+    visualViewportHeight: measuredViewport.visualHeight,
   });
 }
 
@@ -831,7 +1022,8 @@ function onButtonPointerDown(btn, e) {
 
     const origins = new Map();
     for (const m of movable) {
-      origins.set(m.id, { xPct: m.xPct, yPct: m.yPct });
+      const g = getButtonGeom(m);
+      origins.set(m.id, { xPct: g.xPct, yPct: g.yPct });
     }
 
     dragState.value = {
@@ -852,12 +1044,13 @@ function onButtonPointerDown(btn, e) {
   if (btn.type === 'action') {
     pressedIds.add(btn.id);
     if (!btn.locked) {
+      const g = getButtonGeom(btn);
       runtimeDrags.set(e.pointerId, {
         btn,
         startX: e.clientX,
         startY: e.clientY,
-        origX: btn.xPct,
-        origY: btn.yPct,
+        origX: g.xPct,
+        origY: g.yPct,
         moved: false,
         holdTimer: null,
         holdLatched: false,
@@ -881,12 +1074,13 @@ function onButtonPointerDown(btn, e) {
   }
 
   // 3) Free-Move button (btn.locked === false): directly draggable in runtime mode
+  const g = getButtonGeom(btn);
   const rd = {
     btn,
     startX: e.clientX,
     startY: e.clientY,
-    origX: btn.xPct,
-    origY: btn.yPct,
+    origX: g.xPct,
+    origY: g.yPct,
     moved: false,
     holdTimer: null,
     holdLatched: false,
@@ -925,9 +1119,18 @@ function handleRuntimeDragMove(e) {
     }
   }
 
-  const next = computeDraggedButtonPosition(rd.origX, rd.origY, dx, dy, window.innerWidth, window.innerHeight);
-  rd.btn.xPct = next.xPct;
-  rd.btn.yPct = next.yPct;
+  const next = computeDraggedButtonPosition(
+    rd.origX,
+    rd.origY,
+    dx,
+    dy,
+    effectiveViewport.value.width,
+    effectiveViewport.value.height
+  );
+  applyOrientationLayoutToButton(rd.btn, activeOrientation.value, {
+    xPct: next.xPct,
+    yPct: next.yPct,
+  });
 }
 
 function finishRuntimeDrag(btn, pointerId, cancelled = false) {
@@ -993,14 +1196,15 @@ function onButtonPointerMove(btn, e) {
   }
   dragState.value.moved = true;
 
-  const vw = window.innerWidth || 1;
-  const vh = window.innerHeight || 1;
+  const vw = effectiveViewport.value.width || 1;
+  const vh = effectiveViewport.value.height || 1;
   const leadOrig = dragState.value.origins.get(dragState.value.leadId) || dragState.value.origins.values().next().value;
+  const resolvedSiblings = activeButtons.value.map((b) => ({ id: b.id, ...getButtonGeom(b) }));
   const snapped = computeSnapDragDeltas({
     leadOrig,
     dXPct: (dxPx / vw) * 100,
     dYPct: (dyPx / vh) * 100,
-    buttons: activeButtons.value,
+    buttons: resolvedSiblings,
     activeIds: dragState.value.activeIds,
     snapToGrid: props.state.snapToGrid,
   });
@@ -1009,8 +1213,10 @@ function onButtonPointerMove(btn, e) {
   for (const item of activeButtons.value) {
     const nextPos = nextPositions.get(item.id);
     if (!nextPos) continue;
-    item.xPct = nextPos.xPct;
-    item.yPct = nextPos.yPct;
+    applyOrientationLayoutToButton(item, activeOrientation.value, {
+      xPct: nextPos.xPct,
+      yPct: nextPos.yPct,
+    });
   }
 
   guideX.value = snapped.guideX;
@@ -1110,7 +1316,7 @@ function onFabPointerDown(e) {
   try {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   } catch (_) {}
-  const pos = props.state.fabPos || { xPct: 95, yPct: 32 };
+  const pos = resolveFabPositionForOrientation(props.state, activeOrientation.value);
   fabDrag = {
     pointerId: e.pointerId,
     startX: e.clientX,
@@ -1140,10 +1346,15 @@ function onFabPointerMove(e) {
     clearFabLongPress();
   }
   if (!fabDrag.moved) return;
-  if (!props.state.fabPos) props.state.fabPos = { xPct: 95, yPct: 32 };
-  const next = computeDraggedFabPosition(fabDrag.origX, fabDrag.origY, dx, dy, window.innerWidth, window.innerHeight);
-  props.state.fabPos.xPct = next.xPct;
-  props.state.fabPos.yPct = next.yPct;
+  const next = computeDraggedFabPosition(
+    fabDrag.origX,
+    fabDrag.origY,
+    dx,
+    dy,
+    effectiveViewport.value.width,
+    effectiveViewport.value.height
+  );
+  applyFabPositionForOrientation(props.state, activeOrientation.value, next);
 }
 
 function onFabPointerUp(e) {
@@ -1170,13 +1381,14 @@ function onResizePointerDown(btn, e) {
   try {
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   } catch (_) {}
+  const g = getButtonGeom(btn);
   resizeState = {
     btn,
     pointerId: e.pointerId,
     startX: e.clientX,
     startY: e.clientY,
-    origW: btn.width,
-    origH: btn.height,
+    origW: g.width,
+    origH: g.height,
   };
 }
 
@@ -1189,8 +1401,10 @@ function onResizePointerMove(e) {
     dyPx: e.clientY - resizeState.startY,
     shape: resizeState.btn.shape,
   });
-  resizeState.btn.width = next.width;
-  resizeState.btn.height = next.height;
+  applyOrientationLayoutToButton(resizeState.btn, activeOrientation.value, {
+    width: next.width,
+    height: next.height,
+  });
 }
 
 function onResizePointerUp(e) {
@@ -1251,6 +1465,57 @@ function confirmInspector() {
 function toggleSnapToGrid() {
   pushUndoSnapshot();
   props.state.snapToGrid = !props.state.snapToGrid;
+}
+
+function toggleEditOrientation() {
+  const next = getOppositeOrientation(activeOrientation.value);
+  editOrientationOverride.value = next === detectedOrientation.value ? null : next;
+}
+
+function autoArrangeActiveOrientation() {
+  if (activeButtons.value.length === 0) return;
+  pushUndoSnapshot();
+  const orient = activeOrientation.value;
+  const arranged = autoArrangeButtonsForOrientation(activeButtons.value, {
+    viewportW: layoutViewport.value.width,
+    viewportH: layoutViewport.value.height,
+    orientation: orient,
+  });
+  const byId = new Map(activeButtons.value.map((b) => [b.id, b]));
+  for (const item of arranged) {
+    const target = byId.get(item.id);
+    if (!target) continue;
+    applyOrientationLayoutToButton(target, orient, {
+      xPct: item.xPct,
+      yPct: item.yPct,
+      width: item.width,
+      height: item.height,
+    });
+  }
+  emit(
+    'toast',
+    t('play.custom_orient_arranged', { orient: orientationDisplayName(orient) }, '已为{orient}自动整理布局')
+  );
+}
+
+function copyFromOtherOrientation() {
+  if (activeButtons.value.length === 0) return;
+  pushUndoSnapshot();
+  const orient = activeOrientation.value;
+  const other = getOppositeOrientation(orient);
+  for (const btn of activeButtons.value) {
+    const srcGeom = resolveButtonGeometryForOrientation(btn, other);
+    applyOrientationLayoutToButton(btn, orient, {
+      xPct: srcGeom.xPct,
+      yPct: srcGeom.yPct,
+      width: srcGeom.width,
+      height: srcGeom.height,
+    });
+  }
+  emit(
+    'toast',
+    t('play.custom_orient_copy_done', { orient: orientationDisplayName(other) }, '已从{orient}复制布局')
+  );
 }
 
 function toggleShowFloatingBall(checked) {
@@ -1367,7 +1632,8 @@ function duplicateSelectedButtons() {
   const srcList = activeButtons.value.filter((b) => selectedIds.has(b.id));
   const newIds = [];
   for (const src of srcList) {
-    const pos = computeDuplicateOffsetPosition(src.xPct, src.yPct);
+    const g = getButtonGeom(src);
+    const pos = computeDuplicateOffsetPosition(g.xPct, g.yPct);
     const copy = sanitizeButton({
       ...JSON.parse(JSON.stringify(src)),
       id: createButtonId(),
@@ -1375,6 +1641,13 @@ function duplicateSelectedButtons() {
       xPct: pos.xPct,
       yPct: pos.yPct,
     });
+    if (copy.layouts?.[activeOrientation.value]) {
+      copy.layouts[activeOrientation.value] = {
+        ...copy.layouts[activeOrientation.value],
+        xPct: pos.xPct,
+        yPct: pos.yPct,
+      };
+    }
     activeProfile.value.buttons.push(copy);
     newIds.push(copy.id);
   }
@@ -1395,7 +1668,9 @@ function deleteSelectedButtons() {
 
 // Multi-select Alignment, Distribution, Match Size, Nudge & Layer Order
 function getSelectedMovable() {
-  return activeButtons.value.filter((b) => selectedIds.has(b.id));
+  return activeButtons.value
+    .filter((b) => selectedIds.has(b.id))
+    .map((b) => ({ ...b, ...getButtonGeom(b) }));
 }
 
 function applyButtonPatches(patches) {
@@ -1403,10 +1678,7 @@ function applyButtonPatches(patches) {
   for (const patch of patches) {
     const target = byId.get(patch.id);
     if (!target) continue;
-    if (patch.xPct !== undefined) target.xPct = patch.xPct;
-    if (patch.yPct !== undefined) target.yPct = patch.yPct;
-    if (patch.width !== undefined) target.width = patch.width;
-    if (patch.height !== undefined) target.height = patch.height;
+    applyOrientationLayoutToButton(target, activeOrientation.value, patch);
   }
 }
 
@@ -1703,12 +1975,15 @@ function onWindowPointerUp(e) {
 }
 
 onMounted(() => {
+  updateMeasuredViewport();
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('pointercancel', onWindowPointerUp);
-  window.addEventListener('resize', clampAllPanelPositions);
+  window.addEventListener('resize', updateMeasuredViewport);
+  window.addEventListener('orientationchange', updateMeasuredViewport);
+  window.visualViewport?.addEventListener('resize', updateMeasuredViewport);
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 });
@@ -1723,7 +1998,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerup', onWindowPointerUp);
   window.removeEventListener('pointercancel', onWindowPointerUp);
-  window.removeEventListener('resize', clampAllPanelPositions);
+  window.removeEventListener('resize', updateMeasuredViewport);
+  window.removeEventListener('orientationchange', updateMeasuredViewport);
+  window.visualViewport?.removeEventListener('resize', updateMeasuredViewport);
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   releaseAllVirtualInputs();
@@ -1825,7 +2102,7 @@ defineExpose({
   -webkit-backdrop-filter: blur(10px);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
   cursor: pointer !important;
-  transition: transform 70ms ease, background-color 90ms ease, border-color 90ms ease, box-shadow 90ms ease;
+  transition: transform 110ms ease, opacity 140ms ease, background-color 90ms ease, border-color 90ms ease, box-shadow 90ms ease;
   z-index: 1060;
 }
 
@@ -2048,5 +2325,21 @@ defineExpose({
 
 .cb-fab-count {
   font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .cb-resize-handle {
+    width: 22px;
+    height: 22px;
+    right: -10px;
+    bottom: -10px;
+  }
+
+  .cb-fab {
+    min-width: 36px;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
 }
 </style>

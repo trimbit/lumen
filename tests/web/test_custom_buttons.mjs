@@ -23,6 +23,13 @@ import {
   sanitizeProfile,
   saveCustomButtonsState,
 } from '../../src_assets/common/assets/web/play/custom_buttons.js';
+import {
+  computeButtonRectPx,
+  getViewportOrientation,
+  rectsOverlapPx,
+  resolveButtonGeometryForOrientation,
+  resolveFabPositionForOrientation,
+} from '../../src_assets/common/assets/web/play/custom_buttons_layout.js';
 
 function withMockLocalStorage(fn) {
   const map = new Map();
@@ -341,4 +348,158 @@ test('host platform helpers switch recommended presets, default buttons, and cli
   const macBtn = createNewButton({}, { hostPlatform: 'macos' });
   assert.equal(macBtn.label, '⌘C');
   assert.deepEqual(macBtn.modifiers, [0x5b]);
+});
+
+test('sanitizeButton and JSON export/import preserve optional dual-orientation layouts cleanly', () => {
+  const legacyBtn = sanitizeButton({ id: 'legacy', label: 'A', type: 'key', vk: 0x41, xPct: 20, yPct: 30 });
+  assert.equal(legacyBtn.layouts, undefined);
+
+  const dualBtn = sanitizeButton({
+    id: 'dual',
+    label: 'B',
+    type: 'key',
+    vk: 0x42,
+    xPct: 80,
+    yPct: 75,
+    width: 52,
+    height: 40,
+    layouts: {
+      landscape: { xPct: 80, yPct: 75, width: 52, height: 40 },
+      portrait: { xPct: 105, yPct: 1, width: 10, height: 200 },
+    },
+  });
+  assert.deepEqual(dualBtn.layouts.landscape, { xPct: 80, yPct: 75, width: 52, height: 40 });
+  assert.deepEqual(dualBtn.layouts.portrait, { xPct: 98, yPct: 6, width: 32, height: 120 });
+
+  // Export & import single profile preserves layouts
+  const exported = exportProfileJson({ name: 'Dual', buttons: [legacyBtn, dualBtn] });
+  const imported = parseImportedProfileJson(exported);
+  assert.equal(imported.buttons.length, 2);
+  assert.equal(imported.buttons[0].layouts, undefined);
+  assert.deepEqual(imported.buttons[1].layouts.portrait, { xPct: 98, yPct: 6, width: 32, height: 120 });
+  assert.deepEqual(imported.buttons[1].layouts.landscape, { xPct: 80, yPct: 75, width: 52, height: 40 });
+
+  // Malformed layouts are ignored cleanly
+  const badLayoutsBtn = sanitizeButton({
+    id: 'bad',
+    label: 'C',
+    type: 'key',
+    vk: 0x43,
+    layouts: { portrait: null, landscape: {} },
+  });
+  assert.equal(badLayoutsBtn.layouts, undefined);
+});
+
+test('all 4 built-in mobile presets define zero-overlap explicit portrait and landscape layouts', () => {
+  const profiles = createBuiltinProfiles();
+  const byId = new Map(profiles.map((p) => [p.id, p]));
+  const mobileIds = ['mobile-onehand', 'mobile-office', 'mobile-terminal', 'mobile-windows-office'];
+  const portraitViewports = [
+    [360, 640],
+    [375, 667],
+    [390, 844],
+    [430, 932],
+    [768, 1024],
+  ];
+  const landscapeViewports = [
+    [667, 375],
+    [844, 390],
+    [932, 430],
+    [1024, 768],
+  ];
+  const defaultState = createDefaultCustomButtonsState({ isTouch: true });
+
+  for (const profileId of mobileIds) {
+    const profile = byId.get(profileId);
+    assert.ok(profile, `missing built-in preset ${profileId}`);
+    for (const btn of profile.buttons) {
+      assert.ok(btn.layouts?.portrait, `${profileId}.${btn.id} missing explicit portrait layout`);
+      assert.ok(btn.layouts?.landscape, `${profileId}.${btn.id} missing explicit landscape layout`);
+    }
+
+    for (const [vw, vh] of [...portraitViewports, ...landscapeViewports]) {
+      const orient = getViewportOrientation(vw, vh);
+      const rects = profile.buttons.map((b) => {
+        const geom = resolveButtonGeometryForOrientation(b, orient);
+        assert.equal(geom.hasExplicitLayout, true);
+        return { id: b.id, rect: computeButtonRectPx(geom, vw, vh) };
+      });
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          assert.equal(
+            rectsOverlapPx(rects[i].rect, rects[j].rect, 0),
+            false,
+            `${profileId} ${orient} buttons ${rects[i].id} and ${rects[j].id} overlap at ${vw}x${vh}`
+          );
+        }
+      }
+      // Portrait buttons should stay clear of default portrait FAB
+      if (orient === 'portrait') {
+        const fabPos = resolveFabPositionForOrientation(defaultState, 'portrait');
+        const fabRect = computeButtonRectPx({ xPct: fabPos.xPct, yPct: fabPos.yPct, width: 36, height: 36 }, vw, vh);
+        for (const item of rects) {
+          assert.equal(
+            rectsOverlapPx(item.rect, fabRect, 0),
+            false,
+            `${profileId} portrait button ${item.id} overlaps default portrait FAB at ${vw}x${vh}`
+          );
+        }
+      }
+    }
+  }
+});
+
+test('loadCustomButtonsState migrates unmodified v3 mobile presets to v4 while preserving user edits and fabPosByOrientation', () => {
+  withMockLocalStorage((map) => {
+    const fresh = createBuiltinProfiles();
+    const v3MobileOffice = {
+      ...JSON.parse(JSON.stringify(fresh.find((p) => p.id === 'mobile-office'))),
+      buttons: fresh
+        .find((p) => p.id === 'mobile-office')
+        .buttons.map(({ layouts, ...rest }) => rest),
+    };
+    const v3ModifiedTerminal = {
+      ...JSON.parse(JSON.stringify(fresh.find((p) => p.id === 'mobile-terminal'))),
+      buttons: fresh
+        .find((p) => p.id === 'mobile-terminal')
+        .buttons.map(({ layouts, ...rest }, idx) => (idx === 0 ? { ...rest, xPct: 42, yPct: 42 } : rest)),
+    };
+
+    map.set(
+      CUSTOM_BUTTONS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        builtinPresetsVersion: 3,
+        enabled: true,
+        activeProfileId: 'mobile-office',
+        fabPos: { xPct: 12, yPct: 44 },
+        profiles: [v3MobileOffice, v3ModifiedTerminal],
+      })
+    );
+
+    const migrated = loadCustomButtonsState({ isTouch: true });
+    assert.equal(migrated.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+
+    // Unmodified mobile-office receives v4 dual-orientation layouts
+    const office = migrated.profiles.find((p) => p.id === 'mobile-office');
+    assert.ok(office.buttons.every((b) => b.layouts?.portrait && b.layouts?.landscape));
+
+    // User-modified mobile-terminal keeps user's custom position untouched
+    const terminal = migrated.profiles.find((p) => p.id === 'mobile-terminal');
+    assert.equal(terminal.buttons[0].xPct, 42);
+    assert.equal(terminal.buttons[0].yPct, 42);
+
+    // Legacy fabPos is preserved and mirrored cleanly into fabPosByOrientation
+    assert.deepEqual(migrated.fabPos, { xPct: 12, yPct: 44 });
+    assert.deepEqual(migrated.fabPosByOrientation.landscape, { xPct: 12, yPct: 44 });
+    assert.deepEqual(migrated.fabPosByOrientation.portrait, { xPct: 12, yPct: 44 });
+
+    // Distinct fabPosByOrientation persists through save + load
+    migrated.fabPosByOrientation.portrait = { xPct: 88, yPct: 22 };
+    migrated.fabPosByOrientation.landscape = { xPct: 94, yPct: 35 };
+    saveCustomButtonsState(migrated);
+    const reloaded = loadCustomButtonsState({ isTouch: true });
+    assert.deepEqual(reloaded.fabPosByOrientation.portrait, { xPct: 88, yPct: 22 });
+    assert.deepEqual(reloaded.fabPosByOrientation.landscape, { xPct: 94, yPct: 35 });
+  });
 });

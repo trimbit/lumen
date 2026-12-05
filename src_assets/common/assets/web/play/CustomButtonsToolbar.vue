@@ -1,14 +1,14 @@
 <template>
   <!-- Edit Mode Top Floating Toolbar -->
   <div
-    :ref="(el) => onPanelEl && onPanelEl('editBar', el)"
+    :ref="setEditBarEl"
     class="cb-edit-bar"
     :class="{ 'cb-panel-dragging': draggingPanelKey === 'editBar' }"
     :style="editBarStyle"
     @pointerdown.stop="emit('panel-pointerdown', 'editBar', $event)"
     @click.stop
   >
-    <div class="cb-edit-group">
+    <div class="cb-edit-group cb-desktop-only">
       <span
         class="cb-drag-handle"
         :title="$t('play.custom_drag_panel_hint')"
@@ -40,14 +40,54 @@
       </button>
     </div>
 
-    <span class="cb-bar-sep"></span>
+    <span class="cb-bar-sep cb-desktop-only"></span>
+
+    <!-- Active Layout Orientation Pill + Quick Orientation Layout Actions -->
+    <div class="cb-edit-group">
+      <button
+        type="button"
+        class="cb-tbtn cb-orient-pill"
+        :class="{ active: isOrientationPreview }"
+        @click="emit('toggle-edit-orientation')"
+        :title="t('play.custom_orient_switch_hint', { orient: activeOrientationLabel }, '切换编辑方向（当前：{orient}）')"
+      >
+        <Smartphone v-if="activeOrientation === 'portrait'" :size="14" />
+        <Monitor v-else :size="14" />
+        <span>{{ activeOrientationLabel }}</span>
+        <span v-if="isOrientationPreview" class="cb-orient-preview-dot" :title="t('play.custom_orient_preview', null, '预览')"></span>
+      </button>
+
+      <button
+        type="button"
+        class="cb-tbtn cb-desktop-only"
+        :disabled="!hasButtons"
+        @click="emit('auto-arrange-orientation')"
+        :title="t('play.custom_orient_auto_arrange_hint', { orient: activeOrientationLabel }, '为{orient}自动防重叠排布按键')"
+      >
+        <LayoutGrid :size="14" />
+        <span class="cb-tbtn-text">{{ t('play.custom_orient_auto_arrange', null, '自动整理') }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="cb-tbtn cb-desktop-only"
+        :disabled="!hasButtons"
+        @click="emit('copy-other-orientation')"
+        :title="t('play.custom_orient_copy_from', { orient: otherOrientationLabel }, '复制{orient}布局')"
+      >
+        <ArrowLeftRight :size="14" />
+        <span class="cb-tbtn-text">{{ t('play.custom_orient_copy_from', { orient: otherOrientationLabel }, '复制{orient}布局') }}</span>
+      </button>
+    </div>
+
+    <span class="cb-bar-sep cb-desktop-only"></span>
 
     <div class="cb-edit-group">
       <button
         type="button"
         class="cb-tbtn cb-tbtn-accent"
         :class="{ active: paletteOpen }"
-        @click="emit('toggle-palette')"
+        @click="onPrimaryToggle('toggle-palette')"
         :title="$t('play.custom_add_btn')"
       >
         <Plus :size="14" />
@@ -67,7 +107,7 @@
 
       <button
         type="button"
-        class="cb-tbtn"
+        class="cb-tbtn cb-desktop-only"
         :disabled="!canRedo"
         @click="emit('redo')"
         :title="$t('play.custom_redo')"
@@ -77,7 +117,7 @@
 
       <button
         type="button"
-        class="cb-tbtn"
+        class="cb-tbtn cb-desktop-only"
         :class="{ active: multiSelectMode }"
         @click="emit('toggle-multi-select')"
         :title="$t('play.custom_multi_select')"
@@ -87,7 +127,7 @@
 
       <button
         type="button"
-        class="cb-tbtn"
+        class="cb-tbtn cb-desktop-only"
         :class="{ active: snapToGrid }"
         @click="emit('toggle-snap-grid')"
         :title="$t('play.custom_snap_grid')"
@@ -97,7 +137,7 @@
 
       <button
         type="button"
-        class="cb-tbtn"
+        class="cb-tbtn cb-desktop-only"
         :class="{ active: allButtonsLocked }"
         @click="emit('toggle-lock-all')"
         :title="allButtonsLocked ? $t('play.custom_unlock_all') : $t('play.custom_lock_all')"
@@ -108,7 +148,7 @@
 
       <button
         type="button"
-        class="cb-tbtn"
+        class="cb-tbtn cb-desktop-only"
         :class="{ active: transferModalOpen }"
         @click="emit('open-transfer', 'export')"
         :title="$t('play.custom_import_export')"
@@ -116,12 +156,23 @@
         <ArrowDownUp :size="14" />
         <span class="cb-tbtn-text">{{ $t('play.custom_import_export_short') }}</span>
       </button>
+
+      <!-- Mobile More Popover Trigger -->
+      <button
+        type="button"
+        class="cb-tbtn cb-mobile-only"
+        :class="{ active: moreMenuOpen }"
+        @click="moreMenuOpen = !moreMenuOpen"
+        :title="t('play.custom_more_tools', null, '更多')"
+      >
+        <MoreHorizontal :size="15" />
+      </button>
     </div>
 
-    <span class="cb-bar-sep"></span>
+    <span class="cb-bar-sep cb-desktop-only"></span>
 
     <div class="cb-edit-group">
-      <label class="cb-opacity-wrap" :title="$t('play.custom_global_opacity')">
+      <label class="cb-opacity-wrap cb-desktop-only" :title="$t('play.custom_global_opacity')">
         <span class="cb-opacity-label">{{ Math.round(globalOpacity * 100) }}%</span>
         <input
           type="range"
@@ -141,17 +192,138 @@
       <button
         type="button"
         class="cb-tbtn cb-tbtn-cancel"
-        @click="emit('cancel-editing')"
+        @click="onCloseAndEmit('cancel-editing')"
         :title="$t('play.custom_cancel_edit_hint')"
       >
         <X :size="14" />
-        <span>{{ $t('play.custom_cancel_edit') }}</span>
+        <span class="cb-action-label">{{ $t('play.custom_cancel_edit') }}</span>
       </button>
 
-      <button type="button" class="cb-tbtn cb-tbtn-done" @click="emit('finish-editing')">
+      <button type="button" class="cb-tbtn cb-tbtn-done" @click="onCloseAndEmit('finish-editing')">
         <Check :size="14" />
-        <span>{{ $t('play.custom_save_edit') }}</span>
+        <span class="cb-action-label">{{ $t('play.custom_save_edit') }}</span>
       </button>
+    </div>
+
+    <!-- Mobile Secondary Controls Popover (Profile, Orientation Tools, Lock, Snap, Transfer, Opacity) -->
+    <div
+      v-if="moreMenuOpen"
+      class="cb-more-popover cb-mobile-only"
+      @pointerdown.stop
+      @click.stop
+    >
+      <div class="cb-more-row">
+        <select
+          class="cb-select cb-more-select"
+          :value="activeProfileId"
+          @change="emit('select-profile', $event.target.value)"
+          :title="$t('play.custom_profile')"
+        >
+          <option v-for="p in profiles" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: profileManagerOpen }"
+          @click="onMoreAction('toggle-profile-manager')"
+          :title="$t('play.custom_manage_profiles')"
+        >
+          <FolderCog :size="14" />
+          <span>{{ $t('play.custom_profiles_btn') }}</span>
+        </button>
+      </div>
+
+      <div class="cb-more-row">
+        <button
+          type="button"
+          class="cb-tbtn cb-more-grow"
+          :disabled="!hasButtons"
+          @click="onMoreAction('auto-arrange-orientation')"
+          :title="t('play.custom_orient_auto_arrange_hint', { orient: activeOrientationLabel }, '为{orient}自动防重叠排布按键')"
+        >
+          <LayoutGrid :size="14" />
+          <span>{{ t('play.custom_orient_auto_arrange', null, '自动整理') }}</span>
+        </button>
+        <button
+          type="button"
+          class="cb-tbtn cb-more-grow"
+          :disabled="!hasButtons"
+          @click="onMoreAction('copy-other-orientation')"
+          :title="t('play.custom_orient_copy_from', { orient: otherOrientationLabel }, '复制{orient}布局')"
+        >
+          <ArrowLeftRight :size="14" />
+          <span>{{ t('play.custom_orient_copy_from', { orient: otherOrientationLabel }, '复制{orient}布局') }}</span>
+        </button>
+      </div>
+
+      <div class="cb-more-grid">
+        <button
+          type="button"
+          class="cb-tbtn"
+          :disabled="!canRedo"
+          @click="emit('redo')"
+          :title="$t('play.custom_redo')"
+        >
+          <Redo2 :size="14" />
+        </button>
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: multiSelectMode }"
+          @click="emit('toggle-multi-select')"
+          :title="$t('play.custom_multi_select')"
+        >
+          <CheckSquare :size="14" />
+        </button>
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: snapToGrid }"
+          @click="emit('toggle-snap-grid')"
+          :title="$t('play.custom_snap_grid')"
+        >
+          <Grid3x3 :size="14" />
+        </button>
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: allButtonsLocked }"
+          @click="emit('toggle-lock-all')"
+          :title="allButtonsLocked ? $t('play.custom_unlock_all') : $t('play.custom_lock_all')"
+        >
+          <Lock v-if="allButtonsLocked" :size="14" />
+          <Unlock v-else :size="14" />
+        </button>
+        <button
+          type="button"
+          class="cb-tbtn"
+          :class="{ active: transferModalOpen }"
+          @click="onMoreTransfer"
+          :title="$t('play.custom_import_export')"
+        >
+          <ArrowDownUp :size="14" />
+        </button>
+      </div>
+
+      <label class="cb-more-opacity" :title="$t('play.custom_global_opacity')">
+        <span class="cb-ins-label">{{ $t('play.custom_global_opacity') }}</span>
+        <input
+          type="range"
+          class="cb-range cb-more-range"
+          min="0.25"
+          max="1"
+          step="0.05"
+          :value="globalOpacity"
+          @pointerdown="emit('prepare-control-undo', $event)"
+          @focus="emit('prepare-control-undo', $event)"
+          @input="onOpacityInput"
+          @change="emit('clear-control-undo')"
+          @blur="emit('clear-control-undo')"
+        />
+        <span class="cb-opacity-label">{{ Math.round(globalOpacity * 100) }}%</span>
+      </label>
     </div>
   </div>
 
@@ -290,7 +462,7 @@
 </template>
 
 <script setup>
-import { getCurrentInstance } from 'vue';
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -299,17 +471,22 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   ArrowDownUp,
+  ArrowLeftRight,
   Check,
   CheckSquare,
   Copy,
   FolderCog,
   Grid3x3,
   GripVertical,
+  LayoutGrid,
   Lock,
   Maximize,
+  Monitor,
+  MoreHorizontal,
   Plus,
   Redo2,
   SlidersHorizontal,
+  Smartphone,
   Trash2,
   Undo2,
   Unlock,
@@ -317,7 +494,7 @@ import {
 } from 'lucide-vue-next';
 import { supportsTriggerMode } from './custom_buttons_layout.js';
 
-defineProps({
+const props = defineProps({
   profiles: { type: Array, required: true },
   activeProfileId: { type: String, default: '' },
   profileManagerOpen: { type: Boolean, default: false },
@@ -333,6 +510,9 @@ defineProps({
   selectedCount: { type: Number, default: 0 },
   singleSelectedButton: { type: Object, default: null },
   draggingPanelKey: { type: String, default: null },
+  activeOrientation: { type: String, default: 'landscape' },
+  isOrientationPreview: { type: Boolean, default: false },
+  hasButtons: { type: Boolean, default: true },
   editBarStyle: { type: Object, default: () => ({}) },
   quickBarStyle: { type: Object, default: () => ({}) },
   batchBarStyle: { type: Object, default: () => ({}) },
@@ -345,6 +525,9 @@ const emit = defineEmits([
   'select-profile',
   'toggle-profile-manager',
   'toggle-palette',
+  'toggle-edit-orientation',
+  'auto-arrange-orientation',
+  'copy-other-orientation',
   'undo',
   'redo',
   'toggle-multi-select',
@@ -370,11 +553,87 @@ const emit = defineEmits([
 ]);
 
 const instance = getCurrentInstance();
+const moreMenuOpen = ref(false);
+const editBarEl = ref(null);
 
-function t(key, params) {
-  const fn = instance?.proxy?.$t;
-  return typeof fn === 'function' ? fn(key, params) : key;
+function setEditBarEl(el) {
+  editBarEl.value = el;
+  if (props.onPanelEl) props.onPanelEl('editBar', el);
 }
+
+function t(key, params, fallback = '') {
+  const fn = instance?.proxy?.$t;
+  const translated = typeof fn === 'function' ? fn(key, params) : key;
+  if (translated && translated !== key) return translated;
+  if (!fallback) return translated || key;
+  if (!params) return fallback;
+  return fallback.replace(/\{(\w+)\}/g, (_, k) => (params[k] !== undefined ? String(params[k]) : `{${k}}`));
+}
+
+const activeOrientationLabel = computed(() =>
+  props.activeOrientation === 'portrait'
+    ? t('play.custom_orient_portrait', null, '竖屏')
+    : t('play.custom_orient_landscape', null, '横屏')
+);
+
+const otherOrientationLabel = computed(() =>
+  props.activeOrientation === 'portrait'
+    ? t('play.custom_orient_landscape', null, '横屏')
+    : t('play.custom_orient_portrait', null, '竖屏')
+);
+
+function onPrimaryToggle(eventName) {
+  moreMenuOpen.value = false;
+  emit(eventName);
+}
+
+function onMoreAction(eventName) {
+  moreMenuOpen.value = false;
+  emit(eventName);
+}
+
+function onMoreTransfer() {
+  moreMenuOpen.value = false;
+  emit('open-transfer', 'export');
+}
+
+function onCloseAndEmit(eventName) {
+  moreMenuOpen.value = false;
+  emit(eventName);
+}
+
+watch(
+  () => [props.profileManagerOpen, props.paletteOpen, props.transferModalOpen, props.inspectorOpen],
+  ([pm, pal, tm, ins]) => {
+    if (pm || pal || tm || ins) {
+      moreMenuOpen.value = false;
+    }
+  }
+);
+
+function onWindowPointerDown(e) {
+  if (!moreMenuOpen.value) return;
+  if (editBarEl.value && e.target instanceof Node && editBarEl.value.contains(e.target)) {
+    return;
+  }
+  moreMenuOpen.value = false;
+}
+
+function onWindowKeyDown(e) {
+  if (moreMenuOpen.value && e.code === 'Escape') {
+    moreMenuOpen.value = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
+  window.addEventListener('keydown', onWindowKeyDown, { capture: true });
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
+  window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
+});
 
 function triggerModeLabel(trigger) {
   if (trigger === 'hold') return t('play.custom_trigger_hold');
@@ -453,6 +712,76 @@ function onOpacityInput(e) {
   max-width: 124px;
 }
 
+.cb-orient-pill {
+  white-space: nowrap;
+}
+
+.cb-orient-preview-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+}
+
+.cb-mobile-only {
+  display: none;
+}
+
+.cb-more-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(320px, calc(100vw - 20px));
+  padding: 10px;
+  border-radius: var(--play-radius-panel);
+  background: var(--play-surface-bar);
+  border: 1px solid var(--play-border-accent);
+  backdrop-filter: var(--play-blur-panel);
+  -webkit-backdrop-filter: var(--play-blur-panel);
+  box-shadow: var(--play-shadow-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: default !important;
+  z-index: calc(var(--play-z-floating) + 2);
+}
+
+.cb-more-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cb-more-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.cb-more-grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.cb-more-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.cb-more-opacity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.cb-more-range {
+  flex: 1;
+  width: auto;
+}
+
 /* Bottom Edit Hint & Floating Quick Action / Batch Bars */
 .cb-edit-hint {
   position: fixed;
@@ -514,9 +843,38 @@ function onOpacityInput(e) {
 
 @media (max-width: 768px) {
   .cb-edit-bar {
-    top: max(42px, calc(env(safe-area-inset-top) + 38px));
-    padding: 4px 7px;
-    gap: 4px;
+    top: max(42px, calc(env(safe-area-inset-top, 0px) + 38px));
+    padding: 5px 8px;
+    gap: 5px;
+    flex-wrap: nowrap;
+  }
+
+  .cb-desktop-only {
+    display: none !important;
+  }
+
+  .cb-mobile-only {
+    display: inline-flex;
+  }
+
+  .cb-more-popover.cb-mobile-only {
+    display: flex;
+  }
+
+  .cb-action-label {
+    display: none;
+  }
+
+  .cb-quick-bar {
+    bottom: max(12px, calc(env(safe-area-inset-bottom, 0px) + 8px));
+    padding: 6px 8px;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 768px) and (min-width: 440px) {
+  .cb-action-label {
+    display: inline;
   }
 }
 </style>

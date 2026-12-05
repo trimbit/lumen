@@ -236,3 +236,24 @@
     display: none;
   }
 }
+
+@media (max-width: 768px), (pointer: coarse) {
+  .cb-tbtn {
+    height: 36px;
+    min-width: 36px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  .cb-select,
+  .cb-input {
+    height: 36px;
+    font-size: 12px;
+  }
+
+  .cb-seg-btn {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+}
