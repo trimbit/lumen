@@ -23,8 +23,9 @@ namespace clipboard {
   constexpr std::size_t max_control_payload_bytes = 65500;
   constexpr std::size_t wire_header_bytes = 10;
   constexpr std::size_t inline_threshold_bytes = 60000;
-  constexpr std::size_t max_blob_bytes = 50ULL * 1024 * 1024;
-  constexpr std::size_t max_store_bytes = 200ULL * 1024 * 1024;
+  constexpr std::size_t max_blob_bytes = 64ULL * 1024 * 1024;
+  constexpr std::size_t max_store_bytes = 256ULL * 1024 * 1024;
+  constexpr std::string_view file_offer_mime = "application/vnd.sunshine.file-offer+json";
   constexpr int blob_ttl_seconds = 60;
   constexpr std::size_t max_compound_entries = 64;
   constexpr std::size_t max_compound_bytes = 100ULL * 1024 * 1024;
@@ -194,6 +195,14 @@ namespace clipboard {
   blob_put_result_t put_blob(payload_t bytes, std::string mime);
   blob_get_result_t get_blob(const std::string &id, bool consume = false);
   void sweep_expired_blobs();
+
+  struct resolved_ref_t {
+    kind_e kind;
+    payload_t bytes;
+  };
+
+  /** Parse a kind 3 reference payload, fetch its blob, and map its MIME to text, png, or file_offer. */
+  std::optional<resolved_ref_t> resolve_ref_frame(const payload_t &ref_payload);
 
   /** Encode every present flavor, using a blob REF when it is too large to inline. */
   std::vector<payload_t> encode_item_frames(item_t item, std::uint32_t token);

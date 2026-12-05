@@ -67,9 +67,16 @@ TEST(ClipboardBlobStore, StoresAndFetchesOpaquePayload) {
 
 TEST(ClipboardBlobStore, RejectsUnsafeMime) {
   EXPECT_TRUE(clipboard::valid_mime("text/plain"));
+  EXPECT_TRUE(clipboard::valid_mime("text/plain;charset=utf-8"));
+  EXPECT_TRUE(clipboard::valid_mime("text/plain; charset=utf-8"));
   EXPECT_TRUE(clipboard::valid_mime("image/png"));
-  EXPECT_FALSE(clipboard::valid_mime("text/plain; charset=utf-8"));
+  EXPECT_TRUE(clipboard::valid_mime(clipboard::file_offer_mime));
+  EXPECT_FALSE(clipboard::valid_mime("text/plain;"));
+  EXPECT_FALSE(clipboard::valid_mime("text/plain; charset="));
+  EXPECT_FALSE(clipboard::valid_mime("text/plain; =utf-8"));
+  EXPECT_FALSE(clipboard::valid_mime(" text/plain"));
   EXPECT_FALSE(clipboard::valid_mime("text/plain\r\nX-Evil: yes"));
+  EXPECT_FALSE(clipboard::valid_mime("text/plain; charset=utf-8\r\nX-Evil: yes"));
   EXPECT_FALSE(clipboard::valid_mime("text//plain"));
 
   auto stored = clipboard::put_blob({1}, "text/plain\r\nX-Evil: yes");
@@ -100,6 +107,7 @@ TEST(ClipboardBlobStore, EvictsOldestAndExpiresByTtl) {
 }
 
 TEST(ClipboardHttp, RejectsOversizedContentLengthBeforeBodyProcessing) {
+  EXPECT_EQ(clipboard::max_blob_bytes, 64ULL * 1024 * 1024);
   const auto oversized = std::to_string(clipboard::max_blob_bytes + 1);
   EXPECT_EQ(
     clipboard::validate_blob_upload_headers(true, oversized, "image/png"),
@@ -110,13 +118,57 @@ TEST(ClipboardHttp, RejectsOversizedContentLengthBeforeBodyProcessing) {
     clipboard::blob_upload_error_e::bad_content_length
   );
   EXPECT_EQ(
-    clipboard::validate_blob_upload_headers(true, "12", "text/plain; charset=utf-8"),
+    clipboard::validate_blob_upload_headers(true, "12", "text/plain;charset=utf-8"),
+    clipboard::blob_upload_error_e::none
+  );
+  EXPECT_EQ(
+    clipboard::validate_blob_upload_headers(true, "12", clipboard::file_offer_mime),
+    clipboard::blob_upload_error_e::none
+  );
+  EXPECT_EQ(
+    clipboard::validate_blob_upload_headers(true, "12", "text/plain; charset="),
     clipboard::blob_upload_error_e::bad_mime
   );
   EXPECT_EQ(
     clipboard::validate_blob_upload_headers(false, "12", "text/plain"),
     clipboard::blob_upload_error_e::disabled
   );
+}
+
+TEST(ClipboardRef, ResolvesTextWithCharsetPngAndFileOffer) {
+  auto make_ref = [](const std::string &id, std::string_view mime, std::size_t size) {
+    const auto s = nlohmann::json {{"id", id}, {"mime", mime}, {"size", size}}.dump();
+    return clipboard::payload_t(s.begin(), s.end());
+  };
+
+  const clipboard::payload_t text {'h', 'e', 'l', 'l', 'o'};
+  auto stored_text = clipboard::put_blob(text, "text/plain;charset=utf-8");
+  ASSERT_TRUE(stored_text.ok);
+  auto resolved_text = clipboard::resolve_ref_frame(make_ref(stored_text.id, "text/plain;charset=utf-8", text.size()));
+  ASSERT_TRUE(resolved_text.has_value());
+  EXPECT_EQ(resolved_text->kind, clipboard::kind_e::text);
+  EXPECT_EQ(resolved_text->bytes, text);
+
+  const clipboard::payload_t png {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  auto stored_png = clipboard::put_blob(png, "image/png");
+  ASSERT_TRUE(stored_png.ok);
+  auto resolved_png = clipboard::resolve_ref_frame(make_ref(stored_png.id, "image/png", png.size()));
+  ASSERT_TRUE(resolved_png.has_value());
+  EXPECT_EQ(resolved_png->kind, clipboard::kind_e::png);
+  EXPECT_EQ(resolved_png->bytes, png);
+
+  // Reject MIME confusion and size mismatch.
+  EXPECT_FALSE(clipboard::resolve_ref_frame(make_ref(stored_png.id, clipboard::file_offer_mime, png.size())).has_value());
+  EXPECT_FALSE(clipboard::resolve_ref_frame(make_ref(stored_png.id, "image/png", png.size() + 1)).has_value());
+
+  const std::string offer_json = R"({"version":2,"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","type":"files","files":[{"path":"a.txt","size":5,"dir":false}]})";
+  const clipboard::payload_t offer_bytes(offer_json.begin(), offer_json.end());
+  auto stored_offer = clipboard::put_blob(offer_bytes, std::string(clipboard::file_offer_mime));
+  ASSERT_TRUE(stored_offer.ok);
+  auto resolved_offer = clipboard::resolve_ref_frame(make_ref(stored_offer.id, clipboard::file_offer_mime, offer_bytes.size()));
+  ASSERT_TRUE(resolved_offer.has_value());
+  EXPECT_EQ(resolved_offer->kind, clipboard::kind_e::file_offer);
+  EXPECT_EQ(resolved_offer->bytes, offer_bytes);
 }
 
 TEST(ClipboardEcho, SuppressesOnlyMatchingFlavor) {

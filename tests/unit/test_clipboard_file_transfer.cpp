@@ -276,10 +276,10 @@ TEST_F(ClipboardFileOfferTest, ServesFullAndRangeDownloadsOverHttpListener) {
   EXPECT_TRUE(disabled_resp.starts_with("HTTP/1.1 403")) << disabled_resp.substr(0, 200);
 }
 
-TEST_F(ClipboardFileOfferTest, OversizedOfferFrameRollsBackRegisteredOffer) {
+TEST_F(ClipboardFileOfferTest, LargeOfferFrameFallsBackToKind3BlobRefAndResolves) {
   const auto big_dir = root / "many_files";
   fs::create_directories(big_dir);
-  // Create enough files with ~90-char names so the offer JSON exceeds 65490 bytes.
+  // Create enough files with ~75-char names so the offer JSON exceeds the 60 KB inline threshold.
   const std::string prefix(70, 'f');
   for (int i = 0; i < 650; ++i) {
     write_file(big_dir / (prefix + "_" + std::to_string(i) + ".txt"), "x");
@@ -287,9 +287,30 @@ TEST_F(ClipboardFileOfferTest, OversizedOfferFrameRollsBackRegisteredOffer) {
 
   std::vector<std::uint8_t> frame;
   const auto res = clipboard_file_offer::build_clipboard_offer_frame({utf8(big_dir)}, frame, "clipboard");
-  EXPECT_EQ(res.error, "offer_too_large");
-  EXPECT_FALSE(res.offer.has_value());
-  EXPECT_TRUE(frame.empty());
+  ASSERT_TRUE(res.offer.has_value()) << res.error;
+  ASSERT_FALSE(frame.empty());
+
+  const auto decoded = clipboard::decode_frame(
+    std::string_view(reinterpret_cast<const char *>(frame.data()), frame.size())
+  );
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->kind, clipboard::kind_e::ref);
+  EXPECT_EQ(decoded->token, 0U);
+
+  const auto ref_meta = nlohmann::json::parse(decoded->payload);
+  EXPECT_EQ(ref_meta.at("mime"), clipboard::file_offer_mime);
+  EXPECT_GT(ref_meta.at("size").get<std::size_t>(), clipboard::inline_threshold_bytes);
+
+  const auto resolved = clipboard::resolve_ref_frame(decoded->payload);
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(resolved->kind, clipboard::kind_e::file_offer);
+
+  const std::string_view offer_view(reinterpret_cast<const char *>(resolved->bytes.data()), resolved->bytes.size());
+  const auto parsed = clipboard_file_pull::parse_inbound_offer(offer_view);
+  ASSERT_TRUE(parsed.offer.has_value()) << parsed.error;
+  EXPECT_EQ(parsed.offer->id, res.offer->id);
+  EXPECT_EQ(parsed.offer->entries.size(), 651U);
+  EXPECT_TRUE(clipboard_file_offer::open_entry(res.offer->id, "1").file.valid());
 }
 
 TEST_F(ClipboardFileOfferTest, DownloadChunkSenderRefreshesConnectionTimeoutPerChunk) {

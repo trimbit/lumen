@@ -527,18 +527,8 @@ namespace clipboard {
     impl_->sweep_locked(impl_->clock());
   }
 
-  bool
-    valid_mime(std::string_view mime) {
-    if (mime.empty() || mime.size() > 128) {
-      return false;
-    }
-    const auto slash = mime.find('/');
-    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= mime.size() ||
-        mime.find('/', slash + 1) != std::string_view::npos) {
-      return false;
-    }
-
-    auto token_char = [](unsigned char c) {
+  namespace {
+    bool is_mime_token_char(unsigned char c) {
       if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
         return true;
       }
@@ -556,11 +546,75 @@ namespace clipboard {
         default:
           return false;
       }
-    };
-    for (std::size_t i = 0; i < mime.size(); ++i) {
-      if (i != slash && !token_char(static_cast<unsigned char>(mime[i]))) {
+    }
+
+    bool is_mime_token(std::string_view s) {
+      if (s.empty()) {
         return false;
       }
+      for (unsigned char c : s) {
+        if (!is_mime_token_char(c)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    std::string_view trim_ows(std::string_view s) {
+      while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+        s.remove_prefix(1);
+      }
+      while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+        s.remove_suffix(1);
+      }
+      return s;
+    }
+
+    std::string lower_mime_essence(std::string_view mime) {
+      const auto semi = mime.find(';');
+      const auto essence = trim_ows(semi == std::string_view::npos ? mime : mime.substr(0, semi));
+      std::string out;
+      out.reserve(essence.size());
+      for (unsigned char c : essence) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+      }
+      return out;
+    }
+  }  // namespace
+
+  bool
+    valid_mime(std::string_view mime) {
+    if (mime.empty() || mime.size() > 128) {
+      return false;
+    }
+    if (mime.front() == ' ' || mime.front() == '\t' || mime.back() == ' ' || mime.back() == '\t') {
+      return false;
+    }
+    const auto first_semi = mime.find(';');
+    const auto media_type = trim_ows(first_semi == std::string_view::npos ? mime : mime.substr(0, first_semi));
+    const auto slash = media_type.find('/');
+    if (slash == std::string_view::npos || media_type.find('/', slash + 1) != std::string_view::npos) {
+      return false;
+    }
+    if (!is_mime_token(media_type.substr(0, slash)) || !is_mime_token(media_type.substr(slash + 1))) {
+      return false;
+    }
+
+    std::size_t pos = first_semi;
+    while (pos != std::string_view::npos) {
+      const auto next = mime.find(';', pos + 1);
+      const auto raw_param = (next == std::string_view::npos)
+        ? mime.substr(pos + 1)
+        : mime.substr(pos + 1, next - pos - 1);
+      const auto param = trim_ows(raw_param);
+      const auto eq = param.find('=');
+      if (eq == std::string_view::npos || param.find('=', eq + 1) != std::string_view::npos) {
+        return false;
+      }
+      if (!is_mime_token(param.substr(0, eq)) || !is_mime_token(param.substr(eq + 1))) {
+        return false;
+      }
+      pos = next;
     }
     return true;
   }
@@ -618,6 +672,54 @@ namespace clipboard {
   void
     sweep_expired_blobs() {
     blobs.sweep_expired();
+  }
+
+  std::optional<resolved_ref_t>
+    resolve_ref_frame(const payload_t &ref_payload) {
+    try {
+      const auto meta = nlohmann::json::parse(ref_payload);
+      if (!meta.is_object()) {
+        return std::nullopt;
+      }
+      const auto id_it = meta.find("id");
+      const auto mime_it = meta.find("mime");
+      const auto size_it = meta.find("size");
+      if (id_it == meta.end() || !id_it->is_string() ||
+          mime_it == meta.end() || !mime_it->is_string() ||
+          size_it == meta.end() ||
+          (!size_it->is_number_unsigned() && (!size_it->is_number_integer() || size_it->get<std::int64_t>() < 0))) {
+        return std::nullopt;
+      }
+      const auto id = id_it->get<std::string>();
+      const auto mime = mime_it->get<std::string>();
+      const auto declared_size = size_it->get<std::uint64_t>();
+      if (id.empty() || id.size() > 128 || !valid_mime(mime) || declared_size > max_blob_bytes) {
+        return std::nullopt;
+      }
+
+      auto blob = get_blob(id);
+      if (!blob.found || blob.bytes.size() != declared_size) {
+        return std::nullopt;
+      }
+
+      const auto ref_essence = lower_mime_essence(mime);
+      if (!blob.mime.empty() && lower_mime_essence(blob.mime) != ref_essence) {
+        return std::nullopt;
+      }
+
+      if (ref_essence.rfind("text/", 0) == 0) {
+        return resolved_ref_t {kind_e::text, std::move(blob.bytes)};
+      }
+      if (ref_essence == "image/png") {
+        return resolved_ref_t {kind_e::png, std::move(blob.bytes)};
+      }
+      if (ref_essence == file_offer_mime) {
+        return resolved_ref_t {kind_e::file_offer, std::move(blob.bytes)};
+      }
+      return std::nullopt;
+    } catch (const std::exception &) {
+      return std::nullopt;
+    }
   }
 
   std::vector<payload_t>

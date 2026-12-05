@@ -424,26 +424,16 @@ namespace clipboard {
         return;
       }
 
-      try {
-        auto meta = nlohmann::json::parse(frame->payload);
-        const auto id = meta.at("id").get<std::string>();
-        const auto mime = meta.at("mime").get<std::string>();
-        const auto declared_size = meta.at("size").get<std::size_t>();
-        if (id.empty() || id.size() > 128 || declared_size > max_blob_bytes) {
-          return;
-        }
-        auto blob = get_blob(id);
-        if (!blob.found || blob.bytes.size() != declared_size) {
-          return;
-        }
-        if (mime.rfind("text/", 0) == 0) {
-          apply_resolved(inbound.sid, kind_e::text, frame->token, std::move(blob.bytes));
-        } else if (mime == "image/png") {
-          apply_resolved(inbound.sid, kind_e::png, frame->token, std::move(blob.bytes));
-        }
-      } catch (const std::exception &e) {
-        BOOST_LOG(warning) << "Discarding malformed clipboard reference: "sv << e.what();
+      auto resolved = resolve_ref_frame(frame->payload);
+      if (!resolved) {
+        BOOST_LOG(warning) << "Discarding unresolved clipboard reference"sv;
+        return;
       }
+      if (resolved->kind == kind_e::file_offer) {
+        enqueue_inbound_file_offer(inbound.sid, resolved->bytes);
+        return;
+      }
+      apply_resolved(inbound.sid, resolved->kind, frame->token, std::move(resolved->bytes));
     }
 
     void worker_main() {

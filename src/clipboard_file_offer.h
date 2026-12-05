@@ -137,10 +137,10 @@ namespace clipboard_file_offer {
   /// Validate a relative path from an inbound kind 4 offer and split into clean path segments.
   std::optional<std::vector<std::string>> validate_inbound_relative_path(std::string_view path);
 
-  /// Encode `offer` into a clipboard kind 4 (file_offer) wire frame. Returns empty vector if it exceeds control payload limit.
+  /// Encode `offer` into an inline clipboard kind 4 (file_offer) frame, or a kind 3 (ref) blob frame when it exceeds the inline threshold.
   std::vector<std::uint8_t> encode_offer_frame(const offer_t &offer);
 
-  /// Register `paths` and encode a clipboard kind 4 wire frame into `frame_out`.
+  /// Register `paths` and encode a clipboard kind 4 / kind 3 ref wire frame into `frame_out`.
   register_result_t build_clipboard_offer_frame(
     const std::vector<std::string> &paths,
     std::vector<std::uint8_t> &frame_out,

@@ -530,10 +530,10 @@ namespace webrtc {
             if (!blob.found) {
               return;
             }
-            if (blob.mime == "image/png") {
+            if (blob.mime == "image/png" || blob.mime.rfind("image/png;", 0) == 0) {
               msg["type"] = "clipboard_png";
               msg["base64"] = base64_encode(blob.bytes.data(), blob.bytes.size());
-            } else if (blob.mime == "text/plain") {
+            } else if (blob.mime.rfind("text/", 0) == 0) {
               msg["type"] = "clipboard_text";
               msg["text"] = std::string(reinterpret_cast<const char *>(blob.bytes.data()), blob.bytes.size());
             } else {

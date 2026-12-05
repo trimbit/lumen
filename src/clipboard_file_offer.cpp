@@ -831,7 +831,29 @@ namespace clipboard_file_offer {
   std::vector<std::uint8_t> encode_offer_frame(const offer_t &offer) {
     const auto json_str = offer_json(offer).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     clipboard::payload_t payload(json_str.begin(), json_str.end());
-    return clipboard::encode_frame(clipboard::kind_e::file_offer, 0, payload);
+    if (payload.size() <= clipboard::inline_threshold_bytes) {
+      return clipboard::encode_frame(clipboard::kind_e::file_offer, 0, payload);
+    }
+    if (payload.size() > clipboard::max_blob_bytes) {
+      return {};
+    }
+
+    const auto size = payload.size();
+    auto stored = clipboard::put_blob(std::move(payload), std::string(clipboard::file_offer_mime));
+    if (!stored.ok) {
+      return {};
+    }
+    nlohmann::json ref {
+      {"id", stored.id},
+      {"mime", clipboard::file_offer_mime},
+      {"size", size},
+    };
+    const auto ref_json = ref.dump();
+    return clipboard::encode_frame(
+      clipboard::kind_e::ref,
+      0,
+      clipboard::payload_t(ref_json.begin(), ref_json.end())
+    );
   }
 
   register_result_t build_clipboard_offer_frame(
