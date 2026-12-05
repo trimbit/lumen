@@ -463,3 +463,19 @@ test('orientation-aware normalized HUD position, safeArea clamping, and edge-doc
   assert.equal(loadHudPosition({ storage, orientation: 'portrait' }).custom, false);
   assert.equal(loadHudPosition({ storage, orientation: 'landscape' }).custom, true);
 });
+
+test('resolveStreamDimensions adopts active host session resolution without stretching', () => {
+  const portraitWindow = { width: 1170, height: 2390 };
+  const formWindow = { ...createDefaultPlayForm(), resolution: 'window' };
+
+  const adopted = resolveStreamDimensions(formWindow, portraitWindow, { width: 3440, height: 1440 });
+  assert.deepEqual(adopted, { width: 3440, height: 1440, lockedToActive: true });
+
+  // Odd active dimensions are rounded down to even
+  const adoptedOdd = resolveStreamDimensions(formWindow, portraitWindow, { width: 2561, height: 1441 });
+  assert.deepEqual(adoptedOdd, { width: 2560, height: 1440, lockedToActive: true });
+
+  // Null or zero active resolution falls back cleanly to form/window resolution
+  const normal = resolveStreamDimensions(formWindow, portraitWindow, null);
+  assert.deepEqual(normal, { width: 1170, height: 2390 });
+});

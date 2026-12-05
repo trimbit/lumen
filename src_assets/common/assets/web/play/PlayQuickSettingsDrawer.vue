@@ -319,6 +319,15 @@
           <button type="button" class="play-chip play-chip-danger" @click="emit('disconnect')">
             <PhoneOff :size="12" class="me-1" />{{ $t('play.disconnect') }}
           </button>
+          <button
+            type="button"
+            class="play-chip play-chip-danger"
+            :disabled="disconnectingAll"
+            @click="emit('disconnect-all')"
+            :title="$t('play.disconnect_all_hint')"
+          >
+            <Power :size="12" class="me-1" />{{ disconnectingAll ? $t('play.disconnecting_all') : $t('play.disconnect_all') }}
+          </button>
         </div>
         <div class="play-drawer-hint mt-2">
           Ctrl+Alt+Shift + Q(Quit) · S(Stats) · Z(Lock) · X(Full) · M(Mouse) · D(Menu)
@@ -767,6 +776,7 @@ import {
   Palette,
   Pencil,
   PhoneOff,
+  Power,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -858,6 +868,7 @@ const props = defineProps({
   webglActive: { type: Boolean, default: false },
   showPerfOverlay: { type: Boolean, default: false },
   viewportScale: { type: Number, default: 1 },
+  disconnectingAll: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
@@ -892,6 +903,7 @@ const emit = defineEmits([
   'send-host-combo',
   'tap-key',
   'disconnect',
+  'disconnect-all',
 ]);
 
 const drawerRef = ref(null);

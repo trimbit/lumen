@@ -988,7 +988,21 @@
     "cursor_mode_label": "Cursor",
     "mouse_and_touch_label": "Mouse & Touch",
     "portrait_split_layout": "Portrait Split Layout",
-    "portrait_split_layout_hint": "Show stream video on top with touch/control area below in portrait mode"
+    "portrait_split_layout_hint": "Show stream video on top with touch/control area below in portrait mode",
+    "host_status_checking": "Checking host...",
+    "host_status_idle": "Online · Idle",
+    "host_status_streaming": "Streaming · {count} active",
+    "disconnect_all": "Disconnect All",
+    "disconnecting_all": "Disconnecting...",
+    "disconnect_all_hint": "Stop all active Moonlight and WebRTC sessions on this host",
+    "disconnect_all_done": "Disconnected all active host sessions",
+    "disconnect_all_failed": "Failed to disconnect all sessions",
+    "join_stream": "Join Stream",
+    "active_resolution_lock_notice": "Active session running: joining will follow {res} without stretching. Disconnect all sessions first to change resolution.",
+    "active_resolution_badge": "Following {res}",
+    "active_resolution_field_hint": "Locked to active host session resolution ({res}). Disconnect all sessions to customize.",
+    "active_resolution_adopted_toast": "Matched active session resolution ({res})",
+    "multi_session_resize_skipped": "Keeping active session resolution while multiple clients are connected"
   },
   "login": {
     "title": "Sign In",

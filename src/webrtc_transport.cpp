@@ -1422,6 +1422,9 @@ namespace webrtc {
               {"height", h},
               {"scale", target_scale},
             };
+            if (!ok && stream::total_active_session_count() > 1) {
+              reply["reason"] = "multi_session";
+            }
             try {
               dc->send(reply.dump());
             } catch (...) {
@@ -1913,8 +1916,29 @@ namespace webrtc {
     config::cap_stream_resolution(width, height);
     const int fps = std::clamp(req.fps, 15, 240);
     const int bitrate_kbps = std::clamp(req.bitrate_kbps, dynamic_param::min_bitrate_kbps, 150000);
-    const double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
+    double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
     const int packetsize = (req.packetsize >= 512 && req.packetsize <= 1392) ? req.packetsize : kDefaultPacketsize;
+
+    // When another session is already streaming on the shared host display, adopt its resolution
+    // and scale so the new WebRTC stream never stretches or crops the host frame into a mismatched aspect ratio.
+    if (const auto running_sessions = stream::session::list_running_sessions(); !running_sessions.empty()) {
+      const auto &primary = running_sessions.front();
+      if (primary.width > 0 && primary.height > 0) {
+        const int requested_w = width;
+        const int requested_h = height;
+        width = std::clamp(primary.width, 320, 7680) & ~1;
+        height = std::clamp(primary.height, 240, 4320) & ~1;
+        config::cap_stream_resolution(width, height);
+        if (primary.scale >= 1.0 && primary.scale <= 2.0) {
+          scale = primary.scale;
+        }
+        if (width != requested_w || height != requested_h) {
+          BOOST_LOG(info) << "WebRTC: active session exists ("sv << primary.width << "x"sv << primary.height
+                          << "), adopting active resolution instead of requested "sv
+                          << requested_w << "x"sv << requested_h;
+        }
+      }
+    }
 
     const std::string session_id = uuid_util::uuid_t::generate().string();
     const std::uint32_t launch_session_id = g_next_launch_session_id.fetch_add(1, std::memory_order_relaxed);

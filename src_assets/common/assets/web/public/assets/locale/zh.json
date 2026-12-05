@@ -988,7 +988,21 @@
     "cursor_mode_label": "鼠标光标",
     "mouse_and_touch_label": "鼠标与触屏",
     "portrait_split_layout": "竖屏上下分屏",
-    "portrait_split_layout_hint": "手机竖屏时上方显示画面、下方留作虚拟按键与触控操作区"
+    "portrait_split_layout_hint": "手机竖屏时上方显示画面、下方留作虚拟按键与触控操作区",
+    "host_status_checking": "正在检测主机状态...",
+    "host_status_idle": "在线 · 空闲",
+    "host_status_streaming": "串流中 · {count} 个连接",
+    "disconnect_all": "断开全部连接",
+    "disconnecting_all": "正在断开...",
+    "disconnect_all_hint": "断开本主机上所有 Moonlight 与网页串流会话",
+    "disconnect_all_done": "已断开主机全部串流连接",
+    "disconnect_all_failed": "断开全部连接失败",
+    "join_stream": "加入当前串流",
+    "active_resolution_lock_notice": "已有活跃会话：加入时将自动沿用 {res} 分辨率，不再强行拉伸变形；如需更改分辨率请先断开全部连接。",
+    "active_resolution_badge": "沿用 {res}",
+    "active_resolution_field_hint": "当前主机已有会话，将沿用 {res} 分辨率；断开全部连接后可自定义。",
+    "active_resolution_adopted_toast": "已沿用现有会话分辨率（{res}）",
+    "multi_session_resize_skipped": "多设备串流中，保持现有会话分辨率不变"
   },
   "login": {
     "title": "登录",

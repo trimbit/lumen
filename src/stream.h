@@ -114,11 +114,24 @@ namespace stream {
       std::uint32_t launch_session_id = 0;
     };
 
+    struct running_session_summary_t {
+      std::string client_name;
+      std::string client_address;
+      std::string transport;
+      int width = 0;
+      int height = 0;
+      int fps = 0;
+      double scale = 1.0;
+      int total_bitrate_kbps = 0;
+    };
+
     std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session);
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session);
     void join(session_t &session);
     state_e state(session_t &session);
+
+    std::vector<running_session_summary_t> list_running_sessions();
 
     std::optional<active_session_info_t> find_running_session_by_address(const std::string &normalized_address);
     std::optional<active_session_info_t> find_running_session_by_client_or_address(

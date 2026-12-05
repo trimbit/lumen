@@ -41,44 +41,139 @@
         </div>
 
         <form @submit.prevent="emit('submit')">
-          <!-- Section 1: Application & Video -->
-          <div class="play-section-title">{{ $t('play.section_video') }}</div>
+          <!-- Moonlight-style Top Host Status & Quick Launch Panel -->
+          <div
+            class="play-hero-panel mb-4"
+            :class="{ 'play-hero-panel-active': hasActiveSessions }"
+          >
+            <div class="play-hero-status-row">
+              <div class="play-hero-host">
+                <span
+                  class="play-hero-dot"
+                  :class="loadingConfig ? 'dot-loading' : (hasActiveSessions ? 'dot-streaming' : 'dot-idle')"
+                ></span>
+                <div class="play-hero-host-meta">
+                  <div class="play-hero-host-line">
+                    <strong class="play-hero-host-name">{{ hostDisplayName }}</strong>
+                    <span v-if="hostPlatformLabel" class="play-hero-pill">{{ hostPlatformLabel }}</span>
+                    <span
+                      class="play-hero-status-badge"
+                      :class="hasActiveSessions ? 'badge-streaming' : 'badge-idle'"
+                    >
+                      {{
+                        loadingConfig
+                          ? $t('play.host_status_checking')
+                          : hasActiveSessions
+                            ? $t('play.host_status_streaming', { count: serverConfig.activeSessions })
+                            : $t('play.host_status_idle')
+                      }}
+                    </span>
+                  </div>
+                  <div v-if="hasActiveSessions" class="play-hero-sessions-list">
+                    <span
+                      v-for="(s, idx) in activeSessionBadges"
+                      :key="idx"
+                      class="play-hero-session-chip"
+                    >
+                      {{ s }}
+                    </span>
+                    <span v-if="serverConfig.runningAppName" class="play-hero-session-chip play-hero-app-chip">
+                      {{ serverConfig.runningAppName }}
+                    </span>
+                  </div>
+                </div>
+              </div>
 
-          <div class="row g-3 mb-3">
-            <!-- Application -->
-            <div class="col-md-6">
-              <label for="play-app" class="form-label">{{ $t('play.app') }}</label>
-              <select
-                id="play-app"
-                class="form-select"
-                v-model.number="form.appid"
-                :disabled="loadingConfig || connecting || apps.length === 0"
-                required
-              >
-                <option v-if="apps.length === 0" :value="0" disabled>
-                  {{ loadingConfig ? $t('play.loading_apps') : $t('play.no_apps') }}
-                </option>
-                <option v-for="app in apps" :key="app.index" :value="app.index">
-                  {{ app.name }}
-                </option>
-              </select>
+              <div class="play-hero-status-actions">
+                <button
+                  v-if="hasActiveSessions"
+                  type="button"
+                  class="btn btn-sm btn-danger d-inline-flex align-items-center gap-1 text-nowrap"
+                  :disabled="disconnectingAll || connecting"
+                  @click="emit('disconnect-all')"
+                  :title="$t('play.disconnect_all_hint')"
+                >
+                  <span
+                    v-if="disconnectingAll"
+                    class="spinner-border spinner-border-sm"
+                    role="status"
+                    aria-hidden="true"
+                  ></span>
+                  <Power v-else :size="14" />
+                  <span>{{ disconnectingAll ? $t('play.disconnecting_all') : $t('play.disconnect_all') }}</span>
+                </button>
+              </div>
             </div>
 
-            <!-- Display Mode -->
-            <div class="col-md-6">
-              <label for="play-display-mode" class="form-label">{{ $t('play.display_mode') }}</label>
-              <select id="play-display-mode" class="form-select" v-model="form.displayMode" :disabled="connecting">
-                <option value="windowed">{{ $t('play.display_windowed') }}</option>
-                <option value="fullscreen">{{ $t('play.display_fullscreen') }}</option>
-              </select>
+            <div v-if="hasActiveSessions && activeResolutionLabel" class="play-hero-res-notice">
+              <span>{{ $t('play.active_resolution_lock_notice', { res: activeResolutionLabel }) }}</span>
+            </div>
+
+            <div class="play-hero-launch-row">
+              <div class="play-hero-field play-hero-field-app">
+                <label for="play-app" class="play-hero-label">{{ $t('play.app') }}</label>
+                <select
+                  id="play-app"
+                  class="form-select"
+                  v-model.number="form.appid"
+                  :disabled="loadingConfig || connecting || apps.length === 0"
+                  required
+                >
+                  <option v-if="apps.length === 0" :value="0" disabled>
+                    {{ loadingConfig ? $t('play.loading_apps') : $t('play.no_apps') }}
+                  </option>
+                  <option v-for="app in apps" :key="app.index" :value="app.index">
+                    {{ app.name }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="play-hero-field play-hero-field-mode">
+                <label for="play-display-mode" class="play-hero-label">{{ $t('play.display_mode') }}</label>
+                <select id="play-display-mode" class="form-select" v-model="form.displayMode" :disabled="connecting">
+                  <option value="windowed">{{ $t('play.display_windowed') }}</option>
+                  <option value="fullscreen">{{ $t('play.display_fullscreen') }}</option>
+                </select>
+              </div>
+
+              <div class="play-hero-launch-cta">
+                <button
+                  type="submit"
+                  class="btn btn-primary btn-lg w-100 d-flex align-items-center justify-content-center gap-2"
+                  :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0"
+                >
+                  <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
+                  <Play v-else :size="18" />
+                  <span>
+                    {{
+                      connecting
+                        ? $t('play.connecting')
+                        : (hasActiveSessions ? $t('play.join_stream') : $t('play.connect'))
+                    }}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
+
+          <!-- Section 1: Video -->
+          <div class="play-section-title">{{ $t('play.section_video') }}</div>
 
           <div class="row g-3 mb-3">
             <!-- Resolution -->
             <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-5' : 'col-md-8'">
-              <label for="play-resolution" class="form-label">{{ $t('play.resolution') }}</label>
-              <select id="play-resolution" class="form-select" v-model="form.resolution" :disabled="connecting">
+              <label for="play-resolution" class="form-label d-flex align-items-center justify-content-between">
+                <span>{{ $t('play.resolution') }}</span>
+                <span v-if="hasActiveSessions && activeResolutionLabel" class="badge text-bg-info">
+                  {{ $t('play.active_resolution_badge', { res: activeResolutionLabel }) }}
+                </span>
+              </label>
+              <select
+                id="play-resolution"
+                class="form-select"
+                v-model="form.resolution"
+                :disabled="connecting || (hasActiveSessions && Boolean(activeResolutionLabel))"
+              >
                 <option value="window">
                   {{ $t('play.match_window') }} ({{ windowResolution.width }}×{{ windowResolution.height }})
                 </option>
@@ -87,6 +182,9 @@
                 </option>
                 <option value="custom">{{ $t('play.resolution_custom') }}</option>
               </select>
+              <div v-if="hasActiveSessions && activeResolutionLabel" class="form-text text-info">
+                {{ $t('play.active_resolution_field_hint', { res: activeResolutionLabel }) }}
+              </div>
             </div>
 
             <!-- FPS -->
@@ -533,24 +631,24 @@
             </div>
           </div>
 
-          <div class="d-flex gap-2">
-            <button
-              type="submit"
-              class="btn btn-primary btn-lg flex-grow-1 d-flex align-items-center justify-content-center gap-2"
-              :disabled="connecting || loadingConfig || apps.length === 0"
-            >
-              <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
-              <Play v-else :size="18" />
-              <span>{{ connecting ? $t('play.connecting') : $t('play.connect') }}</span>
-            </button>
+          <div class="d-flex flex-wrap gap-2 justify-content-end">
             <button
               type="button"
-              class="btn btn-outline-secondary btn-lg"
-              :disabled="connecting"
+              class="btn btn-outline-secondary"
+              :disabled="connecting || disconnectingAll"
               @click="emit('reset-defaults')"
               :title="$t('play.reset_defaults')"
             >
               {{ $t('play.reset_defaults') }}
+            </button>
+            <button
+              type="submit"
+              class="btn btn-primary d-inline-flex align-items-center gap-2 px-4"
+              :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0"
+            >
+              <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
+              <Play v-else :size="16" />
+              <span>{{ connecting ? $t('play.connecting') : (hasActiveSessions ? $t('play.join_stream') : $t('play.connect')) }}</span>
             </button>
           </div>
         </form>
@@ -560,7 +658,8 @@
 </template>
 
 <script setup>
-import { FolderUp, MonitorPlay, Play, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
+import { computed } from 'vue';
+import { FolderUp, MonitorPlay, Play, Power, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import {
   FPS_OPTIONS,
   HIDPI_SCALE_OPTIONS,
@@ -568,7 +667,7 @@ import {
   SHARPNESS_PRESETS,
 } from './play_settings.js';
 
-defineProps({
+const props = defineProps({
   form: { type: Object, required: true },
   serverConfig: { type: Object, required: true },
   apps: { type: Array, required: true },
@@ -578,6 +677,7 @@ defineProps({
   localCursorSupported: { type: Boolean, default: true },
   loadingConfig: { type: Boolean, default: false },
   connecting: { type: Boolean, default: false },
+  disconnectingAll: { type: Boolean, default: false },
   activeFileUploads: { type: Number, default: 0 },
   errorMsg: { type: String, default: '' },
   warningMsg: { type: String, default: '' },
@@ -585,6 +685,7 @@ defineProps({
 
 const emit = defineEmits([
   'submit',
+  'disconnect-all',
   'reset-defaults',
   'load-config',
   'toggle-file-drawer',
@@ -592,11 +693,220 @@ const emit = defineEmits([
   'clear-error',
   'clear-warning',
 ]);
+
+const hasActiveSessions = computed(() => Number(props.serverConfig?.activeSessions || 0) > 0);
+
+const hostDisplayName = computed(() => {
+  const name = String(props.serverConfig?.hostName || '').trim();
+  return name || 'Lumen Host';
+});
+
+const hostPlatformLabel = computed(() => {
+  const p = String(props.serverConfig?.platform || '').trim().toLowerCase();
+  if (p === 'macos' || p === 'darwin') return 'macOS';
+  if (p === 'windows' || p === 'win32') return 'Windows';
+  if (p === 'linux') return 'Linux';
+  return p ? p.toUpperCase() : '';
+});
+
+const activeResolutionLabel = computed(() => {
+  const res = props.serverConfig?.activeResolution;
+  const w = Number(res?.width) || 0;
+  const h = Number(res?.height) || 0;
+  if (w > 0 && h > 0) {
+    return `${w}×${h}`;
+  }
+  const sessions = Array.isArray(props.serverConfig?.sessions) ? props.serverConfig.sessions : [];
+  for (const s of sessions) {
+    if (Number(s?.width) > 0 && Number(s?.height) > 0) {
+      return `${s.width}×${s.height}`;
+    }
+  }
+  return '';
+});
+
+const activeSessionBadges = computed(() => {
+  const sessions = Array.isArray(props.serverConfig?.sessions) ? props.serverConfig.sessions : [];
+  return sessions.map((s) => {
+    const kind = s.transport === 'webrtc' ? 'WebRTC' : 'Moonlight';
+    const dim = s.width > 0 && s.height > 0 ? `${s.width}×${s.height}` : '';
+    const fps = s.fps > 0 ? `@${s.fps}fps` : '';
+    const name = s.clientName ? `${s.clientName} · ` : '';
+    return `${name}${kind}${dim ? ` · ${dim}${fps}` : ''}`;
+  });
+});
 </script>
 
 <style scoped>
 .play-setup-container {
   max-width: 860px;
+}
+
+.play-hero-panel {
+  border-radius: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--bs-border-color);
+  background: var(--bs-tertiary-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.play-hero-panel-active {
+  border-color: rgba(13, 110, 253, 0.45);
+  box-shadow: 0 0 0 1px rgba(13, 110, 253, 0.14);
+}
+
+.play-hero-status-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.play-hero-host {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.play-hero-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+
+.play-hero-dot.dot-idle {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2);
+}
+
+.play-hero-dot.dot-streaming {
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28);
+}
+
+.play-hero-dot.dot-loading {
+  background: #f59e0b;
+}
+
+.play-hero-host-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.play-hero-host-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.play-hero-host-name {
+  font-size: 0.98rem;
+  line-height: 1.3;
+}
+
+.play-hero-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--bs-border-color);
+  color: var(--bs-secondary-color);
+  background: var(--bs-body-bg);
+}
+
+.play-hero-status-badge {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.play-hero-status-badge.badge-idle {
+  background: rgba(34, 197, 94, 0.14);
+  color: #16a34a;
+}
+
+.play-hero-status-badge.badge-streaming {
+  background: rgba(59, 130, 246, 0.16);
+  color: #2563eb;
+}
+
+.play-hero-sessions-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.play-hero-session-chip {
+  font-size: 0.74rem;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--bs-body-bg);
+  border: 1px solid var(--bs-border-color);
+  color: var(--bs-body-color);
+  font-variant-numeric: tabular-nums;
+}
+
+.play-hero-app-chip {
+  font-weight: 600;
+}
+
+.play-hero-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.play-hero-res-notice {
+  font-size: 0.8rem;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  color: var(--bs-body-color);
+}
+
+.play-hero-launch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.85fr) minmax(170px, 0.95fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.play-hero-label {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--bs-secondary-color);
+  margin-bottom: 4px;
+}
+
+.play-hero-launch-cta .btn {
+  min-height: 40px;
+  padding-top: 0.45rem;
+  padding-bottom: 0.45rem;
+  font-size: 0.98rem;
+  font-weight: 600;
+}
+
+@media (max-width: 767.98px) {
+  .play-hero-panel {
+    padding: 12px;
+  }
+  .play-hero-launch-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .play-section-title {

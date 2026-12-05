@@ -355,6 +355,32 @@ export async function fetchWebRtcConfig() {
   return res.json();
 }
 
+export async function disconnectAllHostSessions() {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    ...getCsrfHeaders(),
+  };
+  let res = await fetch('/api/webrtc/disconnect-all', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: '{}',
+  });
+  if (res.status === 404) {
+    res = await fetch('/api/apps/close', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: '{}',
+    });
+  }
+  if (!res.ok) {
+    throw new Error(`Disconnect all failed (${res.status})`);
+  }
+  return res.json().catch(() => ({ status: true }));
+}
+
 export class WebRtcStreamSession {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;

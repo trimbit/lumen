@@ -3633,6 +3633,32 @@ namespace stream {
       return session;
     }
 
+    std::vector<running_session_summary_t> list_running_sessions() {
+      std::vector<running_session_summary_t> out;
+      std::lock_guard lg {g_active_sessions_mutex};
+      out.reserve(g_active_sessions.size());
+      for (auto *session : g_active_sessions) {
+        if (!session) {
+          continue;
+        }
+        const auto st = session->state.load(std::memory_order_acquire);
+        if (st != state_e::RUNNING && st != state_e::STARTING) {
+          continue;
+        }
+        out.push_back(running_session_summary_t {
+          .client_name = session->client_name,
+          .client_address = session->client_address,
+          .transport = session->webrtc ? "webrtc" : "moonlight",
+          .width = session->config.monitor.width,
+          .height = session->config.monitor.height,
+          .fps = session->config.monitor.framerate,
+          .scale = session->virtual_display_scale,
+          .total_bitrate_kbps = session->current_total_bitrate_kbps.load(std::memory_order_relaxed),
+        });
+      }
+      return out;
+    }
+
     std::optional<active_session_info_t> find_running_session_by_address(const std::string &normalized_address) {
       std::lock_guard lg {g_active_sessions_mutex};
       for (auto *session : g_active_sessions) {

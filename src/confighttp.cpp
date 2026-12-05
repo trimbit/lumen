@@ -61,6 +61,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "rtsp.h"
 #include "stream.h"
 #include "utility.h"
 #include "uuid.h"
@@ -1190,6 +1191,48 @@ namespace confighttp {
     const bool mic_enabled = config::audio.stream_mic;
     const bool clipboard_enabled = config::input.clipboard_sync && clipboard::available();
 
+    const int running_app_id = proc::proc.running();
+    std::string running_app_name;
+    if (running_app_id > 0) {
+      for (const auto &app : apps) {
+        try {
+          if (std::stoi(app.id) == running_app_id) {
+            running_app_name = app.name;
+            break;
+          }
+        } catch (...) {
+        }
+      }
+    }
+
+    const auto running_sessions = stream::session::list_running_sessions();
+    nlohmann::json sessions_json = nlohmann::json::array();
+    nlohmann::json active_resolution = nullptr;
+    for (const auto &s : running_sessions) {
+      sessions_json.push_back({
+        {"clientName", s.client_name},
+        {"address", s.client_address},
+        {"transport", s.transport},
+        {"width", s.width},
+        {"height", s.height},
+        {"fps", s.fps},
+        {"scale", s.scale},
+        {"bitrateKbps", s.total_bitrate_kbps},
+      });
+      if (active_resolution.is_null() && s.width > 0 && s.height > 0) {
+        active_resolution = {
+          {"width", s.width},
+          {"height", s.height},
+          {"fps", s.fps},
+          {"scale", s.scale},
+        };
+      }
+    }
+
+    const std::string host_name = !config::nvhttp.sunshine_name.empty() ?
+                                    config::nvhttp.sunshine_name :
+                                    platf::get_host_name();
+
     nlohmann::json capabilities {
       {"hidpiScale", true},
       {"localCursor", true},
@@ -1198,10 +1241,12 @@ namespace confighttp {
       {"mic", mic_enabled},
       {"clipboard", clipboard_enabled},
       {"fileTransfer", true},
+      {"disconnectAll", true},
     };
 
     nlohmann::json out {
       {"status", true},
+      {"hostName", host_name},
 #ifdef SUNSHINE_PLATFORM
       {"platform", SUNSHINE_PLATFORM},
 #else
@@ -1212,12 +1257,53 @@ namespace confighttp {
       {"displays", std::move(displays)},
       {"hostCursor", display_cursor},
       {"activeSessions", stream::total_active_session_count()},
+      {"runningAppId", running_app_id},
+      {"runningAppName", running_app_name},
+      {"sessions", std::move(sessions_json)},
+      {"activeResolution", std::move(active_resolution)},
       {"micEnabled", mic_enabled},
       {"clipboardEnabled", clipboard_enabled},
       {"defaultPacketsize", webrtc::kDefaultPacketsize},
       {"iceServers", std::move(ice_servers_json)},
       {"hasTurnRelay", has_turn_relay},
       {"capabilities", std::move(capabilities)},
+    };
+    send_response(response, out);
+  }
+
+  namespace {
+    int terminate_all_host_sessions() {
+      const int prev_count = stream::total_active_session_count();
+      rtsp_stream::terminate_sessions();
+      webrtc::terminate_sessions();
+      stream::clear_pending_host_sessions();
+      if (proc::proc.running() > 0) {
+        proc::proc.terminate();
+      }
+      display_device::revert_configuration();
+      platf::virtual_display_destroy();
+      return prev_count;
+    }
+  }  // namespace
+
+  void postWebRtcDisconnectAll(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+
+    print_req(request);
+
+    const int disconnected = terminate_all_host_sessions();
+    nlohmann::json out {
+      {"status", true},
+      {"disconnected", disconnected},
+      {"activeSessions", stream::total_active_session_count()},
     };
     send_response(response, out);
   }
@@ -2081,8 +2167,7 @@ namespace confighttp {
 
     print_req(request);
 
-    proc::proc.terminate();
-    webrtc::terminate_sessions();
+    terminate_all_host_sessions();
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
@@ -3514,6 +3599,7 @@ namespace confighttp {
     server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
     server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
+    server.resource["^/api/webrtc/disconnect-all$"]["POST"] = postWebRtcDisconnectAll;
     server.resource["^/api/files/config$"]["POST"] = setFileTransferConfig;
     server.resource["^/api/files/list$"]["GET"] = listFiles;
     server.resource["^/api/files/download$"]["GET"] = downloadFile;

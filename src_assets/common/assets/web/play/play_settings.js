@@ -620,7 +620,16 @@ export function computeWindowResolution(width, height, dpr = 1.0) {
   return { width: w, height: h };
 }
 
-export function resolveStreamDimensions(form, windowResolution) {
+export function resolveStreamDimensions(form, windowResolution, activeResolution = null) {
+  const activeW = Math.round(Number(activeResolution?.width) || 0) & ~1;
+  const activeH = Math.round(Number(activeResolution?.height) || 0) & ~1;
+  if (activeW >= 320 && activeH >= 240) {
+    return {
+      width: activeW,
+      height: activeH,
+      lockedToActive: true,
+    };
+  }
   if (form.resolution === 'window') {
     return {
       width: windowResolution?.width || 1920,
