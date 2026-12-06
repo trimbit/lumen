@@ -122,6 +122,27 @@ static inline bool macos_sck_fractional_pacer_should_accept(
   return true;
 }
 
+/**
+ * @brief Convert a ScreenCaptureKit / AVFoundation hardware presentation timestamp (in the
+ *        CMClockGetHostTimeClock() domain) to an age offset in nanoseconds relative to host_now_sec.
+ *
+ * Mirrors Foundation-Sunshine's Windows QPC formula:
+ *   frame_timestamp = steady_clock::now() - (host_clock_now - sample_pts)
+ *
+ * Returns 0 (fallback to steady_clock::now()) when @p pts_valid is false or the timestamp is
+ * outside [-5ms, +500ms] of host_now_sec (e.g. zero-based synthetic timestamps).
+ */
+static inline int64_t macos_sck_pts_age_ns(double host_now_sec, double sample_pts_sec, bool pts_valid) {
+  if (!pts_valid || !isfinite(host_now_sec) || !isfinite(sample_pts_sec)) {
+    return 0;
+  }
+  const double age_sec = host_now_sec - sample_pts_sec;
+  if (age_sec < -0.005 || age_sec > 0.500) {
+    return 0;
+  }
+  return (int64_t) llround(age_sec * 1000000000.0);
+}
+
 #ifdef __cplusplus
 }
 #endif

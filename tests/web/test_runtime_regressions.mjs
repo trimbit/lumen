@@ -9,6 +9,7 @@ import {
   buildOfferPayload,
   getOrCreateClientId,
   normalizeServerCapabilities,
+  resolveJitterBufferTarget,
   setCsrfHeadersProvider,
   waitForIceGathering,
 } from '../../src_assets/common/assets/web/play/webrtc_session.js';
@@ -36,6 +37,80 @@ test('WebRtcStreamSession enforces SCTP maxMessageSize & bufferedAmount on contr
   session.controlChannel.bufferedAmount = 2 * 1024 * 1024;
   assert.equal(session.sendControlJson({ type: 'idr' }), false);
   assert.equal(sent.length, 1);
+});
+
+test('resolveJitterBufferTarget elevates balanced buffer on zero-loss RTT spikes and holds for clean window', () => {
+  // Baseline clean 10ms RTT settles to 20ms after hold window.
+  let state = resolveJitterBufferTarget({
+    jitterMode: 'balanced',
+    lossPct: 0,
+    rttMs: 10,
+    jitterMs: 1,
+    baselineRttMs: null,
+    now: 1000,
+    cleanSinceMs: null,
+  });
+  assert.equal(state.nextBaselineRttMs, 10);
+  assert.equal(state.targetMs, null);
+
+  state = resolveJitterBufferTarget({
+    jitterMode: 'balanced',
+    lossPct: 0,
+    rttMs: 10,
+    jitterMs: 1,
+    baselineRttMs: state.nextBaselineRttMs,
+    now: 4100,
+    cleanSinceMs: state.nextCleanSinceMs,
+  });
+  assert.equal(state.targetMs, 20);
+
+  // Sudden Wi-Fi scan RTT spike (10ms -> 70ms) with 0% loss raises balanced target above 20ms.
+  const spike = resolveJitterBufferTarget({
+    jitterMode: 'balanced',
+    lossPct: 0,
+    rttMs: 70,
+    jitterMs: 1,
+    baselineRttMs: state.nextBaselineRttMs,
+    now: 4600,
+    cleanSinceMs: state.nextCleanSinceMs,
+  });
+  assert.ok(spike.targetMs >= 50 && spike.targetMs <= 60, `expected elevated target, got ${spike.targetMs}`);
+  assert.equal(spike.nextCleanSinceMs, null);
+
+  // Returning to 10ms RTT holds elevated buffer during the 3s clean window, then relaxes back to 20ms.
+  const recoverEarly = resolveJitterBufferTarget({
+    jitterMode: 'balanced',
+    lossPct: 0,
+    rttMs: 10,
+    jitterMs: 1,
+    baselineRttMs: spike.nextBaselineRttMs,
+    now: 5100,
+    cleanSinceMs: spike.nextCleanSinceMs,
+  });
+  assert.equal(recoverEarly.targetMs, null);
+
+  const recoverSettled = resolveJitterBufferTarget({
+    jitterMode: 'balanced',
+    lossPct: 0,
+    rttMs: 10,
+    jitterMs: 1,
+    baselineRttMs: recoverEarly.nextBaselineRttMs,
+    now: 8200,
+    cleanSinceMs: recoverEarly.nextCleanSinceMs,
+  });
+  assert.equal(recoverSettled.targetMs, 20);
+
+  // Ultra mode keeps 0ms when loss is 0% even on RTT spike.
+  const ultraSpike = resolveJitterBufferTarget({
+    jitterMode: 'ultra',
+    lossPct: 0,
+    rttMs: 70,
+    jitterMs: 1,
+    baselineRttMs: 10,
+    now: 4000,
+    cleanSinceMs: 500,
+  });
+  assert.equal(ultraSpike.targetMs, 0);
 });
 
 test('WebRtcStreamSession disconnect({ beacon: true }) uses keepalive fetch with CSRF header', async () => {

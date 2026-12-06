@@ -25,6 +25,63 @@ export const CLIPBOARD_FILE_OFFER_MIME = 'application/vnd.sunshine.file-offer+js
 const CLIPBOARD_OFFER_ID_RE = /^[0-9a-f]{64}$/;
 const CLIPBOARD_BLOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+export function resolveJitterBufferTarget({
+  jitterMode = 'ultra',
+  lossPct = 0,
+  rttMs = 0,
+  jitterMs = 0,
+  baselineRttMs = null,
+  now = 0,
+  cleanSinceMs = null,
+} = {}) {
+  let nextBaselineRttMs = baselineRttMs;
+  if (Number.isFinite(rttMs) && rttMs > 0) {
+    if (nextBaselineRttMs === null || !Number.isFinite(nextBaselineRttMs)) {
+      nextBaselineRttMs = rttMs;
+    } else if (rttMs < nextBaselineRttMs) {
+      nextBaselineRttMs = nextBaselineRttMs * 0.75 + rttMs * 0.25;
+    } else {
+      nextBaselineRttMs = nextBaselineRttMs * 0.95 + rttMs * 0.05;
+    }
+  }
+  const rttSpikeMs =
+    nextBaselineRttMs !== null && Number.isFinite(rttMs) && rttMs > nextBaselineRttMs
+      ? rttMs - nextBaselineRttMs
+      : 0;
+
+  let targetMs = null;
+  let nextCleanSinceMs = cleanSinceMs;
+
+  if (jitterMode === 'balanced') {
+    if (lossPct > 0) {
+      nextCleanSinceMs = null;
+      targetMs = Math.round(clamp(1.5 * rttMs + 15, 25, 60));
+    } else if (rttSpikeMs >= 15 || jitterMs >= 6) {
+      nextCleanSinceMs = null;
+      targetMs = Math.round(clamp(20 + rttSpikeMs * 0.6 + jitterMs * 2, 25, 60));
+    } else {
+      if (nextCleanSinceMs === null) {
+        nextCleanSinceMs = now;
+      }
+      if (now - nextCleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
+        targetMs = 20;
+      }
+    }
+  } else if (lossPct > 0) {
+    nextCleanSinceMs = null;
+    targetMs = Math.round(clamp(1.5 * rttMs, 12, 40));
+  } else {
+    if (nextCleanSinceMs === null) {
+      nextCleanSinceMs = now;
+    }
+    if (now - nextCleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
+      targetMs = 0;
+    }
+  }
+
+  return { targetMs, nextCleanSinceMs, nextBaselineRttMs };
+}
+
 export function parseClipboardFileOffer(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = typeof raw.id === 'string' ? raw.id : '';
@@ -551,6 +608,7 @@ export class WebRtcStreamSession {
     this.videoEl = videoEl;
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
+    this.baselineRttMs = null;
     this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
 
     const iceServers = Array.isArray(options.iceServers) ? options.iceServers : [];
@@ -1322,7 +1380,7 @@ export class WebRtcStreamSession {
       };
     }
 
-    this._updateJitterBufferTarget(lossPct, rttMs, now);
+    this._updateJitterBufferTarget(lossPct, rttMs, jitterMs, now);
 
     const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
     const videoWidth = this.videoEl?.videoWidth || videoInbound?.frameWidth || 0;
@@ -1377,7 +1435,7 @@ export class WebRtcStreamSession {
     }
   }
 
-  _updateJitterBufferTarget(lossPct, rttMs, now) {
+  _updateJitterBufferTarget(lossPct, rttMs, jitterMs, now) {
     const pc = this.pc;
     if (!pc) return;
     const videoReceiver = pc.getReceivers().find((r) => r.track?.kind === 'video');
@@ -1386,20 +1444,17 @@ export class WebRtcStreamSession {
     const hasPlayoutHint = 'playoutDelayHint' in videoReceiver;
     if (!hasJbTarget && !hasPlayoutHint) return;
 
-    let targetMs = null;
-    if (this.jitterMode === 'balanced') {
-      targetMs = lossPct > 0 ? Math.round(clamp(1.5 * rttMs + 15, 25, 60)) : 20;
-    } else if (lossPct > 0) {
-      this.cleanSinceMs = null;
-      targetMs = Math.round(clamp(1.5 * rttMs, 12, 40));
-    } else {
-      if (this.cleanSinceMs === null) {
-        this.cleanSinceMs = now;
-      }
-      if (now - this.cleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
-        targetMs = 0;
-      }
-    }
+    const { targetMs, nextCleanSinceMs, nextBaselineRttMs } = resolveJitterBufferTarget({
+      jitterMode: this.jitterMode,
+      lossPct,
+      rttMs,
+      jitterMs,
+      baselineRttMs: this.baselineRttMs,
+      now,
+      cleanSinceMs: this.cleanSinceMs,
+    });
+    this.cleanSinceMs = nextCleanSinceMs;
+    this.baselineRttMs = nextBaselineRttMs;
 
     if (targetMs !== null) {
       if (hasJbTarget) {

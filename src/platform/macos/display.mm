@@ -19,6 +19,7 @@
 #include "src/platform/macos/misc.h"
 #include "src/utility.h"
 #import "src/platform/macos/sc_capture.h"
+#include "src/platform/macos/sc_capture_pacing.h"
 
 // Avoid conflict between AVFoundation and libavutil both defining AVMediaType
 #define AVMediaType AVMediaType_FFmpeg
@@ -161,7 +162,16 @@ namespace platf {
 
     fill_img_geometry(img, new_pixel_buffer->buf);
     img->dirty_area_ratio = compute_dirty_area_ratio(sampleBuffer, img->width, img->height);
-    img->frame_timestamp = std::chrono::steady_clock::now();
+    const auto steady_now = std::chrono::steady_clock::now();
+    const CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
+    const CMTime sample_pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    const bool pts_valid = CMTIME_IS_NUMERIC(host_now) && CMTIME_IS_NUMERIC(sample_pts);
+    const int64_t age_ns = macos_sck_pts_age_ns(
+      pts_valid ? CMTimeGetSeconds(host_now) : 0.0,
+      pts_valid ? CMTimeGetSeconds(sample_pts) : 0.0,
+      pts_valid
+    );
+    img->frame_timestamp = steady_now - std::chrono::nanoseconds(age_ns);
 
     old_data_retainer = nullptr;
     return true;

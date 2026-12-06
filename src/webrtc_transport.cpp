@@ -359,6 +359,11 @@ namespace webrtc {
         if (!video_epoch_set_) {
           video_epoch_ = now;
           video_epoch_set_ = true;
+          video_epoch_steady_ns_.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+            std::memory_order_relaxed
+          );
+          video_epoch_ready_.store(true, std::memory_order_release);
         }
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - video_epoch_).count();
         const std::uint32_t rtp_ts = video_rtp_config_->startTimestamp +
@@ -1214,10 +1219,23 @@ namespace webrtc {
         }
         last_sr_time_ = now;
 
+        // Per RFC 3550 §6.4.1, RTCP SR's RTP timestamp must correspond to the exact same instant
+        // as its NTP timestamp. Compute it from the shared video_epoch_ instead of reusing the
+        // older capture-time last_rtp_ts (which lagged by variable encode + pacer delay).
+        const auto ntp_now = current_ntp_timestamp();
+        std::uint32_t sr_rtp_ts = last_rtp_ts;
+        if (video_rtp_config_ && video_epoch_ready_.load(std::memory_order_acquire)) {
+          const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+          const auto epoch_ns = video_epoch_steady_ns_.load(std::memory_order_relaxed);
+          const auto elapsed_us = std::max<std::int64_t>(0, (now_ns - epoch_ns) / 1000);
+          sr_rtp_ts = video_rtp_config_->startTimestamp +
+                      static_cast<std::uint32_t>((static_cast<std::uint64_t>(elapsed_us) * 90ULL) / 1000ULL);
+        }
+
         auto sr = build_rtcp_sender_report(
           cfg_.video_ssrc,
-          current_ntp_timestamp(),
-          last_rtp_ts,
+          ntp_now,
+          sr_rtp_ts,
           sr_packet_count_,
           sr_octet_count_
         );
@@ -1381,6 +1399,8 @@ namespace webrtc {
       std::shared_ptr<rtc::RtpPacketizer> packetizer_;
       bool video_epoch_set_ = false;
       std::chrono::steady_clock::time_point video_epoch_ {};
+      std::atomic<bool> video_epoch_ready_ {false};
+      std::atomic<std::int64_t> video_epoch_steady_ns_ {0};
 
       void resize_loop() {
         platf::set_thread_name("webrtc::resize");

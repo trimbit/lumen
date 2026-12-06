@@ -233,4 +233,23 @@ TEST(MacosSckPacing, FractionalPacerHitsExactTargetRateAndReanchorsAfterIdle) {
     }
   }
 }
+
+TEST(MacosSckPacing, HardwarePtsAgeRemovesCallbackSchedulingJitter) {
+  // Normal host-clock PTS: callback ran 6.18ms after hardware presentation.
+  EXPECT_EQ(macos_sck_pts_age_ns(100.00618, 100.00000, true), 6'180'000LL);
+
+  // Two frames 8.333ms apart in hardware PTS with asymmetric callback delays (6.18ms vs 0.0ms)
+  // yield exact 8.333ms spacing when subtracting age_ns from steady_clock::now().
+  const int64_t age0 = macos_sck_pts_age_ns(100.00618, 100.00000, true);
+  const int64_t age1 = macos_sck_pts_age_ns(100.00833, 100.00833, true);
+  const int64_t ts0 = 100'006'180'000LL - age0;
+  const int64_t ts1 = 100'008'330'000LL - age1;
+  EXPECT_EQ(ts1 - ts0, 8'330'000LL);
+
+  // Small negative clock rounding (within -5ms) is preserved; invalid/zero-based PTS falls back to 0.
+  EXPECT_EQ(macos_sck_pts_age_ns(100.0000, 100.0010, true), -1'000'000LL);
+  EXPECT_EQ(macos_sck_pts_age_ns(100.0, 0.008, true), 0LL);
+  EXPECT_EQ(macos_sck_pts_age_ns(100.0, 100.020, true), 0LL);
+  EXPECT_EQ(macos_sck_pts_age_ns(100.0, 99.995, false), 0LL);
+}
 #endif
