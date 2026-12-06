@@ -603,7 +603,15 @@ namespace webrtc {
     }
 
     const auto max_frag = static_cast<std::size_t>(std::clamp(cfg.packetsize, 512, 1200));
-    if (cfg.use_hevc) {
+    const video_codec_e resolved_codec =
+      (cfg.codec == video_codec_e::h264 && cfg.use_hevc) ? video_codec_e::hevc : cfg.codec;
+    if (resolved_codec == video_codec_e::av1) {
+      out.packetizer = std::make_shared<rtc::AV1RtpPacketizer>(
+        rtc::AV1RtpPacketizer::Packetization::TemporalUnit,
+        out.config,
+        max_frag
+      );
+    } else if (resolved_codec == video_codec_e::hevc) {
       out.packetizer = std::make_shared<rtc::H265RtpPacketizer>(
         rtc::NalUnit::Separator::StartSequence,
         out.config,

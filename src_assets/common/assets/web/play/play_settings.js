@@ -2,6 +2,55 @@ import { CURSOR_MODE_REMOTE, normalizeCursorMode } from './cursor_controller.js'
 
 export const PLAY_SETTINGS_STORAGE_KEY = 'lumen.play.settings.v1';
 export const HUD_POS_STORAGE_KEY = 'lumen.play.hudPos.v1';
+export const PLAY_SCENE_PRESETS_STORAGE_KEY = 'lumen.play.scenePresets.v1';
+export const BITRATE_MIN_MBPS = 1;
+export const BITRATE_MAX_MBPS = 500;
+export const VIDEO_FIT_MODES = ['contain', 'cover', 'fill'];
+
+export const BUILTIN_SCENE_PRESETS = [
+  {
+    id: 'lan_hd',
+    builtin: true,
+    i18nKey: 'play.preset_lan_hd',
+    patch: {
+      resolution: '2560x1440',
+      fps: 60,
+      bitrateMbps: 60,
+      codec: 'auto',
+      jitterMode: 'ultra',
+      enableAbr: false,
+      enableAdaptiveResolution: false,
+    },
+  },
+  {
+    id: 'esports_144',
+    builtin: true,
+    i18nKey: 'play.preset_esports_144',
+    patch: {
+      resolution: '2560x1440',
+      fps: 144,
+      bitrateMbps: 100,
+      codec: 'auto',
+      jitterMode: 'ultra',
+      enableAbr: false,
+      enableAdaptiveResolution: false,
+    },
+  },
+  {
+    id: 'mobile_saver',
+    builtin: true,
+    i18nKey: 'play.preset_mobile_saver',
+    patch: {
+      resolution: '1280x720',
+      fps: 60,
+      bitrateMbps: 6,
+      codec: 'auto',
+      jitterMode: 'balanced',
+      enableAbr: true,
+      enableAdaptiveResolution: true,
+    },
+  },
+];
 
 export const HIDPI_SCALE_OPTIONS = [
   { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
@@ -84,6 +133,7 @@ export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
     rendererMode: 'native',
     sharpness: 0.35,
     scaleMode: 'fit',
+    videoFitMode: 'contain',
     packetsize: 0,
     jitterMode: 'ultra',
     hostAudio: false,
@@ -137,13 +187,13 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   ) {
     out.fps = Math.round(saved.fps);
   }
-  if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= 1 && saved.bitrateMbps <= 150) {
-    out.bitrateMbps = saved.bitrateMbps;
+  if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= BITRATE_MIN_MBPS && saved.bitrateMbps <= BITRATE_MAX_MBPS) {
+    out.bitrateMbps = Math.round(saved.bitrateMbps);
   }
   if (typeof saved.scale === 'number' && saved.scale >= 1.0 && saved.scale <= 2.0) {
     out.scale = saved.scale;
   }
-  if (['auto', 'hevc', 'h264'].includes(saved.codec)) out.codec = saved.codec;
+  if (['auto', 'av1', 'hevc', 'h264'].includes(saved.codec)) out.codec = saved.codec;
   if (typeof saved.fullRange === 'boolean') out.fullRange = saved.fullRange;
   if (typeof saved.enableAbr === 'boolean') out.enableAbr = saved.enableAbr;
   if (typeof saved.enableAdaptiveResolution === 'boolean') out.enableAdaptiveResolution = saved.enableAdaptiveResolution;
@@ -161,6 +211,7 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
     out.sharpness = Math.round(saved.sharpness * 20) / 20;
   }
   if (['fit', 'native'].includes(saved.scaleMode)) out.scaleMode = saved.scaleMode;
+  if (VIDEO_FIT_MODES.includes(saved.videoFitMode)) out.videoFitMode = saved.videoFitMode;
   if (PACKETSIZE_OPTIONS.includes(saved.packetsize)) out.packetsize = saved.packetsize;
   if (['ultra', 'balanced'].includes(saved.jitterMode)) out.jitterMode = saved.jitterMode;
   if (typeof saved.hostAudio === 'boolean') out.hostAudio = saved.hostAudio;
@@ -683,7 +734,7 @@ export function mapHudModeToHudState(hudMode) {
 }
 
 export function buildConnectOptions(form, serverConfig, { width, height, iceServers, hasTurnRelay }) {
-  const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
+  const bitrateMbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(Number(form.bitrateMbps) || 20)));
   const fps = clampStreamFps(form.fps, DEFAULT_FPS);
   const caps = serverConfig?.capabilities || {};
   return {
@@ -869,4 +920,137 @@ export function computeKeyboardLift({
     return { liftY: -Math.min(needed, maxLift), needsFallbackTimer: false };
   }
   return { liftY: 0, needsFallbackTimer: false };
+}
+
+const SCENE_PRESET_KEYS = [
+  'resolution',
+  'customWidth',
+  'customHeight',
+  'fps',
+  'bitrateMbps',
+  'scale',
+  'codec',
+  'fullRange',
+  'jitterMode',
+  'enableAbr',
+  'enableAdaptiveResolution',
+  'videoFitMode',
+  'rendererMode',
+];
+
+export function normalizeCustomScenePresets(raw) {
+  if (!Array.isArray(raw)) return [];
+  const defaults = createDefaultPlayForm();
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    const name = String(item.name || '').trim().slice(0, 32);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const normalized = normalizePlaySettings(item.patch || {}, defaults);
+    const patch = {};
+    for (const k of SCENE_PRESET_KEYS) {
+      if (item.patch && Object.prototype.hasOwnProperty.call(item.patch, k)) {
+        patch[k] = normalized[k];
+      }
+    }
+    out.push({ id, name, builtin: false, patch });
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+export function loadCustomScenePresets({ storage } = {}) {
+  const store = resolveStorage(storage);
+  if (!store) return [];
+  try {
+    const raw = store.getItem(PLAY_SCENE_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    return normalizeCustomScenePresets(JSON.parse(raw));
+  } catch (_) {
+    return [];
+  }
+}
+
+export function saveCustomScenePresets(presets, { storage } = {}) {
+  const store = resolveStorage(storage);
+  if (!store) return false;
+  try {
+    store.setItem(PLAY_SCENE_PRESETS_STORAGE_KEY, JSON.stringify(normalizeCustomScenePresets(presets)));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+export function createScenePresetFromForm(name, form) {
+  const cleanName = String(name || '').trim().slice(0, 32);
+  if (!cleanName) return null;
+  const normalized = normalizePlaySettings(form);
+  const patch = {};
+  for (const k of SCENE_PRESET_KEYS) {
+    patch[k] = normalized[k];
+  }
+  return {
+    id: `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    builtin: false,
+    patch,
+  };
+}
+
+export function applyScenePresetToForm(form, preset, availableCodecs = null) {
+  if (!form || !preset?.patch) return form;
+  const merged = normalizePlaySettings({ ...form, ...preset.patch }, form);
+  for (const k of SCENE_PRESET_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(preset.patch, k)) {
+      form[k] = merged[k];
+    }
+  }
+  if (Array.isArray(availableCodecs) && form.codec !== 'auto' && !availableCodecs.includes(form.codec)) {
+    form.codec = 'auto';
+  }
+  return form;
+}
+
+export function deleteCustomScenePreset(presets, id) {
+  return (Array.isArray(presets) ? presets : []).filter((p) => p && p.id !== id);
+}
+
+export function exportFullPlayBackup({ form, customPresets = [], hudConfig = null, customButtons = null } = {}) {
+  return {
+    schema: 'lumen-play-backup',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    settings: normalizePlaySettings(form),
+    scenePresets: normalizeCustomScenePresets(customPresets),
+    hudConfig: hudConfig && typeof hudConfig === 'object' ? JSON.parse(JSON.stringify(hudConfig)) : null,
+    customButtons: customButtons && typeof customButtons === 'object' ? JSON.parse(JSON.stringify(customButtons)) : null,
+  };
+}
+
+export function parseFullPlayBackup(rawInput) {
+  let obj = rawInput;
+  if (typeof rawInput === 'string') {
+    try {
+      obj = JSON.parse(rawInput);
+    } catch (_) {
+      return { ok: false, error: 'invalid_json', data: null };
+    }
+  }
+  if (!obj || typeof obj !== 'object' || obj.schema !== 'lumen-play-backup') {
+    return { ok: false, error: 'invalid_schema', data: null };
+  }
+  return {
+    ok: true,
+    error: null,
+    data: {
+      settings: obj.settings && typeof obj.settings === 'object' ? normalizePlaySettings(obj.settings) : null,
+      scenePresets: Array.isArray(obj.scenePresets) ? normalizeCustomScenePresets(obj.scenePresets) : null,
+      hudConfig: obj.hudConfig && typeof obj.hudConfig === 'object' ? obj.hudConfig : null,
+      customButtons: obj.customButtons && typeof obj.customButtons === 'object' ? obj.customButtons : null,
+    },
+  };
 }

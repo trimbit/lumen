@@ -83,6 +83,10 @@ namespace webrtc {
   struct offer_video_info_t {
     bool present = false;
     std::string mid = "0";
+    int av1_pt = -1;
+    std::string av1_fmtp;
+    int av1_rtx_pt = -1;
+    bool av1_remb = false;
     int h265_pt = -1;
     int h265_rtx_pt = -1;
     bool h265_remb = false;
@@ -115,6 +119,7 @@ namespace webrtc {
     bool valid = false;
     bool has_video = false;
     bool has_audio = false;
+    int av1_pt = -1;
     int h265_pt = -1;
     int h264_pt = -1;
     int opus_pt = -1;

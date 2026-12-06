@@ -30,12 +30,34 @@ import {
   mapBrowserGamepadState,
 } from './moonlight_input.js';
 
-function getVideoContentRect(videoEl) {
+export function getVideoContentRect(videoEl, explicitFitMode = null) {
   const rect = videoEl.getBoundingClientRect();
   const vw = videoEl.videoWidth;
   const vh = videoEl.videoHeight;
   if (!vw || !vh || !rect.width || !rect.height) {
     return { left: rect.left, top: rect.top, width: rect.width || 1, height: rect.height || 1 };
+  }
+
+  let fitMode = explicitFitMode;
+  if (!fitMode) {
+    fitMode = videoEl.style?.objectFit || '';
+    if (!fitMode && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        fitMode = window.getComputedStyle(videoEl)?.objectFit || '';
+      } catch (_) {
+        fitMode = '';
+      }
+    }
+  }
+  const normalizedFit = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
+
+  if (normalizedFit === 'fill') {
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
   }
 
   const videoAspect = vw / vh;
@@ -45,7 +67,15 @@ function getVideoContentRect(videoEl) {
   let offsetX = 0;
   let offsetY = 0;
 
-  if (elemAspect > videoAspect) {
+  if (normalizedFit === 'cover') {
+    if (elemAspect > videoAspect) {
+      contentH = rect.width / videoAspect;
+      offsetY = (rect.height - contentH) / 2;
+    } else if (elemAspect < videoAspect) {
+      contentW = rect.height * videoAspect;
+      offsetX = (rect.width - contentW) / 2;
+    }
+  } else if (elemAspect > videoAspect) {
     contentW = rect.height * videoAspect;
     offsetX = (rect.width - contentW) / 2;
   } else if (elemAspect < videoAspect) {

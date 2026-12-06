@@ -112,10 +112,11 @@ function compileShader(gl, type, source) {
 }
 
 export class WebGlVideoRenderer {
-  constructor({ videoEl, canvasEl, sharpness = 0.35, onFallback }) {
+  constructor({ videoEl, canvasEl, sharpness = 0.35, fitMode = 'contain', onFallback }) {
     this.videoEl = videoEl;
     this.canvasEl = canvasEl;
     this.sharpness = Number(sharpness) || 0;
+    this.fitMode = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
     this.onFallback = onFallback || (() => {});
 
     this.gl = null;
@@ -316,6 +317,15 @@ export class WebGlVideoRenderer {
     this.renderOnce();
   }
 
+  setFitMode(fitMode) {
+    const next = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
+    if (this.fitMode === next) return;
+    this.fitMode = next;
+    this.layoutDirty = true;
+    this.syncSize(true);
+    this.renderOnce();
+  }
+
   syncSize(force = false) {
     if (!this.canvasEl || !this.videoEl) return;
     const vw = this.videoEl.videoWidth || 0;
@@ -340,10 +350,18 @@ export class WebGlVideoRenderer {
     let offsetX = 0;
     let offsetY = 0;
 
-    if (vw > 0 && vh > 0) {
+    if (vw > 0 && vh > 0 && this.fitMode !== 'fill') {
       const videoAspect = vw / vh;
       const elemAspect = rect.width / rect.height;
-      if (elemAspect > videoAspect) {
+      if (this.fitMode === 'cover') {
+        if (elemAspect > videoAspect) {
+          contentH = rect.width / videoAspect;
+          offsetY = (rect.height - contentH) / 2;
+        } else if (elemAspect < videoAspect) {
+          contentW = rect.height * videoAspect;
+          offsetX = (rect.width - contentW) / 2;
+        }
+      } else if (elemAspect > videoAspect) {
         contentW = rect.height * videoAspect;
         offsetX = (rect.width - contentW) / 2;
       } else if (elemAspect < videoAspect) {

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BITRATE_MAX_MBPS,
+  BUILTIN_SCENE_PRESETS,
   FPS_MAX,
   FPS_MIN,
   HIDPI_SCALE_OPTIONS,
   HUD_DOCK_EDGES,
   HUD_POS_STORAGE_KEY,
   PLAY_SETTINGS_STORAGE_KEY,
+  applyScenePresetToForm,
   applyServerCapabilitiesToForm,
   applySessionStats,
   buildConnectOptions,
@@ -20,19 +23,26 @@ import {
   computeWindowResolution,
   createDefaultPlayForm,
   createInitialStats,
+  createScenePresetFromForm,
+  deleteCustomScenePreset,
+  exportFullPlayBackup,
   formatScaleLabel,
   getViewportOrientation,
+  loadCustomScenePresets,
   loadHudPosition,
   loadPlaySettings,
   mapHudModeToHudState,
   normalizePlaySettings,
+  parseFullPlayBackup,
   resetStats,
   resolveHudPixelPosition,
   resolveStreamDimensions,
+  saveCustomScenePresets,
   saveHudPosition,
   savePlaySettings,
   snapScaleOption,
 } from '../../src_assets/common/assets/web/play/play_settings.js';
+import { getVideoContentRect } from '../../src_assets/common/assets/web/play/input_handler.js';
 
 function createMemoryStorage() {
   const map = new Map();
@@ -124,7 +134,7 @@ test('normalizePlaySettings validates ranges, rounds sharpness, migrates cursorM
   const rejected = normalizePlaySettings(
     {
       fps: 300,
-      bitrateMbps: 500,
+      bitrateMbps: 999,
       scale: 4.0,
       codec: 'vp9',
       customScreenMode: 99,
@@ -244,7 +254,7 @@ test('resolution, HiDPI logical preview, and buildConnectOptions respect capabil
 
   const form = createDefaultPlayForm();
   form.fps = 165;
-  form.bitrateMbps = 200; // clamped to 150
+  form.bitrateMbps = 700; // clamped to BITRATE_MAX_MBPS (500)
   form.scale = 1.5;
   form.useVdd = true;
   form.customScreenMode = 3;
@@ -266,9 +276,9 @@ test('resolution, HiDPI logical preview, and buildConnectOptions respect capabil
     },
     { width: 2560, height: 1440, iceServers: [{ urls: 'turn:example.com' }], hasTurnRelay: true }
   );
-  assert.equal(winBuilt.bitrateMbps, 150);
+  assert.equal(winBuilt.bitrateMbps, BITRATE_MAX_MBPS);
   assert.equal(winBuilt.options.fps, 165);
-  assert.equal(winBuilt.options.bitrateKbps, 150000);
+  assert.equal(winBuilt.options.bitrateKbps, BITRATE_MAX_MBPS * 1000);
   assert.equal(winBuilt.options.scale, 1.0);
   assert.equal(winBuilt.options.useVdd, true);
   assert.equal(winBuilt.options.customScreenMode, 3);
@@ -498,4 +508,76 @@ test('resolveStreamDimensions adopts active host session resolution without stre
   // Null or zero active resolution falls back cleanly to form/window resolution
   const normal = resolveStreamDimensions(formWindow, portraitWindow, null);
   assert.deepEqual(normal, { width: 1170, height: 2390 });
+});
+
+test('AV1 codec, 500Mbps cap, videoFitMode coordinate math, scene presets, and full backup roundtrip', () => {
+  const storage = createMemoryStorage();
+  const normalized = normalizePlaySettings({
+    codec: 'av1',
+    bitrateMbps: 300,
+    videoFitMode: 'cover',
+  });
+  assert.equal(normalized.codec, 'av1');
+  assert.equal(normalized.bitrateMbps, 300);
+  assert.equal(normalized.videoFitMode, 'cover');
+
+  const form = createDefaultPlayForm();
+  applyScenePresetToForm(form, BUILTIN_SCENE_PRESETS[1], ['hevc', 'h264']); // esports_144
+  assert.equal(form.fps, 144);
+  assert.equal(form.bitrateMbps, 100);
+  assert.equal(form.resolution, '2560x1440');
+
+  // Custom preset save/load/delete
+  form.codec = 'av1';
+  form.bitrateMbps = 250;
+  form.videoFitMode = 'fill';
+  const custom = createScenePresetFromForm('Ultra LAN', form);
+  assert.ok(custom && custom.name === 'Ultra LAN');
+  assert.equal(saveCustomScenePresets([custom], { storage }), true);
+  const loaded = loadCustomScenePresets({ storage });
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].patch.codec, 'av1');
+  assert.equal(loaded[0].patch.bitrateMbps, 250);
+  assert.equal(loaded[0].patch.videoFitMode, 'fill');
+
+  // Applying an AV1 preset on a host without AV1 gracefully falls back to auto
+  const formNoAv1 = createDefaultPlayForm();
+  applyScenePresetToForm(formNoAv1, loaded[0], ['hevc', 'h264']);
+  assert.equal(formNoAv1.codec, 'auto');
+  assert.equal(deleteCustomScenePreset(loaded, custom.id).length, 0);
+
+  // Full backup export/import roundtrip & invalid schema rejection
+  const backup = exportFullPlayBackup({
+    form,
+    customPresets: [custom],
+    hudConfig: { scale: 1.1 },
+    customButtons: { enabled: true },
+  });
+  const parsed = parseFullPlayBackup(JSON.stringify(backup));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.data.settings.bitrateMbps, 250);
+  assert.equal(parsed.data.scenePresets.length, 1);
+  assert.equal(parsed.data.hudConfig.scale, 1.1);
+  assert.equal(parseFullPlayBackup('{"schema":"other"}').ok, false);
+  assert.equal(parseFullPlayBackup('not json').ok, false);
+
+  // getVideoContentRect math across contain / cover / fill on a 16:9 stream in an ultrawide 2000x800 box
+  const mockVideo = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    style: { objectFit: 'contain' },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 2000, height: 800 }),
+  };
+  const rContain = getVideoContentRect(mockVideo, 'contain');
+  assert.ok(Math.abs(rContain.width - (800 * 16) / 9) < 0.5);
+  assert.ok(rContain.left > 280);
+  assert.equal(rContain.top, 0);
+
+  const rCover = getVideoContentRect(mockVideo, 'cover');
+  assert.equal(rCover.width, 2000);
+  assert.ok(Math.abs(rCover.height - (2000 * 9) / 16) < 0.5);
+  assert.ok(rCover.top < 0); // cropped top/bottom symmetrically
+
+  const rFill = getVideoContentRect(mockVideo, 'fill');
+  assert.deepEqual(rFill, { left: 0, top: 0, width: 2000, height: 800 });
 });

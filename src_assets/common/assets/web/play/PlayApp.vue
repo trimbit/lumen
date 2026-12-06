@@ -8,6 +8,7 @@
         :server-config="serverConfig"
         :apps="apps"
         :available-codecs="availableCodecs"
+        :custom-scene-presets="customScenePresets"
         :window-resolution="windowResolution"
         :logical-preview="logicalPreview"
         :local-cursor-supported="localCursorSupported"
@@ -23,6 +24,11 @@
         @load-config="loadConfig"
         @toggle-file-drawer="toggleFileDrawer"
         @toggle-hud-customizer="toggleHudCustomizer"
+        @apply-scene-preset="applyScenePreset"
+        @save-scene-preset="saveScenePreset"
+        @delete-scene-preset="removeScenePreset"
+        @export-full-backup="exportFullBackup"
+        @import-full-backup="importFullBackup"
         @clear-error="errorMsg = ''"
         @clear-warning="warningMsg = ''"
       />
@@ -208,6 +214,7 @@
         @open-hud-customizer="openHudCustomizer"
         @set-hud-state="setHudState"
         @send-host-combo="sendMacCombo"
+        @send-host-action="sendHostAction"
         @tap-key="tapKey"
         @disconnect="disconnectStream"
         @disconnect-all="disconnectAllSessions"
@@ -334,7 +341,10 @@ import {
 } from './hud_config.js';
 import { PlayClipboardController, isEditableElement } from './play_clipboard.js';
 import {
+  BITRATE_MAX_MBPS,
+  BITRATE_MIN_MBPS,
   STICKY_MOD_VKS,
+  applyScenePresetToForm,
   applyServerCapabilitiesToForm,
   applySessionStats,
   buildConnectOptions,
@@ -344,13 +354,19 @@ import {
   computeWindowResolution,
   createDefaultPlayForm,
   createInitialStats,
+  createScenePresetFromForm,
+  deleteCustomScenePreset,
+  exportFullPlayBackup,
   formatScaleLabel,
   getViewportOrientation,
+  loadCustomScenePresets,
   loadHudPosition,
   loadPlaySettings,
   mapHudModeToHudState,
+  parseFullPlayBackup,
   resetStats,
   resolveStreamDimensions,
+  saveCustomScenePresets,
   saveHudPosition,
   savePlaySettings,
   snapScaleOption,
@@ -679,7 +695,9 @@ watch(isPortraitSplitActive, () => {
 
 const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
-    return {};
+    return {
+      objectFit: form.videoFitMode || 'contain',
+    };
   }
   const vw = stats.videoWidth || negotiated.value?.width || 0;
   const vh = stats.videoHeight || negotiated.value?.height || 0;
@@ -766,6 +784,91 @@ watch(
   },
   { deep: true }
 );
+
+watch(
+  () => form.videoFitMode,
+  (mode) => {
+    if (webglRenderer) {
+      webglRenderer.setFitMode(mode || 'contain');
+    }
+  }
+);
+
+const customScenePresets = ref(loadCustomScenePresets());
+
+function applyScenePreset(preset) {
+  applyScenePresetToForm(form, preset, availableCodecs.value);
+  const label = preset?.builtin && preset?.i18nKey ? t(preset.i18nKey) : (preset?.name || '');
+  showHudToast(t('play.preset_applied_toast', { name: label }));
+}
+
+function saveScenePreset(name) {
+  const created = createScenePresetFromForm(name, form);
+  if (!created) return;
+  customScenePresets.value = [...customScenePresets.value, created];
+  saveCustomScenePresets(customScenePresets.value);
+  showHudToast(t('play.preset_saved_toast', { name: created.name }));
+}
+
+function removeScenePreset(id) {
+  const target = customScenePresets.value.find((p) => p.id === id);
+  customScenePresets.value = deleteCustomScenePreset(customScenePresets.value, id);
+  saveCustomScenePresets(customScenePresets.value);
+  if (target) {
+    showHudToast(t('play.preset_deleted_toast', { name: target.name }));
+  }
+}
+
+function exportFullBackup() {
+  const payload = exportFullPlayBackup({
+    form,
+    customPresets: customScenePresets.value,
+    hudConfig,
+    customButtons: customButtonsState,
+  });
+  try {
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `lumen-play-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showHudToast(t('play.backup_exported_toast'));
+  } catch (_) {
+    warningMsg.value = t('play.backup_import_failed');
+  }
+}
+
+function importFullBackup(rawText) {
+  const parsed = parseFullPlayBackup(rawText);
+  if (!parsed.ok || !parsed.data) {
+    warningMsg.value = t('play.backup_import_failed');
+    return;
+  }
+  const currentAppId = form.appid;
+  if (parsed.data.settings) {
+    Object.assign(form, parsed.data.settings);
+    form.appid = currentAppId;
+    applyServerCapabilitiesToForm(form, serverConfig);
+  }
+  if (parsed.data.scenePresets) {
+    customScenePresets.value = parsed.data.scenePresets;
+    saveCustomScenePresets(customScenePresets.value);
+  }
+  if (parsed.data.hudConfig) {
+    Object.assign(hudConfig, parsed.data.hudConfig);
+    saveHudConfig(hudConfig);
+  }
+  if (parsed.data.customButtons) {
+    Object.assign(customButtonsState, parsed.data.customButtons);
+    saveCustomButtonsState(customButtonsState);
+  }
+  showHudToast(t('play.backup_imported_toast'));
+}
 
 watch(
   () => [
@@ -1397,6 +1500,7 @@ function startRendererIfNeeded() {
     videoEl: videoRef.value,
     canvasEl: canvasRef.value,
     sharpness: form.sharpness,
+    fitMode: form.videoFitMode || 'contain',
     onFallback: (reason) => {
       webglActive.value = false;
       webglRenderer = null;
@@ -1559,7 +1663,7 @@ function commitLiveBitrate(nextMbps) {
     typeof nextMbps === 'number' && Number.isFinite(nextMbps)
       ? nextMbps
       : Number(liveBitrateMbps.value);
-  const mbps = Math.max(1, Math.min(150, Math.round(candidate || 20)));
+  const mbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(candidate || 20)));
   liveBitrateMbps.value = mbps;
   form.bitrateMbps = mbps;
   if (session?.setBitrate(mbps * 1000)) {
@@ -1715,6 +1819,12 @@ function tapKey(vk) {
 
 function sendMacCombo(modVks, keyVk, mask) {
   inputHandler?.sendKeyCombo(modVks, keyVk, mask);
+}
+
+function sendHostAction(action) {
+  if (session?.sendHostAction(action)) {
+    showHudToast(t('play.host_action_sent', { action }));
+  }
 }
 
 watch(

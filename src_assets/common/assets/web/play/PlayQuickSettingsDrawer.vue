@@ -81,8 +81,8 @@
         <input
           type="range"
           class="form-range"
-          min="1"
-          max="150"
+          :min="BITRATE_MIN_MBPS"
+          :max="BITRATE_MAX_MBPS"
           step="1"
           :value="liveBitrateMbps"
           @input="emit('update:liveBitrateMbps', Number($event.target.value))"
@@ -120,6 +120,35 @@
           <button type="button" class="play-chip" @click="emit('request-idr')">
             <RefreshCw :size="12" class="me-1" />IDR
           </button>
+        </div>
+        <div v-if="form.scaleMode !== 'native'" class="mt-2">
+          <div class="play-drawer-label">{{ $t('play.video_fit_mode') }}</div>
+          <div class="play-drawer-chips">
+            <button
+              type="button"
+              class="play-chip"
+              :class="{ active: (form.videoFitMode || 'contain') === 'contain' }"
+              @click="form.videoFitMode = 'contain'"
+            >
+              {{ $t('play.video_fit_contain') }}
+            </button>
+            <button
+              type="button"
+              class="play-chip"
+              :class="{ active: form.videoFitMode === 'cover' }"
+              @click="form.videoFitMode = 'cover'"
+            >
+              {{ $t('play.video_fit_cover') }}
+            </button>
+            <button
+              type="button"
+              class="play-chip"
+              :class="{ active: form.videoFitMode === 'fill' }"
+              @click="form.videoFitMode = 'fill'"
+            >
+              {{ $t('play.video_fit_fill') }}
+            </button>
+          </div>
         </div>
         <div v-if="webglActive" class="play-drawer-row mt-2">
           <span>{{ $t('play.sharpness') }}: <strong>{{ Math.round(form.sharpness * 100) }}%</strong></span>
@@ -303,17 +332,47 @@
         </div>
       </div>
 
-      <!-- Host Platform Shortcuts & Disconnect -->
+      <!-- Host Platform Shortcuts, Quick Actions & Disconnect -->
       <div class="play-drawer-section play-drawer-section-last">
+        <div class="play-drawer-label">{{ $t('play.host_quick_actions') }}</div>
         <div class="play-drawer-chips">
           <template v-if="isMacHost">
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa2], 0x20, 0x02)">
+              {{ $t('play.action_switch_ime') }}
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x20, 0x08)">⌘ Space</button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x09, 0x08)">⌘ Tab</button>
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b, 0xa4], 0x1b, 0x0c)">
+              {{ $t('play.action_force_quit') }}
+            </button>
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa2, 0x5b], 0x51, 0x0a)">
+              {{ $t('play.action_lock_screen') }}
+            </button>
           </template>
           <template v-else>
-            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x44, 0x08)">Win+D</button>
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x20, 0x08)">
+              {{ $t('play.action_switch_ime') }}
+            </button>
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x44, 0x08)">
+              {{ $t('play.action_show_desktop') }}
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa4], 0x09, 0x04)">Alt+Tab</button>
+            <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa2, 0xa0], 0x1b, 0x03)">
+              {{ $t('play.action_task_manager') }}
+            </button>
+            <button type="button" class="play-chip" @click="emit('send-host-action', 'lock')">
+              {{ $t('play.action_lock_screen') }}
+            </button>
           </template>
+          <button type="button" class="play-chip" @click="emit('send-host-action', 'wake_display')">
+            {{ $t('play.action_wake_display') }}
+          </button>
+          <button type="button" class="play-chip" @click="emit('send-host-action', 'sleep_display')">
+            {{ $t('play.action_sleep_display') }}
+          </button>
+          <button type="button" class="play-chip" @click="onConfirmSleepHost">
+            {{ $t('play.action_sleep_host') }}
+          </button>
           <button type="button" class="play-chip" @click="emit('tap-key', 0x1b)">Esc</button>
           <button type="button" class="play-chip" @click="emit('tap-key', 0x09)">Tab</button>
           <button type="button" class="play-chip play-chip-danger" @click="emit('disconnect')">
@@ -757,6 +816,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import {
   Activity,
   ArrowDown,
@@ -810,9 +870,15 @@ import {
   moveHudButtonToIndex,
   resolveAccentHex,
 } from './hud_config.js';
-import { HIDPI_SCALE_OPTIONS, formatScaleLabel } from './play_settings.js';
+import {
+  BITRATE_MAX_MBPS,
+  BITRATE_MIN_MBPS,
+  HIDPI_SCALE_OPTIONS,
+  formatScaleLabel,
+} from './play_settings.js';
 
-const BITRATE_QUICK_PRESETS = [8, 15, 25, 40, 80];
+const BITRATE_QUICK_PRESETS = [5, 10, 20, 40, 80, 150, 300];
+const { t } = useI18n();
 const SCALE_SHORTCUTS = [0.85, 1.0, 1.15];
 const OPACITY_SHORTCUTS = [0.45, 0.75, 0.95];
 const PANEL_OPACITY_SHORTCUTS = [0.4, 0.65, 0.82, 0.95];
@@ -901,6 +967,7 @@ const emit = defineEmits([
   'open-hud-customizer',
   'set-hud-state',
   'send-host-combo',
+  'send-host-action',
   'tap-key',
   'disconnect',
   'disconnect-all',
@@ -930,6 +997,15 @@ function setActiveTab(tabId) {
 function selectBitratePreset(mbps) {
   emit('update:liveBitrateMbps', mbps);
   emit('commit-live-bitrate', mbps);
+}
+
+function onConfirmSleepHost() {
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(t('play.action_sleep_confirm'))) {
+      return;
+    }
+  }
+  emit('send-host-action', 'sleep');
 }
 
 /* ---------- Embedded HUD Customization Helpers ---------- */

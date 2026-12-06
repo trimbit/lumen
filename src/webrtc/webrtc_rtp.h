@@ -285,8 +285,15 @@ namespace webrtc {
   using rtx_packet_cache_t = rtx_cache_t;
 
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
+  enum class video_codec_e {
+    h264 = 0,
+    hevc = 1,
+    av1 = 2,
+  };
+
   struct video_rtp_packetizer_config_t {
     bool use_hevc = false;
+    video_codec_e codec = video_codec_e::h264;
     std::uint32_t ssrc = 0;
     std::string cname;
     std::uint8_t payload_type = 96;

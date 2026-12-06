@@ -1161,6 +1161,9 @@ namespace confighttp {
     if (video::active_hevc_mode != 1) {
       codecs.push_back("hevc");
     }
+    if (video::active_av1_mode >= 2) {
+      codecs.push_back("av1");
+    }
     codecs.push_back("h264");
 
     nlohmann::json displays = nlohmann::json::array();

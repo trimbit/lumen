@@ -398,6 +398,7 @@ namespace webrtc {
         video_info.mid = media->mid();
 
         std::unordered_map<int, int> apt_to_rtx;
+        int best_av1_rank = -1;
         int best_h264_rank = -1;
         int fallback_h264_pt = -1;
         std::string fallback_h264_fmtp;
@@ -431,6 +432,30 @@ namespace webrtc {
             const int apt = parse_apt_from_fmtps(rm->fmtps);
             if (apt >= 0 && !apt_to_rtx.contains(apt)) {
               apt_to_rtx[apt] = pt;
+            }
+          } else if (iequals_ascii(rm->format, "AV1")) {
+            std::string joined_fmtp;
+            for (const auto &f : rm->fmtps) {
+              if (!joined_fmtp.empty()) {
+                joined_fmtp.push_back(';');
+              }
+              joined_fmtp += f;
+            }
+            const auto lower_fmtp = to_lower_ascii(joined_fmtp);
+            // Prefer Main 8-bit profile=0 (or default unspecified profile) over High/Professional profiles
+            // since standard SDR WebRTC streams emit 8-bit 4:2:0 AV1 Main.
+            int rank = 2;
+            if (lower_fmtp.find("profile=0") != std::string::npos) {
+              rank = 3;
+            } else if (lower_fmtp.find("profile=1") != std::string::npos ||
+                       lower_fmtp.find("profile=2") != std::string::npos) {
+              rank = 1;
+            }
+            if (rank > best_av1_rank) {
+              best_av1_rank = rank;
+              video_info.av1_pt = pt;
+              video_info.av1_fmtp = joined_fmtp;
+              video_info.av1_remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
             }
           } else if ((iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) && video_info.h265_pt < 0) {
             video_info.h265_pt = pt;
@@ -467,6 +492,9 @@ namespace webrtc {
           video_info.h264_fmtp = fallback_h264_fmtp;
         }
 
+        if (video_info.av1_pt >= 0 && apt_to_rtx.contains(video_info.av1_pt)) {
+          video_info.av1_rtx_pt = apt_to_rtx[video_info.av1_pt];
+        }
         if (video_info.h265_pt >= 0 && apt_to_rtx.contains(video_info.h265_pt)) {
           video_info.h265_rtx_pt = apt_to_rtx[video_info.h265_pt];
         }
@@ -531,6 +559,7 @@ namespace webrtc {
       out.valid = true;
       out.has_video = video_info.present;
       out.has_audio = audio_info.present;
+      out.av1_pt = video_info.av1_pt;
       out.h265_pt = video_info.h265_pt;
       out.h264_pt = video_info.h264_pt;
       out.opus_pt = audio_info.opus_pt;

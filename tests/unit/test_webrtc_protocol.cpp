@@ -383,6 +383,58 @@ TEST(WebRtcRtpTest, VideoPacketizerAndRtcpHandlerDispatchCallbacks) {
   const auto pkts = webrtc::packetize_video_frame(*h264.packetizer, 96u, 90000u, h264_au.data(), h264_au.size());
   EXPECT_FALSE(pkts.empty());
 
+  // Verify AV1 SDP inspection prefers Main profile=0 over High profile=1 and maps RTX apt= properly.
+  const std::string av1_sdp =
+    "v=0\r\n"
+    "o=- 1 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 47 48 45 46 102\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:0\r\n"
+    "a=recvonly\r\n"
+    "a=rtpmap:47 AV1/90000\r\n"
+    "a=fmtp:47 profile=1\r\n"
+    "a=rtpmap:48 rtx/90000\r\n"
+    "a=fmtp:48 apt=47\r\n"
+    "a=rtpmap:45 AV1/90000\r\n"
+    "a=fmtp:45 profile=0\r\n"
+    "a=rtcp-fb:45 goog-remb\r\n"
+    "a=rtpmap:46 rtx/90000\r\n"
+    "a=fmtp:46 apt=45\r\n"
+    "a=rtpmap:102 H264/90000\r\n"
+    "a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n";
+  const auto av1_res = webrtc::inspect_offer_sdp(av1_sdp);
+  EXPECT_TRUE(av1_res.valid);
+  EXPECT_EQ(av1_res.av1_pt, 45);
+  EXPECT_EQ(av1_res.h264_pt, 102);
+
+  rtc::Description av1_desc(av1_sdp, rtc::Description::Type::Offer);
+  webrtc::offer_video_info_t av1_video {};
+  webrtc::offer_audio_info_t av1_audio {};
+  webrtc::inspect_offer(av1_desc, av1_video, av1_audio);
+  EXPECT_EQ(av1_video.av1_pt, 45);
+  EXPECT_EQ(av1_video.av1_rtx_pt, 46);
+  EXPECT_TRUE(av1_video.av1_remb);
+
+  auto av1_pktzr = webrtc::create_video_rtp_packetizer(webrtc::video_rtp_packetizer_config_t {
+    .codec = webrtc::video_codec_e::av1,
+    .ssrc = 0x22334455u,
+    .cname = "lumen-av1",
+    .payload_type = 45u,
+    .packetsize = 1200,
+  });
+  ASSERT_TRUE(av1_pktzr.config != nullptr);
+  ASSERT_TRUE(av1_pktzr.packetizer != nullptr);
+  // Minimal Temporal Unit: TD OBU (0x12 0x00) + Sequence Header OBU (type=1, has_size=1, len=4) + Frame OBU (type=6, has_size=1, len=4)
+  const std::vector<std::uint8_t> av1_tu {
+    0x12, 0x00,
+    0x0A, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x32, 0x04, 0xAA, 0xBB, 0xCC, 0xDD
+  };
+  const auto av1_pkts = webrtc::packetize_video_frame(*av1_pktzr.packetizer, 45u, 90000u, av1_tu.data(), av1_tu.size());
+  EXPECT_FALSE(av1_pkts.empty());
+
   std::vector<std::uint16_t> got_nacks;
   int pli_count = 0;
   std::uint64_t got_remb = 0;

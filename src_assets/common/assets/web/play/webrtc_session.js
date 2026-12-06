@@ -1026,6 +1026,12 @@ export class WebRtcStreamSession {
     return this.sendControlJson({ type: 'switch_display', index: Number(index) });
   }
 
+  sendHostAction(action) {
+    const normalized = typeof action === 'string' ? action.trim() : '';
+    if (!normalized) return false;
+    return this.sendControlJson({ type: 'host_action', action: normalized });
+  }
+
   setHostCursor(enabled) {
     return this.sendControlJson({ type: 'set_host_cursor', enabled: Boolean(enabled) });
   }
