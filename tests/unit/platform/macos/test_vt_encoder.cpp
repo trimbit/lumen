@@ -1352,19 +1352,76 @@ TEST(VtEncoderUnit, ComputeJitWaitSchedulesJustBeforeHardwareCompletion) {
   // No wait when idle (in_flight == 0) or saturated (in_flight == 2) or fast encode (<= lead).
   EXPECT_EQ(video::vt::compute_jit_wait_us(0, 10'000, 10'000, 5'000, 10'000), 0);
   EXPECT_EQ(video::vt::compute_jit_wait_us(2, 10'000, 10'000, 5'000, 10'000), 0);
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 5'000, 2'000), 0);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 5'000, video::vt::kJitLeadUs), 0);
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, -1, -1, 10'000), 0);
 
-  // Transition 0->1: submitted at 10ms, svc_est=10ms, lead=2ms -> due at 18ms.
-  // At now=11ms -> wait 7ms; at now=18ms -> wait 0ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 7'000);
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 18'000, 10'000, 5'000, 10'000), 0);
+  // Transition 0->1: submitted at 10ms, svc_est=10ms, default lead=4ms -> due at 16ms.
+  // At now=11ms -> wait 5ms; at now=16ms -> wait 0ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 5'000);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 16'000, 10'000, 5'000, 10'000), 0);
 
-  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 28ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 7'500);
+  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 26ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 5'500);
 
   // Bounded by kMaxJitWaitUs (50ms).
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 0, 90'000), video::vt::kMaxJitWaitUs);
+}
+
+TEST(VtEncoderUnit, TagUntaggedYcbcrColorimetryOnlyTagsUntaggedPlanarBuffers) {
+  auto yuv444 = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
+  ASSERT_NE(yuv444.pb, nullptr);
+  EXPECT_TRUE(video::vt::tag_untagged_ycbcr_colorimetry(
+    yuv444.pb,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2
+  ));
+
+  auto check_str = [](CVPixelBufferRef pb, CFStringRef key, CFStringRef expected) {
+    CFTypeRef actual = CVBufferCopyAttachment(pb, key, nullptr);
+    ASSERT_NE(actual, nullptr);
+    EXPECT_TRUE(CFEqual(actual, expected));
+    CFRelease(actual);
+  };
+  check_str(yuv444.pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2);
+  check_str(yuv444.pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
+  check_str(yuv444.pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+
+  // Already-tagged buffer must not be overwritten.
+  EXPECT_FALSE(video::vt::tag_untagged_ycbcr_colorimetry(
+    yuv444.pb,
+    kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+    kCVImageBufferYCbCrMatrix_ITU_R_2020
+  ));
+  check_str(yuv444.pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2);
+
+  // Partially-tagged buffer (e.g. only YCbCrMatrix set) must also be preserved.
+  auto partial = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  ASSERT_NE(partial.pb, nullptr);
+  CVBufferSetAttachment(
+    partial.pb,
+    kCVImageBufferYCbCrMatrixKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVAttachmentMode_ShouldPropagate
+  );
+  EXPECT_FALSE(video::vt::tag_untagged_ycbcr_colorimetry(
+    partial.pb,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2
+  ));
+  check_str(partial.pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+
+  // Non-planar RGB buffer must never receive YCbCr attachments.
+  auto bgra = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_32BGRA);
+  ASSERT_NE(bgra.pb, nullptr);
+  EXPECT_FALSE(video::vt::tag_untagged_ycbcr_colorimetry(
+    bgra.pb,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2
+  ));
 }
 
 TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {

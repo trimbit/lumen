@@ -28,10 +28,28 @@ namespace video::vt {
   inline constexpr int kMaxInFlight = 2;
 
   /// Just-in-time lead window (microseconds) before estimated hardware completion to submit the 2nd frame.
-  inline constexpr int64_t kJitLeadUs = 2'000;
+  /// 4ms absorbs Apple Silicon M4 4K@100-120 high-bitrate frame-to-frame variance without starving the HW pipeline.
+  inline constexpr int64_t kJitLeadUs = 4'000;
 
   /// Upper bound on pre-pop JIT pacing wait (microseconds) so stall detection & shutdown remain responsive.
   inline constexpr int64_t kMaxJitWaitUs = 50'000;
+
+  /**
+   * @brief Tag an untagged planar YCbCr CVPixelBuffer with the encode session's colorimetry.
+   *
+   * ScreenCaptureKit leaves ColorPrimaries/TransferFunction/YCbCrMatrix unset on 4:4:4 (`444f`/`444v`)
+   * and SDR 10-bit (`xf20`/`xf44`) IOSurfaces, which forces VideoToolbox to insert a redundant ~3.5ms
+   * VTPixelTransfer pass per frame. Only tags planar buffers where all three attachments are absent,
+   * leaving already-tagged buffers (4:2:0 Rec.709, HDR PQ, HLG, Display P3) untouched.
+   *
+   * @return true if attachments were populated, false if the buffer was null, non-planar, or already tagged.
+   */
+  bool tag_untagged_ycbcr_colorimetry(
+    CVPixelBufferRef pixel_buffer,
+    CFStringRef primaries,
+    CFStringRef transfer,
+    CFStringRef matrix
+  );
 
   /**
    * @brief Update the hardware encode service-time EWMA (microseconds) from a completed non-IDR frame.

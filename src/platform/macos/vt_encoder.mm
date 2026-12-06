@@ -194,6 +194,33 @@ namespace video::vt {
     return std::min(wait_us, kMaxJitWaitUs);
   }
 
+  bool tag_untagged_ycbcr_colorimetry(
+    CVPixelBufferRef pixel_buffer,
+    CFStringRef primaries,
+    CFStringRef transfer,
+    CFStringRef matrix
+  ) {
+    if (!pixel_buffer || !primaries || !transfer || !matrix || !CVPixelBufferIsPlanar(pixel_buffer)) {
+      return false;
+    }
+    auto has_attachment = [pixel_buffer](CFStringRef key) {
+      if (CFTypeRef existing = CVBufferCopyAttachment(pixel_buffer, key, nullptr)) {
+        CFRelease(existing);
+        return true;
+      }
+      return false;
+    };
+    if (has_attachment(kCVImageBufferColorPrimariesKey) ||
+        has_attachment(kCVImageBufferTransferFunctionKey) ||
+        has_attachment(kCVImageBufferYCbCrMatrixKey)) {
+      return false;
+    }
+    CVBufferSetAttachment(pixel_buffer, kCVImageBufferColorPrimariesKey, primaries, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pixel_buffer, kCVImageBufferTransferFunctionKey, transfer, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, matrix, kCVAttachmentMode_ShouldPropagate);
+    return true;
+  }
+
   int resolve_ref_buffer_count(int video_format, int num_ref_frames) {
     if (video_format == 0) {
       // H.264 on Apple Silicon: 1 triggers all-IDR output, unset can stall M1 after initial IDR.
@@ -547,6 +574,9 @@ namespace video {
     bool is_hevc_ {false};
     bool is_hdr_ {false};
     bool is_hlg_ {false};
+    CFStringRef color_primaries_ {nullptr};
+    CFStringRef transfer_function_ {nullptr};
+    CFStringRef ycbcr_matrix_ {nullptr};
     int inject_ {0};  // 0 = none, 1 = H.264 SPS VUI, 2 = HEVC VPS/SPS VUI
     cbs::color_info_t color_info_ {};
     bool cbs_cached_ {false};
@@ -954,6 +984,15 @@ namespace video {
       ensure_attachment(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020);
       ensure_attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG);
       ensure_attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020);
+    } else {
+      // ScreenCaptureKit leaves CP/TF/YM unset on 4:4:4 (`444f`/`444v`) and SDR 10-bit
+      // (`xf20`/`xf44`) buffers; tagging session colorimetry avoids a ~3.5ms VTPixelTransfer pass.
+      vt::tag_untagged_ycbcr_colorimetry(
+        pixel_buffer,
+        impl_->color_primaries_,
+        impl_->transfer_function_,
+        impl_->ycbcr_matrix_
+      );
     }
 
     // Zero-copy Metal luminance analysis (completely bypassed when dynamic_hdr_session_ is disabled).
@@ -1411,6 +1450,9 @@ namespace video {
         matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
         break;
     }
+    impl->color_primaries_ = primaries;
+    impl->transfer_function_ = transfer;
+    impl->ycbcr_matrix_ = matrix;
     VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, transfer);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, matrix);
