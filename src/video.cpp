@@ -132,7 +132,11 @@ namespace video {
 
     double threshold = pixel_cap;
     if (bitrate_kbps > 0 && target_fps > 0.0) {
-      const double frame_budget_bytes = (static_cast<double>(bitrate_kbps) * 125.0) / target_fps;
+      // Clamp the reference framerate at 60 FPS so high-refresh sessions (120/144Hz) combined with
+      // moderate/low bitrates (e.g. 5 Mbps at 1440p) do not shrink the micro-motion ceiling below
+      // the inherent byte size of tiny UI spinners.
+      const double reference_fps = std::min(target_fps, 60.0);
+      const double frame_budget_bytes = (static_cast<double>(bitrate_kbps) * 125.0) / reference_fps;
       const double bitrate_cap = frame_budget_bytes * 0.20;
       threshold = std::min(threshold, bitrate_cap);
     }
@@ -245,10 +249,20 @@ namespace video {
       return;
     }
 
-    if (bytes <= micro_threshold_bytes) {
-      ++_consecutive_small_pframes;
-      if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
-        _bitstream_micro_idle = true;
+    // Once in bitstream micro-idle, probes run at 1-5 FPS so a tiny spinner accumulates a slightly
+    // larger delta per encoded frame. Use a 2x wake ceiling for hysteresis while still waking on the
+    // first substantial P-frame (scrolling, video playback, window switches).
+    const std::size_t wake_threshold_bytes = (micro_threshold_bytes <= (std::numeric_limits<std::size_t>::max() / 2)) ?
+                                               (micro_threshold_bytes * 2) :
+                                               micro_threshold_bytes;
+    const std::size_t effective_limit = _bitstream_micro_idle ? wake_threshold_bytes : micro_threshold_bytes;
+
+    if (bytes <= effective_limit) {
+      if (!_bitstream_micro_idle) {
+        ++_consecutive_small_pframes;
+        if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
+          _bitstream_micro_idle = true;
+        }
       }
     } else {
       const bool was_micro_idle = _bitstream_micro_idle;

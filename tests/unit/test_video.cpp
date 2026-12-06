@@ -742,3 +742,47 @@ TEST(DuplicateFramePacerTest, FullSurfaceTinyPframeSpinnerThrottlesAndWakesOnLar
   EXPECT_FALSE(pacer.is_bitstream_micro_idle());
   EXPECT_FALSE(pacer.should_throttle_real_frame(t_big + milliseconds(16), 1.0f, false));
 }
+
+TEST(DuplicateFramePacerTest, HighRefreshLowBitrateThresholdCoversMicroMotion) {
+  const auto threshold_1440p_144hz_5m = video::compute_micro_pframe_byte_threshold(2560, 1440, 5000, 144.0);
+  // 2560x1440 @ 144Hz + 5Mbps should stay near ~2KB (not crushed to ~868B by dividing by 144Hz)
+  // so ~1.3-1.5KB spinner P-frames still qualify for idle ramp-down.
+  EXPECT_GE(threshold_1440p_144hz_5m, 1800u);
+  EXPECT_LE(threshold_1440p_144hz_5m, 2300u);
+
+  // Very low bitrates still tighten the threshold proportionally.
+  const auto threshold_1440p_144hz_1m = video::compute_micro_pframe_byte_threshold(2560, 1440, 1000, 144.0);
+  EXPECT_EQ(threshold_1440p_144hz_1m, 512u);
+}
+
+TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOnLargeFrame) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 144);
+  video::duplicate_frame_pacer_t pacer {pacing};
+  const auto threshold = video::compute_micro_pframe_byte_threshold(2560, 1440, 5000, 144.0);
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  // Enter bitstream micro-idle with ~1400-byte spinner P-frames at 144Hz.
+  for (int i = 1; i <= 8; ++i) {
+    const auto now = t0 + milliseconds(i * 10);
+    pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
+    pacer.on_encoded_pframe_size(now, 1400, threshold, false, false);
+  }
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+
+  // After ramping down to 1 FPS probe, a slightly larger micro-delta (~1.5x threshold) stays idle.
+  const auto t_probe = t0 + milliseconds(12000);
+  pacer.on_frame_encoded(t_probe, true, false);
+  pacer.on_encoded_pframe_size(t_probe, threshold + threshold / 2, threshold, false, false);
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+  EXPECT_TRUE(pacer.should_throttle_real_frame(t_probe + milliseconds(50), 1.0f, false));
+
+  // A substantial visual change (>2x threshold) wakes immediately on the first probe.
+  const auto t_wake = t_probe + milliseconds(1000);
+  pacer.on_frame_encoded(t_wake, true, false);
+  pacer.on_encoded_pframe_size(t_wake, threshold * 2 + 100, threshold, false, false);
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake + milliseconds(10), 1.0f, false));
+}
