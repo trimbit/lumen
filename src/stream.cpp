@@ -305,6 +305,7 @@ namespace stream {
   class control_server_t {
   public:
     int bind(net::af_e address_family, std::uint16_t port) {
+      _host.reset();
       _host = net::host_create(address_family, _addr, port);
 
       return !(bool) _host;

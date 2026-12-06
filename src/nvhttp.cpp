@@ -31,6 +31,7 @@
 #include "clipboard_file_pull.h"
 #include "config.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
 #include "hdr_negotiation.h"
@@ -1901,19 +1902,35 @@ namespace nvhttp {
     http_server.config.port = port_http;
 
     auto accept_and_run = [&](auto *http_server) {
-      try {
-        std::string name = "nvhttp::" + std::to_string(http_server->config.port);
-        platf::set_thread_name(name);
-        http_server->start();
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling http_server->stop() from a different thread
-        if (shutdown_event->peek()) {
+      std::string name = "nvhttp::" + std::to_string(http_server->config.port);
+      platf::set_thread_name(name);
+
+      constexpr int max_bind_attempts = 11;
+      for (int attempt = 1; attempt <= max_bind_attempts; ++attempt) {
+        try {
+          http_server->start();
+          return;
+        } catch (boost::system::system_error &err) {
+          // It's possible the exception gets thrown after calling http_server->stop() from a different thread
+          if (shutdown_event->peek()) {
+            return;
+          }
+
+          if (err.code() == boost::asio::error::address_in_use && attempt < max_bind_attempts) {
+            BOOST_LOG(warning) << "HTTP server port ["sv << http_server->config.port
+                               << "] temporarily in use ("sv << err.what()
+                               << "), retrying ("sv << attempt << '/' << (max_bind_attempts - 1) << ')';
+            http_server->stop();
+            std::this_thread::sleep_for(300ms);
+            continue;
+          }
+
+          BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_http << "]: "sv << err.what();
+          int zero = 0;
+          lifetime::desired_exit_code.compare_exchange_strong(zero, 1);
+          shutdown_event->raise(true);
           return;
         }
-
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
       }
     };
     std::thread ssl {accept_and_run, &https_server};

@@ -102,3 +102,37 @@ TEST(ThreadSafeQueue, NoDiscardsBelowBound) {
   EXPECT_EQ(queue.overflow_count(), 0U);
   EXPECT_TRUE(queue.peek());
 }
+
+/**
+ * @brief shared_t::ref() must destroy the in-place object when the construct callback fails.
+ */
+TEST(ThreadSafeShared, DestroysObjectWhenConstructFails) {
+  int live_instances = 0;
+  int destruct_calls = 0;
+
+  struct tracked_t {
+    int *counter = nullptr;
+    ~tracked_t() {
+      if (counter) {
+        --(*counter);
+      }
+    }
+  };
+
+  auto shared = safe::make_shared<tracked_t>(
+    [&live_instances](tracked_t &obj) {
+      obj.counter = &live_instances;
+      ++live_instances;
+      return -1;
+    },
+    [&destruct_calls](tracked_t &) {
+      ++destruct_calls;
+    }
+  );
+
+  auto ref = shared.ref();
+  EXPECT_FALSE(ref);
+  EXPECT_EQ(live_instances, 0);
+  EXPECT_EQ(destruct_calls, 0);
+  EXPECT_FALSE(shared.has_ref());
+}

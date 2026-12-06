@@ -14,6 +14,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
 // local includes
 #include "clipboard.h"
 #include "confighttp.h"
@@ -41,11 +45,37 @@ void on_signal_forwarder(int sig) {
   signal_handlers.at(sig)();
 }
 
+#ifdef __APPLE__
+void on_signal_dispatch(void *ctx) {
+  on_signal_forwarder(static_cast<int>(reinterpret_cast<intptr_t>(ctx)));
+}
+#endif
+
 template<class FN>
 void on_signal(int sig, FN &&fn) {
   signal_handlers.emplace(sig, std::forward<FN>(fn));
 
+#ifdef __APPLE__
+  // On macOS, GCD signal sources (kqueue EVFILT_SIGNAL) deliver SIGINT/SIGTERM reliably
+  // on a regular worker thread regardless of thread signal masks, and avoid unsafe
+  // Boost.Log / mutex / AppKit calls inside a raw POSIX signal handler.
+  static std::vector<dispatch_source_t> signal_sources;
+  std::signal(sig, SIG_IGN);
+  dispatch_source_t src = dispatch_source_create(
+    DISPATCH_SOURCE_TYPE_SIGNAL,
+    static_cast<uintptr_t>(sig),
+    0,
+    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)
+  );
+  if (src) {
+    dispatch_set_context(src, reinterpret_cast<void *>(static_cast<intptr_t>(sig)));
+    dispatch_source_set_event_handler_f(src, on_signal_dispatch);
+    dispatch_resume(src);
+    signal_sources.push_back(src);
+  }
+#else
   std::signal(sig, on_signal_forwarder);
+#endif
 }
 
 std::map<std::string_view, std::function<int(const char *name, int argc, char **argv)>> cmd_to_func {
@@ -101,12 +131,14 @@ constexpr bool tray_is_enabled = true;
 constexpr bool tray_is_enabled = false;
 #endif
 
-void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) {
+void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event, bool tray_started) {
   bool run_loop = false;
 
   // Conditions that would require the main thread event loop
 #ifndef _WIN32
-  run_loop = tray_is_enabled && config::sunshine.system_tray;  // On Windows, tray runs in separate thread, so no main loop needed for tray
+  run_loop = tray_started;  // On Windows, tray runs in separate thread, so no main loop needed for tray
+#else
+  (void) tray_started;
 #endif
 
   if (!run_loop) {
@@ -116,10 +148,27 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
     return;
   }
 
+  if (shutdown_event->peek()) {
+    system_tray::end_tray();
+    return;
+  }
+
+  // Wake the blocking tray event loop whenever any background thread raises shutdown_event
+  // (e.g. fatal RTSP/HTTP bind error during startup), preventing a portless zombie process.
+  std::thread shutdown_watcher {[&shutdown_event]() {
+    platf::set_thread_name("shutdown_watch");
+    shutdown_event->view();
+    system_tray::end_tray();
+  }};
+
   // Main thread event loop
   BOOST_LOG(info) << "Starting main loop"sv;
-  while (system_tray::process_tray_events() == 0);
+  while (!shutdown_event->peek() && system_tray::process_tray_events() == 0);
   BOOST_LOG(info) << "Main loop has exited"sv;
+
+  shutdown_event->raise(true);
+  system_tray::end_tray();
+  shutdown_watcher.join();
 }
 
 int main(int argc, char *argv[]) {
@@ -427,7 +476,8 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-  if (tray_is_enabled && config::sunshine.system_tray) {
+  bool tray_started = false;
+  if (tray_is_enabled && config::sunshine.system_tray && !shutdown_event->peek()) {
     BOOST_LOG(info) << "Starting system tray"sv;
 #ifdef _WIN32
     // TODO: Windows has a weird bug where when running as a service and on the first Windows boot,
@@ -436,12 +486,13 @@ int main(int argc, char *argv[]) {
     // For now we will keep the Windows tray icon on a separate thread.
     // Ideally, we would run the system tray on the main thread for all platforms.
     system_tray::init_tray_threaded();
+    tray_started = true;
 #else
-    system_tray::init_tray();
+    tray_started = (system_tray::init_tray() == 0);
 #endif
   }
 
-  mainThreadLoop(shutdown_event);
+  mainThreadLoop(shutdown_event, tray_started);
 
   clipboard::stop();
   clipboard_deinit_guard.disable();

@@ -31,6 +31,7 @@
   #include <chrono>
   #include <csignal>
   #include <format>
+  #include <mutex>
   #include <string>
   #include <thread>
 
@@ -51,7 +52,9 @@ using namespace std::literals;
 
 // system_tray namespace
 namespace system_tray {
+  static std::mutex tray_state_mutex;
   static std::atomic tray_initialized = false;
+  static std::atomic tray_exit_requested = false;
 
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
     BOOST_LOG(info) << "Opening UI from system tray"sv;
@@ -193,18 +196,39 @@ namespace system_tray {
     }
   #endif
 
+    if (tray_exit_requested.load(std::memory_order_acquire)) {
+      BOOST_LOG(info) << "Skipping system tray creation because shutdown was already requested"sv;
+      return 1;
+    }
+
     if (tray_init(&tray) < 0) {
       BOOST_LOG(warning) << "Failed to create system tray"sv;
       return 1;
     }
 
     BOOST_LOG(info) << "System tray created"sv;
-    tray_initialized = true;
+    bool exit_immediately = false;
+    {
+      std::lock_guard lg {tray_state_mutex};
+      if (tray_exit_requested.load(std::memory_order_acquire)) {
+        exit_immediately = true;
+      } else {
+        tray_initialized.store(true, std::memory_order_release);
+      }
+    }
+    if (exit_immediately) {
+      tray_exit();
+      return 1;
+    }
     return 0;
   }
 
   int process_tray_events() {
-    if (!tray_initialized) {
+    if (tray_exit_requested.load(std::memory_order_acquire)) {
+      return -1;
+    }
+
+    if (!tray_initialized.load(std::memory_order_acquire)) {
       BOOST_LOG(error) << "System tray is not initialized"sv;
       return 1;
     }
@@ -214,8 +238,15 @@ namespace system_tray {
   }
 
   int end_tray() {
-    if (tray_initialized) {
-      tray_initialized = false;
+    bool should_exit = false;
+    {
+      std::lock_guard lg {tray_state_mutex};
+      tray_exit_requested.store(true, std::memory_order_release);
+      if (tray_initialized.exchange(false, std::memory_order_acq_rel)) {
+        should_exit = true;
+      }
+    }
+    if (should_exit) {
       tray_exit();
     }
     return 0;

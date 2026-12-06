@@ -75,8 +75,12 @@ namespace lifetime {
     int zero = 0;
     desired_exit_code.compare_exchange_strong(zero, exit_code);
 
-    // Raise SIGINT to start termination
+    // Raise SIGINT to start termination (process-directed on macOS so GCD signal sources receive it)
+#ifdef __APPLE__
+    kill(getpid(), SIGINT);
+#else
     std::raise(SIGINT);
+#endif
 
     // Termination will happen asynchronously, but the caller may
     // have wanted synchronous behavior.

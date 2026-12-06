@@ -482,8 +482,9 @@ namespace safe {
       std::lock_guard lg {_lock};
 
       if (!_count) {
-        new (_object_buf.data()) element_type;
-        if (_construct(*reinterpret_cast<element_type *>(_object_buf.data()))) {
+        auto *obj = new (_object_buf.data()) element_type;
+        if (_construct(*obj)) {
+          obj->~element_type();
           return ptr_t {nullptr};
         }
       }
@@ -513,7 +514,7 @@ namespace safe {
 
     std::array<std::uint8_t, sizeof(element_type)> _object_buf;
 
-    std::uint32_t _count;
+    std::uint32_t _count {0};
     std::mutex _lock;
   };
 

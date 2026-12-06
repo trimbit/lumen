@@ -53,6 +53,7 @@
 #include "confighttp.h"
 #include "crypto.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "web_files/web_files.h"
 #include "globals.h"
@@ -3764,21 +3765,37 @@ namespace confighttp {
     server.config.port = port_https;
 
     auto accept_and_run = [&](auto *server) {
-      try {
-        platf::set_thread_name("confighttp::tcp");
-        server->start([bind_address](unsigned short port) {
-          const auto url_host = bind_address.find(':') == std::string::npos ? bind_address : '[' + bind_address + ']';
-          BOOST_LOG(info) << "Configuration UI listening at [https://"sv << url_host << ':' << port << ']';
-        });
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling server->stop() from a different thread
-        if (shutdown_event->peek()) {
+      platf::set_thread_name("confighttp::tcp");
+
+      constexpr int max_bind_attempts = 11;
+      for (int attempt = 1; attempt <= max_bind_attempts; ++attempt) {
+        try {
+          server->start([bind_address](unsigned short port) {
+            const auto url_host = bind_address.find(':') == std::string::npos ? bind_address : '[' + bind_address + ']';
+            BOOST_LOG(info) << "Configuration UI listening at [https://"sv << url_host << ':' << port << ']';
+          });
+          return;
+        } catch (boost::system::system_error &err) {
+          // It's possible the exception gets thrown after calling server->stop() from a different thread
+          if (shutdown_event->peek()) {
+            return;
+          }
+
+          if (err.code() == boost::asio::error::address_in_use && attempt < max_bind_attempts) {
+            BOOST_LOG(warning) << "Configuration HTTPS server port ["sv << port_https
+                               << "] temporarily in use ("sv << err.what()
+                               << "), retrying ("sv << attempt << '/' << (max_bind_attempts - 1) << ')';
+            server->stop();
+            std::this_thread::sleep_for(300ms);
+            continue;
+          }
+
+          BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
+          int zero = 0;
+          lifetime::desired_exit_code.compare_exchange_strong(zero, 1);
+          shutdown_event->raise(true);
           return;
         }
-
-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
       }
     };
     std::thread tcp {accept_and_run, &server};

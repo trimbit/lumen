@@ -138,3 +138,17 @@ TEST_F(BindAddressTest, WildcardAddressFunction) {
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::IPV4), "0.0.0.0");
   ASSERT_EQ(net::af_to_any_address_string(net::af_e::BOTH), "::");
 }
+
+/**
+ * @brief Test that host_create returns nullptr cleanly (no SIGSEGV) when bind fails.
+ */
+TEST_F(BindAddressTest, HostCreateReturnsNullOnBindFailure) {
+  // Bind to an address that cannot exist locally so enet_host_create() fails reliably.
+  config::sunshine.bind_address = "192.0.2.1";
+  ENetAddress addr {};
+  auto host = net::host_create(net::af_e::IPV4, addr, 47999);
+  EXPECT_EQ(host.get(), nullptr);
+
+  // free_host must also tolerate nullptr defensively.
+  net::free_host(nullptr);
+}

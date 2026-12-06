@@ -25,6 +25,7 @@ extern "C" {
 #include "abr.h"
 #include "clipboard.h"
 #include "config.h"
+#include "entry_handler.h"
 #include "globals.h"
 #include "hdr_negotiation.h"
 #include "input.h"
@@ -423,16 +424,22 @@ namespace rtsp_stream {
       const auto bind_addr = boost::asio::ip::make_address(bind_addr_str, ec);
       if (ec) {
         BOOST_LOG(error) << "Invalid bind address: "sv << bind_addr_str << " - " << ec.message();
+        boost::system::error_code close_ec;
+        acceptor.close(close_ec);
         return -1;
       }
 
       acceptor.bind(tcp::endpoint(bind_addr, port), ec);
       if (ec) {
+        boost::system::error_code close_ec;
+        acceptor.close(close_ec);
         return -1;
       }
 
       acceptor.listen(4096, ec);
       if (ec) {
+        boost::system::error_code close_ec;
+        acceptor.close(close_ec);
         return -1;
       }
 
@@ -1252,10 +1259,33 @@ namespace rtsp_stream {
     server.map("ANNOUNCE"sv, &cmd_announce);
     server.map("PLAY"sv, &cmd_play);
 
+    const auto af = net::af_from_enum_string(config::sunshine.address_family);
+    const auto rtsp_port = net::map_port(rtsp_stream::RTSP_SETUP_PORT);
     boost::system::error_code ec;
-    if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
-      BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
-      shutdown_event->raise(true);
+    constexpr int max_bind_attempts = 11;
+    bool bound = false;
+    for (int attempt = 1; attempt <= max_bind_attempts; ++attempt) {
+      ec.clear();
+      if (server.bind(af, rtsp_port, ec) == 0) {
+        bound = true;
+        break;
+      }
+      if (ec != boost::asio::error::address_in_use || attempt == max_bind_attempts || shutdown_event->peek()) {
+        break;
+      }
+      BOOST_LOG(warning) << "RTSP server port ["sv << rtsp_port
+                         << "] temporarily in use ("sv << ec.message()
+                         << "), retrying ("sv << attempt << '/' << (max_bind_attempts - 1) << ')';
+      std::this_thread::sleep_for(300ms);
+    }
+
+    if (!bound) {
+      if (!shutdown_event->peek()) {
+        BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << rtsp_port << "], " << ec.message();
+        int zero = 0;
+        lifetime::desired_exit_code.compare_exchange_strong(zero, 1);
+        shutdown_event->raise(true);
+      }
 
       return;
     }
