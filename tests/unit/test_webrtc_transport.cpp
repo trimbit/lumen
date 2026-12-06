@@ -140,6 +140,90 @@ TEST(WebRtcTransportTest, DroppingUntilIdrGatingPreservesContiguousSequence) {
   EXPECT_FALSE(gate.dropping_until_idr());
 }
 
+TEST(WebRtcTransportTest, PacerBacklogUsesHeadOfLineAgeInsteadOfTightPacketCap) {
+  // Empty queue never triggers backlog even if caller passes a large duration.
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(0, 500ms));
+
+  // Freshly-enqueued 2K/4K IDR (~550 packets = ~616KB) must not self-trigger a backlog drop
+  // on the next 144Hz P-frame (6-7ms later) or while draining within the head-age budget.
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(550, 7ms));
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(550, 50ms));
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(550, 120ms));
+
+  // Sustained congestion where the head-of-line packet ages past 120ms triggers backlog.
+  EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(40, 121ms));
+  EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(550, 121ms));
+
+  // Extreme OOM-guard cap still bounds memory even if packets arrived in a single instant.
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(2048, 1ms));
+  EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(2049, 1ms));
+}
+
+TEST(WebRtcTransportTest, IdrRecoveryGateRetriesThrottledAndStalledRequestsWithoutDeadlock) {
+  webrtc::idr_recovery_gate_t gate(500ms);
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+
+  // Normal P-frame passes straight through.
+  const auto a0 = gate.evaluate(false, false, t0);
+  EXPECT_TRUE(a0.admit);
+  EXPECT_FALSE(a0.log_backlog_drop);
+  EXPECT_FALSE(a0.dispatch_idr);
+
+  // Backlog drop latches dropping_until_idr_ and requests an IDR (logging once).
+  const auto a1 = gate.evaluate(false, true, t0 + 7ms);
+  EXPECT_FALSE(a1.admit);
+  EXPECT_TRUE(a1.log_backlog_drop);
+  EXPECT_TRUE(a1.dispatch_idr);
+  EXPECT_TRUE(gate.dropping_until_idr());
+  EXPECT_TRUE(gate.idr_request_pending());
+
+  // Simulate request_idr_throttled() rejecting the dispatch inside the 300ms cooldown window.
+  gate.on_idr_dispatch_result(false, t0 + 7ms);
+  EXPECT_TRUE(gate.idr_request_pending());
+
+  // Subsequent P-frames keep retrying dispatch silently (without re-logging backlog drop).
+  const auto a2 = gate.evaluate(false, false, t0 + 14ms);
+  EXPECT_FALSE(a2.admit);
+  EXPECT_FALSE(a2.log_backlog_drop);
+  EXPECT_TRUE(a2.dispatch_idr);
+  gate.on_idr_dispatch_result(false, t0 + 14ms);
+  EXPECT_TRUE(gate.idr_request_pending());
+
+  // Once the throttle window expires and dispatch succeeds, subsequent P-frames wait quietly.
+  const auto a3 = gate.evaluate(false, false, t0 + 310ms);
+  EXPECT_FALSE(a3.admit);
+  EXPECT_FALSE(a3.log_backlog_drop);
+  EXPECT_TRUE(a3.dispatch_idr);
+  gate.on_idr_dispatch_result(true, t0 + 310ms);
+  EXPECT_FALSE(gate.idr_request_pending());
+
+  const auto a4 = gate.evaluate(false, false, t0 + 400ms);
+  EXPECT_FALSE(a4.admit);
+  EXPECT_FALSE(a4.log_backlog_drop);
+  EXPECT_FALSE(a4.dispatch_idr);
+
+  // If the in-flight IDR never arrives within retry_interval_ (500ms), retry automatically.
+  const auto a5 = gate.evaluate(false, false, t0 + 810ms);
+  EXPECT_FALSE(a5.admit);
+  EXPECT_FALSE(a5.log_backlog_drop);
+  EXPECT_TRUE(a5.dispatch_idr);
+  gate.on_idr_dispatch_result(true, t0 + 810ms);
+  EXPECT_FALSE(gate.idr_request_pending());
+
+  // Arrival of the IDR clears both dropping_until_idr_ and pending state.
+  const auto a6 = gate.evaluate(true, false, t0 + 820ms);
+  EXPECT_TRUE(a6.admit);
+  EXPECT_FALSE(a6.log_backlog_drop);
+  EXPECT_FALSE(a6.dispatch_idr);
+  EXPECT_FALSE(gate.dropping_until_idr());
+  EXPECT_FALSE(gate.idr_request_pending());
+
+  // Late failed dispatch notification after IDR arrival must not re-arm pending state.
+  gate.on_idr_dispatch_result(false, t0 + 821ms);
+  EXPECT_FALSE(gate.dropping_until_idr());
+  EXPECT_FALSE(gate.idr_request_pending());
+}
+
 TEST(WebRtcTransportTest, Rfc4588RtxEncapsulationAndCooldown) {
   const std::vector<std::uint8_t> payload {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
   auto orig = make_rtp_packet(96, true, 0x1234, 0xAABBCCDDu, 0x11223344u, payload);

@@ -159,6 +159,67 @@ namespace webrtc {
   };
 
   /**
+   * @brief Determine whether the WebRTC video pacer queue has accumulated sustained backlog.
+   *
+   * Evaluates the head-of-line packet's real queue age rather than a tight static packet count so
+   * freshly-enqueued 2K/4K IDR or scene-cut bursts drain smoothly without self-inflicted drops,
+   * while a genuinely stalled sender is still bounded by both head age and an OOM-guard packet cap.
+   */
+  [[nodiscard]] bool is_pacer_backlog_exceeded(
+    std::size_t queued_packets,
+    std::chrono::milliseconds head_age,
+    std::chrono::milliseconds max_head_age = std::chrono::milliseconds(120),
+    std::size_t max_queued_packets = 2048
+  ) noexcept;
+
+  /**
+   * @brief Decision returned by `idr_recovery_gate_t::evaluate`.
+   */
+  struct idr_gate_action_t {
+    bool admit = false;
+    bool log_backlog_drop = false;
+    bool dispatch_idr = false;
+  };
+
+  /**
+   * @brief Coordinates `frame_gate_t` with throttled IDR dispatch to prevent lost-wakeup stalls.
+   *
+   * Maintains the invariant that whenever `dropping_until_idr()` is true, an IDR request has either
+   * been dispatched recently or remains pending for automatic retry once the throttle window expires.
+   */
+  class idr_recovery_gate_t {
+  public:
+    explicit idr_recovery_gate_t(
+      std::chrono::milliseconds retry_interval = std::chrono::milliseconds(500)
+    ) noexcept:
+        retry_interval_ {retry_interval} {}
+
+    [[nodiscard]] idr_gate_action_t evaluate(
+      bool is_idr,
+      bool backlog_exceeded,
+      std::chrono::steady_clock::time_point now
+    ) noexcept;
+
+    void on_idr_dispatch_result(bool sent, std::chrono::steady_clock::time_point now) noexcept;
+    void require_idr(bool idr_already_requested, std::chrono::steady_clock::time_point now) noexcept;
+    void reset() noexcept;
+
+    [[nodiscard]] bool dropping_until_idr() const noexcept {
+      return gate_.dropping_until_idr();
+    }
+
+    [[nodiscard]] bool idr_request_pending() const noexcept {
+      return idr_request_pending_;
+    }
+
+  private:
+    frame_gate_t gate_;
+    std::chrono::milliseconds retry_interval_;
+    bool idr_request_pending_ = false;
+    std::chrono::steady_clock::time_point last_dispatched_at_ {};
+  };
+
+  /**
    * @brief WebRTC sink attached to a standard `stream::session_t`.
    */
   class session_sink_t {
