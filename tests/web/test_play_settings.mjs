@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  FPS_MAX,
+  FPS_MIN,
   HIDPI_SCALE_OPTIONS,
   HUD_DOCK_EDGES,
   HUD_POS_STORAGE_KEY,
@@ -9,6 +11,7 @@ import {
   applySessionStats,
   buildConnectOptions,
   clampHudRectPosition,
+  clampStreamFps,
   clampViewportPan,
   computeKeyboardLift,
   computeLogicalResolution,
@@ -61,7 +64,7 @@ test('normalizePlaySettings validates ranges, rounds sharpness, migrates cursorM
       resolution: '2560x1440',
       customWidth: 99999, // invalid -> default
       customHeight: 1440,
-      fps: 120,
+      fps: 75, // custom FPS within [15, 240]
       bitrateMbps: 85,
       scale: 1.5,
       codec: 'hevc',
@@ -94,7 +97,7 @@ test('normalizePlaySettings validates ranges, rounds sharpness, migrates cursorM
   assert.equal(normalized.resolution, '2560x1440');
   assert.equal(normalized.customWidth, defaults.customWidth);
   assert.equal(normalized.customHeight, 1440);
-  assert.equal(normalized.fps, 120);
+  assert.equal(normalized.fps, 75);
   assert.equal(normalized.bitrateMbps, 85);
   assert.equal(normalized.scale, 1.5);
   assert.equal(normalized.codec, 'hevc');
@@ -120,7 +123,7 @@ test('normalizePlaySettings validates ranges, rounds sharpness, migrates cursorM
   // Rejects out-of-range / bogus values cleanly
   const rejected = normalizePlaySettings(
     {
-      fps: 75,
+      fps: 300,
       bitrateMbps: 500,
       scale: 4.0,
       codec: 'vp9',
@@ -136,6 +139,11 @@ test('normalizePlaySettings validates ranges, rounds sharpness, migrates cursorM
     defaults
   );
   assert.equal(rejected.fps, defaults.fps);
+  assert.equal(normalizePlaySettings({ fps: 14 }, defaults).fps, defaults.fps);
+  assert.equal(normalizePlaySettings({ fps: 15 }, defaults).fps, 15);
+  assert.equal(normalizePlaySettings({ fps: 240 }, defaults).fps, 240);
+  assert.equal(normalizePlaySettings({ fps: 59.6 }, defaults).fps, 60);
+  assert.equal(normalizePlaySettings({ fps: '75' }, defaults).fps, defaults.fps);
   assert.equal(rejected.bitrateMbps, defaults.bitrateMbps);
   assert.equal(rejected.scale, defaults.scale);
   assert.equal(rejected.codec, defaults.codec);
@@ -153,11 +161,11 @@ test('loadPlaySettings / savePlaySettings and loadHudPosition / saveHudPosition 
   const storage = createMemoryStorage();
   const form = createDefaultPlayForm();
   form.bitrateMbps = 45;
-  form.fps = 144;
+  form.fps = 165;
   assert.equal(savePlaySettings(form, { storage }), true);
   const loaded = loadPlaySettings({ storage });
   assert.equal(loaded.bitrateMbps, 45);
-  assert.equal(loaded.fps, 144);
+  assert.equal(loaded.fps, 165);
 
   storage.setItem(PLAY_SETTINGS_STORAGE_KEY, '{corrupt json');
   const recovered = loadPlaySettings({ storage });
@@ -224,7 +232,18 @@ test('resolution, HiDPI logical preview, and buildConnectOptions respect capabil
   assert.equal(mapHudModeToHudState('collapsed'), 'compact');
   assert.equal(mapHudModeToHudState('expanded'), 'expanded');
 
+  assert.equal(clampStreamFps(75), 75);
+  assert.equal(clampStreamFps(165), 165);
+  assert.equal(clampStreamFps(10), FPS_MIN);
+  assert.equal(clampStreamFps(300), FPS_MAX);
+  assert.equal(clampStreamFps(59.6), 60);
+  assert.equal(clampStreamFps(''), 60);
+  assert.equal(clampStreamFps(Number.NaN), 60);
+  assert.equal(clampStreamFps(0), 60);
+  assert.equal(clampStreamFps(null), 60);
+
   const form = createDefaultPlayForm();
+  form.fps = 165;
   form.bitrateMbps = 200; // clamped to 150
   form.scale = 1.5;
   form.useVdd = true;
@@ -248,6 +267,7 @@ test('resolution, HiDPI logical preview, and buildConnectOptions respect capabil
     { width: 2560, height: 1440, iceServers: [{ urls: 'turn:example.com' }], hasTurnRelay: true }
   );
   assert.equal(winBuilt.bitrateMbps, 150);
+  assert.equal(winBuilt.options.fps, 165);
   assert.equal(winBuilt.options.bitrateKbps, 150000);
   assert.equal(winBuilt.options.scale, 1.0);
   assert.equal(winBuilt.options.useVdd, true);

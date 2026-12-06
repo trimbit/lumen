@@ -22,6 +22,9 @@ export const RESOLUTION_PRESETS = [
 ];
 
 export const FPS_OPTIONS = [30, 60, 90, 120, 144];
+export const FPS_MIN = 15;
+export const FPS_MAX = 240;
+export const DEFAULT_FPS = 60;
 export const PACKETSIZE_OPTIONS = [0, 1024, 1150, 1200, 1392];
 export const AUDIO_BITRATE_OPTIONS = [32, 48, 64, 96, 128, 192];
 export const AUDIO_PTIME_OPTIONS = [10, 20, 40];
@@ -49,6 +52,17 @@ export function formatScaleLabel(scale) {
   return matched ? matched.label : `${s.toFixed(2).replace(/\.?0+$/, '')}×`;
 }
 
+export function clampStreamFps(fps, fallback = DEFAULT_FPS) {
+  if (fps === '' || fps === null || fps === undefined || typeof fps === 'boolean') {
+    return fallback;
+  }
+  const n = Number(fps);
+  if (!Number.isFinite(n) || n <= 0) {
+    return fallback;
+  }
+  return Math.max(FPS_MIN, Math.min(FPS_MAX, Math.round(n)));
+}
+
 export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
   return {
     appid: 0,
@@ -56,7 +70,7 @@ export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
     resolution: '1920x1080',
     customWidth: 1920,
     customHeight: 1080,
-    fps: 60,
+    fps: DEFAULT_FPS,
     bitrateMbps: 20,
     scale: 1.0,
     codec: 'auto',
@@ -115,7 +129,14 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   if (typeof saved.customHeight === 'number' && saved.customHeight >= 360 && saved.customHeight <= 4320) {
     out.customHeight = saved.customHeight;
   }
-  if (FPS_OPTIONS.includes(saved.fps)) out.fps = saved.fps;
+  if (
+    typeof saved.fps === 'number' &&
+    Number.isFinite(saved.fps) &&
+    saved.fps >= FPS_MIN &&
+    saved.fps <= FPS_MAX
+  ) {
+    out.fps = Math.round(saved.fps);
+  }
   if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= 1 && saved.bitrateMbps <= 150) {
     out.bitrateMbps = saved.bitrateMbps;
   }
@@ -663,13 +684,14 @@ export function mapHudModeToHudState(hudMode) {
 
 export function buildConnectOptions(form, serverConfig, { width, height, iceServers, hasTurnRelay }) {
   const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
+  const fps = clampStreamFps(form.fps, DEFAULT_FPS);
   const caps = serverConfig?.capabilities || {};
   return {
     bitrateMbps,
     options: {
       width,
       height,
-      fps: form.fps,
+      fps,
       bitrateKbps: bitrateMbps * 1000,
       scale: caps.hidpiScale ? form.scale : 1.0,
       codec: form.codec,

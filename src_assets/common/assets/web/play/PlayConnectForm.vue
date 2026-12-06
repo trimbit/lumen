@@ -40,7 +40,7 @@
           <button type="button" class="btn-close" aria-label="Close" @click="emit('clear-warning')"></button>
         </div>
 
-        <form @submit.prevent="emit('submit')">
+        <form @submit.prevent="handleSubmit">
           <!-- Moonlight-style Top Host Status & Quick Launch Panel -->
           <div
             class="play-hero-panel mb-4"
@@ -190,9 +190,35 @@
             <!-- FPS -->
             <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-3' : 'col-md-4'">
               <label for="play-fps" class="form-label">{{ $t('play.fps') }}</label>
-              <select id="play-fps" class="form-select" v-model.number="form.fps" :disabled="connecting">
+              <select
+                id="play-fps"
+                class="form-select"
+                :value="customFpsMode ? 'custom' : form.fps"
+                :disabled="connecting"
+                @change="onFpsPresetChange"
+              >
                 <option v-for="fpsVal in FPS_OPTIONS" :key="fpsVal" :value="fpsVal">{{ fpsVal }} FPS</option>
+                <option value="custom">{{ $t('play.fps_custom') }}</option>
               </select>
+              <div v-if="customFpsMode" class="mt-2">
+                <div class="input-group input-group-sm">
+                  <input
+                    id="play-custom-fps"
+                    ref="customFpsInputRef"
+                    type="number"
+                    class="form-control"
+                    :min="FPS_MIN"
+                    :max="FPS_MAX"
+                    step="1"
+                    :aria-label="$t('play.custom_fps')"
+                    v-model.number="form.fps"
+                    :disabled="connecting"
+                    @blur="onCustomFpsBlur"
+                  />
+                  <span class="input-group-text">FPS</span>
+                </div>
+                <div class="form-text">{{ $t('play.custom_fps_range_hint', { min: FPS_MIN, max: FPS_MAX }) }}</div>
+              </div>
             </div>
 
             <!-- HiDPI Scale -->
@@ -636,7 +662,7 @@
               type="button"
               class="btn btn-outline-secondary"
               :disabled="connecting || disconnectingAll"
-              @click="emit('reset-defaults')"
+              @click="handleResetDefaults"
               :title="$t('play.reset_defaults')"
             >
               {{ $t('play.reset_defaults') }}
@@ -658,13 +684,16 @@
 </template>
 
 <script setup>
-import { computed } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { FolderUp, MonitorPlay, Play, Power, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import {
+  FPS_MAX,
+  FPS_MIN,
   FPS_OPTIONS,
   HIDPI_SCALE_OPTIONS,
   RESOLUTION_PRESETS,
   SHARPNESS_PRESETS,
+  clampStreamFps,
 } from './play_settings.js';
 
 const props = defineProps({
@@ -695,6 +724,49 @@ const emit = defineEmits([
 ]);
 
 const hasActiveSessions = computed(() => Number(props.serverConfig?.activeSessions || 0) > 0);
+const customFpsMode = ref(!FPS_OPTIONS.includes(Number(props.form.fps)));
+const customFpsInputRef = ref(null);
+
+watch(
+  () => props.form.fps,
+  (val) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0 && !FPS_OPTIONS.includes(n)) {
+      customFpsMode.value = true;
+    }
+  }
+);
+
+function onFpsPresetChange(event) {
+  const value = event.target.value;
+  if (value === 'custom') {
+    customFpsMode.value = true;
+    props.form.fps = clampStreamFps(props.form.fps);
+    nextTick(() => {
+      customFpsInputRef.value?.focus();
+      customFpsInputRef.value?.select();
+    });
+    return;
+  }
+  customFpsMode.value = false;
+  props.form.fps = clampStreamFps(Number(value));
+}
+
+function onCustomFpsBlur() {
+  props.form.fps = clampStreamFps(props.form.fps);
+}
+
+function handleSubmit() {
+  if (customFpsMode.value) {
+    onCustomFpsBlur();
+  }
+  emit('submit');
+}
+
+function handleResetDefaults() {
+  customFpsMode.value = false;
+  emit('reset-defaults');
+}
 
 const hostDisplayName = computed(() => {
   const name = String(props.serverConfig?.hostName || '').trim();
