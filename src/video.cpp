@@ -2414,6 +2414,9 @@ namespace video {
       bool counts_as_active_motion = true;
       bool current_dirty_was_micro = false;
       if (!requested_idr_frame || images->peek() || waiting_for_first_real_frame) {
+        if (!requested_idr_frame && !waiting_for_first_real_frame) {
+          session->wait_before_capture_pop(requested_idr_frame);
+        }
         if (auto img = images->pop(wait_timeout)) {
           const auto pop_now = std::chrono::steady_clock::now();
           input_active = is_user_input_active(pop_now);

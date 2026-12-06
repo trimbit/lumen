@@ -156,6 +156,44 @@ namespace video::vt {
     }
   }  // namespace
 
+  int64_t update_svc_ewma_us(int64_t prev_est_us, int64_t submit_us, int64_t prev_done_us, int64_t done_us) {
+    if (submit_us < 0 || done_us <= submit_us) {
+      return prev_est_us;
+    }
+    const int64_t start_us = std::max(submit_us, prev_done_us);
+    const int64_t svc_us = done_us - start_us;
+    if (svc_us <= 0 || svc_us >= 100'000) {
+      return prev_est_us;
+    }
+    if (prev_est_us <= 0) {
+      return svc_us;
+    }
+    return (prev_est_us * 4 + svc_us) / 5;
+  }
+
+  int64_t compute_jit_wait_us(
+    int in_flight,
+    int64_t now_us,
+    int64_t last_submit_us,
+    int64_t last_done_us,
+    int64_t svc_est_us,
+    int64_t jit_lead_us
+  ) {
+    if (in_flight != 1 || svc_est_us <= jit_lead_us) {
+      return 0;
+    }
+    const int64_t active_start_us = std::max(last_submit_us, last_done_us);
+    if (active_start_us < 0) {
+      return 0;
+    }
+    const int64_t due_us = active_start_us + svc_est_us - jit_lead_us;
+    const int64_t wait_us = due_us - now_us;
+    if (wait_us <= 0) {
+      return 0;
+    }
+    return std::min(wait_us, kMaxJitWaitUs);
+  }
+
   int resolve_ref_buffer_count(int video_format, int num_ref_frames) {
     if (video_format == 0) {
       // H.264 on Apple Silicon: 1 triggers all-IDR output, unset can stall M1 after initial IDR.
@@ -390,6 +428,8 @@ namespace video {
       void *channel_data;
       safe::mail_raw_t::queue_t<packet_t> packets;
       encode_session_t *owner {nullptr};
+      int64_t submit_us {-1};
+      bool requested_idr {false};
     };
 
     OSStatus set_vt_bool(VTCompressionSessionRef session, CFStringRef key, bool value) {
@@ -529,13 +569,17 @@ namespace video {
     // Never held across in_flight_cv_ waits, CompleteFrames, or Invalidate.
     std::mutex session_mtx_;
 
-    // Protects in_flight_, consecutive_timeouts_, force_idr_, idr_pending_, idr_requested_at_, max_in_flight_observed_.
+    // Protects in_flight_, consecutive_timeouts_, force_idr_, idr_pending_, idr_requested_at_,
+    // max_in_flight_observed_, and JIT service-time estimator fields.
     mutable std::mutex state_mtx_;
     std::condition_variable in_flight_cv_;
     static constexpr int kMaxConsecutiveTimeouts = 6;
     int in_flight_ {0};
     int max_in_flight_observed_ {0};
     int consecutive_timeouts_ {0};
+    int64_t svc_est_us_ {0};
+    int64_t last_submit_us_ {-1};
+    int64_t last_done_us_ {-1};
     bool force_idr_ {false};
     bool idr_pending_ {false};
     std::optional<std::chrono::steady_clock::time_point> idr_requested_at_;
@@ -581,11 +625,22 @@ namespace video {
       CMSampleBufferRef sample_buffer
     ) {
       auto *self = static_cast<impl_t *>(output_callback_refcon);
+      const auto done_tp = std::chrono::steady_clock::now();
+      const int64_t done_us = std::chrono::duration_cast<std::chrono::microseconds>(done_tp - self->start_time_).count();
       std::unique_ptr<frame_ctx_t> ctx(static_cast<frame_ctx_t *>(source_frame_refcon));
+      const int64_t submit_us = ctx ? ctx->submit_us : -1;
+      const bool requested_idr = ctx ? ctx->requested_idr : false;
+      bool valid_pframe_for_ewma = false;
 
       // Always release the in-flight slot on every exit path (including errors/drops/shutdown).
-      auto slot_guard = util::fail_guard([self]() {
+      auto slot_guard = util::fail_guard([self, submit_us, requested_idr, done_us, &valid_pframe_for_ewma]() {
         std::lock_guard<std::mutex> lk(self->state_mtx_);
+        if (valid_pframe_for_ewma && !requested_idr && submit_us >= 0) {
+          self->svc_est_us_ = vt::update_svc_ewma_us(self->svc_est_us_, submit_us, self->last_done_us_, done_us);
+        }
+        if (done_us > self->last_done_us_) {
+          self->last_done_us_ = done_us;
+        }
         if (self->in_flight_ > 0) {
           --self->in_flight_;
         }
@@ -630,6 +685,7 @@ namespace video {
       }
 
       const bool is_idr = is_sample_buffer_keyframe(sample_buffer);
+      valid_pframe_for_ewma = !is_idr;
 
       size_t len_at_offset = 0;
       size_t total_len = 0;
@@ -847,12 +903,16 @@ namespace video {
 
       do_idr = impl_->force_idr_;
       impl_->force_idr_ = false;
+
+      const auto submit_tp = std::chrono::steady_clock::now();
+      impl_->last_submit_us_ = std::chrono::duration_cast<std::chrono::microseconds>(submit_tp - impl_->start_time_).count();
     }
 
     // Monotonic wall-clock microsecond PTS so DataRateLimits measures true bitrate across
     // variable capture rates (e.g., 120Hz -> 60Hz -> 1Hz idle ramp-down).
     const auto now = std::chrono::steady_clock::now();
-    int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(now - impl_->start_time_).count();
+    const int64_t submit_us = std::chrono::duration_cast<std::chrono::microseconds>(now - impl_->start_time_).count();
+    int64_t pts_us = submit_us;
     if (pts_us <= impl_->last_pts_us_) {
       pts_us = impl_->last_pts_us_ + 1;
     }
@@ -918,6 +978,8 @@ namespace video {
       channel_data,
       packets,
       this,
+      submit_us,
+      do_idr,
     };
 
     VTEncodeInfoFlags info_flags = 0;
@@ -965,6 +1027,62 @@ namespace video {
     return impl_->fatal_error_.load(std::memory_order_acquire) ? -1 : 0;
   }
 
+  void vt_encode_session_t::wait_before_capture_pop(bool force_idr) {
+    if (!impl_ || force_idr ||
+        impl_->shutting_down_.load(std::memory_order_acquire) ||
+        impl_->fatal_error_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    std::unique_lock<std::mutex> lk(impl_->state_mtx_);
+    if (impl_->force_idr_) {
+      return;
+    }
+
+    // When saturated (in_flight == kMaxInFlight), wait briefly before popping `images` so
+    // captureThread keeps overwriting with the freshest frame instead of stalling with a stale one.
+    if (impl_->in_flight_ >= vt::kMaxInFlight) {
+      impl_->in_flight_cv_.wait_for(
+        lk,
+        std::chrono::microseconds(vt::kMaxJitWaitUs),
+        [&]() {
+          return impl_->in_flight_ < vt::kMaxInFlight ||
+                 impl_->force_idr_ ||
+                 impl_->shutting_down_.load(std::memory_order_acquire);
+        }
+      );
+    }
+
+    if (impl_->in_flight_ != 1 || impl_->force_idr_ ||
+        impl_->shutting_down_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - impl_->start_time_
+    ).count();
+    const int64_t wait_us = vt::compute_jit_wait_us(
+      impl_->in_flight_,
+      now_us,
+      impl_->last_submit_us_,
+      impl_->last_done_us_,
+      impl_->svc_est_us_
+    );
+    if (wait_us <= 0) {
+      return;
+    }
+
+    impl_->in_flight_cv_.wait_for(
+      lk,
+      std::chrono::microseconds(wait_us),
+      [&]() {
+        return impl_->in_flight_ == 0 ||
+               impl_->force_idr_ ||
+               impl_->shutting_down_.load(std::memory_order_acquire);
+      }
+    );
+  }
+
   void vt_encode_session_t::request_idr_frame() {
     if (!impl_) {
       return;
@@ -973,6 +1091,7 @@ namespace video {
     impl_->force_idr_ = true;
     impl_->idr_pending_ = true;
     impl_->idr_requested_at_ = std::chrono::steady_clock::now();
+    impl_->in_flight_cv_.notify_one();
   }
 
   void vt_encode_session_t::request_normal_frame() {
@@ -1051,6 +1170,14 @@ namespace video {
     }
     std::lock_guard<std::mutex> lk(impl_->state_mtx_);
     return impl_->max_in_flight_observed_;
+  }
+
+  int64_t vt_encode_session_t::estimated_svc_us() const {
+    if (!impl_) {
+      return 0;
+    }
+    std::lock_guard<std::mutex> lk(impl_->state_mtx_);
+    return impl_->svc_est_us_;
   }
 
   std::unique_ptr<vt_encode_session_t> make_vt_encode_session(

@@ -5,12 +5,16 @@
 #ifdef __APPLE__
   #include "../../../tests_common.h"
   #include "src/platform/macos/capture_guard.h"
+  #include "src/platform/macos/sc_capture_pacing.h"
 
   #include <atomic>
   #include <chrono>
+  #include <cmath>
   #include <future>
   #include <memory>
   #include <thread>
+  #include <utility>
+  #include <vector>
 
 namespace {
   /**
@@ -161,5 +165,72 @@ TEST(MacosCaptureGuard, DetachWaitsForInFlightCallback) {
 
   EXPECT_TRUE(backend_finished.load());
   EXPECT_EQ(guard.in_flight_count(), 0);
+}
+
+TEST(MacosSckPacing, NativeAndUnknownRefreshRatesUseZeroMinInterval) {
+  for (auto [target_fps, display_hz] : std::vector<std::pair<int, double>> {
+         {120, 120.0},
+         {120, 119.88},
+         {144, 144.0},
+         {60, 59.94},
+         {240, 144.0},
+         {120, 0.0},
+       }) {
+    const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
+    EXPECT_EQ(plan.mode, MACOS_SCK_PACING_NATIVE_ZERO) << "target=" << target_fps << " hz=" << display_hz;
+    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
+    EXPECT_EQ(plan.target_interval_ns, 0);
+  }
+}
+
+TEST(MacosSckPacing, IntegerDivisorsUseJitterSafeMinInterval) {
+  // 60 fps on 120 Hz: divisor=2, min_interval = 1.65 / 120 = 13.75 ms (between 1 and 2 jittered vblanks)
+  const auto plan_60_120 = macos_sck_resolve_pacing(60, 120.0);
+  EXPECT_EQ(plan_60_120.mode, MACOS_SCK_PACING_FIXED_DIVISOR);
+  EXPECT_GT(plan_60_120.min_interval_sec, 1.0 / 120.0);
+  EXPECT_LT(plan_60_120.min_interval_sec, 1.8 / 120.0);
+
+  // 30 fps on 60 Hz: divisor=2, min_interval = 1.65 / 60 = 27.5 ms
+  const auto plan_30_60 = macos_sck_resolve_pacing(30, 60.0);
+  EXPECT_EQ(plan_30_60.mode, MACOS_SCK_PACING_FIXED_DIVISOR);
+  EXPECT_NEAR(plan_30_60.min_interval_sec, 1.65 / 60.0, 1e-6);
+}
+
+TEST(MacosSckPacing, FractionalPacerHitsExactTargetRateAndReanchorsAfterIdle) {
+  // Simulate 90 fps on 120 Hz, 100 fps on 144 Hz, and 60 fps on 144 Hz across 10 seconds of vblanks.
+  for (auto [target_fps, display_hz] : std::vector<std::pair<int, double>> {
+         {90, 120.0},
+         {100, 144.0},
+         {60, 144.0},
+       }) {
+    const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
+    ASSERT_EQ(plan.mode, MACOS_SCK_PACING_FRACTIONAL) << "target=" << target_fps << " hz=" << display_hz;
+    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
+
+    macos_sck_fractional_pacer_t pacer;
+    macos_sck_fractional_pacer_reset(&pacer, plan.target_interval_ns, plan.tolerance_ns);
+
+    const int total_vblanks = static_cast<int>(display_hz * 10.0);
+    int accepted = 0;
+    for (int i = 0; i < total_vblanks; ++i) {
+      const int64_t now_ns = static_cast<int64_t>(std::llround((static_cast<double>(i) * 1e9) / display_hz));
+      if (macos_sck_fractional_pacer_should_accept(&pacer, now_ns)) {
+        ++accepted;
+      }
+    }
+    const double measured_fps = static_cast<double>(accepted) / 10.0;
+    EXPECT_NEAR(measured_fps, static_cast<double>(target_fps), 0.5)
+      << "target=" << target_fps << " hz=" << display_hz;
+
+    // After a 500ms idle gap, the first frame should be accepted and the immediate next vblank
+    // should respect pacing rather than bursting catch-up frames.
+    const int64_t after_idle_ns =
+      static_cast<int64_t>(std::llround((static_cast<double>(total_vblanks) * 1e9) / display_hz)) + 500'000'000LL;
+    EXPECT_TRUE(macos_sck_fractional_pacer_should_accept(&pacer, after_idle_ns));
+    const int64_t vblank_ns = static_cast<int64_t>(std::llround(1e9 / display_hz));
+    if (target_fps == 60 && display_hz == 144.0) {
+      EXPECT_FALSE(macos_sck_fractional_pacer_should_accept(&pacer, after_idle_ns + vblank_ns));
+    }
+  }
 }
 #endif

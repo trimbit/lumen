@@ -1328,4 +1328,81 @@ TEST(VtEncoderLive, NoUnsolicitedPeriodicIdrsForH264AndHevc) {
   }
 }
 
+TEST(VtEncoderUnit, ServiceTimeEwmaSeparatesPipelineQueueWait) {
+  // First valid sample initializes EWMA directly.
+  int64_t est = video::vt::update_svc_ewma_us(0, 10'000, -1, 20'000);
+  EXPECT_EQ(est, 10'000);
+
+  // Pipelined frame submitted at 18ms while previous finished at 20ms, finishes at 30ms:
+  // true HW service time is 30ms - max(18ms, 20ms) = 10ms, NOT 12ms.
+  est = video::vt::update_svc_ewma_us(est, 18'000, 20'000, 30'000);
+  EXPECT_EQ(est, 10'000);
+
+  // Smoothly adapts when HW service time shifts to 15ms: (10000*4 + 15000) / 5 = 11000.
+  est = video::vt::update_svc_ewma_us(est, 28'000, 30'000, 45'000);
+  EXPECT_EQ(est, 11'000);
+
+  // Outliers (>= 100ms) and invalid timestamps are ignored.
+  EXPECT_EQ(video::vt::update_svc_ewma_us(est, 50'000, 45'000, 200'000), est);
+  EXPECT_EQ(video::vt::update_svc_ewma_us(est, -1, 45'000, 55'000), est);
+  EXPECT_EQ(video::vt::update_svc_ewma_us(est, 50'000, 45'000, 50'000), est);
+}
+
+TEST(VtEncoderUnit, ComputeJitWaitSchedulesJustBeforeHardwareCompletion) {
+  // No wait when idle (in_flight == 0) or saturated (in_flight == 2) or fast encode (<= lead).
+  EXPECT_EQ(video::vt::compute_jit_wait_us(0, 10'000, 10'000, 5'000, 10'000), 0);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(2, 10'000, 10'000, 5'000, 10'000), 0);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 5'000, 2'000), 0);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, -1, -1, 10'000), 0);
+
+  // Transition 0->1: submitted at 10ms, svc_est=10ms, lead=2ms -> due at 18ms.
+  // At now=11ms -> wait 7ms; at now=18ms -> wait 0ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 7'000);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 18'000, 10'000, 5'000, 10'000), 0);
+
+  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 28ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 7'500);
+
+  // Bounded by kMaxJitWaitUs (50ms).
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 0, 90'000), video::vt::kMaxJitWaitUs);
+}
+
+TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {
+  auto buf = make_iosurface_pixel_buffer(1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  ASSERT_NE(buf.pb, nullptr);
+  fill_nv12_pattern(buf.pb, 1, true);
+
+  auto cfg = make_base_config(1920, 1080, 60, 15000, 1, 0);
+  auto device = std::make_unique<platf::vt_encode_device_t>();
+  device->colorspace = {video::colorspace_e::rec709, false, 8};
+
+  auto session = video::make_vt_encode_session(nullptr, video::videotoolbox, cfg, 1920, 1080, std::move(device));
+  ASSERT_NE(session, nullptr);
+  auto queue = make_isolated_packet_queue();
+
+  // Frame 1 is an IDR -> should NOT populate P-frame service-time EWMA.
+  session->request_idr_frame();
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 1, queue), 0);
+  ASSERT_NE(queue->pop(std::chrono::seconds(5)), nullptr);
+  EXPECT_EQ(session->estimated_svc_us(), 0);
+
+  // Frame 2 is a P-frame -> should populate estimated_svc_us() > 0.
+  session->request_normal_frame();
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 2, queue), 0);
+  ASSERT_NE(queue->pop(std::chrono::seconds(5)), nullptr);
+  EXPECT_GT(session->estimated_svc_us(), 0);
+  EXPECT_LT(session->estimated_svc_us(), 100'000);
+
+  // Force-IDR pre-pop hook must return immediately even when a frame was just submitted.
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 3, queue), 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  session->wait_before_capture_pop(true);
+  const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now() - t0
+  ).count();
+  EXPECT_LT(elapsed_us, 1'000);
+  ASSERT_NE(queue->pop(std::chrono::seconds(5)), nullptr);
+  EXPECT_EQ(session->flush(), 0);
+}
+
 #endif  // __APPLE__

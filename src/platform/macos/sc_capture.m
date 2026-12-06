@@ -4,10 +4,12 @@
  * @details Captures both video AND system audio using Apple's ScreenCaptureKit API.
  */
 #import "sc_capture.h"
+#import "sc_capture_pacing.h"
 
 // system includes
 #import <Block.h>
 #import <os/lock.h>
+#import <time.h>
 
 API_AVAILABLE(macos(12.3))
 @implementation SCCapture {
@@ -17,6 +19,9 @@ API_AVAILABLE(macos(12.3))
 
   /// ScreenCaptureKit deliveries that carried no image content and were not forwarded downstream.
   NSUInteger _idleSampleBuffersSkipped;
+
+  /// Phase-preserving fractional pacer used only when target FPS is a non-divisor of display Hz.
+  macos_sck_fractional_pacer_t _fractionalPacer;
 }
 
 + (BOOL)isAvailable {
@@ -81,9 +86,12 @@ API_AVAILABLE(macos(12.3))
         self.sourceWidth = self.frameWidth;
         self.sourceHeight = self.frameHeight;
 
-        // Create dispatch queues for video and audio processing
+        // Create dispatch queues for video and audio processing.
+        // Note: relative_priority must be in [QOS_MIN_RELATIVE_PRIORITY, 0]; positive values
+        // cause dispatch_queue_attr_make_with_qos_class to return NULL (silently falling back
+        // to default QoS). 0 is the highest relative priority within QOS_CLASS_USER_INTERACTIVE.
         dispatch_queue_attr_t qos = dispatch_queue_attr_make_with_qos_class(
-            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, DISPATCH_QUEUE_PRIORITY_HIGH);
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         self.videoQueue = dispatch_queue_create("dev.lizardbyte.sunshine.videoQueue", qos);
         self.audioQueue = dispatch_queue_create("dev.lizardbyte.sunshine.audioQueue", qos);
 
@@ -262,9 +270,42 @@ API_AVAILABLE(macos(12.3))
         captureDynamicRange = _captureDynamicRange;
         os_unfair_lock_unlock(&_stateLock);
 
+        double displayHz = 0.0;
+        CGDisplayModeRef currentMode = CGDisplayCopyDisplayMode(self.displayID);
+        if (currentMode) {
+            displayHz = CGDisplayModeGetRefreshRate(currentMode);
+            CFRelease(currentMode);
+        }
+        if (displayHz <= 0.0) {
+            for (NSScreen *screen in [NSScreen screens]) {
+                NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+                if (screenNumber && screenNumber.unsignedIntValue == self.displayID) {
+                    if (@available(macOS 12.0, *)) {
+                        displayHz = (double) screen.maximumFramesPerSecond;
+                    }
+                    break;
+                }
+            }
+        }
+
+        const macos_sck_pacing_plan_t pacingPlan = macos_sck_resolve_pacing(captureFrameRate, displayHz);
+        os_unfair_lock_lock(&_stateLock);
+        if (pacingPlan.mode == MACOS_SCK_PACING_FRACTIONAL) {
+            macos_sck_fractional_pacer_reset(&_fractionalPacer, pacingPlan.target_interval_ns, pacingPlan.tolerance_ns);
+        } else {
+            macos_sck_fractional_pacer_reset(&_fractionalPacer, 0, 0);
+        }
+        os_unfair_lock_unlock(&_stateLock);
+
         config.width = captureWidth;
         config.height = captureHeight;
-        config.minimumFrameInterval = CMTimeMake(1, captureFrameRate);
+        if (pacingPlan.mode == MACOS_SCK_PACING_FIXED_DIVISOR && pacingPlan.min_interval_sec > 0.0) {
+            config.minimumFrameInterval = CMTimeMakeWithSeconds(pacingPlan.min_interval_sec, 1000000);
+        } else {
+            // Use kCMTimeZero for native-rate capture (prevents vblank jitter drops on
+            // CGVirtualDisplay/CVDisplayLink) and for software-paced fractional rates.
+            config.minimumFrameInterval = kCMTimeZero;
+        }
         config.pixelFormat = capturePixelFormat;
         // The capture thread keeps a pool of images plus frames in flight through the encoder.
         // A queue shallower than that lets ScreenCaptureKit recycle buffers that are still
@@ -293,8 +334,11 @@ API_AVAILABLE(macos(12.3))
             NSLog(@"[SCCapture] HDR capture requested, but built without macOS 15 SDK; capturing SDR");
 #endif
         }
-        NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz",
-              captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate);
+        const char *pacingLabel = (pacingPlan.mode == MACOS_SCK_PACING_NATIVE_ZERO) ? "zero" :
+                                  (pacingPlan.mode == MACOS_SCK_PACING_FRACTIONAL) ? "fractional" : "divisor";
+        NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms)",
+              captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate,
+              displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0);
 
         // Enable audio capture - this is the key feature!
         if (self.captureAudio) {
@@ -454,6 +498,15 @@ API_AVAILABLE(macos(12.3))
                     return;
                 }
             }
+        }
+
+        os_unfair_lock_lock(&_stateLock);
+        const bool shouldForward = macos_sck_fractional_pacer_should_accept(
+            &_fractionalPacer,
+            (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        os_unfair_lock_unlock(&_stateLock);
+        if (!shouldForward) {
+            return;
         }
 
         // ScreenCaptureKit HLG quirk (macOS 26 Apple Silicon): SCK applies the HLG OETF accurately

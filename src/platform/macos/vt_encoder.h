@@ -27,6 +27,34 @@ namespace video::vt {
   /// Maximum concurrent frames allowed inside VTCompressionSession before backpressure wait.
   inline constexpr int kMaxInFlight = 2;
 
+  /// Just-in-time lead window (microseconds) before estimated hardware completion to submit the 2nd frame.
+  inline constexpr int64_t kJitLeadUs = 2'000;
+
+  /// Upper bound on pre-pop JIT pacing wait (microseconds) so stall detection & shutdown remain responsive.
+  inline constexpr int64_t kMaxJitWaitUs = 50'000;
+
+  /**
+   * @brief Update the hardware encode service-time EWMA (microseconds) from a completed non-IDR frame.
+   *
+   * Uses max(submit_us, prev_done_us) as the effective hardware start time so pipelined queue wait
+   * does not inflate the hardware service-time estimate.
+   */
+  int64_t update_svc_ewma_us(int64_t prev_est_us, int64_t submit_us, int64_t prev_done_us, int64_t done_us);
+
+  /**
+   * @brief Compute the just-in-time wait duration (microseconds) before popping & submitting the 2nd frame.
+   *
+   * Returns 0 unless exactly one frame is in-flight and estimated hardware service time exceeds jit_lead_us.
+   */
+  int64_t compute_jit_wait_us(
+    int in_flight,
+    int64_t now_us,
+    int64_t last_submit_us,
+    int64_t last_done_us,
+    int64_t svc_est_us,
+    int64_t jit_lead_us = kJitLeadUs
+  );
+
   /**
    * @brief Resolve the VTCompressionPropertyKey_ReferenceBufferCount value for a codec.
    *
@@ -133,6 +161,7 @@ namespace video {
     );
 
     int flush() override;
+    void wait_before_capture_pop(bool force_idr) override;
 
     void request_idr_frame() override;
     void request_normal_frame() override;
@@ -148,6 +177,9 @@ namespace video {
 
     /// Peak concurrent in-flight frame count observed during this session.
     int max_in_flight_observed() const;
+
+    /// Current EWMA estimate of hardware encode service time in microseconds (0 before first non-IDR).
+    int64_t estimated_svc_us() const;
 
   private:
     std::unique_ptr<impl_t> impl_;

@@ -348,6 +348,16 @@ namespace video {
     }
 
     /**
+     * @brief Optional pre-pop pacing hook called immediately before popping the next captured frame.
+     * @details Async encoders (e.g. macOS VideoToolbox) can wait here until just-in-time before the
+     *          current hardware encode finishes so captureThread keeps replacing `images` with the
+     *          freshest frame instead of queueing stale frames inside the encoder.
+     */
+    virtual void wait_before_capture_pop(bool force_idr) {
+      (void) force_idr;
+    }
+
+    /**
      * @brief Flush any asynchronously buffered frames (no-op for synchronous encoders).
      * @return 0 on success, non-zero on encoder error.
      */
