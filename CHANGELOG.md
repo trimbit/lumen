@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
 ### Added
+- **Standalone macOS Apple Silicon Releases**: Added automated GitHub Actions
+  release workflow (`.github/workflows/release.yml`) bundling all Homebrew
+  runtime libraries into `Lumen.app/Contents/Frameworks/` and publishing
+  `.dmg`, `.zip`, and `SHA256SUMS.txt` on `v*` tags.
 - **Native macOS VideoToolbox Pipeline (`VTCompressionSession`)**: Zero-copy
   IOSurface `CVPixelBuffer` capture-to-encode pipeline supporting H.264 (with
   Apple Silicon reference-buffer IDR fix), HEVC (including 4:4:4 10-bit), and
@@ -57,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streamlined Homebrew Build Dependencies**: `install.sh --deploy` now
   installs only the required Homebrew formulas without unnecessary `icu4c@78`
   or `llvm` dependencies.
+- **macOS Startup & Xcode 16 Compatibility Fixes**:
+  - Lazily initialize `/api/files/*` sandbox cleanup on first file-transfer
+    request so macOS `~/Downloads` TCC prompts never block Web UI startup on
+    port `47990`.
+  - Replaced floating-point `std::from_chars` in `hdr_capture.h` and
+    `hdr_negotiation.h` with strict `std::strtod` parsing for Xcode 16 /
+    macOS 15 Apple libc++ compatibility.
 - **Safer Out-of-the-Box Defaults**:
   - `upnp` now defaults to `disabled` (explicit opt-in).
   - `/play` Web file transfer defaults to `~/Downloads/Lumen` instead of

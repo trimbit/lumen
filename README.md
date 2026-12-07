@@ -3,6 +3,8 @@
 **Native macOS game & desktop streaming server, engineered for Apple Silicon.**
 
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?logo=apple)](https://github.com/trimbit/lumen)
+[![Latest Release](https://img.shields.io/github/v/release/trimbit/lumen)](https://github.com/trimbit/lumen/releases)
+[![CI](https://github.com/trimbit/lumen/actions/workflows/ci.yml/badge.svg)](https://github.com/trimbit/lumen/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -26,12 +28,23 @@ Lumen is a macOS-focused fork of [LizardByte/Sunshine](https://github.com/Lizard
 
 - **Apple Silicon Mac** (M1 / M2 / M3 / M4, `arm64`)
 - **macOS 14 (Sonoma) or later** (macOS 15+ required for HDR/EDR virtual displays)
-- **Xcode Command Line Tools** (`xcode-select --install`) and **[Homebrew](https://brew.sh/)**
+- **Xcode Command Line Tools** (`xcode-select --install`) and **[Homebrew](https://brew.sh/)** *(only required when building from source; prebuilt Releases bundle all runtime libraries)*
 - **Client:** [Moonlight](https://moonlight-stream.org/) app or any modern WebRTC-capable browser
 
 ---
 
 ## 5-Minute Quick Start
+
+### Option A: Download Prebuilt Release (No Homebrew Required)
+
+1. Download `Lumen-v*-macos-arm64.dmg` (or `.zip`) from [GitHub Releases](https://github.com/trimbit/lumen/releases) and drag **`Lumen.app`** into **`/Applications`**.
+2. Because Releases are ad-hoc signed (not Apple notarized), clear the quarantine attribute once:
+   ```bash
+   xattr -cr /Applications/Lumen.app
+   ```
+3. Launch **`/Applications/Lumen.app`**, then open **https://localhost:47990** (or **https://localhost:47990/play**).
+
+### Option B: Build from Source (Recommended for Persistent Signing)
 
 ```bash
 git clone https://github.com/trimbit/lumen.git
@@ -54,20 +67,21 @@ lumen   # or ~/.local/bin/lumen
 1. Open **https://localhost:47990** and sign in (accept the local self-signed TLS certificate on first visit).
 2. Pair via Moonlight PIN, or open **https://localhost:47990/play** to stream directly in your browser.
 
-> **Upgrade Note (Bundle ID Change):** Lumen uses the dedicated macOS Bundle ID `io.github.trimbit.lumen`. If upgrading from an older local build using `dev.lizardbyte.lumen`, macOS will reset TCC privacy permissions once—re-grant the permissions below. Your `~/.config/sunshine/sunshine_state.json` and paired Moonlight clients remain intact.
+> **Upgrade Note (Bundle ID Change):** Lumen uses the dedicated macOS Bundle ID `io.github.trimbit.lumen`. If upgrading from an older local build using `dev.lizardbyte.lumen`, remove the old `Lumen` entry (`-`) and re-add the new `Lumen.app` (`+`) in Privacy & Security, then restart Lumen. Your `~/.config/sunshine/sunshine_state.json` and paired Moonlight clients remain intact.
 
 ---
 
 ## macOS Permissions
 
-Grant permissions to **`Lumen.app`** (`~/.local/share/lumen/Lumen.app`) in **System Settings → Privacy & Security**:
+Grant permissions to **`Lumen.app`** (`/Applications/Lumen.app` for Releases, or `~/.local/share/lumen/Lumen.app` for source builds) in **System Settings → Privacy & Security**:
 
 | Permission | Required | Purpose |
 |------------|----------|---------|
-| **Screen Recording** | Yes | Capturing the display via `ScreenCaptureKit` (and audio fallback) |
+| **Screen & System Audio Recording** | Yes | Capturing the display via `ScreenCaptureKit` and native desktop audio via Core Audio System Tap (macOS 14.2+) |
 | **Accessibility** | Yes | Injecting remote keyboard, mouse, and media key input (`CGEventPost`) |
-| **System Audio Recording** | Recommended | Native desktop audio capture via Core Audio System Tap (macOS 14.2+) |
 | **Microphone** | Optional | Capturing a physical/virtual mic input device when explicitly configured |
+
+> **Tip (Source Builds):** In the macOS file picker after clicking **`+`**, press **`⌘ + Shift + G`** and enter `~/.local/share/lumen` to select `Lumen.app` inside the hidden `.local` directory. **Restart Lumen** after granting Screen Recording so macOS picks up the new permission.
 
 ---
 
@@ -172,6 +186,7 @@ If you previously disabled AMFI for gamepad support, boot into Recovery Mode and
 - [macOS HDR / EDR Guide](docs/macos-hdr.md) — HDR10, HDR10+, HLG, Dolby Vision, player settings, and HDCP limitations
 - [WebRTC Remote & Public Deployment Guide](docs/webrtc-public-direct.md) — STUN/TURN, port ranges, reverse proxy isolation, and threat boundaries
 - [LaunchAgent Example](docs/launchagent/com.lumen.stream.plist.example) — macOS background daemon template
+- [Windows Companion Build](https://github.com/trimbit/foundation-sunshine) — Companion `AlkaidLab/foundation-sunshine` build sharing Lumen's `/play` WebRTC client and sandboxed file transfer
 - [Contributing Guide](CONTRIBUTING.md) · [AI Agent Guidelines](AGENTS.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Dual-Platform Sync (Maintainers)](docs/dual-platform-sync.md)
 
 ---

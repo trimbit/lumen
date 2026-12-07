@@ -3,6 +3,8 @@
 **专为 Apple Silicon 打造的 macOS 原生游戏与桌面串流服务端。**
 
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?logo=apple)](https://github.com/trimbit/lumen)
+[![Latest Release](https://img.shields.io/github/v/release/trimbit/lumen)](https://github.com/trimbit/lumen/releases)
+[![CI](https://github.com/trimbit/lumen/actions/workflows/ci.yml/badge.svg)](https://github.com/trimbit/lumen/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -26,12 +28,23 @@ Lumen 是面向 macOS 深度重构的 [LizardByte/Sunshine](https://github.com/L
 
 - **Apple Silicon Mac**（M1 / M2 / M3 / M4，`arm64`）
 - **macOS 14 (Sonoma) 或更高版本**（HDR/EDR 虚拟屏需 macOS 15+）
-- **Xcode Command Line Tools**（`xcode-select --install`）与 **[Homebrew](https://brew.sh/)**
+- **Xcode Command Line Tools**（`xcode-select --install`）与 **[Homebrew](https://brew.sh/)** *（仅源码编译需要；预编译 Release 已内置全部运行时依赖库）*
 - **客户端**：[Moonlight](https://moonlight-stream.org/) 或任意支持 WebRTC 的现代浏览器
 
 ---
 
 ## 5 分钟快速开始
+
+### 方式一：直接下载预编译 Release（免装 Homebrew）
+
+1. 前往 [GitHub Releases](https://github.com/trimbit/lumen/releases) 下载 `Lumen-v*-macos-arm64.dmg`（或 `.zip`），将 **`Lumen.app`** 拖入 **`/Applications`**（应用程序）。
+2. 由于预编译包为临时自签（未经过 Apple 公证），首次运行前先移除隔离属性：
+   ```bash
+   xattr -cr /Applications/Lumen.app
+   ```
+3. 启动 **`/Applications/Lumen.app`**，浏览器打开 **https://localhost:47990**（或 **https://localhost:47990/play**）。
+
+### 方式二：源码编译部署（推荐，支持持久化证书免重授权）
 
 ```bash
 git clone https://github.com/trimbit/lumen.git
@@ -54,20 +67,21 @@ lumen   # 或 ~/.local/bin/lumen
 1. 浏览器打开 **https://localhost:47990** 登录（首次访问需确认本地自签证书）。
 2. 使用 Moonlight 输入 PIN 配对，或直接打开 **https://localhost:47990/play** 进行浏览器串流。
 
-> **升级提示（Bundle ID 变更）：** Lumen 现使用独立的 macOS Bundle ID `io.github.trimbit.lumen`。如果你从旧版 `dev.lizardbyte.lumen` 升级，macOS 会重置一次 TCC 隐私权限，重新勾选下方权限即可；`~/.config/sunshine/sunshine_state.json` 及已配对客户端不受影响。
+> **升级提示（Bundle ID 变更）：** Lumen 现使用独立的 macOS Bundle ID `io.github.trimbit.lumen`。如果你从旧版 `dev.lizardbyte.lumen` 升级，请在“隐私与安全性”中选中旧 `Lumen` 点 **`-`** 删除，再点 **`+`** 添加新的 `Lumen.app` 并重启服务；`~/.config/sunshine/sunshine_state.json` 及已配对客户端不受影响。
 
 ---
 
 ## macOS 权限清单
 
-在 **系统设置 → 隐私与安全性** 中为 **`Lumen.app`**（`~/.local/share/lumen/Lumen.app`）授予以下权限：
+在 **系统设置 → 隐私与安全性** 中为 **`Lumen.app`**（Release 版位于 `/Applications/Lumen.app`，源码部署版位于 `~/.local/share/lumen/Lumen.app`）授予以下权限：
 
 | 权限项 | 是否必需 | 用途 |
 |--------|----------|------|
-| **屏幕录制** | 必需 | 通过 `ScreenCaptureKit` 采集画面（及音频回退路径） |
+| **录屏与系统录音** | 必需 | 通过 `ScreenCaptureKit` 采集画面，并通过 Core Audio System Tap（macOS 14.2+）原生采集桌面声音 |
 | **辅助功能** | 必需 | 注入远程键盘、鼠标与媒体键输入（`CGEventPost`） |
-| **系统音频录制** | 推荐 | 通过 Core Audio System Tap（macOS 14.2+）原生采集桌面声音 |
 | **麦克风** | 可选 | 仅在显式采集物理/虚拟麦克风输入设备时需要 |
+
+> **小技巧（源码部署）：** 点 **`+`** 弹出选文件框后，按 **`⌘ + Shift + G`** 输入 `~/.local/share/lumen` 即可选中隐藏目录里的 `Lumen.app`。勾选屏幕录制权限后**务必重启一次 Lumen** 使新授权生效。
 
 ---
 
@@ -172,6 +186,7 @@ rm -rf ~/.config/sunshine
 - [macOS HDR / EDR 指南](docs/macos-hdr.md) — HDR10、HDR10+、HLG、Dolby Vision、播放器配置与 HDCP 限制
 - [WebRTC 远程与公网部署指南](docs/webrtc-public-direct.md) — STUN/TURN、固定端口段、反代安全隔离与威胁边界
 - [LaunchAgent 配置模板](docs/launchagent/com.lumen.stream.plist.example) — macOS 后台常驻服务示例
+- [Windows 伴生版（foundation-sunshine）](https://github.com/trimbit/foundation-sunshine) — 共享 Lumen `/play` WebRTC 客户端与沙箱文件传输的 Windows 伴生构建
 - [贡献指南](CONTRIBUTING.md) · [AI Agent 协作规范](AGENTS.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md) · [双端共用同步（维护者文档）](docs/dual-platform-sync.md)
 
 ---
