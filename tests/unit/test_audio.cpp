@@ -138,9 +138,24 @@ TEST(AudioSilenceGateTest, WakesImmediatelyOnNonSilentAudioAndReAlignsFec) {
 }
 
 #ifdef __APPLE__
+  #include <atomic>
+  #include <chrono>
+  #include <functional>
+  #include <future>
+  #include <memory>
+
 namespace platf {
   bool is_microphone_permission_authorized(long authorization_status) noexcept;
-}
+  bool run_bounded_mic_init_step(
+    std::chrono::milliseconds timeout,
+    std::chrono::milliseconds poll_interval,
+    const std::function<bool()> &should_cancel,
+    const std::function<void *()> &create_fn,
+    const std::function<void(void *)> &dispose_fn,
+    std::shared_ptr<std::atomic<bool>> in_flight_flag,
+    void *&out_handle
+  );
+}  // namespace platf
 
 TEST(MacosMicPermissionPreflightTest, AllowsOnlyAuthorizedStatusWithoutBlocking) {
   // AVAuthorizationStatus values: NotDetermined=0, Restricted=1, Denied=2, Authorized=3
@@ -148,5 +163,100 @@ TEST(MacosMicPermissionPreflightTest, AllowsOnlyAuthorizedStatusWithoutBlocking)
   EXPECT_FALSE(platf::is_microphone_permission_authorized(1));
   EXPECT_FALSE(platf::is_microphone_permission_authorized(2));
   EXPECT_TRUE(platf::is_microphone_permission_authorized(3));
+}
+
+TEST(MacosMicInitTimeoutTest, TimesOutOnStalledWorkerAndDisposesLateResultSafely) {
+  auto in_flight = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> release_worker;
+  auto release_future = release_worker.get_future().share();
+  std::promise<void *> disposed_promise;
+  auto disposed_future = disposed_promise.get_future();
+
+  int sentinel = 42;
+  void *handle = nullptr;
+  const auto started = std::chrono::steady_clock::now();
+  const bool ok = platf::run_bounded_mic_init_step(
+    std::chrono::milliseconds(80),
+    std::chrono::milliseconds(15),
+    []() { return false; },
+    [release_future, &sentinel]() -> void * {
+      release_future.wait_for(std::chrono::seconds(5));
+      return &sentinel;
+    },
+    [&disposed_promise](void *late_handle) {
+      disposed_promise.set_value(late_handle);
+    },
+    in_flight,
+    handle
+  );
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  EXPECT_FALSE(ok);
+  EXPECT_EQ(handle, nullptr);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  EXPECT_TRUE(in_flight->load(std::memory_order_acquire));
+
+  // A second attempt while the first HAL call is still wedged must bail immediately.
+  void *second_handle = nullptr;
+  int second_invocations = 0;
+  EXPECT_FALSE(platf::run_bounded_mic_init_step(
+    std::chrono::milliseconds(80),
+    std::chrono::milliseconds(15),
+    []() { return false; },
+    [&second_invocations]() -> void * {
+      ++second_invocations;
+      return nullptr;
+    },
+    [](void *) {},
+    in_flight,
+    second_handle
+  ));
+  EXPECT_EQ(second_invocations, 0);
+
+  // Once the stalled worker finally unblocks, its late handle must be disposed and in_flight cleared.
+  release_worker.set_value();
+  ASSERT_EQ(disposed_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_EQ(disposed_future.get(), &sentinel);
+  for (int i = 0; i < 50 && in_flight->load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(in_flight->load(std::memory_order_acquire));
+}
+
+TEST(MacosMicInitTimeoutTest, AbortsPromptlyWhenShutdownCancelTriggers) {
+  auto in_flight = std::make_shared<std::atomic<bool>>(false);
+  std::atomic<bool> cancel {false};
+  std::promise<void> release_worker;
+  auto release_future = release_worker.get_future().share();
+
+  std::thread cancel_thread([&cancel]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    cancel.store(true, std::memory_order_release);
+  });
+
+  void *handle = nullptr;
+  const auto started = std::chrono::steady_clock::now();
+  const bool ok = platf::run_bounded_mic_init_step(
+    std::chrono::milliseconds(3000),
+    std::chrono::milliseconds(15),
+    [&cancel]() { return cancel.load(std::memory_order_acquire); },
+    [release_future]() -> void * {
+      release_future.wait_for(std::chrono::seconds(5));
+      return nullptr;
+    },
+    [](void *) {},
+    in_flight,
+    handle
+  );
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  cancel_thread.join();
+  release_worker.set_value();
+
+  EXPECT_FALSE(ok);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  for (int i = 0; i < 50 && in_flight->load(std::memory_order_acquire); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(in_flight->load(std::memory_order_acquire));
 }
 #endif

@@ -216,3 +216,56 @@ TEST(RtspSessionTeardownTest, BlockingSessionDestructorInClearDoesNotBlockSessio
   allow_teardown.set_value();
   clear_thread.join();
 }
+
+/**
+ * @brief Asynchronous reaping must return immediately to the 48010 RTSP event loop
+ *        even when session teardown/destruction blocks on a background worker.
+ */
+TEST(RtspSessionTeardownTest, AsyncReaperReturnsImmediatelyWhileSessionDestructorBlocks) {
+  stream::config_t cfg {};
+  rtsp_stream::launch_session_t launch_session {};
+  launch_session.id = 9992;
+  launch_session.gcm_key.resize(16, 0x33);
+  launch_session.iv.resize(16, 0x44);
+
+  auto real_session = stream::session::alloc(cfg, launch_session);
+  ASSERT_NE(real_session, nullptr);
+
+  std::promise<void> teardown_entered;
+  auto teardown_entered_future = teardown_entered.get_future();
+  std::promise<void> allow_teardown;
+  auto allow_teardown_future = allow_teardown.get_future().share();
+
+  auto *raw_ptr = real_session.get();
+  std::shared_ptr<stream::session_t> wrapped_session(
+    raw_ptr,
+    [owned = std::move(real_session), &teardown_entered, allow_teardown_future](stream::session_t *) mutable {
+      teardown_entered.set_value();
+      allow_teardown_future.wait_for(std::chrono::seconds(5));
+      owned.reset();
+    }
+  );
+
+  rtsp_stream::test_support::insert_session(std::move(wrapped_session));
+  ASSERT_EQ(rtsp_stream::session_count(), 1);
+
+  auto cleanup_guard = util::fail_guard([&]() {
+    try {
+      allow_teardown.set_value();
+    } catch (...) {
+    }
+    rtsp_stream::test_support::wait_for_reaper_idle();
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  rtsp_stream::test_support::reap_sessions_async(true);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  EXPECT_LT(elapsed, std::chrono::milliseconds(200))
+    << "reap_sessions_async() blocked the calling RTSP event-loop thread";
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+  ASSERT_EQ(teardown_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  allow_teardown.set_value();
+  rtsp_stream::test_support::wait_for_reaper_idle();
+}

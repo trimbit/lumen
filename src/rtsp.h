@@ -79,6 +79,8 @@ namespace rtsp_stream {
   namespace test_support {
     void insert_session(std::shared_ptr<stream::session_t> session);
     void clear_sessions(bool all);
+    void reap_sessions_async(bool all);
+    void wait_for_reaper_idle();
   }  // namespace test_support
 #endif
 }  // namespace rtsp_stream

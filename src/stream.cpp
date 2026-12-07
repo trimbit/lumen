@@ -1910,6 +1910,59 @@ namespace stream {
       mixer_sources.clear();
     };
 
+    auto next_mic_init_attempt = std::chrono::steady_clock::time_point::min();
+    auto mic_init_backoff = 300ms;
+    auto reset_mic_init_backoff = [&]() {
+      mic_init_backoff = 300ms;
+      next_mic_init_attempt = std::chrono::steady_clock::time_point::min();
+    };
+
+    // Lazily initialize the virtual microphone output device only once a valid
+    // inbound microphone packet actually arrives. Opening CoreAudio AUHAL eagerly
+    // on session start can stall on macOS HAL IPC or hijack the default input
+    // device even when the client never transmits microphone audio.
+    auto ensure_mic_device_initialized = [&]() -> bool {
+      if (mic_device_initialized) {
+        return true;
+      }
+      if (broadcast_shutdown_event->peek() ||
+          !ctx.mic_socket_enabled.load() ||
+          ctx.mic_session_count.load(std::memory_order_acquire) == 0) {
+        return false;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now < next_mic_init_attempt) {
+        return false;
+      }
+
+      mic_audio_ref = audio::get_audio_ctx_ref();
+      if (!mic_audio_ref) {
+        next_mic_init_attempt = now + mic_init_backoff;
+        mic_init_backoff = std::min(mic_init_backoff * 2, 5000ms);
+        return false;
+      }
+
+      if (audio::init_mic_redirect_device() != 0) {
+        mic_audio_ref = {};
+        next_mic_init_attempt = now + mic_init_backoff;
+        mic_init_backoff = std::min(mic_init_backoff * 2, 5000ms);
+        return false;
+      }
+
+      if (broadcast_shutdown_event->peek() ||
+          !ctx.mic_socket_enabled.load() ||
+          ctx.mic_session_count.load(std::memory_order_acquire) == 0) {
+        audio::release_mic_redirect_device();
+        mic_audio_ref = {};
+        return false;
+      }
+
+      mic_device_initialized = true;
+      reset_mic_init_backoff();
+      return true;
+    };
+
     auto decode_candidate_payload = [](const std::shared_ptr<broadcast_ctx_t::mic_session_ctx_t> &mic_session,
                                       const std::uint8_t *audio_data,
                                       std::size_t data_size,
@@ -2024,7 +2077,7 @@ namespace stream {
         return;
       }
 
-      if (!mic_device_initialized) {
+      if (!ensure_mic_device_initialized()) {
         return;
       }
 
@@ -2294,6 +2347,9 @@ namespace stream {
               continue;
             }
             ++stats.total_packets;
+            if (!ensure_mic_device_initialized()) {
+              continue;
+            }
             if (!mixer_sources.contains(pkt.session_id)) {
               if (!mixer.add_source(pkt.session_id)) {
                 ++stats.decode_failed;
@@ -2355,6 +2411,7 @@ namespace stream {
     while (!broadcast_shutdown_event->peek()) {
       if (ctx.mic_session_count.load(std::memory_order_acquire) == 0) {
         retry_delay = 300ms;
+        reset_mic_init_backoff();
         reset_playout_clock_if_pending();
         release_mic_device();
         if (had_active_mic_sessions) {
@@ -2389,35 +2446,6 @@ namespace stream {
           continue;
         }
         reopen_mic_socket_after_error = false;
-      }
-
-      if (!mic_device_initialized) {
-        if (broadcast_shutdown_event->peek()) {
-          break;
-        }
-        mic_audio_ref = audio::get_audio_ctx_ref();
-        if (!mic_audio_ref) {
-          (void) broadcast_shutdown_event->view(retry_delay);
-          retry_delay = std::min(retry_delay * 2, 5000ms);
-          continue;
-        }
-
-        if (audio::init_mic_redirect_device() != 0) {
-          mic_audio_ref = {};
-          (void) broadcast_shutdown_event->view(retry_delay);
-          retry_delay = std::min(retry_delay * 2, 5000ms);
-          continue;
-        }
-
-        if (!ctx.mic_socket_enabled.load() ||
-            ctx.mic_session_count.load(std::memory_order_acquire) == 0) {
-          audio::release_mic_redirect_device();
-          mic_audio_ref = {};
-          continue;
-        }
-
-        mic_device_initialized = true;
-        retry_delay = 300ms;
       }
 
       if (mic_io.stopped()) {

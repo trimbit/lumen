@@ -12,10 +12,14 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <condition_variable>
 #include <format>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -410,6 +414,7 @@ namespace rtsp_stream {
   public:
     ~rtsp_server_t() {
       clear();
+      stop_reaper();
     }
 
     int bind(net::af_e af, std::uint16_t port, boost::system::error_code &ec) {
@@ -675,15 +680,112 @@ namespace rtsp_stream {
     }
 
     /**
+     * @brief Extract sessions matching `all` and tear them down asynchronously on a
+     *        dedicated serialized reaper thread so `rtsp::handler` (port 48010) never
+     *        blocks on `session::join()` or `end_broadcast()`.
+     */
+    void reap_async(bool all = false) {
+      std::vector<std::shared_ptr<stream::session_t>> sessions_to_clear;
+      {
+        auto lg = _session_slots.lock();
+        for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+          auto &slot = *(*i);
+          if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
+            sessions_to_clear.emplace_back(_session_slots->extract(i++).value());
+          } else {
+            ++i;
+          }
+        }
+      }
+
+      if (sessions_to_clear.empty()) {
+        return;
+      }
+
+      ensure_reaper_started();
+      {
+        std::lock_guard lg {reaper_mutex};
+        for (auto &session : sessions_to_clear) {
+          reaper_queue.emplace_back(std::move(session));
+        }
+      }
+      reaper_cv.notify_one();
+    }
+
+    bool has_pending_reap() const {
+      std::lock_guard lg {reaper_mutex};
+      return !reaper_queue.empty() || active_reaps > 0;
+    }
+
+    void wait_for_reaper_idle() {
+      std::unique_lock ul {reaper_mutex};
+      reaper_idle_cv.wait(ul, [this]() {
+        return reaper_queue.empty() && active_reaps == 0;
+      });
+    }
+
+    /**
      * @brief Stop the RTSP server.
      */
     void stop() {
-      acceptor.close();
+      boost::system::error_code ec;
+      acceptor.close(ec);
       io_context.stop();
       clear();
+      stop_reaper();
     }
 
   private:
+    void ensure_reaper_started() {
+      std::lock_guard lg {reaper_mutex};
+      if (reaper_thread.joinable()) {
+        return;
+      }
+      reaper_stop = false;
+      reaper_thread = std::thread {[this]() {
+        platf::set_thread_name("rtsp::reaper");
+        for (;;) {
+          std::vector<std::shared_ptr<stream::session_t>> batch;
+          {
+            std::unique_lock ul {reaper_mutex};
+            reaper_cv.wait(ul, [this]() {
+              return reaper_stop || !reaper_queue.empty();
+            });
+            if (reaper_queue.empty() && reaper_stop) {
+              break;
+            }
+            batch.swap(reaper_queue);
+            ++active_reaps;
+          }
+
+          for (auto &session : batch) {
+            stream::session::stop(*session);
+            stream::session::join(*session);
+          }
+          batch.clear();
+
+          {
+            std::lock_guard lg {reaper_mutex};
+            --active_reaps;
+          }
+          reaper_idle_cv.notify_all();
+        }
+      }};
+    }
+
+    void stop_reaper() {
+      std::thread to_join;
+      {
+        std::lock_guard lg {reaper_mutex};
+        reaper_stop = true;
+        to_join = std::move(reaper_thread);
+      }
+      reaper_cv.notify_all();
+      if (to_join.joinable()) {
+        to_join.join();
+      }
+    }
+
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
@@ -693,6 +795,14 @@ namespace rtsp_stream {
     boost::asio::steady_timer raised_timer {io_context};
 
     std::shared_ptr<socket_t> next_socket;
+
+    mutable std::mutex reaper_mutex;
+    std::condition_variable reaper_cv;
+    std::condition_variable reaper_idle_cv;
+    std::vector<std::shared_ptr<stream::session_t>> reaper_queue;
+    std::size_t active_reaps {0};
+    bool reaper_stop {false};
+    std::thread reaper_thread;
   };
 
   rtsp_server_t server {};
@@ -721,6 +831,14 @@ namespace rtsp_stream {
 
     void clear_sessions(bool all) {
       server.clear(all);
+    }
+
+    void reap_sessions_async(bool all) {
+      server.reap_async(all);
+    }
+
+    void wait_for_reaper_idle() {
+      server.wait_for_reaper_idle();
     }
   }  // namespace test_support
 #endif
@@ -1365,15 +1483,16 @@ namespace rtsp_stream {
       while (!shutdown_event->peek()) {
         server.iterate();
 
-        if (broadcast_shutdown_event->peek()) {
+        if (broadcast_shutdown_event->peek() && !server.has_pending_reap()) {
           server.clear();
         } else {
-          // cleanup all stopped sessions
-          server.clear(false);
+          // Reap stopped sessions asynchronously so slow teardown cannot freeze port 48010
+          server.reap_async(false);
         }
       }
 
       server.clear();
+      server.wait_for_reaper_idle();
     }};
 
     // Wait for shutdown

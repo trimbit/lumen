@@ -12,10 +12,14 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // platform includes
@@ -24,6 +28,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/macos/audio_capture.h"
@@ -40,6 +45,8 @@ namespace platf {
     constexpr std::uint32_t kMicRingBufferFrames = 12;  // 240 ms bounded ring buffer
     constexpr std::uint32_t kMicRingBufferBytes = kMicFrameSamples * sizeof(std::int16_t) * kMicRingBufferFrames;
     constexpr std::uint32_t kMicOutputChannels = 2;  // Duplicate mono to L+R for stereo virtual devices
+    constexpr std::chrono::milliseconds kMicAudioUnitInitTimeout {3000};
+    constexpr std::chrono::milliseconds kMicAudioUnitInitPollInterval {50};
 
     std::string cfstring_to_utf8(CFStringRef str) {
       if (!str) {
@@ -370,18 +377,117 @@ namespace platf {
     }
   };
 
+  bool run_bounded_mic_init_step(
+    std::chrono::milliseconds timeout,
+    std::chrono::milliseconds poll_interval,
+    const std::function<bool()> &should_cancel,
+    const std::function<void *()> &create_fn,
+    const std::function<void(void *)> &dispose_fn,
+    std::shared_ptr<std::atomic<bool>> in_flight_flag,
+    void *&out_handle
+  ) {
+    out_handle = nullptr;
+    if (!in_flight_flag || !create_fn || !dispose_fn) {
+      return false;
+    }
+
+    bool expected = false;
+    if (!in_flight_flag->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return false;
+    }
+
+    struct attempt_state_t {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done {false};
+      bool abandoned {false};
+      void *handle {nullptr};
+    };
+
+    auto state = std::make_shared<attempt_state_t>();
+    std::thread([state, create_fn, dispose_fn, in_flight_flag]() {
+      void *created = create_fn();
+      bool should_dispose = false;
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->abandoned) {
+          should_dispose = (created != nullptr);
+        } else {
+          state->handle = created;
+          state->done = true;
+        }
+      }
+      if (should_dispose) {
+        dispose_fn(created);
+      }
+      in_flight_flag->store(false, std::memory_order_release);
+      state->cv.notify_all();
+    }).detach();
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto effective_poll = poll_interval.count() > 0 ? poll_interval : std::chrono::milliseconds {25};
+    std::unique_lock<std::mutex> lock(state->mutex);
+    while (!state->done) {
+      if (should_cancel && should_cancel()) {
+        break;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        break;
+      }
+      const auto wait_slice = std::min(
+        effective_poll,
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now) + std::chrono::milliseconds {1}
+      );
+      state->cv.wait_for(lock, wait_slice, [&]() {
+        return state->done;
+      });
+    }
+
+    if (!state->done) {
+      state->abandoned = true;
+      return false;
+    }
+
+    out_handle = state->handle;
+    state->handle = nullptr;
+    return out_handle != nullptr;
+  }
+
   struct macos_audio_control_t: public audio_control_t {
+    struct mic_ring_state_t {
+      TPCircularBuffer ring_buffer {};
+      bool ring_initialized {false};
+      std::atomic<bool> primed {false};
+
+      ~mic_ring_state_t() {
+        if (ring_initialized) {
+          TPCircularBufferCleanup(&ring_buffer);
+          ring_initialized = false;
+        }
+      }
+    };
+
     AVCaptureDevice *audio_capture_device {};
     std::mutex mic_redirect_mutex_;
     AudioUnit mic_output_unit_ {nullptr};
     AudioDeviceID mic_device_id_ {kAudioObjectUnknown};
     AudioDeviceID saved_default_input_device_ {kAudioObjectUnknown};
     bool restore_default_input_ {false};
-    TPCircularBuffer mic_ring_buffer_ {};
-    bool mic_ring_buffer_initialized_ {false};
-    std::atomic<bool> mic_primed_ {false};
+    std::shared_ptr<mic_ring_state_t> mic_ring_state_;
+    std::shared_ptr<std::atomic<bool>> mic_init_in_flight_ {std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> logged_mic_permission_missing_ {false};
+    std::atomic<bool> logged_mic_init_timeout_ {false};
     std::string active_mic_redirect_device_name_;
+
+    static void dispose_mic_audio_unit(AudioUnit unit) {
+      if (!unit) {
+        return;
+      }
+      AudioOutputUnitStop(unit);
+      AudioUnitUninitialize(unit);
+      AudioComponentInstanceDispose(unit);
+    }
 
     static OSStatus mic_render_callback(
       void *in_ref_con,
@@ -395,8 +501,8 @@ namespace platf {
       (void) in_time_stamp;
       (void) in_bus_number;
 
-      auto *self = static_cast<macos_audio_control_t *>(in_ref_con);
-      if (!self || !io_data || io_data->mNumberBuffers == 0) {
+      auto *ring = static_cast<mic_ring_state_t *>(in_ref_con);
+      if (!ring || !ring->ring_initialized || !io_data || io_data->mNumberBuffers == 0) {
         return noErr;
       }
 
@@ -408,16 +514,16 @@ namespace platf {
       }
 
       uint32_t available_bytes = 0;
-      auto *src = static_cast<const std::int16_t *>(TPCircularBufferTail(&self->mic_ring_buffer_, &available_bytes));
+      auto *src = static_cast<const std::int16_t *>(TPCircularBufferTail(&ring->ring_buffer, &available_bytes));
       const UInt32 available_frames = src ? static_cast<UInt32>(available_bytes / sizeof(std::int16_t)) : 0;
       if (available_frames == 0) {
-        self->mic_primed_.store(false, std::memory_order_relaxed);
-      } else if (!self->mic_primed_.load(std::memory_order_relaxed) &&
+        ring->primed.store(false, std::memory_order_relaxed);
+      } else if (!ring->primed.load(std::memory_order_relaxed) &&
                  available_frames >= static_cast<UInt32>(kMicFrameSamples * 2)) {
-        self->mic_primed_.store(true, std::memory_order_relaxed);
+        ring->primed.store(true, std::memory_order_relaxed);
       }
 
-      if (!self->mic_primed_.load(std::memory_order_relaxed)) {
+      if (!ring->primed.load(std::memory_order_relaxed)) {
         std::fill_n(dst, in_number_frames * channels, 0.0f);
         out_buf.mDataByteSize = in_number_frames * channels * sizeof(float);
         return noErr;
@@ -433,7 +539,7 @@ namespace platf {
       }
 
       if (frames_to_copy > 0) {
-        TPCircularBufferConsume(&self->mic_ring_buffer_, static_cast<uint32_t>(frames_to_copy * sizeof(std::int16_t)));
+        TPCircularBufferConsume(&ring->ring_buffer, static_cast<uint32_t>(frames_to_copy * sizeof(std::int16_t)));
       }
 
       if (frames_to_copy < in_number_frames) {
@@ -446,17 +552,11 @@ namespace platf {
 
     void release_mic_redirect_device_locked() {
       if (mic_output_unit_) {
-        AudioOutputUnitStop(mic_output_unit_);
-        AudioUnitUninitialize(mic_output_unit_);
-        AudioComponentInstanceDispose(mic_output_unit_);
+        dispose_mic_audio_unit(mic_output_unit_);
         mic_output_unit_ = nullptr;
       }
 
-      if (mic_ring_buffer_initialized_) {
-        TPCircularBufferCleanup(&mic_ring_buffer_);
-        mic_ring_buffer_initialized_ = false;
-      }
-      mic_primed_.store(false, std::memory_order_relaxed);
+      mic_ring_state_.reset();
 
       if (restore_default_input_ && saved_default_input_device_ != kAudioObjectUnknown) {
         const auto current_input = get_default_audio_device(kAudioHardwarePropertyDefaultInputDevice);
@@ -485,147 +585,203 @@ namespace platf {
     }
 
     int init_mic_redirect_device() override {
+      std::optional<audio_device_info_t> target;
+      std::shared_ptr<mic_ring_state_t> ring_state;
+      std::shared_ptr<std::atomic<bool>> in_flight_flag;
+      {
+        std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
+        if (mic_output_unit_ && mic_ring_state_ && is_audio_device_alive(mic_device_id_)) {
+          return 0;
+        }
+        release_mic_redirect_device_locked();
+
+        if (mic_init_in_flight_->load(std::memory_order_acquire)) {
+          return -1;
+        }
+
+        // Preflight macOS Microphone TCC without triggering a blocking prompt.
+        const auto mic_auth_status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (!has_microphone_permission(mic_auth_status)) {
+          if (!logged_mic_permission_missing_.exchange(true, std::memory_order_relaxed)) {
+            BOOST_LOG(warning) << "Skipping macOS virtual microphone redirect: Microphone TCC permission is not authorized (status="sv
+                               << static_cast<long>(mic_auth_status)
+                               << "). Grant Microphone access in System Settings -> Privacy & Security -> Microphone."sv;
+          }
+          return -1;
+        }
+        logged_mic_permission_missing_.store(false, std::memory_order_relaxed);
+
+        target = find_virtual_mic_device(config::audio.virtual_sink);
+        if (!target) {
+          if (!config::audio.virtual_sink.empty()) {
+            BOOST_LOG(error) << "Configured virtual microphone device '"sv << config::audio.virtual_sink
+                             << "' not found. Install BlackHole (brew install blackhole-2ch) or update virtual_sink."sv;
+          } else {
+            BOOST_LOG(error) << "No virtual microphone loopback device found (e.g. 'BlackHole 2ch' or 'Lumen Microphone'). "
+                             << "Install BlackHole with: brew install blackhole-2ch"sv;
+          }
+          return -1;
+        }
+
+        ring_state = std::make_shared<mic_ring_state_t>();
+        if (!TPCircularBufferInit(&ring_state->ring_buffer, kMicRingBufferBytes)) {
+          BOOST_LOG(error) << "Failed to allocate circular buffer for virtual microphone"sv;
+          return -1;
+        }
+        ring_state->ring_initialized = true;
+        in_flight_flag = mic_init_in_flight_;
+      }
+
+      // Run CoreAudio AUHAL creation/configuration off-lock with a bounded timeout.
+      // On macOS, AudioUnitSetProperty(CurrentDevice) / AudioDeviceCreateIOProcID can
+      // stall indefinitely in CoreAudio HAL Mach IPC (_TellServerAboutStreamUsage);
+      // bounding the wait ensures micRecvThread and end_broadcast() never hang.
+      const AudioDeviceID device_id = target->id;
+      const std::string target_name = target->name;
+      auto broadcast_shutdown_event = mail::man ? mail::man->event<bool>(mail::broadcast_shutdown) : nullptr;
+      auto global_shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
+
+      void *created_handle = nullptr;
+      const bool ok = run_bounded_mic_init_step(
+        kMicAudioUnitInitTimeout,
+        kMicAudioUnitInitPollInterval,
+        [broadcast_shutdown_event, global_shutdown_event]() {
+          return (broadcast_shutdown_event && broadcast_shutdown_event->peek()) ||
+                 (global_shutdown_event && global_shutdown_event->peek());
+        },
+        [device_id, target_name, ring_state]() -> void * {
+          AudioComponentDescription desc {};
+          desc.componentType = kAudioUnitType_Output;
+          desc.componentSubType = kAudioUnitSubType_HALOutput;
+          desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+
+          AudioUnit unit = nullptr;
+          AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+          if (!comp || AudioComponentInstanceNew(comp, &unit) != noErr || !unit) {
+            BOOST_LOG(error) << "Failed to create HALOutput AudioUnit for virtual microphone"sv;
+            return nullptr;
+          }
+
+          UInt32 enable_output = 1;
+          UInt32 disable_input = 0;
+          AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Output,
+            0,
+            &enable_output,
+            sizeof(enable_output)
+          );
+          AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Input,
+            1,
+            &disable_input,
+            sizeof(disable_input)
+          );
+
+          AudioDeviceID dev_id = device_id;
+          OSStatus status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &dev_id,
+            sizeof(dev_id)
+          );
+          if (status != noErr) {
+            BOOST_LOG(error) << "Failed to bind HALOutput AudioUnit to device '"sv << target_name << "' (status="sv << status << ")"sv;
+            dispose_mic_audio_unit(unit);
+            return nullptr;
+          }
+
+          AudioStreamBasicDescription stream_format {};
+          stream_format.mSampleRate = static_cast<Float64>(kMicSampleRate);
+          stream_format.mFormatID = kAudioFormatLinearPCM;
+          stream_format.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
+          stream_format.mFramesPerPacket = 1;
+          stream_format.mChannelsPerFrame = kMicOutputChannels;
+          stream_format.mBitsPerChannel = sizeof(float) * 8;
+          stream_format.mBytesPerFrame = kMicOutputChannels * sizeof(float);
+          stream_format.mBytesPerPacket = stream_format.mBytesPerFrame;
+
+          status = AudioUnitSetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            0,
+            &stream_format,
+            sizeof(stream_format)
+          );
+          if (status != noErr) {
+            BOOST_LOG(error) << "Failed to set stream format on virtual microphone AudioUnit (status="sv << status << ")"sv;
+            dispose_mic_audio_unit(unit);
+            return nullptr;
+          }
+
+          AURenderCallbackStruct callback_struct {};
+          callback_struct.inputProc = &macos_audio_control_t::mic_render_callback;
+          callback_struct.inputProcRefCon = ring_state.get();
+
+          status = AudioUnitSetProperty(
+            unit,
+            kAudioUnitProperty_SetRenderCallback,
+            kAudioUnitScope_Input,
+            0,
+            &callback_struct,
+            sizeof(callback_struct)
+          );
+          if (status != noErr) {
+            BOOST_LOG(error) << "Failed to set render callback on virtual microphone AudioUnit (status="sv << status << ")"sv;
+            dispose_mic_audio_unit(unit);
+            return nullptr;
+          }
+
+          status = AudioUnitInitialize(unit);
+          if (status != noErr) {
+            BOOST_LOG(error) << "Failed to initialize virtual microphone AudioUnit (status="sv << status << ")"sv;
+            dispose_mic_audio_unit(unit);
+            return nullptr;
+          }
+
+          status = AudioOutputUnitStart(unit);
+          if (status != noErr) {
+            BOOST_LOG(error) << "Failed to start virtual microphone AudioUnit (status="sv << status << ")"sv;
+            dispose_mic_audio_unit(unit);
+            return nullptr;
+          }
+
+          return unit;
+        },
+        [ring_state](void *handle) {
+          // Dispose the AudioUnit while `ring_state` is still kept alive by this closure.
+          dispose_mic_audio_unit(static_cast<AudioUnit>(handle));
+        },
+        in_flight_flag,
+        created_handle
+      );
+
+      if (!ok || !created_handle) {
+        if (in_flight_flag->load(std::memory_order_acquire) &&
+            !logged_mic_init_timeout_.exchange(true, std::memory_order_relaxed)) {
+          BOOST_LOG(error) << "Timed out waiting for macOS virtual microphone AudioUnit initialization on '"sv
+                           << target_name << "' (CoreAudio HAL IPC stalled); skipping virtual microphone redirect."sv;
+        }
+        return -1;
+      }
+      logged_mic_init_timeout_.store(false, std::memory_order_relaxed);
+
       std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
-      if (mic_output_unit_ && is_audio_device_alive(mic_device_id_)) {
-        return 0;
+      if ((broadcast_shutdown_event && broadcast_shutdown_event->peek()) ||
+          (global_shutdown_event && global_shutdown_event->peek())) {
+        dispose_mic_audio_unit(static_cast<AudioUnit>(created_handle));
+        return -1;
       }
+
       release_mic_redirect_device_locked();
-
-      // Preflight macOS Microphone TCC without triggering a blocking prompt.
-      // Binding AUHAL to a duplex loopback device (e.g. BlackHole) causes
-      // CoreAudio HAL to synchronously wait on an unanswered TCC prompt in
-      // mach_msg2_trap, stalling micRecvThread and cascading into session teardown.
-      const auto mic_auth_status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-      if (!has_microphone_permission(mic_auth_status)) {
-        if (!logged_mic_permission_missing_.exchange(true, std::memory_order_relaxed)) {
-          BOOST_LOG(warning) << "Skipping macOS virtual microphone redirect: Microphone TCC permission is not authorized (status="sv
-                             << static_cast<long>(mic_auth_status)
-                             << "). Grant Microphone access in System Settings -> Privacy & Security -> Microphone."sv;
-        }
-        return -1;
-      }
-      logged_mic_permission_missing_.store(false, std::memory_order_relaxed);
-
-      const auto target = find_virtual_mic_device(config::audio.virtual_sink);
-      if (!target) {
-        if (!config::audio.virtual_sink.empty()) {
-          BOOST_LOG(error) << "Configured virtual microphone device '"sv << config::audio.virtual_sink
-                           << "' not found. Install BlackHole (brew install blackhole-2ch) or update virtual_sink."sv;
-        } else {
-          BOOST_LOG(error) << "No virtual microphone loopback device found (e.g. 'BlackHole 2ch' or 'Lumen Microphone'). "
-                           << "Install BlackHole with: brew install blackhole-2ch"sv;
-        }
-        return -1;
-      }
-
-      if (!TPCircularBufferInit(&mic_ring_buffer_, kMicRingBufferBytes)) {
-        BOOST_LOG(error) << "Failed to allocate circular buffer for virtual microphone"sv;
-        return -1;
-      }
-      mic_ring_buffer_initialized_ = true;
-
-      AudioComponentDescription desc {};
-      desc.componentType = kAudioUnitType_Output;
-      desc.componentSubType = kAudioUnitSubType_HALOutput;
-      desc.componentManufacturer = kAudioUnitManufacturer_Apple;
-
-      AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
-      if (!comp || AudioComponentInstanceNew(comp, &mic_output_unit_) != noErr || !mic_output_unit_) {
-        BOOST_LOG(error) << "Failed to create HALOutput AudioUnit for virtual microphone"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
-      UInt32 enable_output = 1;
-      UInt32 disable_input = 0;
-      AudioUnitSetProperty(
-        mic_output_unit_,
-        kAudioOutputUnitProperty_EnableIO,
-        kAudioUnitScope_Output,
-        0,
-        &enable_output,
-        sizeof(enable_output)
-      );
-      AudioUnitSetProperty(
-        mic_output_unit_,
-        kAudioOutputUnitProperty_EnableIO,
-        kAudioUnitScope_Input,
-        1,
-        &disable_input,
-        sizeof(disable_input)
-      );
-
-      AudioDeviceID device_id = target->id;
-      OSStatus status = AudioUnitSetProperty(
-        mic_output_unit_,
-        kAudioOutputUnitProperty_CurrentDevice,
-        kAudioUnitScope_Global,
-        0,
-        &device_id,
-        sizeof(device_id)
-      );
-      if (status != noErr) {
-        BOOST_LOG(error) << "Failed to bind HALOutput AudioUnit to device '"sv << target->name << "' (status="sv << status << ")"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
-      AudioStreamBasicDescription stream_format {};
-      stream_format.mSampleRate = static_cast<Float64>(kMicSampleRate);
-      stream_format.mFormatID = kAudioFormatLinearPCM;
-      stream_format.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-      stream_format.mFramesPerPacket = 1;
-      stream_format.mChannelsPerFrame = kMicOutputChannels;
-      stream_format.mBitsPerChannel = sizeof(float) * 8;
-      stream_format.mBytesPerFrame = kMicOutputChannels * sizeof(float);
-      stream_format.mBytesPerPacket = stream_format.mBytesPerFrame;
-
-      status = AudioUnitSetProperty(
-        mic_output_unit_,
-        kAudioUnitProperty_StreamFormat,
-        kAudioUnitScope_Input,
-        0,
-        &stream_format,
-        sizeof(stream_format)
-      );
-      if (status != noErr) {
-        BOOST_LOG(error) << "Failed to set stream format on virtual microphone AudioUnit (status="sv << status << ")"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
-      AURenderCallbackStruct callback_struct {};
-      callback_struct.inputProc = &macos_audio_control_t::mic_render_callback;
-      callback_struct.inputProcRefCon = this;
-
-      status = AudioUnitSetProperty(
-        mic_output_unit_,
-        kAudioUnitProperty_SetRenderCallback,
-        kAudioUnitScope_Input,
-        0,
-        &callback_struct,
-        sizeof(callback_struct)
-      );
-      if (status != noErr) {
-        BOOST_LOG(error) << "Failed to set render callback on virtual microphone AudioUnit (status="sv << status << ")"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
-      status = AudioUnitInitialize(mic_output_unit_);
-      if (status != noErr) {
-        BOOST_LOG(error) << "Failed to initialize virtual microphone AudioUnit (status="sv << status << ")"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
-      status = AudioOutputUnitStart(mic_output_unit_);
-      if (status != noErr) {
-        BOOST_LOG(error) << "Failed to start virtual microphone AudioUnit (status="sv << status << ")"sv;
-        release_mic_redirect_device_locked();
-        return -1;
-      }
-
+      mic_output_unit_ = static_cast<AudioUnit>(created_handle);
+      mic_ring_state_ = std::move(ring_state);
       mic_device_id_ = target->id;
       active_mic_redirect_device_name_ = target->name;
 
@@ -660,7 +816,7 @@ namespace platf {
       }
 
       std::lock_guard<std::mutex> lock(mic_redirect_mutex_);
-      if (!mic_output_unit_ || !mic_ring_buffer_initialized_) {
+      if (!mic_output_unit_ || !mic_ring_state_ || !mic_ring_state_->ring_initialized) {
         return -1;
       }
       if (!is_audio_device_alive(mic_device_id_)) {
@@ -668,7 +824,7 @@ namespace platf {
       }
 
       const auto bytes_to_write = static_cast<uint32_t>(frame_count * sizeof(std::int16_t));
-      if (!TPCircularBufferProduceBytes(&mic_ring_buffer_, samples, bytes_to_write)) {
+      if (!TPCircularBufferProduceBytes(&mic_ring_state_->ring_buffer, samples, bytes_to_write)) {
         return 0;
       }
       return static_cast<int>(bytes_to_write);
