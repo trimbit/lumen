@@ -2,8 +2,9 @@
  * @file src/platform/macos/hid_gamepad.m
  * @brief Virtual HID gamepad implementation via IOHIDUserDevice.
  * @details Creates a virtual Xbox-style gamepad recognized by macOS Game Controller framework.
- *          Requires SIP to be disabled for IOHIDUserDevice creation to succeed
- *          (bypasses com.apple.developer.hid.virtual.device entitlement check).
+ *          Requires AMFI boot-arg (amfi_get_out_of_my_way=1) for IOHIDUserDevice
+ *          creation to succeed (permits com.apple.developer.hid.virtual.device
+ *          entitlement without Apple signing; SIP does not need to be disabled).
  */
 #import "hid_gamepad.h"
 #import <IOKit/hidsystem/IOHIDUserDevice.h>

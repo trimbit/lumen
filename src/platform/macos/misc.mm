@@ -494,8 +494,7 @@ namespace platf {
   }
 
   void quit() {
-    // Do launchctl cleanup synchronously before shutting down
-    char cmd[256];
+    // Do launchctl cleanup synchronously before shutting down without invoking a shell.
     const char *home = getenv("HOME");
     char plist_path[4096];
     std::string service_name = "homebrew.mxcl.lumen";
@@ -503,8 +502,47 @@ namespace platf {
     if (home && access(plist_path, F_OK) == 0) {
       service_name = "com.lumen.stream";
     }
-    snprintf(cmd, sizeof(cmd), "launchctl bootout \"gui/%d/%s\" 2>/dev/null", getuid(), service_name.c_str());
-    system(cmd);
+
+    std::string target = "gui/" + std::to_string(getuid()) + "/" + service_name;
+    char executable[] = "/bin/launchctl";
+    char command[] = "bootout";
+    char *args[] = {executable, command, target.data(), nullptr};
+
+    posix_spawnattr_t attributes;
+    if (posix_spawnattr_init(&attributes) == 0) {
+      auto attr_cleanup = util::fail_guard([&attributes]() {
+        posix_spawnattr_destroy(&attributes);
+      });
+
+      posix_spawn_file_actions_t file_actions;
+      const bool have_file_actions = (posix_spawn_file_actions_init(&file_actions) == 0);
+      auto fa_cleanup = util::fail_guard([&file_actions, have_file_actions]() {
+        if (have_file_actions) {
+          posix_spawn_file_actions_destroy(&file_actions);
+        }
+      });
+      if (have_file_actions) {
+        posix_spawn_file_actions_addopen(&file_actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+      }
+
+      if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT) == 0) {
+        pid_t pid = 0;
+        if (posix_spawn(
+              &pid,
+              executable,
+              have_file_actions ? &file_actions : nullptr,
+              &attributes,
+              args,
+              *_NSGetEnviron()
+            ) == 0) {
+          int status = 0;
+          pid_t result;
+          do {
+            result = waitpid(pid, &status, 0);
+          } while (result < 0 && errno == EINTR);
+        }
+      }
+    }
 
     lifetime::exit_sunshine(0, true);
   }

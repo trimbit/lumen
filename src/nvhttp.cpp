@@ -1448,7 +1448,10 @@ namespace nvhttp {
 
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", result.mime);
+    headers.emplace("Content-Disposition", "attachment");
+    headers.emplace("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none';");
     headers.emplace("X-Content-Type-Options", "nosniff");
+    headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Cache-Control", "no-store");
     const std::string body(result.bytes.begin(), result.bytes.end());
     response->write(SimpleWeb::StatusCode::success_ok, body, headers);

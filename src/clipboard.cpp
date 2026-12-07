@@ -616,7 +616,15 @@ namespace clipboard {
       }
       pos = next;
     }
-    return true;
+
+    const auto essence = lower_mime_essence(mime);
+    return essence == "text/plain" ||
+           essence == "image/png" ||
+           essence == "image/jpeg" ||
+           essence == "image/webp" ||
+           essence == "image/gif" ||
+           essence == file_offer_mime ||
+           essence == "application/octet-stream";
   }
 
   blob_upload_error_e

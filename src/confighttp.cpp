@@ -830,36 +830,98 @@ namespace confighttp {
     response->write(SimpleWeb::StatusCode::redirection_temporary_redirect, headers);
   }
 
+  void send_rate_limited(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    BOOST_LOG(info) << "Web UI: ["sv << address << "] -- rate limited"sv;
+
+    nlohmann::json err {
+      {"status", false},
+      {"error", "Too many failed login attempts. Please try again later."},
+    };
+    SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"Cache-Control", "no-store"},
+      {"X-Frame-Options", "DENY"},
+      {"Content-Security-Policy", "frame-ancestors 'none';"},
+    };
+    response->write(SimpleWeb::StatusCode::client_error_too_many_requests, err.dump(), headers);
+  }
+
+  bool check_origin_web_ui_allowed(resp_https_t response, req_https_t request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    auto ip_type = net::from_address(address);
+    if (ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return false;
+    }
+    return true;
+  }
+
+  namespace {
+    enum class auth_check_result_e {
+      ok,
+      unauthorized,
+      rate_limited,
+    };
+
+    auth_check_result_e check_request_authentication(const req_https_t &request, const std::string &address) {
+      if (config::sunshine.username.empty()) {
+        return auth_check_result_e::unauthorized;
+      }
+
+      const auto auth = request->header.find("authorization");
+      if (auth != request->header.end()) {
+        const auto &rawAuth = auth->second;
+        if (!boost::istarts_with(rawAuth, "Basic "sv)) {
+          return auth_check_result_e::unauthorized;
+        }
+        if (!address.empty() && login_rate_limiter().is_rate_limited(address)) {
+          return auth_check_result_e::rate_limited;
+        }
+        const auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
+        const auto index = authData.find(':');
+        if (index == std::string::npos || index + 1 >= authData.size()) {
+          if (!address.empty()) {
+            login_rate_limiter().record_failure(address);
+          }
+          return auth_check_result_e::unauthorized;
+        }
+        if (!verify_user_credentials(
+              std::string_view(authData).substr(0, index),
+              std::string_view(authData).substr(index + 1)
+            )) {
+          if (!address.empty()) {
+            login_rate_limiter().record_failure(address);
+          }
+          return auth_check_result_e::unauthorized;
+        }
+        if (!address.empty()) {
+          login_rate_limiter().record_success(address);
+        }
+        return auth_check_result_e::ok;
+      }
+
+      if (const auto session_token = extract_cookie(request, SESSION_COOKIE_NAME)) {
+        if (web_session_store().validate_session(*session_token)) {
+          return auth_check_result_e::ok;
+        }
+      }
+
+      return auth_check_result_e::unauthorized;
+    }
+  }  // namespace
+
   /**
    * @brief Check if a request carries valid Basic or Session Cookie credentials without sending any response.
    */
   bool is_request_authenticated(const req_https_t &request) {
-    if (config::sunshine.username.empty()) {
-      return false;
+    std::string address;
+    try {
+      address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    } catch (...) {
     }
-
-    const auto auth = request->header.find("authorization");
-    if (auth != request->header.end()) {
-      const auto &rawAuth = auth->second;
-      if (!boost::istarts_with(rawAuth, "Basic "sv)) {
-        return false;
-      }
-      const auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
-      const auto index = authData.find(':');
-      if (index == std::string::npos || index + 1 >= authData.size()) {
-        return false;
-      }
-      return verify_user_credentials(
-        std::string_view(authData).substr(0, index),
-        std::string_view(authData).substr(index + 1)
-      );
-    }
-
-    if (const auto session_token = extract_cookie(request, SESSION_COOKIE_NAME)) {
-      return web_session_store().validate_session(*session_token);
-    }
-
-    return false;
+    return check_request_authentication(request, address) == auth_check_result_e::ok;
   }
 
   /**
@@ -886,7 +948,12 @@ namespace confighttp {
     }
 
     const bool has_authorization_header = request->header.find("authorization") != request->header.end();
-    if (!is_request_authenticated(request)) {
+    const auto auth_result = check_request_authentication(request, address);
+    if (auth_result == auth_check_result_e::rate_limited) {
+      send_rate_limited(response, request);
+      return false;
+    }
+    if (auth_result != auth_check_result_e::ok) {
       if (allow_login_redirect && !has_authorization_header && is_browser_navigation(request)) {
         const std::string login_url = build_login_redirect_location(request);
         send_redirect(response, request, login_url.c_str());
@@ -1389,6 +1456,8 @@ namespace confighttp {
         status = SimpleWeb::StatusCode::client_error_forbidden;
       } else if (result.status_code == 404) {
         status = SimpleWeb::StatusCode::client_error_not_found;
+      } else if (result.status_code == 429) {
+        status = SimpleWeb::StatusCode::client_error_too_many_requests;
       } else if (result.status_code == 503) {
         status = SimpleWeb::StatusCode::server_error_service_unavailable;
       }
@@ -1550,9 +1619,15 @@ namespace confighttp {
     if (!authenticate(response, request)) {
       return;
     }
+    if (!check_same_origin(response, request)) {
+      return;
+    }
     if (!config::input.clipboard_sync) {
       SimpleWeb::CaseInsensitiveMultimap headers;
       headers.emplace("Content-Type", "application/json");
+      headers.emplace("X-Content-Type-Options", "nosniff");
+      headers.emplace("X-Frame-Options", "DENY");
+      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
       headers.emplace("Cache-Control", "no-store");
       response->write(SimpleWeb::StatusCode::client_error_forbidden, R"({"error":"clipboard_sync_disabled"})", headers);
       return;
@@ -1563,6 +1638,9 @@ namespace confighttp {
     if (!result.found) {
       SimpleWeb::CaseInsensitiveMultimap headers;
       headers.emplace("Content-Type", "application/json");
+      headers.emplace("X-Content-Type-Options", "nosniff");
+      headers.emplace("X-Frame-Options", "DENY");
+      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
       headers.emplace("Cache-Control", "no-store");
       response->write(SimpleWeb::StatusCode::client_error_not_found, R"({"error":"not_found"})", headers);
       return;
@@ -1570,7 +1648,10 @@ namespace confighttp {
 
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", result.mime);
+    headers.emplace("Content-Disposition", "attachment");
+    headers.emplace("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none';");
     headers.emplace("X-Content-Type-Options", "nosniff");
+    headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Cache-Control", "no-store");
     const std::string body(result.bytes.begin(), result.bytes.end());
     response->write(SimpleWeb::StatusCode::success_ok, body, headers);
@@ -1580,7 +1661,83 @@ namespace confighttp {
     if (!authenticate(response, request)) {
       return;
     }
-    clipboard_file_offer::serve_download(std::move(response), std::move(request));
+    if (!check_same_origin(response, request)) {
+      return;
+    }
+    if (!request || request->path_match.size() < 2) {
+      static constexpr auto kNotFound = "{\"error\":\"not_found\"}";
+      *response << "HTTP/1.1 404 Not Found\r\n"
+                << "Content-Type: application/json\r\n"
+                << "X-Content-Type-Options: nosniff\r\n"
+                << "X-Frame-Options: DENY\r\n"
+                << "Content-Security-Policy: frame-ancestors 'none';\r\n"
+                << "Cache-Control: no-store\r\n"
+                << "Content-Length: " << std::char_traits<char>::length(kNotFound) << "\r\n"
+                << "\r\n"
+                << kNotFound;
+      return;
+    }
+
+    const std::string id = request->path_match[1].str();
+    std::optional<std::string> index_storage;
+    std::optional<std::string_view> index_view;
+    if (request->path_match.size() >= 3 && request->path_match[2].matched) {
+      index_storage = request->path_match[2].str();
+      index_view = *index_storage;
+    }
+
+    std::optional<std::string_view> range_view;
+    if (const auto range_it = request->header.find("Range"); range_it != request->header.end()) {
+      range_view = range_it->second;
+    }
+
+    auto prep = clipboard_file_offer::prepare_http_download(id, index_view, range_view);
+    if (!prep.ready) {
+      *response << "HTTP/1.1 " << prep.status_text << "\r\n"
+                << "Content-Type: application/json\r\n"
+                << "X-Content-Type-Options: nosniff\r\n"
+                << "X-Frame-Options: DENY\r\n"
+                << "Content-Security-Policy: frame-ancestors 'none';\r\n"
+                << "Cache-Control: no-store\r\n";
+      if (prep.status_code == 416) {
+        *response << "Content-Range: bytes */" << prep.total_size << "\r\n";
+      }
+      *response << "Content-Length: " << prep.error_body.size() << "\r\n"
+                << "\r\n"
+                << prep.error_body;
+      return;
+    }
+
+    *response << "HTTP/1.1 " << prep.status_text << "\r\n"
+              << "Content-Type: application/octet-stream\r\n"
+              << "Content-Disposition: attachment\r\n"
+              << "Content-Security-Policy: default-src 'none'; sandbox; frame-ancestors 'none';\r\n"
+              << "X-Content-Type-Options: nosniff\r\n"
+              << "X-Frame-Options: DENY\r\n"
+              << "Content-Length: " << prep.remaining << "\r\n"
+              << "Accept-Ranges: bytes\r\n"
+              << "Cache-Control: no-store\r\n";
+    if (prep.offset != 0) {
+      *response << "Content-Range: bytes " << prep.offset << "-" << (prep.total_size - 1) << "/" << prep.total_size << "\r\n";
+    }
+    *response << "\r\n";
+
+    if (prep.remaining == 0) {
+      return;
+    }
+
+    auto state = std::make_shared<clipboard_file_offer::detail::download_stream_state_t>();
+    state->file = std::move(prep.file);
+    state->buffer.resize(clipboard_file_offer::kDownloadChunkBytes);
+    state->offset = prep.offset;
+    state->remaining = prep.remaining;
+
+    auto sender = std::make_shared<clipboard_file_offer::detail::download_chunk_sender_t<resp_https_t>>();
+    sender->weak_response = response;
+    sender->state = std::move(state);
+    response->send([sender](const auto &ec) {
+      sender->on_sent(ec);
+    });
   }
 
   /**
@@ -1764,17 +1921,7 @@ namespace confighttp {
       return;
     }
     if (login_rate_limiter().is_rate_limited(address)) {
-      nlohmann::json err {
-        {"status", false},
-        {"error", "Too many failed login attempts. Please try again later."},
-      };
-      SimpleWeb::CaseInsensitiveMultimap headers {
-        {"Content-Type", "application/json"},
-        {"Cache-Control", "no-store"},
-        {"X-Frame-Options", "DENY"},
-        {"Content-Security-Policy", "frame-ancestors 'none';"},
-      };
-      response->write(SimpleWeb::StatusCode::client_error_too_many_requests, err.dump(), headers);
+      send_rate_limited(response, request);
       return;
     }
 
@@ -1915,6 +2062,9 @@ namespace confighttp {
    * @todo use mime_types map
    */
   void getFaviconImage(resp_https_t response, req_https_t request) {
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
     print_req(request);
 
     std::ifstream in(WEB_DIR "images/sunshine.ico", std::ios::binary);
@@ -1933,6 +2083,9 @@ namespace confighttp {
    * @todo use mime_types map
    */
   void getSunshineLogoImage(resp_https_t response, req_https_t request) {
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
     print_req(request);
 
     std::ifstream in(WEB_DIR "images/logo-sunshine-45.png", std::ios::binary);
@@ -1944,6 +2097,9 @@ namespace confighttp {
   }
 
   void getSunshinePlayingSvg(resp_https_t response, req_https_t request) {
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
     print_req(request);
 
     std::ifstream in(WEB_DIR "images/sunshine-playing.svg", std::ios::binary);
@@ -1959,6 +2115,9 @@ namespace confighttp {
   }
 
   void getSunshinePlayingPng(resp_https_t response, req_https_t request) {
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
     print_req(request);
 
     std::ifstream in(WEB_DIR "images/sunshine-playing.png", std::ios::binary);
@@ -1980,8 +2139,9 @@ namespace confighttp {
    * @return True if the path is a child of the base path, false otherwise.
    */
   bool isChildPath(fs::path const &base, fs::path const &query) {
-    auto relPath = fs::relative(base, query);
-    return *(relPath.begin()) != fs::path("..");
+    std::error_code ec;
+    auto relPath = fs::relative(base, query, ec);
+    return !ec && !relPath.empty() && *(relPath.begin()) != fs::path("..");
   }
 
   /**
@@ -1990,28 +2150,49 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void getNodeModules(resp_https_t response, req_https_t request) {
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
     print_req(request);
-    fs::path webDirPath(WEB_DIR);
-    fs::path nodeModulesPath(webDirPath / "assets");
+    std::error_code ec;
+    fs::path webDirPath = fs::weakly_canonical(fs::path(WEB_DIR), ec);
+    if (ec) {
+      webDirPath = fs::path(WEB_DIR);
+      ec.clear();
+    }
+    fs::path nodeModulesPath = fs::weakly_canonical(webDirPath / "assets", ec);
+    if (ec) {
+      nodeModulesPath = webDirPath / "assets";
+      ec.clear();
+    }
 
     // .relative_path is needed to shed any leading slash that might exist in the request path
-    auto filePath = fs::weakly_canonical(webDirPath / fs::path(request->path).relative_path());
+    auto filePath = fs::weakly_canonical(webDirPath / fs::path(request->path).relative_path(), ec);
 
     // Don't do anything if file does not exist or is outside the assets directory
-    if (!isChildPath(filePath, nodeModulesPath)) {
+    if (ec || !isChildPath(filePath, nodeModulesPath)) {
       BOOST_LOG(warning) << "Someone requested a path " << filePath << " that is outside the assets folder";
       bad_request(response, request);
       return;
     }
-    if (!fs::exists(filePath)) {
+    if (!fs::exists(filePath, ec) || ec) {
       not_found(response, request);
       return;
     }
+    if (!fs::is_regular_file(filePath, ec) || ec) {
+      bad_request(response, request);
+      return;
+    }
 
-    auto relPath = fs::relative(filePath, webDirPath);
+    auto relPath = fs::relative(filePath, webDirPath, ec);
     // get the mime type from the file extension mime_types map
-    // remove the leading period from the extension
-    auto mimeType = mime_types.find(relPath.extension().string().substr(1));
+    // remove the leading period from the extension safely
+    const std::string ext = relPath.extension().string();
+    if (ec || ext.size() <= 1 || ext[0] != '.') {
+      bad_request(response, request);
+      return;
+    }
+    auto mimeType = mime_types.find(ext.substr(1));
     // check if the extension is in the map at the x position
     if (mimeType == mime_types.end()) {
       bad_request(response, request);
@@ -2021,6 +2202,7 @@ namespace confighttp {
     // if it is, set the content type to the mime type
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", mimeType->second);
+    headers.emplace("X-Content-Type-Options", "nosniff");
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
     std::ifstream in(filePath.string(), std::ios::binary);
@@ -2484,6 +2666,68 @@ namespace confighttp {
       return key == "webrtc_turn_password"sv || key == "webrtc_turn_secret"sv;
     }
 
+    std::string mask_webrtc_ice_servers(std::string_view spec) {
+      std::string out;
+      out.reserve(spec.size());
+      auto is_delim = [](unsigned char c) {
+        return c == ',' || c == ';' || std::isspace(c);
+      };
+
+      std::size_t pos = 0;
+      while (pos < spec.size()) {
+        if (is_delim(static_cast<unsigned char>(spec[pos]))) {
+          out.push_back(spec[pos]);
+          ++pos;
+          continue;
+        }
+        std::size_t end = pos;
+        while (end < spec.size() && !is_delim(static_cast<unsigned char>(spec[end]))) {
+          ++end;
+        }
+        const std::string_view token = spec.substr(pos, end - pos);
+        pos = end;
+
+        const auto colon = token.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= token.size()) {
+          out.append(token);
+          continue;
+        }
+        std::string scheme;
+        scheme.reserve(colon);
+        for (std::size_t i = 0; i < colon; ++i) {
+          scheme.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(token[i]))));
+        }
+        if (scheme != "turn" && scheme != "turns") {
+          out.append(token);
+          continue;
+        }
+
+        std::size_t rest_offset = colon + 1;
+        if (rest_offset + 2 <= token.size() && token[rest_offset] == '/' && token[rest_offset + 1] == '/') {
+          rest_offset += 2;
+        }
+        const std::string_view rest = token.substr(rest_offset);
+        const auto query_pos = rest.find('?');
+        const std::string_view authority = (query_pos == std::string_view::npos) ? rest : rest.substr(0, query_pos);
+        const auto at_pos = authority.rfind('@');
+        if (at_pos == std::string_view::npos) {
+          out.append(token);
+          continue;
+        }
+        const std::string_view userinfo = authority.substr(0, at_pos);
+        const auto pass_sep = userinfo.find(':');
+        if (pass_sep == std::string_view::npos) {
+          out.append(token);
+          continue;
+        }
+        out.append(token.substr(0, rest_offset));
+        out.append(userinfo.substr(0, pass_sep + 1));
+        out.append(CONFIG_SECRET_MASK);
+        out.append(rest.substr(at_pos));
+      }
+      return out;
+    }
+
     bool has_control_chars(std::string_view input) {
       for (unsigned char c : input) {
         if (c < 0x20 || c == 0x7F) {
@@ -2550,6 +2794,8 @@ namespace confighttp {
     for (auto &[name, value] : vars) {
       if (is_masked_config_key(name) && !value.empty()) {
         output_tree[name] = std::string(CONFIG_SECRET_MASK);
+      } else if (name == "webrtc_ice_servers"sv && !value.empty()) {
+        output_tree[name] = mask_webrtc_ice_servers(value);
       } else {
         output_tree[name] = std::move(value);
       }
@@ -2566,7 +2812,10 @@ namespace confighttp {
    * @api_examples{/api/configLocale| GET| null}
    */
   void getLocale(resp_https_t response, req_https_t request) {
-    // we need to return the locale whether authenticated or not
+    // we need to return the locale whether authenticated or not, while still respecting origin_web_ui_allowed
+    if (!check_origin_web_ui_allowed(response, request)) {
+      return;
+    }
 
     print_req(request);
 
@@ -2684,6 +2933,13 @@ namespace confighttp {
                 continue;
               }
               val = it->second;
+            } else if (k == "webrtc_ice_servers"sv) {
+              auto it = existing_vars.find(k);
+              if (it != existing_vars.end() && !it->second.empty() &&
+                  !has_config_value_injection(it->second) &&
+                  val == mask_webrtc_ice_servers(it->second)) {
+                val = it->second;
+              }
             }
             config_stream << k << " = " << val << std::endl;
           } else {
@@ -3043,6 +3299,7 @@ namespace confighttp {
       _pin = std::stoi(pin);
       if (_pin < 0 || _pin > 9999) {
         bad_request(response, request, "PIN must be between 0000 and 9999");
+        return;
       }
 
       output_tree["status"] = nvhttp::pin(pin, name);
@@ -3262,6 +3519,14 @@ namespace confighttp {
 
   web_files::transfer_service_t &web_files_service() {
     auto &svc = web_files::default_service();
+    const bool allow_home = config::sunshine.web_files_allow_home;
+    const auto desired_root = web_files::default_root_dir(allow_home);
+    if (svc.root_dir() != desired_root) {
+      svc.set_root_dir(
+        desired_root,
+        allow_home ? std::string(web_files::DEFAULT_SUBDIR) : std::string {}
+      );
+    }
     if (!svc.has_extra_blocked_paths_provider()) {
       svc.set_extra_blocked_paths_provider(host_web_files_blocked_paths);
     }

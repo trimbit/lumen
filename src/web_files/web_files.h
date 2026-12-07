@@ -32,6 +32,7 @@ namespace web_files {
   inline constexpr std::chrono::minutes UPLOAD_SESSION_MAX_LIFETIME { 30 };
   inline constexpr std::size_t MAX_LIST_ENTRIES = 4000;
   inline constexpr std::string_view DEFAULT_SUBDIR = "Downloads/lumen/webplay";
+  inline constexpr std::string_view DEFAULT_SANDBOX_ROOT_SUBDIR = "Downloads/Lumen";
 
   struct api_result_t {
     int http_status = 200;
@@ -92,10 +93,10 @@ namespace web_files {
   );
 
   /**
-   * @brief Resolve the default sandbox root directory (USERPROFILE on Windows, HOME on POSIX).
+   * @brief Resolve the default sandbox root directory (~/Downloads/Lumen by default, or full home when allow_home is true).
    */
   std::filesystem::path
-  default_root_dir();
+  default_root_dir(bool allow_home = false);
 
   /**
    * @brief Validate a single leaf filename (rejects separators, traversal, dotfiles,
@@ -113,7 +114,8 @@ namespace web_files {
       std::filesystem::path root_dir,
       std::uint64_t max_file_size = MAX_FILE_SIZE,
       std::chrono::milliseconds session_ttl = UPLOAD_SESSION_TTL,
-      std::chrono::milliseconds max_session_lifetime = UPLOAD_SESSION_MAX_LIFETIME
+      std::chrono::milliseconds max_session_lifetime = UPLOAD_SESSION_MAX_LIFETIME,
+      std::string default_subdir = std::string(DEFAULT_SUBDIR)
     );
 
     ~transfer_service_t();
@@ -127,6 +129,12 @@ namespace web_files {
     root_dir() const noexcept {
       return root_dir_;
     }
+
+    /**
+     * @brief Update the sandbox root directory and built-in default subdirectory.
+     */
+    void
+    set_root_dir(std::filesystem::path root_dir, std::string default_subdir = std::string(DEFAULT_SUBDIR));
 
     /**
      * @brief Set static extra sensitive paths (files or directories) to block in addition to built-in rules and appdata.
@@ -253,6 +261,7 @@ namespace web_files {
     remove_temp_file(const std::filesystem::path &temp_path);
 
     std::filesystem::path root_dir_;
+    std::string default_subdir_;
     std::uint64_t max_file_size_;
     std::chrono::milliseconds session_ttl_;
     std::chrono::milliseconds max_session_lifetime_;

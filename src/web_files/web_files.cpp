@@ -788,10 +788,11 @@ namespace web_files {
   }
 
   fs::path
-  default_root_dir() {
+  default_root_dir(bool allow_home) {
     std::string userprofile;
     std::string homedrive;
     std::string homepath;
+    fs::path home_root;
 #ifdef _WIN32
     userprofile = try_interactive_user_profile_utf8();
     if (userprofile.empty()) {
@@ -800,7 +801,7 @@ namespace web_files {
     homedrive = read_win_env_utf8(L"HOMEDRIVE");
     homepath = read_win_env_utf8(L"HOMEPATH");
     const std::string home_utf8 = read_win_env_utf8(L"HOME");
-    return resolve_default_root_from_env(
+    home_root = resolve_default_root_from_env(
       userprofile,
       homedrive,
       homepath,
@@ -809,7 +810,7 @@ namespace web_files {
     );
 #else
     const char *home_env = std::getenv("HOME");
-    return resolve_default_root_from_env(
+    home_root = resolve_default_root_from_env(
       userprofile,
       homedrive,
       homepath,
@@ -817,6 +818,16 @@ namespace web_files {
       platf::appdata()
     );
 #endif
+    if (allow_home) {
+      return home_root;
+    }
+    const fs::path sandbox_root = home_root / path_from_utf8(DEFAULT_SANDBOX_ROOT_SUBDIR);
+    std::error_code ec;
+    const auto canon = fs::weakly_canonical(sandbox_root, ec);
+    if (!ec && !canon.empty()) {
+      return canon;
+    }
+    return sandbox_root;
   }
 
   bool
@@ -851,14 +862,25 @@ namespace web_files {
     fs::path root_dir,
     std::uint64_t max_file_size,
     std::chrono::milliseconds session_ttl,
-    std::chrono::milliseconds max_session_lifetime
+    std::chrono::milliseconds max_session_lifetime,
+    std::string default_subdir
   )
-      : max_file_size_(max_file_size),
+      : default_subdir_(std::move(default_subdir)),
+        max_file_size_(max_file_size),
         session_ttl_(session_ttl),
         max_session_lifetime_(std::max(session_ttl, max_session_lifetime)) {
     std::error_code ec;
     auto canonical = fs::weakly_canonical(root_dir, ec);
     root_dir_ = (!ec && !canonical.empty()) ? std::move(canonical) : std::move(root_dir);
+  }
+
+  void
+  transfer_service_t::set_root_dir(fs::path root_dir, std::string default_subdir) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    std::error_code ec;
+    auto canonical = fs::weakly_canonical(root_dir, ec);
+    root_dir_ = (!ec && !canonical.empty()) ? std::move(canonical) : std::move(root_dir);
+    default_subdir_ = std::move(default_subdir);
   }
 
   transfer_service_t::~transfer_service_t() {
@@ -876,6 +898,11 @@ namespace web_files {
     if (segments.empty()) {
       return false;
     }
+    for (const auto &seg : segments) {
+      if (seg == ".env" || seg.starts_with(".env.")) {
+        return true;
+      }
+    }
     return matches_prefix(segments, { ".ssh" }) ||
            matches_prefix(segments, { ".gnupg" }) ||
            matches_prefix(segments, { ".aws" }) ||
@@ -887,15 +914,23 @@ namespace web_files {
            matches_prefix(segments, { ".pypirc" }) ||
            matches_prefix(segments, { ".password-store" }) ||
            matches_prefix(segments, { ".azure" }) ||
+           matches_prefix(segments, { ".zshrc" }) ||
+           matches_prefix(segments, { ".zshenv" }) ||
+           matches_prefix(segments, { ".zprofile" }) ||
+           matches_prefix(segments, { ".zlogin" }) ||
+           matches_prefix(segments, { ".zlogout" }) ||
+           matches_prefix(segments, { ".bashrc" }) ||
+           matches_prefix(segments, { ".bash_profile" }) ||
+           matches_prefix(segments, { ".bash_login" }) ||
+           matches_prefix(segments, { ".bash_logout" }) ||
+           matches_prefix(segments, { ".profile" }) ||
+           matches_prefix(segments, { ".shrc" }) ||
            matches_prefix(segments, { ".zsh_history" }) ||
            matches_prefix(segments, { ".bash_history" }) ||
            matches_prefix(segments, { ".sh_history" }) ||
            matches_prefix(segments, { ".cargo", "credentials" }) ||
            matches_prefix(segments, { ".cargo", "credentials.toml" }) ||
-           matches_prefix(segments, { ".config", "sunshine" }) ||
-           matches_prefix(segments, { ".config", "gcloud" }) ||
-           matches_prefix(segments, { ".config", "gh" }) ||
-           matches_prefix(segments, { ".config", "op" }) ||
+           matches_prefix(segments, { ".config" }) ||
            matches_prefix(segments, { ".local", "share", "lumen" }) ||
            matches_prefix(segments, { "appdata", "roaming", "sunshine" }) ||
            matches_prefix(segments, { "appdata", "local", "sunshine" }) ||
@@ -904,15 +939,7 @@ namespace web_files {
            matches_prefix(segments, { "ntuser.dat" }) ||
            matches_prefix(segments, { "ntuser.dat.log1" }) ||
            matches_prefix(segments, { "ntuser.dat.log2" }) ||
-           matches_prefix(segments, { "library", "keychains" }) ||
-           matches_prefix(segments, { "library", "launchagents" }) ||
-           matches_prefix(segments, { "library", "launchdaemons" }) ||
-           matches_prefix(segments, { "library", "cookies" }) ||
-           matches_prefix(segments, { "library", "mail" }) ||
-           matches_prefix(segments, { "library", "messages" }) ||
-           matches_prefix(segments, { "library", "safari" }) ||
-           matches_prefix(segments, { "library", "application support", "lumen" }) ||
-           matches_prefix(segments, { "library", "application support", "sunshine" });
+           matches_prefix(segments, { "library" });
   }
 
   void
@@ -1003,7 +1030,9 @@ namespace web_files {
     const std::string trimmed = trim_ascii(raw_path);
     fs::path candidate;
     if (trimmed.empty()) {
-      candidate = (root_dir_ / path_from_utf8(DEFAULT_SUBDIR)).lexically_normal();
+      candidate = default_subdir_.empty()
+        ? root_dir_
+        : (root_dir_ / path_from_utf8(default_subdir_)).lexically_normal();
     }
     else {
       if (!build_lexically_sandboxed_candidate(root_dir_, trimmed, candidate, res.http_status, res.error)) {
@@ -1211,7 +1240,7 @@ namespace web_files {
     }
 
     const std::string rel_str = generic_utf8_from_path(resolved.rel_path);
-    const bool is_builtin = (rel_str == DEFAULT_SUBDIR);
+    const bool is_builtin = (rel_str == default_subdir_);
     const std::string config_val = is_builtin ?
                                      std::string {} :
                                      (rel_str.empty() ? std::string("~") : ("~/" + rel_str));
@@ -1259,7 +1288,13 @@ namespace web_files {
     }
 
     std::error_code ec;
-    const auto sym_status = fs::symlink_status(candidate, ec);
+    auto sym_status = fs::symlink_status(candidate, ec);
+    if ((ec || !fs::exists(sym_status)) && candidate == root_dir_) {
+      ec.clear();
+      fs::create_directories(root_dir_, ec);
+      ec.clear();
+      sym_status = fs::symlink_status(candidate, ec);
+    }
     if (ec || !fs::exists(sym_status)) {
       res.http_status = 404;
       res.error = "Path not found";
@@ -1682,7 +1717,13 @@ namespace web_files {
 
   #ifdef __APPLE__
     char actual_path_buf[PATH_MAX] {};
-    if (::fcntl(raw_fd, F_GETPATH, actual_path_buf) == 0 && actual_path_buf[0] != '\0') {
+    if (::fcntl(raw_fd, F_GETPATH, actual_path_buf) != 0 || actual_path_buf[0] == '\0') {
+      ::close(raw_fd);
+      info.http_status = 403;
+      info.error = "Unable to verify canonical file path";
+      return info;
+    }
+    {
       std::error_code path_ec;
       const fs::path actual_path = fs::weakly_canonical(fs::path(actual_path_buf), path_ec);
       if (path_ec || !is_within_root(actual_path)) {
@@ -1900,7 +1941,7 @@ namespace web_files {
       }
     };
 
-    add_dir_if_valid(root_dir_ / path_from_utf8(DEFAULT_SUBDIR));
+    add_dir_if_valid(default_subdir_.empty() ? root_dir_ : (root_dir_ / path_from_utf8(default_subdir_)));
     const std::string configured = configured_default_dir();
     if (!configured.empty()) {
       const auto resolved = resolve_existing_path(configured);
@@ -2368,17 +2409,35 @@ namespace web_files {
     if (g_interactive_service) {
       return *g_interactive_service;
     }
-    auto root = default_root_dir();
+    auto root = default_root_dir(false);
     if (!is_windows_system_profile_dir(root)) {
-      g_interactive_service = std::make_unique<transfer_service_t>(std::move(root));
+      g_interactive_service = std::make_unique<transfer_service_t>(
+        std::move(root),
+        MAX_FILE_SIZE,
+        UPLOAD_SESSION_TTL,
+        UPLOAD_SESSION_MAX_LIFETIME,
+        std::string {}
+      );
       return *g_interactive_service;
     }
     if (!g_system_fallback) {
-      g_system_fallback = std::make_unique<transfer_service_t>(std::move(root));
+      g_system_fallback = std::make_unique<transfer_service_t>(
+        std::move(root),
+        MAX_FILE_SIZE,
+        UPLOAD_SESSION_TTL,
+        UPLOAD_SESSION_MAX_LIFETIME,
+        std::string {}
+      );
     }
     return *g_system_fallback;
 #else
-    static transfer_service_t instance(default_root_dir());
+    static transfer_service_t instance(
+      default_root_dir(false),
+      MAX_FILE_SIZE,
+      UPLOAD_SESSION_TTL,
+      UPLOAD_SESSION_MAX_LIFETIME,
+      std::string {}
+    );
     return instance;
 #endif
   }

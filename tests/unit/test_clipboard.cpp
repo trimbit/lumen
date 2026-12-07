@@ -70,7 +70,19 @@ TEST(ClipboardBlobStore, RejectsUnsafeMime) {
   EXPECT_TRUE(clipboard::valid_mime("text/plain;charset=utf-8"));
   EXPECT_TRUE(clipboard::valid_mime("text/plain; charset=utf-8"));
   EXPECT_TRUE(clipboard::valid_mime("image/png"));
+  EXPECT_TRUE(clipboard::valid_mime("image/jpeg"));
+  EXPECT_TRUE(clipboard::valid_mime("image/webp"));
+  EXPECT_TRUE(clipboard::valid_mime("image/gif"));
+  EXPECT_TRUE(clipboard::valid_mime("application/octet-stream"));
   EXPECT_TRUE(clipboard::valid_mime(clipboard::file_offer_mime));
+  EXPECT_FALSE(clipboard::valid_mime("text/html"));
+  EXPECT_FALSE(clipboard::valid_mime("text/html; charset=utf-8"));
+  EXPECT_FALSE(clipboard::valid_mime("image/svg+xml"));
+  EXPECT_FALSE(clipboard::valid_mime("application/xhtml+xml"));
+  EXPECT_FALSE(clipboard::valid_mime("application/javascript"));
+  EXPECT_FALSE(clipboard::valid_mime("text/javascript"));
+  EXPECT_FALSE(clipboard::valid_mime("text/xml"));
+  EXPECT_FALSE(clipboard::valid_mime("application/xml"));
   EXPECT_FALSE(clipboard::valid_mime("text/plain;"));
   EXPECT_FALSE(clipboard::valid_mime("text/plain; charset="));
   EXPECT_FALSE(clipboard::valid_mime("text/plain; =utf-8"));
@@ -81,6 +93,8 @@ TEST(ClipboardBlobStore, RejectsUnsafeMime) {
 
   auto stored = clipboard::put_blob({1}, "text/plain\r\nX-Evil: yes");
   EXPECT_FALSE(stored.ok);
+  EXPECT_FALSE(clipboard::put_blob({1}, "text/html").ok);
+  EXPECT_FALSE(clipboard::put_blob({1}, "image/svg+xml").ok);
 }
 
 TEST(ClipboardBlobStore, EvictsOldestAndExpiresByTtl) {

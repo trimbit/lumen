@@ -24,6 +24,8 @@
 #include <Simple-Web-Server/server_https.hpp>
 
 // local includes
+#include <src/clipboard.h>
+#include <src/clipboard_file_offer.h>
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
@@ -42,8 +44,13 @@ namespace confighttp {
   void savePassword(resp_https_t response, req_https_t request);
   void redirectPlayTrailingSlash(resp_https_t response, req_https_t request);
   void getConfig(resp_https_t response, req_https_t request);
+  void getLocale(resp_https_t response, req_https_t request);
+  void getNodeModules(resp_https_t response, req_https_t request);
   void saveConfig(resp_https_t response, req_https_t request);
+  void savePin(resp_https_t response, req_https_t request);
   void getWebRtcConfig(resp_https_t response, req_https_t request);
+  void getWebRtcClipboardBlob(resp_https_t response, req_https_t request);
+  void getWebRtcClipboardFileDownload(resp_https_t response, req_https_t request);
   void setFileTransferConfig(resp_https_t response, req_https_t request);
   void listFiles(resp_https_t response, req_https_t request);
   void downloadFile(resp_https_t response, req_https_t request);
@@ -166,7 +173,13 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
       server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
       server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
       server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
+      server->resource["^/api/configLocale$"]["GET"] = confighttp::getLocale;
+      server->resource["^/api/pin$"]["POST"] = confighttp::savePin;
       server->resource["^/api/webrtc/config$"]["GET"] = confighttp::getWebRtcConfig;
+      server->resource["^/api/webrtc/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = confighttp::getWebRtcClipboardBlob;
+      server->resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})/([0-9]{1,6})$"]["GET"] = confighttp::getWebRtcClipboardFileDownload;
+      server->resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})$"]["GET"] = confighttp::getWebRtcClipboardFileDownload;
+      server->resource["^/assets\\/.+$"]["GET"] = confighttp::getNodeModules;
       server->resource["^/api/files/config$"]["POST"] = confighttp::setFileTransferConfig;
       server->resource["^/api/files/list$"]["GET"] = confighttp::listFiles;
       server->resource["^/api/files/download$"]["GET"] = confighttp::downloadFile;
@@ -980,4 +993,197 @@ TEST_F(ConfigHttpTest, WebRtcConfigReturnsPlatformCapabilitiesAndIntegerAppIds) 
   EXPECT_TRUE(caps.at("fileTransfer").get<bool>());
   EXPECT_EQ(caps.at("mic").get<bool>(), body.at("micEnabled").get<bool>());
   EXPECT_EQ(caps.at("clipboard").get<bool>(), body.at("clipboardEnabled").get<bool>());
+}
+
+TEST_F(ConfigHttpTest, ClipboardBlobAndFileDownloadEnforceSameOriginAndSandboxHeaders) {
+  const std::string same_origin = std::format("https://localhost:{}", port);
+  const bool saved_clipboard_sync = config::input.clipboard_sync;
+  config::input.clipboard_sync = true;
+  auto restore_cb = util::fail_guard([&]() {
+    config::input.clipboard_sync = saved_clipboard_sync;
+    clipboard_file_offer::clear();
+  });
+
+  // Store a valid clipboard blob
+  const std::string text_payload = "hello clipboard blob";
+  auto stored = clipboard::put_blob(
+    clipboard::payload_t(text_payload.begin(), text_payload.end()),
+    "text/plain; charset=utf-8"
+  );
+  ASSERT_TRUE(stored.ok);
+
+  // Same-origin blob fetch succeeds with sandbox/attachment security headers
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", same_origin);
+    headers.emplace("Sec-Fetch-Site", "same-origin");
+    const auto resp = client->request("GET", "/api/webrtc/clipboard/blob/" + stored.id, "", headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(resp->content.string(), text_payload);
+    EXPECT_EQ(resp->header.find("Content-Disposition")->second, "attachment");
+    EXPECT_EQ(
+      resp->header.find("Content-Security-Policy")->second,
+      "default-src 'none'; sandbox; frame-ancestors 'none';"
+    );
+    EXPECT_EQ(resp->header.find("X-Content-Type-Options")->second, "nosniff");
+    EXPECT_EQ(resp->header.find("X-Frame-Options")->second, "DENY");
+  }
+
+  // Cross-origin blob fetch is rejected with 403
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", "https://evil.example");
+    const auto resp = client->request("GET", "/api/webrtc/clipboard/blob/" + stored.id, "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+
+  // Register a clipboard file offer and verify headers + same-origin check
+  const auto offer_file = test_dir / "offer_sample.txt";
+  {
+    std::ofstream ofs(offer_file, std::ios::binary);
+    ofs << "clipboard-file-payload";
+  }
+  const auto reg = clipboard_file_offer::register_paths({offer_file.string()});
+  ASSERT_TRUE(reg.offer.has_value());
+
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", same_origin);
+    headers.emplace("Sec-Fetch-Site", "same-origin");
+    const auto resp = client->request("GET", "/api/webrtc/clipboard/file-transfer/" + reg.offer->id, "", headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    EXPECT_EQ(resp->content.string(), "clipboard-file-payload");
+    EXPECT_EQ(resp->header.find("Content-Disposition")->second, "attachment");
+    EXPECT_EQ(
+      resp->header.find("Content-Security-Policy")->second,
+      "default-src 'none'; sandbox; frame-ancestors 'none';"
+    );
+    EXPECT_EQ(resp->header.find("X-Content-Type-Options")->second, "nosniff");
+    EXPECT_EQ(resp->header.find("X-Frame-Options")->second, "DENY");
+  }
+
+  {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    headers.emplace("Origin", "https://evil.example");
+    const auto resp = client->request("GET", "/api/webrtc/clipboard/file-transfer/" + reg.offer->id, "", headers);
+    EXPECT_EQ(resp->status_code, "403 Forbidden");
+  }
+}
+
+TEST_F(ConfigHttpTest, BasicAuthRateLimitsInvalidAttemptsAndResetsOnSuccess) {
+  SimpleWeb::CaseInsensitiveMultimap bad_headers;
+  bad_headers.emplace("Authorization", create_auth_header("testuser", "wrongpass"));
+
+  SimpleWeb::CaseInsensitiveMultimap good_headers;
+  good_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+
+  // A couple of failures followed by a valid request resets the counter.
+  for (int i = 0; i < 3; ++i) {
+    const auto resp = client->request("GET", "/api/config", "", bad_headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  {
+    const auto resp = client->request("GET", "/api/config", "", good_headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+  }
+
+  // Ten consecutive failed Basic Auth attempts lock out the IP with 429.
+  for (int i = 0; i < 10; ++i) {
+    const auto resp = client->request("GET", "/api/config", "", bad_headers);
+    EXPECT_EQ(resp->status_code, "401 Unauthorized");
+  }
+  {
+    const auto resp = client->request("GET", "/api/config", "", bad_headers);
+    EXPECT_EQ(resp->status_code, "429 Too Many Requests");
+  }
+  {
+    // Even valid credentials are rejected while locked out.
+    const auto resp = client->request("GET", "/api/config", "", good_headers);
+    EXPECT_EQ(resp->status_code, "429 Too Many Requests");
+  }
+}
+
+TEST_F(ConfigHttpTest, SavePinReturns400AndDoesNotProceedWhenOutOfRange) {
+  const auto headers = authenticated_json_headers();
+  {
+    const auto resp = client->request("POST", "/api/pin", R"({"pin":"10000","name":"TestClient"})", headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+  {
+    const auto resp = client->request("POST", "/api/pin", R"({"pin":"-5","name":"TestClient"})", headers);
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+}
+
+TEST_F(ConfigHttpTest, ConfigMasksInlineTurnCredentialsAndPreservesOnSave) {
+  using json = nlohmann::json;
+
+  const std::string saved_config_file = config::sunshine.config_file;
+  const std::string saved_ft_dir = config::stream.web_file_transfer_dir;
+  const auto tmp_conf = test_dir / "sunshine_inline_turn_mask.conf";
+  config::sunshine.config_file = tmp_conf.string();
+  config::stream.web_file_transfer_dir.clear();
+  auto restore_cfg = util::fail_guard([&]() {
+    config::sunshine.config_file = saved_config_file;
+    config::stream.web_file_transfer_dir = saved_ft_dir;
+  });
+
+  const std::string raw_ice =
+    "stun:stun.example.com:3478, "
+    "turn:alice:s3cr3t@turn.example.com:3478?transport=udp, "
+    "turns://bob:p@ss:word@turn2.example.com:5349?transport=tcp";
+  const std::string expected_masked =
+    "stun:stun.example.com:3478, "
+    "turn:alice:********@turn.example.com:3478?transport=udp, "
+    "turns://bob:********@turn2.example.com:5349?transport=tcp";
+
+  const auto headers = authenticated_json_headers();
+  {
+    json payload {{"webrtc_ice_servers", raw_ice}};
+    const auto resp = client->request("POST", "/api/config", payload.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+  }
+
+  // GET /api/config masks inline TURN passwords while leaving STUN and hosts intact
+  {
+    SimpleWeb::CaseInsensitiveMultimap auth_only;
+    auth_only.emplace("Authorization", create_auth_header("testuser", "testpass"));
+    const auto resp = client->request("GET", "/api/config", "", auth_only);
+    ASSERT_EQ(resp->status_code, "200 OK");
+    const auto body = json::parse(resp->content.string());
+    EXPECT_EQ(body.at("webrtc_ice_servers").get<std::string>(), expected_masked);
+  }
+
+  // Re-posting the masked value preserves original credentials on disk
+  {
+    json payload {{"webrtc_ice_servers", expected_masked}, {"sunshine_name", "KeepTurn"}};
+    const auto resp = client->request("POST", "/api/config", payload.dump(), headers);
+    ASSERT_EQ(resp->status_code, "200 OK");
+
+    std::ifstream ifs(tmp_conf);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto parsed = config::parse_config(raw);
+    EXPECT_EQ(parsed.at("webrtc_ice_servers"), raw_ice);
+    EXPECT_EQ(parsed.at("sunshine_name"), "KeepTurn");
+  }
+}
+
+TEST_F(ConfigHttpTest, NodeModulesHandlesNonRegularAndEmptyExtensionSafely) {
+  // Missing extension or traversal under /assets/ must return 400 or 404 without crashing
+  {
+    const auto resp = client->request("GET", "/assets/../index.html");
+    EXPECT_EQ(resp->status_code, "400 Bad Request");
+  }
+  {
+    const auto resp = client->request("GET", "/assets/nonexistent_no_ext");
+    EXPECT_EQ(resp->status_code, "404 Not Found");
+  }
+  {
+    const auto resp = client->request("GET", "/api/configLocale");
+    EXPECT_EQ(resp->status_code, "200 OK");
+  }
 }
