@@ -2109,22 +2109,15 @@ const KeyCodeMap kKeyCodesMap[] = {
   }  // namespace
 
   std::optional<system_cursor_shape_t> capture_system_cursor(std::uint64_t &last_token) {
-    static const auto is_visible_fn =
-      reinterpret_cast<boolean_t (*)()>(dlsym(RTLD_DEFAULT, "CGCursorIsVisible"));
     static const auto read_seed_fn =
       reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed"));
 
-    const bool visible = !is_visible_fn || is_visible_fn();
-    if (!visible) {
-      if (last_token == 1) {
-        return std::nullopt;
-      }
-      last_token = 1;
-      system_cursor_shape_t hidden;
-      hidden.visible = false;
-      return hidden;
-    }
-
+    // Do not gate on CGCursorIsVisible(): typing on macOS triggers
+    // setHiddenUntilMouseMoves and flips CGCursorIsVisible() to 0, while
+    // synthetic CGEventPost/CGWarpMouseCursorPosition mouse moves do not clear
+    // that flag on headless/virtual-display hosts. Sending visible=false in
+    // local-cursor mode would leave both host and browser cursors hidden.
+    // Gaming / pointer-lock sessions already force remote cursor mode.
     const std::uint64_t seed_token =
       read_seed_fn ? (2ULL + static_cast<std::uint64_t>(static_cast<std::uint32_t>(read_seed_fn())) * 2ULL) : 0ULL;
     if (seed_token != 0 && last_token == seed_token) {
