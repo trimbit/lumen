@@ -803,3 +803,25 @@ test('Custom buttons editor and streaming stage block accidental browser page zo
     'PlayApp must lock viewport meta while streaming and restore on disconnect'
   );
 });
+
+test('Switcher micro-bar forces visible cursor across non-button gaps and isolates mousemove/wheel', () => {
+  const overlaySrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsOverlay.vue'), 'utf8');
+  assert.match(
+    overlaySrc,
+    /\.cb-switcher-bar\s*\{[\s\S]*?cursor:\s*default\s*!important;/,
+    '.cb-switcher-bar must override .play-stage.play-hide-cursor with cursor: default !important'
+  );
+  assert.match(
+    overlaySrc,
+    /\.cb-sw-btn\s*\{[\s\S]*?cursor:\s*pointer\s*!important;/,
+    '.cb-sw-btn must set cursor: pointer !important'
+  );
+  assert.ok(
+    overlaySrc.includes('@mousemove.stop'),
+    'Switcher bar and buttons must stop mousemove propagation so hovering them does not drift remote Alt+Tab selection'
+  );
+  assert.ok(
+    overlaySrc.includes("addEventListener('wheel', onWindowWheelCapture, { capture: true, passive: false })"),
+    'Active switcher must capture wheel events for scrolling through windows'
+  );
+});

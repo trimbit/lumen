@@ -50,6 +50,7 @@
         ]"
         :style="buttonStyle(btn)"
         @contextmenu.prevent.stop
+        @mousemove.stop
         @pointerdown.stop="onButtonPointerDown(btn, $event)"
         @pointermove.stop="onButtonPointerMove(btn, $event)"
         @pointerup.stop="onButtonPointerUp(btn, $event)"
@@ -254,19 +255,27 @@
     />
     </template>
 
-    <!-- Active Hold-Modifier Switcher Control Bar (e.g. Alt+Tab / ⌘Tab) -->
+    <!-- Active Hold-Modifier Switcher Micro-Bar (anchored next to button, or top-center for Quick Drawer) -->
     <div
       v-if="!editing && isStreaming && activeSwitcher"
       ref="switcherBarRef"
       class="cb-switcher-bar"
+      :class="[
+        `cb-switcher-side-${switcherPlacement.side}`,
+        { 'cb-switcher-compact': Boolean(switcherAnchorButton) },
+      ]"
+      :style="switcherBarStyle"
       role="toolbar"
       :aria-label="activeSwitcher.label || 'Switcher'"
+      @mousemove.stop
+      @pointermove.stop
       @mousedown.prevent.stop
+      @mouseup.stop
       @pointerdown.stop
       @pointerup.stop
       @click.stop
     >
-      <span class="cb-switcher-badge">
+      <span v-if="!switcherAnchorButton" class="cb-switcher-badge">
         <span class="cb-switcher-dot"></span>
         <span>{{ activeSwitcher.label || 'Alt+Tab' }}</span>
       </span>
@@ -279,6 +288,7 @@
         <ChevronLeft :size="15" />
       </button>
       <button
+        v-if="!switcherAnchorButton"
         type="button"
         class="cb-sw-btn"
         :title="$t('play.custom_switcher_next')"
@@ -289,11 +299,12 @@
       <button
         type="button"
         class="cb-sw-btn cb-sw-btn-confirm"
+        :class="{ 'cb-sw-btn-icon-only': Boolean(switcherAnchorButton) }"
         :title="$t('play.custom_switcher_confirm')"
         @pointerdown.prevent.stop="onSwitcherConfirm"
       >
-        <Check :size="14" />
-        <span>{{ $t('play.custom_switcher_confirm') }}</span>
+        <Check :size="15" />
+        <span v-if="!switcherAnchorButton">{{ $t('play.custom_switcher_confirm') }}</span>
       </button>
       <button
         type="button"
@@ -347,6 +358,7 @@ import {
   computePanelInlineStyle,
   computeResizedDimensions,
   computeSnapDragDeltas,
+  computeSwitcherBarPlacement,
   getNextTriggerMode,
   getOppositeOrientation,
   getViewportOrientation,
@@ -983,6 +995,35 @@ const switcherBarRef = ref(null);
 const activeSwitcher = ref(null);
 let switcherOutsidePointer = null;
 let switcherAutoCommitTimer = null;
+let switcherWheelAccum = 0;
+let switcherWheelLastEventAt = 0;
+let switcherWheelLastStepAt = 0;
+
+const switcherAnchorButton = computed(() => {
+  if (!activeSwitcher.value || !props.visible || props.state.collapsed) return null;
+  return activeButtons.value.find((b) => b.id === activeSwitcher.value.id) || null;
+});
+
+const switcherPlacement = computed(() => {
+  const vw = effectiveViewport.value.width || 1280;
+  const vh = effectiveViewport.value.height || 720;
+  const isCompact = Boolean(switcherAnchorButton.value);
+  const isTouchLike = vw <= 768;
+  const barW = isCompact ? (isTouchLike ? 132 : 114) : (isTouchLike ? 268 : 238);
+  const barH = isTouchLike ? 46 : 40;
+  const anchor = switcherAnchorButton.value ? getButtonGeom(switcherAnchorButton.value) : null;
+  return computeSwitcherBarPlacement({
+    anchor,
+    viewportW: vw,
+    viewportH: vh,
+    barW,
+    barH,
+    gap: 8,
+    pad: 10,
+  });
+});
+
+const switcherBarStyle = computed(() => computePanelInlineStyle(switcherPlacement.value));
 
 function clearSwitcherAutoCommit() {
   if (switcherAutoCommitTimer) {
@@ -990,6 +1031,7 @@ function clearSwitcherAutoCommit() {
     switcherAutoCommitTimer = null;
   }
   switcherOutsidePointer = null;
+  switcherWheelAccum = 0;
 }
 
 const runtimeDispatcher = createCustomButtonsRuntime({
@@ -2081,7 +2123,8 @@ function onWindowPointerDownCapture(e) {
   const target = e.target;
   if (
     target instanceof Element &&
-    (switcherBarRef.value?.contains(target) || target.closest('.cb-btn'))
+    (switcherBarRef.value?.contains(target) ||
+      target.closest('.cb-btn, .play-hud, .play-hud-vkeys-bar, .play-drawer, .play-drawer-backdrop'))
   ) {
     switcherOutsidePointer = null;
     return;
@@ -2091,6 +2134,30 @@ function onWindowPointerDownCapture(e) {
     x: e.clientX,
     y: e.clientY,
   };
+}
+
+function onWindowWheelCapture(e) {
+  if (props.editing || !props.isStreaming || !activeSwitcher.value) return;
+  if (isEditableEl(e.target)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+
+  const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+  if (!delta) return;
+
+  const now = Date.now();
+  if (now - switcherWheelLastEventAt > 240 || (switcherWheelAccum !== 0 && Math.sign(delta) !== Math.sign(switcherWheelAccum))) {
+    switcherWheelAccum = 0;
+  }
+  switcherWheelLastEventAt = now;
+  switcherWheelAccum += delta;
+
+  if (Math.abs(switcherWheelAccum) >= 32 && now - switcherWheelLastStepAt >= 80) {
+    const dir = switcherWheelAccum > 0 ? 1 : -1;
+    switcherWheelAccum = 0;
+    switcherWheelLastStepAt = now;
+    onSwitcherStep(dir);
+  }
 }
 
 function onWindowPointerUp(e) {
@@ -2133,6 +2200,7 @@ onMounted(() => {
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
   window.addEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
+  window.addEventListener('wheel', onWindowWheelCapture, { capture: true, passive: false });
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('pointercancel', onWindowPointerUp);
@@ -2152,6 +2220,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
   window.removeEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
+  window.removeEventListener('wheel', onWindowWheelCapture, { capture: true });
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerup', onWindowPointerUp);
   window.removeEventListener('pointercancel', onWindowPointerUp);
@@ -2486,19 +2555,16 @@ defineExpose({
   font-variant-numeric: tabular-nums;
 }
 
-/* Active Hold-Modifier Switcher Bar (Alt+Tab / ⌘Tab) */
+/* Active Hold-Modifier Switcher Micro-Bar (Alt+Tab / ⌘Tab) */
 .cb-switcher-bar {
   position: fixed;
-  left: 50%;
-  bottom: max(20px, calc(env(safe-area-inset-bottom) + 14px));
-  transform: translateX(-50%);
   pointer-events: auto;
   touch-action: none;
-  z-index: var(--play-z-fab);
+  z-index: var(--play-z-floating);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 8px 5px 10px;
+  gap: 5px;
+  padding: 5px 6px;
   border-radius: var(--play-radius-pill);
   border: 1px solid var(--play-accent-border);
   background: var(--play-surface-bar);
@@ -2506,17 +2572,59 @@ defineExpose({
   backdrop-filter: var(--play-blur-bar);
   -webkit-backdrop-filter: var(--play-blur-bar);
   box-shadow: var(--play-shadow-bar);
+  cursor: default !important;
+}
+
+/* Invisible hover bridge between trigger button and docked micro-bar so moving across the 8px gap
+   neither hides the local cursor nor forwards mousemove to the remote window switcher. */
+.cb-switcher-side-left::before,
+.cb-switcher-side-right::before,
+.cb-switcher-side-above::before,
+.cb-switcher-side-below::before {
+  content: '';
+  position: absolute;
+  pointer-events: auto;
+  cursor: default !important;
+}
+
+.cb-switcher-side-left::before {
+  top: -4px;
+  bottom: -4px;
+  right: -12px;
+  width: 12px;
+}
+
+.cb-switcher-side-right::before {
+  top: -4px;
+  bottom: -4px;
+  left: -12px;
+  width: 12px;
+}
+
+.cb-switcher-side-above::before {
+  left: -4px;
+  right: -4px;
+  bottom: -12px;
+  height: 12px;
+}
+
+.cb-switcher-side-below::before {
+  left: -4px;
+  right: -4px;
+  top: -12px;
+  height: 12px;
 }
 
 .cb-switcher-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding-right: 4px;
+  padding: 0 4px;
   font-size: 12px;
   font-weight: 700;
   color: var(--play-text);
   white-space: nowrap;
+  cursor: default !important;
 }
 
 .cb-switcher-dot {
@@ -2541,7 +2649,7 @@ defineExpose({
   color: var(--play-text);
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
+  cursor: pointer !important;
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
 }
@@ -2559,6 +2667,10 @@ defineExpose({
   border-color: var(--play-accent-border);
   color: var(--play-accent-fg);
   padding: 0 11px;
+}
+
+.cb-sw-btn-confirm.cb-sw-btn-icon-only {
+  padding: 0 8px;
 }
 
 .cb-sw-btn-cancel {

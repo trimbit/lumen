@@ -30,6 +30,7 @@ import {
   computeQuickPlacePosition,
   computeResizedDimensions,
   computeSnapDragDeltas,
+  computeSwitcherBarPlacement,
   getAllowedTriggerModes,
   getNextTriggerMode,
   getOppositeOrientation,
@@ -575,4 +576,43 @@ test('computeButtonStyle uses Safe Area env() insets and smarter soft-keyboard a
   });
   assert.equal(lowerEditing.opacity, 0.85);
   assert.equal(lowerEditing.pointerEvents, undefined);
+});
+
+test('computeSwitcherBarPlacement docks tightly beside right/left trigger buttons and top-center without anchor', () => {
+  // Right-edge AltTab button docks switcher bar immediately to its left
+  const rightDocked = computeSwitcherBarPlacement({
+    anchor: { xPct: 95.5, yPct: 56, width: 58, height: 34 },
+    viewportW: 1280,
+    viewportH: 720,
+    barW: 114,
+    barH: 40,
+    gap: 8,
+  });
+  assert.equal(rightDocked.side, 'left');
+  assert.ok(rightDocked.x > 1000 && rightDocked.x < 1180);
+  assert.ok(Math.abs(rightDocked.y + 20 - 0.56 * 720) <= 2);
+
+  // Left-edge button docks immediately to its right
+  const leftDocked = computeSwitcherBarPlacement({
+    anchor: { xPct: 7.5, yPct: 50, width: 50, height: 36 },
+    viewportW: 1280,
+    viewportH: 720,
+    barW: 114,
+    barH: 40,
+    gap: 8,
+  });
+  assert.equal(leftDocked.side, 'right');
+  assert.ok(leftDocked.x > 120 && leftDocked.x < 160);
+
+  // Quick Drawer (no on-screen anchor) docks near top-center clear of center thumbnails and bottom keys
+  const topCentered = computeSwitcherBarPlacement({
+    anchor: null,
+    viewportW: 1280,
+    viewportH: 720,
+    barW: 238,
+    barH: 40,
+  });
+  assert.equal(topCentered.side, 'top');
+  assert.equal(topCentered.x, Math.round((1280 - 238) / 2));
+  assert.ok(topCentered.y >= 40 && topCentered.y <= 80);
 });

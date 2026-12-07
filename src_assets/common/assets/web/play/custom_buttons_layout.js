@@ -856,6 +856,83 @@ export function computePanelInlineStyle(pos) {
   };
 }
 
+/**
+ * Compute viewport-clamped placement for the active hold-modifier switcher micro-bar.
+ * - When anchored to a visible virtual button, docks tightly on the inward side of that button
+ *   so the cursor/thumb never has to cross the center window-switcher overlay.
+ * - When launched without an on-screen button (e.g. from Quick Settings Drawer), docks near
+ *   top-center below the HUD, clear of center thumbnails and bottom Dock/Taskbar/mobile keys.
+ */
+export function computeSwitcherBarPlacement({
+  anchor = null,
+  viewportW = 1280,
+  viewportH = 720,
+  barW = 124,
+  barH = 40,
+  gap = 8,
+  pad = 10,
+} = {}) {
+  const vw = Math.max(240, Number(viewportW) || 1280);
+  const vh = Math.max(240, Number(viewportH) || 720);
+  const w = Math.max(80, Number(barW) || 124);
+  const h = Math.max(32, Number(barH) || 40);
+
+  if (!anchor || typeof anchor.xPct !== 'number' || typeof anchor.yPct !== 'number') {
+    const rawX = Math.round((vw - w) / 2);
+    const rawY = Math.min(64, Math.max(pad, Math.round(vh * 0.12)));
+    const pos = clampPanelCoords(rawX, rawY, w, h, vw, vh, pad);
+    return { side: 'top', ...pos };
+  }
+
+  const btnW = Math.max(28, Number(anchor.width) || 54);
+  const btnH = Math.max(28, Number(anchor.height) || 36);
+  const halfW = Math.ceil(btnW / 2) + 6;
+  const halfH = Math.ceil(btnH / 2) + 6;
+  const cx = clampNumber((anchor.xPct / 100) * vw, halfW, Math.max(halfW, vw - halfW));
+  const cy = clampNumber((anchor.yPct / 100) * vh, halfH, Math.max(halfH, vh - halfH));
+  const btnLeft = cx - btnW / 2;
+  const btnRight = cx + btnW / 2;
+  const btnTop = cy - btnH / 2;
+  const btnBottom = cy + btnH / 2;
+
+  const canFitLeft = btnLeft - gap - w >= pad;
+  const canFitRight = btnRight + gap + w <= vw - pad;
+  const preferLeft = cx >= vw * 0.5;
+
+  let side = 'top';
+  let rawX = cx - w / 2;
+  let rawY = btnTop - gap - h;
+
+  if (preferLeft && canFitLeft) {
+    side = 'left';
+    rawX = btnLeft - gap - w;
+    rawY = cy - h / 2;
+  } else if (!preferLeft && canFitRight) {
+    side = 'right';
+    rawX = btnRight + gap;
+    rawY = cy - h / 2;
+  } else if (canFitLeft) {
+    side = 'left';
+    rawX = btnLeft - gap - w;
+    rawY = cy - h / 2;
+  } else if (canFitRight) {
+    side = 'right';
+    rawX = btnRight + gap;
+    rawY = cy - h / 2;
+  } else if (btnTop - gap - h >= pad) {
+    side = 'above';
+    rawX = cx - w / 2;
+    rawY = btnTop - gap - h;
+  } else {
+    side = 'below';
+    rawX = cx - w / 2;
+    rawY = btnBottom + gap;
+  }
+
+  const pos = clampPanelCoords(rawX, rawY, w, h, vw, vh, pad);
+  return { side, ...pos };
+}
+
 export function supportsTriggerMode(type) {
   return type === 'key' || type === 'combo' || type === 'mouse' || type === 'scroll' || type === 'macro';
 }
