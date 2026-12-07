@@ -988,7 +988,6 @@ const emit = defineEmits([
   'open-custom-transfer',
   'reset-hud-position',
   'reset-hud-defaults',
-  'open-hud-customizer',
   'set-hud-state',
   'send-host-combo',
   'start-host-switcher',

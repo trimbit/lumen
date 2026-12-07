@@ -495,21 +495,10 @@
 
       <span class="play-hud-sep"></span>
 
-      <!-- Touch-accessible HUD Customize Trigger -->
       <button
         type="button"
         class="play-hud-btn"
-        :class="{ active: hudCustomizerOpen }"
-        @click="onHudAction(() => emit('open-hud-customizer'))"
-        :title="$t('play.hud_customize_short')"
-      >
-        <Settings :size="14" />
-      </button>
-
-      <button
-        type="button"
-        class="play-hud-btn"
-        :class="{ active: drawerOpen }"
+        :class="{ active: drawerOpen || hudCustomizerOpen }"
         @click="onHudAction(() => emit('toggle-drawer'))"
         :title="$t('play.quick_settings')"
       >
@@ -839,7 +828,6 @@ import {
   Pencil,
   PhoneOff,
   RefreshCw,
-  Settings,
   SlidersHorizontal,
   Smartphone,
   Sparkles,

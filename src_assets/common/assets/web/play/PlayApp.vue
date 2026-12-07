@@ -211,7 +211,6 @@
         @open-custom-transfer="openCustomTransferFromDrawer"
         @reset-hud-position="resetHudPosition"
         @reset-hud-defaults="resetHudConfig"
-        @open-hud-customizer="openHudCustomizer"
         @set-hud-state="setHudState"
         @send-host-combo="sendMacCombo"
         @start-host-switcher="startHostSwitcher"
