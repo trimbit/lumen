@@ -46,12 +46,18 @@ namespace video::vt {
   };
 
   /**
-   * @brief Compute VideoToolbox DataRateLimits (1.25x over 1.0s) for a target bitrate in Kbps.
+   * @brief Compute VideoToolbox DataRateLimits for a target bitrate in Kbps and codec.
    *
-   * Tightening from 1.5x/2.0s to 1.25x/1.0s eliminates low-bitrate (+43%~+84%) and 4K scene-cut
-   * (+40%) overshoots while keeping zero frame drops when paired with RealTime=false.
+   * - H.264 (`is_hevc == false`): returns `{0, 0.0}` (omits DataRateLimits, using AverageBitRate
+   *   alone). Empirically on Apple Silicon M4 (macOS 26), setting DataRateLimits or ConstantBitRate
+   *   on H.264 triggers a firmware leaky-bucket latch bug on the first scene cut that permanently
+   *   explodes bitrate 4-14x.
+   * - HEVC (`is_hevc == true`): uses a 1.0s window with an adaptive multiplier — 1.25x at <=15 Mbps
+   *   (tight low-bitrate burst control) smoothly interpolated to 1.40x at >=30 Mbps (overcoming
+   *   Apple Silicon HEVC's ~0.70x DRL safety margin so 50-120 Mbps + FEC 0% re-budget reach ~98%
+   *   of target while capping scene-cut spikes).
    */
-  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps);
+  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps, bool is_hevc = true);
 
   /**
    * @brief Decide whether kVTCompressionPropertyKey_RealTime should be enabled for a session.

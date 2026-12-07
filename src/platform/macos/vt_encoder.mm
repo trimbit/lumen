@@ -288,14 +288,33 @@ namespace video::vt {
     return num_ref_frames > 0 ? num_ref_frames : 1;
   }
 
-  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps) {
+  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps, bool is_hevc) {
+    if (!is_hevc) {
+      // Omit DataRateLimits on Apple Silicon H.264: setting DRL (or CBR) triggers a hardware
+      // rate-controller latch bug on scene cuts that permanently explodes bitrate 4-14x.
+      return {0, 0.0};
+    }
+
     constexpr double kWindowSec = 1.0;
-    constexpr double kBurstMultiplier = 1.25;
+    constexpr int kLowBitrateKbps = 15000;
+    constexpr int kHighBitrateKbps = 30000;
+    constexpr double kLowMultiplier = 1.25;
+    constexpr double kHighMultiplier = 1.40;
+
     const int clamped_kbps = clamp_bitrate_kbps(bitrate_kbps);
+    double multiplier = kLowMultiplier;
+    if (clamped_kbps >= kHighBitrateKbps) {
+      multiplier = kHighMultiplier;
+    } else if (clamped_kbps > kLowBitrateKbps) {
+      const double t = static_cast<double>(clamped_kbps - kLowBitrateKbps) /
+                       static_cast<double>(kHighBitrateKbps - kLowBitrateKbps);
+      multiplier = kLowMultiplier + t * (kHighMultiplier - kLowMultiplier);
+    }
+
     const std::int64_t bps64 = static_cast<std::int64_t>(clamped_kbps) * 1000LL;
     const std::int64_t limit_bytes = std::max<std::int64_t>(
       65536,
-      static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * kBurstMultiplier * kWindowSec)
+      static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * multiplier * kWindowSec)
     );
     return {limit_bytes, kWindowSec};
   }
@@ -651,14 +670,14 @@ namespace video {
     }
 
     /**
-     * @brief Apply AverageBitRate together with a 1.25x / 1.0s DataRateLimits window.
+     * @brief Apply AverageBitRate (plus codec-appropriate DataRateLimits for HEVC).
      *
-     * Pure AverageBitRate lets Apple Silicon hardware encoders overshoot substantially, while a
-     * loose 1.5x/2.0s window allowed +43%~+84% overshoots at low bitrates and +40% spikes on 4K
-     * scene-cuts. Paired with RealTime=false, 1.25x over 1.0s tracks target bitrate closely with
-     * zero frame drops across 3-150 Mbps.
+     * HEVC uses a 1.0s DataRateLimits window (1.25x at <=15 Mbps, smoothly rising to 1.40x at
+     * >=30 Mbps) so low bitrates stay tightly bounded while high bitrates (50-120 Mbps) reach
+     * ~98% of target. H.264 omits DataRateLimits to avoid the Apple Silicon H.264 scene-cut
+     * leaky-bucket latch bug that permanently explodes bitrate 4-14x.
      */
-    bool apply_vt_bitrate_locked(VTCompressionSessionRef session, int bitrate_kbps, bool log_update) {
+    bool apply_vt_bitrate_locked(VTCompressionSessionRef session, int bitrate_kbps, bool is_hevc, bool log_update) {
       if (!session || bitrate_kbps <= 0) {
         return false;
       }
@@ -674,33 +693,38 @@ namespace video {
       const OSStatus avg_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
       CFRelease(bitrate_num);
 
-      const auto drl = vt::compute_data_rate_limit(clamped_kbps);
-      const std::int64_t limit_bytes = drl.bytes;
-      const double window_sec = drl.window_sec;
-      OSStatus drl_status = -1;
-      CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
-      CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
-      if (bytes_num && secs_num) {
-        const void *values[2] = {bytes_num, secs_num};
-        CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
-        if (limits) {
-          drl_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
-          CFRelease(limits);
+      const auto drl = vt::compute_data_rate_limit(clamped_kbps, is_hevc);
+      OSStatus drl_status = noErr;
+      if (drl.bytes > 0 && drl.window_sec > 0.0) {
+        drl_status = -1;
+        const std::int64_t limit_bytes = drl.bytes;
+        const double window_sec = drl.window_sec;
+        CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &limit_bytes);
+        CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
+        if (bytes_num && secs_num) {
+          const void *values[2] = {bytes_num, secs_num};
+          CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
+          if (limits) {
+            drl_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+            CFRelease(limits);
+          }
         }
-      }
-      if (bytes_num) {
-        CFRelease(bytes_num);
-      }
-      if (secs_num) {
-        CFRelease(secs_num);
+        if (bytes_num) {
+          CFRelease(bytes_num);
+        }
+        if (secs_num) {
+          CFRelease(secs_num);
+        }
       }
 
       if (log_update) {
         BOOST_LOG(info) << "VideoToolbox: updated bitrate to "sv << clamped_kbps
-                        << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
+                        << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status
+                        << (drl.bytes > 0 ? ""sv : ", drl=off"sv) << ')';
       } else {
         BOOST_LOG(debug) << "VideoToolbox: set initial bitrate to "sv << clamped_kbps
-                         << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status << ')';
+                         << " Kbps (avg_status="sv << avg_status << ", drl_status="sv << drl_status
+                         << (drl.bytes > 0 ? ""sv : ", drl=off"sv) << ')';
       }
       return avg_status == noErr;
     }
@@ -1632,7 +1656,7 @@ namespace video {
     if (!impl_->session_ || impl_->shutting_down_.load(std::memory_order_acquire)) {
       return false;
     }
-    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, true);
+    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, impl_->is_hevc_, true);
   }
 
   void vt_encode_session_t::invalidate_ref_frames(int64_t first_frame, int64_t last_frame) {
@@ -1884,10 +1908,11 @@ namespace video {
       }
     }
 
-    // Rate control: AverageBitRate + 1.25x / 1.0s DataRateLimits
+    // Rate control: AverageBitRate (+ adaptive 1.25x-1.40x / 1.0s DataRateLimits for HEVC;
+    // H.264 omits DataRateLimits to avoid the Apple Silicon scene-cut leaky-bucket latch bug).
     const int initial_kbps = vt::clamp_bitrate_kbps(config.bitrate, config::host_max_bitrate_kbps());
     BOOST_LOG(info) << "VideoToolbox: streaming bitrate is "sv << (static_cast<int64_t>(initial_kbps) * 1000LL);
-    apply_vt_bitrate_locked(session, initial_kbps, false);
+    apply_vt_bitrate_locked(session, initial_kbps, is_hevc, false);
 
     // Colorimetry
     CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2;

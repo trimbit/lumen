@@ -1566,20 +1566,43 @@ TEST(VtEncoderUnit, ShouldUseVtRealtimeDisablesGovernorForHardwareSessions) {
   EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 120.0));
 }
 
-TEST(VtEncoderUnit, ComputeDataRateLimitUsesTight125x1sWindow) {
-  const auto r3m = video::vt::compute_data_rate_limit(3000);
+TEST(VtEncoderUnit, ComputeDataRateLimitAdaptsByCodecAndBitrate) {
+  // H.264 omits DataRateLimits to prevent Apple Silicon's scene-cut leaky-bucket latch bug.
+  const auto h264_low = video::vt::compute_data_rate_limit(8000, false);
+  EXPECT_EQ(h264_low.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_low.window_sec, 0.0);
+
+  const auto h264_high = video::vt::compute_data_rate_limit(60000, false);
+  EXPECT_EQ(h264_high.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_high.window_sec, 0.0);
+
+  // HEVC low bitrates (<=15 Mbps) keep tight 1.25x / 1.0s burst control.
+  const auto r3m = video::vt::compute_data_rate_limit(3000, true);
   EXPECT_DOUBLE_EQ(r3m.window_sec, 1.0);
   EXPECT_EQ(r3m.bytes, 468750);  // 3,000,000 / 8 * 1.25 * 1.0
 
-  const auto r8m = video::vt::compute_data_rate_limit(8000);
+  const auto r8m = video::vt::compute_data_rate_limit(8000, true);
   EXPECT_DOUBLE_EQ(r8m.window_sec, 1.0);
   EXPECT_EQ(r8m.bytes, 1250000);
 
-  const auto r120m = video::vt::compute_data_rate_limit(120000);
-  EXPECT_DOUBLE_EQ(r120m.window_sec, 1.0);
-  EXPECT_EQ(r120m.bytes, 18750000);
+  const auto r15m = video::vt::compute_data_rate_limit(15000, true);
+  EXPECT_EQ(r15m.bytes, 2343750);
 
-  const auto rmin = video::vt::compute_data_rate_limit(100);  // clamps to 1000 kbps
+  // Mid-band (22.5 Mbps) interpolates smoothly to 1.325x.
+  const auto r22_5m = video::vt::compute_data_rate_limit(22500, true);
+  EXPECT_DOUBLE_EQ(r22_5m.window_sec, 1.0);
+  EXPECT_EQ(r22_5m.bytes, 3726562);  // 22,500,000 / 8 * 1.325 * 1.0
+
+  // HEVC high bitrates (>=30 Mbps) use 1.40x / 1.0s so ~98% of target bitrate is reachable.
+  const auto r80m = video::vt::compute_data_rate_limit(80000, true);
+  EXPECT_DOUBLE_EQ(r80m.window_sec, 1.0);
+  EXPECT_EQ(r80m.bytes, 14000000);  // 80,000,000 / 8 * 1.40 * 1.0
+
+  const auto r120m = video::vt::compute_data_rate_limit(120000, true);
+  EXPECT_DOUBLE_EQ(r120m.window_sec, 1.0);
+  EXPECT_EQ(r120m.bytes, 21000000);  // 120,000,000 / 8 * 1.40 * 1.0
+
+  const auto rmin = video::vt::compute_data_rate_limit(100, true);  // clamps to 1000 kbps
   EXPECT_EQ(rmin.bytes, 156250);
 }
 
