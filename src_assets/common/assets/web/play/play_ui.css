@@ -84,6 +84,15 @@ body.play-streaming-active {
   touch-action: manipulation;
 }
 
+/* Ensure native form controls & scrollbars inside dark Web Play overlays always render dark */
+.play-shell-drawer,
+.play-hud-bar,
+.play-hud-popover,
+.cb-layer,
+.cb-modal {
+  color-scheme: dark;
+}
+
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
 .play-shell-drawer input[type='range'],
 .play-shell-drawer .form-range,

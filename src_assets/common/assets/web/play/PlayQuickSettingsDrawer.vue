@@ -1382,6 +1382,7 @@ defineExpose({
 
 .play-qs-swatch-custom.active {
   background: var(--swatch-color);
+  color: var(--play-accent-fg);
 }
 
 .play-qs-swatch-plus {

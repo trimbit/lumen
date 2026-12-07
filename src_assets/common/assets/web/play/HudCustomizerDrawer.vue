@@ -951,6 +951,7 @@ defineExpose({
 
 .hc-swatch-custom.active {
   background: var(--swatch-color);
+  color: var(--play-accent-fg);
 }
 
 .hc-swatch-plus {

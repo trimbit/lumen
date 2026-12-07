@@ -123,14 +123,31 @@
   color: var(--play-text);
   font-size: 11px;
   outline: none;
+  color-scheme: dark;
 }
 
 .cb-select {
   cursor: pointer;
 }
 
+.cb-select option,
+.cb-select optgroup {
+  background-color: #18181f;
+  color: var(--play-text, #f4f4f6);
+}
+
+.cb-select optgroup,
+.cb-select option:disabled {
+  color: var(--play-text-muted, #9898a6);
+}
+
 .cb-input {
   cursor: text;
+}
+
+.cb-input::placeholder {
+  color: var(--play-text-muted, #9898a6);
+  opacity: 0.85;
 }
 
 .cb-select:focus,

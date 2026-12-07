@@ -507,6 +507,12 @@ function commitImportJson() {
   cursor: text;
   resize: vertical;
   outline: none;
+  color-scheme: dark;
+}
+
+.cb-textarea::placeholder {
+  color: var(--play-text-muted, #9898a6);
+  opacity: 0.85;
 }
 
 .cb-modal-error {

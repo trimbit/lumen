@@ -938,6 +938,11 @@ defineExpose({
   border-color: var(--play-border-accent-strong);
 }
 
+.ft-dir-input::placeholder {
+  color: var(--play-text-muted, #9898a6);
+  opacity: 0.85;
+}
+
 .ft-dir-config-hint {
   font-size: 11px;
   color: var(--play-text-muted);

@@ -2320,7 +2320,7 @@ defineExpose({
 .cb-fab-collapsed {
   background: var(--play-accent-bg);
   border-color: var(--play-accent-border);
-  color: #ffffff;
+  color: var(--play-accent-fg);
   opacity: 0.86;
 }
 
