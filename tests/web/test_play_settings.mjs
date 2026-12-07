@@ -35,11 +35,13 @@ import {
   normalizePlaySettings,
   parseFullPlayBackup,
   resetStats,
+  resolveHudAutoHideEdge,
   resolveHudPixelPosition,
   resolveStreamDimensions,
   saveCustomScenePresets,
   saveHudPosition,
   savePlaySettings,
+  snapHudPositionToNearestEdge,
   snapScaleOption,
 } from '../../src_assets/common/assets/web/play/play_settings.js';
 import { getVideoContentRect } from '../../src_assets/common/assets/web/play/input_handler.js';
@@ -492,6 +494,77 @@ test('orientation-aware normalized HUD position, safeArea clamping, and edge-doc
   );
   assert.equal(loadHudPosition({ storage, orientation: 'portrait' }).custom, false);
   assert.equal(loadHudPosition({ storage, orientation: 'landscape' }).custom, true);
+});
+
+test('resolveHudAutoHideEdge and snapHudPositionToNearestEdge handle all edges and default top placement', () => {
+  assert.equal(resolveHudAutoHideEdge({ custom: false }, { enabled: false, orientation: 'landscape' }), 'none');
+  assert.equal(resolveHudAutoHideEdge({ custom: false }, { enabled: true, orientation: 'landscape' }), 'top');
+
+  const multiOri = {
+    custom: true,
+    dock: 'left',
+    orientations: {
+      landscape: { custom: true, rx: 1, ry: 0.4, dock: 'right' },
+      portrait: { custom: true, rx: 0.5, ry: 0.5, dock: 'none' },
+    },
+  };
+  assert.equal(resolveHudAutoHideEdge(multiOri, { enabled: true, orientation: 'landscape' }), 'right');
+  assert.equal(resolveHudAutoHideEdge(multiOri, { enabled: true, orientation: 'portrait' }), 'none');
+  assert.equal(
+    resolveHudAutoHideEdge(
+      { custom: false, orientations: { portrait: { custom: true, rx: 0, ry: 0.5, dock: 'left' } } },
+      { enabled: true, orientation: 'landscape' }
+    ),
+    'top'
+  );
+
+  const snapTop = snapHudPositionToNearestEdge({
+    x: 420,
+    y: 90,
+    width: 400,
+    height: 38,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(snapTop.dock, 'top');
+  assert.equal(snapTop.y, 0);
+  assert.equal(snapTop.ry, 0);
+
+  const snapLeft = snapHudPositionToNearestEdge({
+    x: 40,
+    y: 340,
+    width: 400,
+    height: 38,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(snapLeft.dock, 'left');
+  assert.equal(snapLeft.x, 0);
+  assert.equal(snapLeft.rx, 0);
+
+  const snapRight = snapHudPositionToNearestEdge({
+    x: 840,
+    y: 340,
+    width: 400,
+    height: 38,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(snapRight.dock, 'right');
+  assert.equal(snapRight.x, 1280 - 400);
+  assert.equal(snapRight.rx, 1);
+
+  const snapBottom = snapHudPositionToNearestEdge({
+    x: 440,
+    y: 640,
+    width: 400,
+    height: 38,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(snapBottom.dock, 'bottom');
+  assert.equal(snapBottom.y, 720 - 38);
+  assert.equal(snapBottom.ry, 1);
 });
 
 test('resolveStreamDimensions adopts active host session resolution without stretching', () => {

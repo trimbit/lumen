@@ -668,6 +668,79 @@ export function resolveHudPixelPosition(
   };
 }
 
+export function resolveHudAutoHideEdge(hudPos, { enabled = false, orientation } = {}) {
+  if (!enabled) return 'none';
+  if (!hudPos || typeof hudPos !== 'object') return 'top';
+
+  const hasOriMap = Boolean(hudPos.orientations && typeof hudPos.orientations === 'object');
+  const validOri = HUD_ORIENTATIONS.includes(orientation) ? orientation : null;
+  const oriEntry = hasOriMap && validOri ? hudPos.orientations[validOri] : null;
+
+  if (hasOriMap && validOri) {
+    if (!oriEntry || !oriEntry.custom) return 'top';
+    const dock = oriEntry.dock || 'none';
+    return ['top', 'bottom', 'left', 'right'].includes(dock) ? dock : 'none';
+  }
+
+  if (!hudPos.custom) return 'top';
+  const dock = hudPos.dock || 'none';
+  return ['top', 'bottom', 'left', 'right'].includes(dock) ? dock : 'none';
+}
+
+export function snapHudPositionToNearestEdge({
+  x,
+  y,
+  width,
+  height,
+  viewportWidth,
+  viewportHeight,
+  safeArea = null,
+  pad = 6,
+  dockEdges = ['top', 'left', 'right', 'bottom'],
+}) {
+  const sa = normalizeSafeArea(safeArea);
+  const minX = pad + sa.left;
+  const minY = pad + sa.top;
+  const maxX = Math.max(minX, viewportWidth - sa.right - width - pad);
+  const maxY = Math.max(minY, viewportHeight - sa.bottom - height - pad);
+
+  const clampedX = Math.round(Math.max(minX, Math.min(maxX, x)));
+  const clampedY = Math.round(Math.max(minY, Math.min(maxY, y)));
+
+  const edges = Array.isArray(dockEdges) && dockEdges.length > 0 ? dockEdges : ['top', 'left', 'right', 'bottom'];
+  const distances = {
+    top: Math.max(0, clampedY - minY),
+    bottom: Math.max(0, maxY - clampedY),
+    left: Math.max(0, clampedX - minX),
+    right: Math.max(0, maxX - clampedX),
+  };
+
+  let nearest = edges[0];
+  let bestDist = Infinity;
+  for (const edge of edges) {
+    if (!Object.prototype.hasOwnProperty.call(distances, edge)) continue;
+    const d = distances[edge];
+    if (d < bestDist) {
+      bestDist = d;
+      nearest = edge;
+    }
+  }
+
+  return computeNormalizedHudPosition({
+    x: clampedX,
+    y: clampedY,
+    width,
+    height,
+    viewportWidth,
+    viewportHeight,
+    safeArea: sa,
+    pad,
+    allowEdgeDock: true,
+    edgeSnapThreshold: Math.max(viewportWidth, viewportHeight, 1) + 1000,
+    dockEdges: [nearest],
+  });
+}
+
 export function applyServerCapabilitiesToForm(form, serverConfig) {
   if (!form || !serverConfig) return form;
   if (!serverConfig.micEnabled) form.enableMic = false;

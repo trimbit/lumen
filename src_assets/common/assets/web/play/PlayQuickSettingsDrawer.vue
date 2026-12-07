@@ -559,6 +559,18 @@
           >
             {{ $t('play.hud_edge_dock') }}
           </button>
+          <button
+            type="button"
+            class="play-chip"
+            :class="{ active: Boolean(hudConfig.edgeAutoHide) }"
+            :title="$t('play.hud_edge_auto_hide_hint')"
+            @click="hudConfig.edgeAutoHide = !hudConfig.edgeAutoHide"
+          >
+            {{ $t('play.hud_edge_auto_hide') }}
+          </button>
+        </div>
+        <div v-if="hudConfig.edgeAutoHide" class="play-drawer-hint mt-1">
+          {{ $t('play.hud_edge_auto_hide_hint') }}
         </div>
       </div>
 

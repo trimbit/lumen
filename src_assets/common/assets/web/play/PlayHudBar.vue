@@ -1,22 +1,54 @@
 <template>
-  <!-- Collapsible & freely movable top HUD pill (expanded / compact / icon-only + edge-dock) -->
+  <!-- Collapsible & freely movable top HUD pill (expanded / compact / icon-only + edge-dock + edge auto-hide) -->
   <div
     ref="hudRef"
     class="play-hud-wrapper"
-    :class="{
-      'play-hud-wrapper-custom': hudPos.custom,
-      'play-hud-wrapper-bottom': hudFlipUp,
-      'play-hud-wrapper-dragging': hudDragging,
-      'play-hud-wrapper-idle': hudIdle && !hudHovering && !activePopover,
-      'play-hud-hover-opaque': hudConfig.hoverOpaque,
-      'play-hud-no-blur': !hudConfig.backdropBlur,
-    }"
+    :class="[
+      {
+        'play-hud-wrapper-custom': hudPos.custom,
+        'play-hud-wrapper-bottom': hudFlipUp,
+        'play-hud-wrapper-dragging': hudDragging,
+        'play-hud-wrapper-idle': hudIdle && !hudHovering && !activePopover && !isEdgeHidden,
+        'play-hud-hover-opaque': hudConfig.hoverOpaque,
+        'play-hud-no-blur': !hudConfig.backdropBlur,
+        'play-hud-autohide': effectiveAutoHideEdge !== 'none',
+        'play-hud-edge-hidden': isEdgeHidden,
+      },
+      effectiveAutoHideEdge !== 'none' ? `play-hud-autohide-${effectiveAutoHideEdge}` : '',
+    ]"
     :style="hudWrapperStyle"
     @mousedown.prevent
     @pointerenter="onHudPointerEnter"
     @pointerleave="onHudPointerLeave"
     @contextmenu.prevent="emit('open-hud-customizer')"
   >
+    <!-- Edge Auto-Hide Peek Handle (keeps edge hover continuous when revealed) -->
+    <button
+      v-if="effectiveAutoHideEdge !== 'none'"
+      type="button"
+      class="play-hud-edge-handle"
+      :class="[
+        `play-hud-edge-handle-${effectiveAutoHideEdge}`,
+        {
+          'play-hud-edge-handle-visible': isEdgeHidden,
+          'play-hud-edge-handle-icon': hudState === 'icon',
+        },
+      ]"
+      :aria-label="$t('play.hud_edge_reveal_hint')"
+      :title="$t('play.hud_edge_reveal_hint')"
+      @pointerenter="onEdgeHandlePointerEnter"
+      @pointerdown.stop.prevent="onEdgeHandlePointerDown"
+      @click.stop="onEdgeHandleClick"
+    >
+      <span class="play-hud-edge-pill">
+        <span v-if="hudConfig.showStatusDot" class="play-hud-edge-dot" :class="connectionDotClass"></span>
+      </span>
+    </button>
+
+    <div
+      class="play-hud-stage"
+      :class="{ 'play-hud-stage-docked-icon': effectiveIconDock !== 'none' }"
+    >
     <!-- Icon / Edge-Dock Handle Mode -->
     <button
       v-if="hudState === 'icon'"
@@ -41,6 +73,9 @@
       </template>
       <template v-else-if="effectiveIconDock === 'top'">
         <ChevronDown :size="14" />
+      </template>
+      <template v-else-if="effectiveIconDock === 'bottom'">
+        <ChevronUp :size="14" />
       </template>
       <template v-else>
         <MonitorPlay :size="16" />
@@ -490,6 +525,7 @@
         <ChevronUp :size="15" />
       </button>
     </div>
+    </div>
 
     <!-- Secondary Floating Attachments (absolutely anchored so opening never shifts the pill) -->
     <div
@@ -821,10 +857,14 @@ import {
   clampHudRectPosition,
   computeNormalizedHudPosition,
   getViewportOrientation,
+  resolveHudAutoHideEdge,
   resolveHudPixelPosition,
+  snapHudPositionToNearestEdge,
 } from './play_settings.js';
 
 const BITRATE_QUICK_PRESETS = [8, 15, 25, 40, 80];
+const EDGE_HIDE_LEAVE_DELAY_MS = 550;
+const EDGE_HIDE_INITIAL_DELAY_MS = 1100;
 
 const props = defineProps({
   hudState: { type: String, required: true },
@@ -907,6 +947,7 @@ const popoverRef = ref(null);
 const hudDragging = ref(false);
 const hudHovering = ref(false);
 const hudIdle = ref(false);
+const edgeRevealed = ref(false);
 const activePopover = ref(null); // null | 'audio' | 'stream' | 'touchMode' | 'customButtons'
 const popoverOffsetX = ref(0);
 const disconnectArmed = ref(false);
@@ -919,6 +960,7 @@ let hudLongPressTimer = null;
 let btnLongPressTimer = null;
 let btnLongPressTriggered = null;
 let autoHideTimer = null;
+let edgeHideTimer = null;
 let disconnectArmTimer = null;
 let localToastTimer = null;
 let lastDisconnectPointerType = 'mouse';
@@ -1005,8 +1047,15 @@ const effectiveIconDock = computed(() => {
   if (!props.hudPos.custom) return 'none';
   const oriDock = props.hudPos.orientations?.[currentOrientation.value]?.dock;
   const dock = oriDock || props.hudPos.dock || 'none';
-  return ['left', 'right', 'top'].includes(dock) ? dock : 'none';
+  return ['left', 'right', 'top', 'bottom'].includes(dock) ? dock : 'none';
 });
+
+const effectiveAutoHideEdge = computed(() =>
+  resolveHudAutoHideEdge(props.hudPos, {
+    enabled: Boolean(props.hudConfig?.edgeAutoHide),
+    orientation: currentOrientation.value,
+  })
+);
 
 const hudWrapperStyle = computed(() => {
   const base = {
@@ -1023,6 +1072,7 @@ const hudWrapperStyle = computed(() => {
 });
 
 const hudFlipUp = computed(() => {
+  if (effectiveAutoHideEdge.value === 'bottom') return true;
   const h = props.windowSize?.height || (typeof window !== 'undefined' ? window.innerHeight : 720);
   return props.hudPos.custom && props.hudPos.y > h * 0.64;
 });
@@ -1058,7 +1108,7 @@ function getSafeAreaInsets() {
   return { top: 0, right: 0, bottom: 0, left: 0 };
 }
 
-/* ---------- Auto-Hide / Idle Fade ---------- */
+/* ---------- Auto-Hide / Edge Auto-Hide / Idle Fade ---------- */
 
 function shouldPauseAutoHide() {
   return (
@@ -1072,6 +1122,63 @@ function shouldPauseAutoHide() {
     disconnectArmed.value ||
     props.connectionState !== 'connected'
   );
+}
+
+function shouldPauseEdgeHide({ ignoreHover = false } = {}) {
+  return (
+    hudDragging.value ||
+    (!ignoreHover && hudHovering.value) ||
+    Boolean(activePopover.value) ||
+    props.drawerOpen ||
+    props.hudCustomizerOpen ||
+    props.fileDrawerOpen ||
+    props.hudKeysOpen ||
+    disconnectArmed.value ||
+    Boolean(effectiveToast.value) ||
+    props.connectionState !== 'connected'
+  );
+}
+
+const isEdgeHidden = computed(
+  () => effectiveAutoHideEdge.value !== 'none' && !edgeRevealed.value && !shouldPauseEdgeHide()
+);
+
+function clearEdgeHideTimer() {
+  if (edgeHideTimer) {
+    clearTimeout(edgeHideTimer);
+    edgeHideTimer = null;
+  }
+}
+
+function scheduleEdgeHide(delayMs = EDGE_HIDE_LEAVE_DELAY_MS) {
+  clearEdgeHideTimer();
+  if (effectiveAutoHideEdge.value === 'none') return;
+  if (shouldPauseEdgeHide()) return;
+  edgeHideTimer = setTimeout(() => {
+    edgeHideTimer = null;
+    if (effectiveAutoHideEdge.value === 'none' || shouldPauseEdgeHide()) return;
+    edgeRevealed.value = false;
+  }, delayMs);
+}
+
+function revealFromEdge() {
+  clearEdgeHideTimer();
+  hudIdle.value = false;
+  edgeRevealed.value = true;
+}
+
+function onEdgeHandlePointerEnter(e) {
+  if (e?.pointerType === 'touch') return;
+  hudHovering.value = true;
+  revealFromEdge();
+}
+
+function onEdgeHandlePointerDown() {
+  // Handled on click for touch to avoid sliding a toolbar button under an active tap
+}
+
+function onEdgeHandleClick() {
+  revealFromEdge();
 }
 
 function clearAutoHideTimer() {
@@ -1095,24 +1202,126 @@ function scheduleAutoHide() {
     if (props.hudState === 'expanded') {
       emit('set-hud-state', 'compact');
     }
+    if (effectiveAutoHideEdge.value !== 'none') {
+      edgeRevealed.value = false;
+    }
   }, sec * 1000);
 }
 
 function wakeHudActivity() {
   hudIdle.value = false;
+  if (effectiveAutoHideEdge.value !== 'none') {
+    clearEdgeHideTimer();
+    edgeRevealed.value = true;
+  }
   scheduleAutoHide();
 }
 
-function onHudPointerEnter() {
+function onHudPointerEnter(e) {
+  if (e?.pointerType === 'touch') return;
   hudHovering.value = true;
   hudIdle.value = false;
   clearAutoHideTimer();
+  clearEdgeHideTimer();
+  if (effectiveAutoHideEdge.value !== 'none') {
+    edgeRevealed.value = true;
+  }
 }
 
-function onHudPointerLeave() {
+function onHudPointerLeave(e) {
+  if (e?.pointerType === 'touch') return;
   hudHovering.value = false;
   scheduleAutoHide();
+  scheduleEdgeHide(EDGE_HIDE_LEAVE_DELAY_MS);
 }
+
+watch(
+  () => props.hudConfig?.edgeAutoHide,
+  (enabled) => {
+    if (enabled) {
+      edgeRevealed.value = true;
+      if (props.hudPos.custom && effectiveAutoHideEdge.value === 'none' && hudRef.value) {
+        const rect = hudRef.value.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const ori = getViewportOrientation(vw, vh);
+        const snapped = snapHudPositionToNearestEdge({
+          x: props.hudPos.x,
+          y: props.hudPos.y,
+          width: rect.width,
+          height: rect.height,
+          viewportWidth: vw,
+          viewportHeight: vh,
+          safeArea: getSafeAreaInsets(),
+          pad: 6,
+          dockEdges: ['top', 'left', 'right', 'bottom'],
+        });
+        if (!props.hudPos.orientations || typeof props.hudPos.orientations !== 'object') {
+          props.hudPos.orientations = {};
+        }
+        props.hudPos.custom = true;
+        props.hudPos.x = snapped.x;
+        props.hudPos.y = snapped.y;
+        props.hudPos.rx = snapped.rx;
+        props.hudPos.ry = snapped.ry;
+        props.hudPos.dock = snapped.dock;
+        props.hudPos.orientations[ori] = {
+          custom: true,
+          rx: snapped.rx,
+          ry: snapped.ry,
+          dock: snapped.dock,
+        };
+        emit('save-hud-position', {
+          orientation: ori,
+          ...snapped,
+        });
+      }
+      nextTick(() => applyResolvedPosition({ applyDock: true }));
+      scheduleEdgeHide(EDGE_HIDE_INITIAL_DELAY_MS);
+    } else {
+      clearEdgeHideTimer();
+      edgeRevealed.value = false;
+      nextTick(() => clampPosition());
+    }
+  }
+);
+
+let prevEdgeHidePaused = false;
+watch(
+  [
+    effectiveAutoHideEdge,
+    () => props.drawerOpen,
+    () => props.hudCustomizerOpen,
+    () => props.fileDrawerOpen,
+    () => props.hudKeysOpen,
+    () => props.connectionState,
+    activePopover,
+    hudDragging,
+    disconnectArmed,
+    effectiveToast,
+  ],
+  () => {
+    const edge = effectiveAutoHideEdge.value;
+    if (edge === 'none') {
+      prevEdgeHidePaused = false;
+      clearEdgeHideTimer();
+      return;
+    }
+    const paused = shouldPauseEdgeHide();
+    if (paused) {
+      prevEdgeHidePaused = true;
+      clearEdgeHideTimer();
+      edgeRevealed.value = true;
+      return;
+    }
+    const justUnpaused = prevEdgeHidePaused;
+    prevEdgeHidePaused = false;
+    if (edgeRevealed.value && (justUnpaused || !resolvedCoarsePointer.value)) {
+      scheduleEdgeHide(justUnpaused ? EDGE_HIDE_INITIAL_DELAY_MS : EDGE_HIDE_LEAVE_DELAY_MS);
+    }
+  },
+  { immediate: true }
+);
 
 watch(
   [
@@ -1279,12 +1488,21 @@ function onDisconnectClick() {
 /* ---------- Global Close Listeners for Popover ---------- */
 
 function onWindowPopoverPointerDown(e) {
-  if (!activePopover.value && !disconnectArmed.value) return;
-  if (hudRef.value && e.target instanceof Node && hudRef.value.contains(e.target)) {
+  const inHud = Boolean(hudRef.value && e.target instanceof Node && hudRef.value.contains(e.target));
+  if (inHud) {
     return;
   }
-  closePopover();
-  cancelDisconnectArm();
+  if (activePopover.value) {
+    closePopover();
+  }
+  if (disconnectArmed.value) {
+    cancelDisconnectArm();
+  }
+  if (effectiveAutoHideEdge.value !== 'none' && edgeRevealed.value && !shouldPauseEdgeHide({ ignoreHover: true })) {
+    clearEdgeHideTimer();
+    hudHovering.value = false;
+    edgeRevealed.value = false;
+  }
 }
 
 function onWindowPopoverKeyDown(e) {
@@ -1362,7 +1580,8 @@ function applyResolvedPosition({ applyDock } = {}) {
     applyEdgeDock:
       typeof applyDock === 'boolean'
         ? applyDock
-        : props.hudState === 'icon' && props.hudConfig.edgeDockIcon !== false,
+        : (props.hudState === 'icon' && props.hudConfig.edgeDockIcon !== false) ||
+          Boolean(props.hudConfig?.edgeAutoHide),
   });
 
   props.hudPos.custom = resolved.custom;
@@ -1402,7 +1621,7 @@ function clampPosition() {
 }
 
 watch(
-  [currentOrientation, () => props.hudState, () => props.hudConfig?.edgeDockIcon],
+  [currentOrientation, () => props.hudState, () => props.hudConfig?.edgeDockIcon, () => props.hudConfig?.edgeAutoHide],
   () => {
     nextTick(() => {
       clampPosition();
@@ -1534,7 +1753,8 @@ function onHudWindowPointerUp(e) {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const ori = getViewportOrientation(vw, vh);
-    const allowEdgeDock = drag.isIconMode && props.hudConfig.edgeDockIcon !== false;
+    const edgeAutoHideEnabled = Boolean(props.hudConfig?.edgeAutoHide);
+    const allowEdgeDock = edgeAutoHideEnabled || (drag.isIconMode && props.hudConfig.edgeDockIcon !== false);
     const normalized = computeNormalizedHudPosition({
       x: props.hudPos.x,
       y: props.hudPos.y,
@@ -1545,8 +1765,8 @@ function onHudWindowPointerUp(e) {
       safeArea: getSafeAreaInsets(),
       pad: 6,
       allowEdgeDock,
-      edgeSnapThreshold: 24,
-      dockEdges: ['left', 'right', 'top'],
+      edgeSnapThreshold: edgeAutoHideEnabled ? 32 : 24,
+      dockEdges: edgeAutoHideEnabled ? ['left', 'right', 'top', 'bottom'] : ['left', 'right', 'top'],
     });
     if (!props.hudPos.orientations || typeof props.hudPos.orientations !== 'object') {
       props.hudPos.orientations = {};
@@ -1567,9 +1787,13 @@ function onHudWindowPointerUp(e) {
       orientation: ori,
       ...normalized,
     });
-    // Re-align after edge-dock morphs icon width/height
+    // Re-align after edge-dock morphs icon width/height or docks bar flush to edge
     if (normalized.dock !== 'none') {
       nextTick(() => applyResolvedPosition({ applyDock: true }));
+      if (edgeAutoHideEnabled) {
+        edgeRevealed.value = true;
+        scheduleEdgeHide(EDGE_HIDE_INITIAL_DELAY_MS);
+      }
     }
   } else if (drag.isIconMode && e.type !== 'pointercancel') {
     emit('set-hud-state', 'expanded');
@@ -1589,11 +1813,16 @@ onMounted(() => {
   nextTick(() => {
     clampPosition();
     updatePillScrollFade();
+    if (effectiveAutoHideEdge.value !== 'none') {
+      edgeRevealed.value = true;
+      scheduleEdgeHide(EDGE_HIDE_INITIAL_DELAY_MS);
+    }
   });
 });
 
 onBeforeUnmount(() => {
   clearAutoHideTimer();
+  clearEdgeHideTimer();
   clearHudLongPress();
   cancelBtnLongPress();
   cancelDisconnectArm();
@@ -1624,6 +1853,217 @@ defineExpose({
   align-items: center;
   gap: 6px;
   pointer-events: none;
+}
+
+.play-hud-wrapper.play-hud-autohide-top:not(.play-hud-wrapper-custom) {
+  top: env(safe-area-inset-top, 0px);
+}
+
+/* ---------- Edge Auto-Hide Stage & Peek Handle ---------- */
+
+.play-hud-stage {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 190ms ease;
+}
+
+.play-hud-wrapper-dragging .play-hud-stage {
+  transform: none !important;
+  transition: none !important;
+}
+
+.play-hud-autohide-top:not(.play-hud-edge-hidden) .play-hud-stage:not(.play-hud-stage-docked-icon) {
+  transform: translateY(6px);
+}
+
+.play-hud-autohide-bottom:not(.play-hud-edge-hidden) .play-hud-stage:not(.play-hud-stage-docked-icon) {
+  transform: translateY(-6px);
+}
+
+.play-hud-autohide-left:not(.play-hud-edge-hidden) .play-hud-stage:not(.play-hud-stage-docked-icon) {
+  transform: translateX(6px);
+}
+
+.play-hud-autohide-right:not(.play-hud-edge-hidden) .play-hud-stage:not(.play-hud-stage-docked-icon) {
+  transform: translateX(-6px);
+}
+
+.play-hud-edge-hidden .play-hud-stage {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.play-hud-edge-hidden .play-hud-stage .play-hud-pill,
+.play-hud-edge-hidden .play-hud-stage .play-hud-icon-btn {
+  pointer-events: none;
+}
+
+.play-hud-edge-hidden.play-hud-autohide-top .play-hud-stage {
+  transform: translateY(calc(-100% - 14px));
+}
+
+.play-hud-edge-hidden.play-hud-autohide-bottom .play-hud-stage {
+  transform: translateY(calc(100% + 14px));
+}
+
+.play-hud-edge-hidden.play-hud-autohide-left .play-hud-stage {
+  transform: translateX(calc(-100% - 14px));
+}
+
+.play-hud-edge-hidden.play-hud-autohide-right .play-hud-stage {
+  transform: translateX(calc(100% + 14px));
+}
+
+.play-hud-edge-handle {
+  position: absolute;
+  z-index: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer !important;
+  pointer-events: auto;
+  touch-action: manipulation;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.play-hud-edge-handle-visible {
+  z-index: 2;
+  opacity: 1;
+}
+
+.play-hud-edge-handle-top {
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(100%, 116px);
+  height: 16px;
+  align-items: flex-start;
+  padding-top: 3px;
+}
+
+.play-hud-edge-handle-top.play-hud-edge-handle-visible {
+  width: 116px;
+  height: 18px;
+}
+
+.play-hud-edge-handle-top.play-hud-edge-handle-icon.play-hud-edge-handle-visible {
+  width: 72px;
+}
+
+.play-hud-edge-handle-bottom {
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(100%, 116px);
+  height: 16px;
+  align-items: flex-end;
+  padding-bottom: 3px;
+}
+
+.play-hud-edge-handle-bottom.play-hud-edge-handle-visible {
+  width: 116px;
+  height: 18px;
+}
+
+.play-hud-edge-handle-bottom.play-hud-edge-handle-icon.play-hud-edge-handle-visible {
+  width: 72px;
+}
+
+.play-hud-edge-handle-left {
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: min(100%, 96px);
+  justify-content: flex-start;
+  padding-left: 3px;
+}
+
+.play-hud-edge-handle-left.play-hud-edge-handle-visible {
+  width: 18px;
+  height: 96px;
+}
+
+.play-hud-edge-handle-left.play-hud-edge-handle-icon.play-hud-edge-handle-visible {
+  height: 68px;
+}
+
+.play-hud-edge-handle-right {
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: min(100%, 96px);
+  justify-content: flex-end;
+  padding-right: 3px;
+}
+
+.play-hud-edge-handle-right.play-hud-edge-handle-visible {
+  width: 18px;
+  height: 96px;
+}
+
+.play-hud-edge-handle-right.play-hud-edge-handle-icon.play-hud-edge-handle-visible {
+  height: 68px;
+}
+
+.play-hud-edge-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgba(226, 232, 240, 0.44);
+  border: 1px solid rgba(15, 23, 42, 0.34);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
+  transition: background-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.play-hud-edge-handle-top .play-hud-edge-pill,
+.play-hud-edge-handle-bottom .play-hud-edge-pill {
+  width: 64px;
+  height: 5px;
+}
+
+.play-hud-edge-handle-top.play-hud-edge-handle-icon .play-hud-edge-pill,
+.play-hud-edge-handle-bottom.play-hud-edge-handle-icon .play-hud-edge-pill {
+  width: 44px;
+  height: 5px;
+}
+
+.play-hud-edge-handle-left .play-hud-edge-pill,
+.play-hud-edge-handle-right .play-hud-edge-pill {
+  width: 5px;
+  height: 64px;
+}
+
+.play-hud-edge-handle-left.play-hud-edge-handle-icon .play-hud-edge-pill,
+.play-hud-edge-handle-right.play-hud-edge-handle-icon .play-hud-edge-pill {
+  width: 5px;
+  height: 44px;
+}
+
+@media (hover: hover) {
+  .play-hud-edge-handle:hover .play-hud-edge-pill {
+    background: var(--play-accent-bg);
+    box-shadow: 0 0 10px var(--play-accent-glow);
+  }
+}
+
+.play-hud-edge-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .play-hud-attachments {
@@ -1707,6 +2147,14 @@ defineExpose({
   opacity: min(var(--hud-opacity, 0.95), 0.78);
 }
 
+.play-hud-icon-btn.play-hud-edge-dock-bottom {
+  width: 54px;
+  height: 24px;
+  border-radius: 12px 12px 0 0;
+  border-bottom: none;
+  opacity: min(var(--hud-opacity, 0.95), 0.78);
+}
+
 .play-hud-icon-btn.play-hud-edge-dock-left .play-hud-icon-dot {
   top: 6px;
   right: 5px;
@@ -1720,6 +2168,12 @@ defineExpose({
 
 .play-hud-icon-btn.play-hud-edge-dock-top .play-hud-icon-dot {
   top: 5px;
+  right: 7px;
+}
+
+.play-hud-icon-btn.play-hud-edge-dock-bottom .play-hud-icon-dot {
+  top: auto;
+  bottom: 5px;
   right: 7px;
 }
 
@@ -2388,6 +2842,10 @@ defineExpose({
     max-width: calc(100vw - 10px - env(safe-area-inset-left) - env(safe-area-inset-right));
   }
 
+  .play-hud-wrapper.play-hud-autohide-top:not(.play-hud-wrapper-custom) {
+    top: env(safe-area-inset-top, 0px);
+  }
+
   .play-hud-pill {
     flex-wrap: nowrap;
     justify-content: flex-start;
@@ -2430,6 +2888,16 @@ defineExpose({
 }
 
 @media (max-width: 768px), (pointer: coarse) {
+  .play-hud-edge-handle-top.play-hud-edge-handle-visible,
+  .play-hud-edge-handle-bottom.play-hud-edge-handle-visible {
+    height: 24px;
+  }
+
+  .play-hud-edge-handle-left.play-hud-edge-handle-visible,
+  .play-hud-edge-handle-right.play-hud-edge-handle-visible {
+    width: 24px;
+  }
+
   .play-hud-icon-btn:not(.play-hud-edge-dock) {
     min-width: 40px;
     min-height: 40px;

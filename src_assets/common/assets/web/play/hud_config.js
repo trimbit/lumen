@@ -214,6 +214,7 @@ export function createDefaultHudConfig({ isTouch = false } = {}) {
     showBitrateTarget: !isTouch,
     autoHideSec: 0,
     edgeDockIcon: true,
+    edgeAutoHide: false,
     stats,
     buttonOrder: [...ALL_BUTTON_IDS],
     visibleButtons,
@@ -391,6 +392,7 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
         ? raw.autoHideSec
         : defaults.autoHideSec,
     edgeDockIcon: typeof raw.edgeDockIcon === 'boolean' ? raw.edgeDockIcon : defaults.edgeDockIcon,
+    edgeAutoHide: typeof raw.edgeAutoHide === 'boolean' ? raw.edgeAutoHide : defaults.edgeAutoHide,
     stats: { ...defaults.stats },
     buttonOrder: [],
     visibleButtons: { ...defaults.visibleButtons },
@@ -465,6 +467,7 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
   target.edgeDockIcon = next.edgeDockIcon;
   if (includeTheme) {
     target.autoHideSec = next.autoHideSec;
+    target.edgeAutoHide = next.edgeAutoHide;
     target.backdropBlur = next.backdropBlur;
     target.panelOpacity = next.panelOpacity;
     target.panelBlur = next.panelBlur;
