@@ -35,6 +35,24 @@ namespace platf {
   using microphone_permission_request_t = std::function<void(microphone_permission_callback_t)>;  ///< Function that starts a microphone permission request.
 
   /**
+   * @brief Check whether an AVFoundation microphone authorization state allows non-blocking CoreAudio access.
+   *
+   * On macOS, configuring an AUHAL AudioUnit against a duplex loopback device (such as BlackHole)
+   * can trigger a synchronous CoreAudio HAL TCC check that prompts and blocks indefinitely when
+   * authorization has not already been granted. Only `AVAuthorizationStatusAuthorized` is safe.
+   *
+   * @param authorization_status Current authorization state for `AVMediaTypeAudio`.
+   * @return `true` only when microphone access is already authorized.
+   */
+  bool has_microphone_permission(AVAuthorizationStatus authorization_status) noexcept;
+
+  /**
+   * @brief Non-blocking query for whether macOS microphone permission is already authorized.
+   * @return `true` only when `[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]` is authorized.
+   */
+  bool has_microphone_permission() noexcept;
+
+  /**
    * @brief Resolve microphone access from an AVFoundation authorization state.
    *
    * @param authorization_status Current authorization state for audio capture.

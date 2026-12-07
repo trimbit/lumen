@@ -136,3 +136,17 @@ TEST(AudioSilenceGateTest, WakesImmediatelyOnNonSilentAudioAndReAlignsFec) {
   EXPECT_EQ(sent_after_wake % audio::silence_gate_t::fec_block_size, 0u);
   EXPECT_TRUE(gate.suppressed());
 }
+
+#ifdef __APPLE__
+namespace platf {
+  bool is_microphone_permission_authorized(long authorization_status) noexcept;
+}
+
+TEST(MacosMicPermissionPreflightTest, AllowsOnlyAuthorizedStatusWithoutBlocking) {
+  // AVAuthorizationStatus values: NotDetermined=0, Restricted=1, Denied=2, Authorized=3
+  EXPECT_FALSE(platf::is_microphone_permission_authorized(0));
+  EXPECT_FALSE(platf::is_microphone_permission_authorized(1));
+  EXPECT_FALSE(platf::is_microphone_permission_authorized(2));
+  EXPECT_TRUE(platf::is_microphone_permission_authorized(3));
+}
+#endif

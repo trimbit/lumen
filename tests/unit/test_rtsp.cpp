@@ -8,7 +8,10 @@
 
 // standard includes
 #include <array>
+#include <chrono>
+#include <future>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +24,7 @@ extern "C" {
 // local includes
 #include <src/audio.h>
 #include <src/rtsp.h>
+#include <src/stream.h>
 
 namespace rtsp_stream {
   class rtsp_server_t;
@@ -148,4 +152,67 @@ TEST(RtspDescribeTest, SurroundParamsCompensateClientRotationForEveryStreamConfi
   for (std::size_t x = 0; x < expected.size(); ++x) {
     EXPECT_EQ(advertised[x], expected[x].second) << "stream config " << expected[x].first;
   }
+}
+
+/**
+ * @brief Clearing a session whose teardown/destructor blocks must not hold the RTSP session
+ *        mutex or freeze concurrent `rtsp_stream::session_count()` / nvhttp callers.
+ */
+TEST(RtspSessionTeardownTest, BlockingSessionDestructorInClearDoesNotBlockSessionCount) {
+  stream::config_t cfg {};
+  rtsp_stream::launch_session_t launch_session {};
+  launch_session.id = 9991;
+  launch_session.gcm_key.resize(16, 0x11);
+  launch_session.iv.resize(16, 0x22);
+
+  auto real_session = stream::session::alloc(cfg, launch_session);
+  ASSERT_NE(real_session, nullptr);
+
+  std::promise<void> teardown_entered;
+  auto teardown_entered_future = teardown_entered.get_future();
+  std::promise<void> allow_teardown;
+  auto allow_teardown_future = allow_teardown.get_future().share();
+
+  auto *raw_ptr = real_session.get();
+  std::shared_ptr<stream::session_t> wrapped_session(
+    raw_ptr,
+    [owned = std::move(real_session), &teardown_entered, allow_teardown_future](stream::session_t *) mutable {
+      teardown_entered.set_value();
+      allow_teardown_future.wait_for(std::chrono::seconds(5));
+      owned.reset();
+    }
+  );
+
+  rtsp_stream::test_support::insert_session(std::move(wrapped_session));
+  ASSERT_EQ(rtsp_stream::session_count(), 1);
+
+  std::thread clear_thread([]() {
+    rtsp_stream::test_support::clear_sessions(true);
+  });
+
+  auto cleanup_guard = util::fail_guard([&]() {
+    try {
+      allow_teardown.set_value();
+    } catch (...) {
+    }
+    if (clear_thread.joinable()) {
+      clear_thread.join();
+    }
+  });
+
+  // Wait until clear() has entered the blocking session destructor (simulating
+  // ~session_t() -> end_broadcast() -> thread::join()).
+  ASSERT_EQ(teardown_entered_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  // Concurrent session_count() (called by nvhttp /resume, /launch, confighttp)
+  // must return immediately without blocking on the in-flight teardown.
+  auto count_future = std::async(std::launch::async, []() {
+    return rtsp_stream::session_count();
+  });
+  ASSERT_EQ(count_future.wait_for(std::chrono::milliseconds(500)), std::future_status::ready)
+    << "rtsp_stream::session_count() deadlocked while session teardown was in progress";
+  EXPECT_EQ(count_future.get(), 0);
+
+  allow_teardown.set_value();
+  clear_thread.join();
 }

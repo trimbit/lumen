@@ -738,7 +738,7 @@ namespace SimpleWeb {
                     return;
                   if(!ec)
                     read_next(session, chunk_size_streambuf);
-                  else
+                  else if(this->on_error)
                     this->on_error(session->request, ec);
                 });
               }
@@ -757,7 +757,7 @@ namespace SimpleWeb {
                 return;
               if(!ec)
                 read_next(session, chunk_size_streambuf);
-              else
+              else if(this->on_error)
                 this->on_error(session->request, ec);
             });
           }

@@ -60,81 +60,21 @@ namespace nvhttp {
 
   crypto::cert_chain_t cert_chain;
 
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
-  public:
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443),
-        context(boost::asio::ssl::context::tls_server) {
-      // Disabling TLS 1.0 and 1.1 (see RFC 8996)
-      context.set_options(boost::asio::ssl::context::no_tlsv1);
-      context.set_options(boost::asio::ssl::context::no_tlsv1_1);
-      context.use_certificate_chain_file(certification_file);
-      context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
-    }
-
-    std::function<int(SSL *)> verify;
-    std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;
-
-  protected:
-    boost::asio::ssl::context context;
-
-    void after_bind() override {
-      if (verify) {
-        context.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert | boost::asio::ssl::verify_client_once);
-        context.set_verify_callback([](int verified, boost::asio::ssl::verify_context &ctx) {
-          // To respond with an error message, a connection must be established
-          return 1;
-        });
-      }
-    }
-
-    // This is Server<HTTPS>::accept() with SSL validation support added
-    void accept() override {
-      auto connection = create_connection(*io_service, context);
-
-      acceptor->async_accept(connection->socket->lowest_layer(), [this, connection](const SimpleWeb::error_code &ec) {
-        auto lock = connection->handler_runner->continue_lock();
-        if (!lock) {
-          return;
-        }
-
-        if (ec != SimpleWeb::error::operation_aborted) {
-          this->accept();
-        }
-
-        auto session = std::make_shared<Session>(config.max_request_streambuf_size, connection);
-
-        if (!ec) {
-          boost::asio::ip::tcp::no_delay option(true);
-          SimpleWeb::error_code ec;
-          session->connection->socket->lowest_layer().set_option(option, ec);
-
-          session->connection->set_timeout(config.timeout_request);
-          session->connection->socket->async_handshake(boost::asio::ssl::stream_base::server, [this, session](const SimpleWeb::error_code &ec) {
-            session->connection->cancel_timeout();
-            auto lock = session->connection->handler_runner->continue_lock();
-            if (!lock) {
-              return;
-            }
-            if (!ec) {
-              if (verify && !verify(session->connection->socket->native_handle())) {
-                this->write(session, on_verify_failed);
-              } else {
-                this->read(session);
-              }
-            } else if (this->on_error) {
-              this->on_error(session->request, ec);
-            }
-          });
-        } else if (this->on_error) {
-          this->on_error(session->request, ec);
-        }
-      });
-    }
-  };
-
   using https_server_t = SunshineHTTPSServer;
   using http_server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
+
+  namespace {
+    const SimpleWeb::CaseInsensitiveMultimap &connection_close_headers() {
+      static const SimpleWeb::CaseInsensitiveMultimap headers {{"Connection", "close"}};
+      return headers;
+    }
+
+    template<class RespPtr>
+    void write_closing_response(const RespPtr &response, const std::string &body) {
+      response->write(body, connection_close_headers());
+      response->close_connection_after_response = true;
+    }
+  }  // namespace
 
   struct conf_intern_t {
     std::string servercert;
@@ -744,7 +684,7 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
+    response->write(data.str(), connection_close_headers());
 
     *response
       << "HTTP/1.1 404 NOT FOUND\r\n"
@@ -763,8 +703,7 @@ namespace nvhttp {
       std::ostringstream data;
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
     });
 
     auto args = request->parse_query_string();
@@ -894,11 +833,9 @@ namespace nvhttp {
     pt::write_xml(data, tree);
 
     if (async_response.has_left() && async_response.left()) {
-      async_response.left()->close_connection_after_response = true;
-      async_response.left()->write(data.str());
+      write_closing_response(async_response.left(), data.str());
     } else if (async_response.has_right() && async_response.right()) {
-      async_response.right()->close_connection_after_response = true;
-      async_response.right()->write(data.str());
+      write_closing_response(async_response.right(), data.str());
     } else {
       return false;
     }
@@ -1000,8 +937,7 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
-    response->close_connection_after_response = true;
+    write_closing_response(response, data.str());
   }
 
   nlohmann::json get_all_clients() {
@@ -1061,8 +997,7 @@ namespace nvhttp {
       std::ostringstream data;
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
     });
 
     auto &apps = tree.add_child("root", pt::ptree {});
@@ -1140,7 +1075,7 @@ namespace nvhttp {
     }
   }
 
-  void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+  void launch(std::atomic<bool> &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1155,8 +1090,7 @@ namespace nvhttp {
       }
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
 
       if (pending_host_token != 0 || revert_display_configuration) {
         stream::release_pending_host_session(pending_host_token, revert_display_configuration, launched_app);
@@ -1188,8 +1122,9 @@ namespace nvhttp {
       return;
     }
 
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    const bool local_audio = util::from_view(get_arg(args, "localAudioPlayMode")) != 0;
+    host_audio.store(local_audio, std::memory_order_relaxed);
+    auto launch_session = make_launch_session(local_audio, args);
     identify_launch_session_client(request, launch_session);
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
@@ -1234,7 +1169,7 @@ namespace nvhttp {
     pending_host_token = 0;
   }
 
-  void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+  void resume(std::atomic<bool> &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1248,8 +1183,7 @@ namespace nvhttp {
       }
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
 
       if (pending_host_token != 0 || revert_display_configuration) {
         stream::release_pending_host_session(pending_host_token, revert_display_configuration, false);
@@ -1281,10 +1215,12 @@ namespace nvhttp {
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
     const bool no_active_sessions {stream::total_active_session_count() == 0};
+    bool local_audio = host_audio.load(std::memory_order_relaxed);
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      local_audio = util::from_view(get_arg(args, "localAudioPlayMode")) != 0;
+      host_audio.store(local_audio, std::memory_order_relaxed);
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(local_audio, args);
     identify_launch_session_client(request, launch_session);
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
@@ -1334,8 +1270,7 @@ namespace nvhttp {
       std::ostringstream data;
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
     });
 
     tree.put("root.cancel", 1);
@@ -1362,6 +1297,7 @@ namespace nvhttp {
     std::ifstream in(app_image, std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
+    headers.emplace("Connection", "close");
     response->write(SimpleWeb::StatusCode::success_ok, in, headers);
     response->close_connection_after_response = true;
   }
@@ -1700,8 +1636,7 @@ namespace nvhttp {
     auto fg = util::fail_guard([&]() {
       std::ostringstream data;
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      write_closing_response(response, data.str());
     });
 
     try {
@@ -1796,7 +1731,7 @@ namespace nvhttp {
 
     // resume doesn't always get the parameter "localAudioPlayMode"
     // launch will store it in host_audio
-    bool host_audio {};
+    std::atomic<bool> host_audio {false};
 
     https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
@@ -1825,10 +1760,9 @@ namespace nvhttp {
         BOOST_LOG(debug) << subject_name << " -- "sv << (verified ? "verified"sv : "denied"sv);
       });
 
-      while (add_cert->peek()) {
+      while (auto cert = add_cert->pop(0s)) {
         char subject_name[256];
 
-        auto cert = add_cert->pop();
         X509_NAME_oneline(X509_get_subject_name(cert.get()), subject_name, sizeof(subject_name));
 
         BOOST_LOG(debug) << "Added cert ["sv << subject_name << ']';
@@ -1853,13 +1787,23 @@ namespace nvhttp {
         std::ostringstream data;
 
         pt::write_xml(data, tree);
-        resp->write(data.str());
-        resp->close_connection_after_response = true;
+        write_closing_response(resp, data.str());
       });
 
       tree.put("root.<xmlattr>.status_code"s, 401);
       tree.put("root.<xmlattr>.query"s, req->path);
       tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+    };
+
+    https_server.on_error = [](req_https_t /*req*/, const SimpleWeb::error_code &ec) {
+      if (ec != SimpleWeb::error::eof && ec != SimpleWeb::error::operation_aborted) {
+        BOOST_LOG(debug) << "nvhttp HTTPS connection error: "sv << ec.message();
+      }
+    };
+    http_server.on_error = [](req_http_t /*req*/, const SimpleWeb::error_code &ec) {
+      if (ec != SimpleWeb::error::eof && ec != SimpleWeb::error::operation_aborted) {
+        BOOST_LOG(debug) << "nvhttp HTTP connection error: "sv << ec.message();
+      }
     };
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
@@ -1888,6 +1832,7 @@ namespace nvhttp {
     https_server.resource["^/bitrate$"]["GET"] = change_bitrate;
 
     https_server.config.reuse_address = true;
+    https_server.config.thread_pool_size = HTTPS_THREAD_POOL_SIZE;
     // Simple-Web-Server rejects oversized fixed and chunked bodies while
     // receiving them, before endpoint handlers are invoked.
     https_server.config.max_request_streambuf_size = clipboard::max_blob_bytes;
@@ -1901,6 +1846,7 @@ namespace nvhttp {
     };
 
     http_server.config.reuse_address = true;
+    http_server.config.thread_pool_size = HTTP_THREAD_POOL_SIZE;
     http_server.config.address = net::get_bind_address(address_family);
     http_server.config.port = port_http;
 

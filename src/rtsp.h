@@ -11,6 +11,10 @@
 #include "crypto.h"
 #include "thread_safe.h"
 
+namespace stream {
+  struct session_t;
+}
+
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
 
@@ -70,4 +74,11 @@ namespace rtsp_stream {
    * @brief Runs the RTSP server loop.
    */
   void start();
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void insert_session(std::shared_ptr<stream::session_t> session);
+    void clear_sessions(bool all);
+  }  // namespace test_support
+#endif
 }  // namespace rtsp_stream

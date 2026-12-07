@@ -27,6 +27,18 @@
 namespace platf {
   using namespace std::literals;
 
+  bool has_microphone_permission(AVAuthorizationStatus authorization_status) noexcept {
+    return authorization_status == AVAuthorizationStatusAuthorized;
+  }
+
+  bool has_microphone_permission() noexcept {
+    return has_microphone_permission([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
+  }
+
+  bool is_microphone_permission_authorized(long authorization_status) noexcept {
+    return has_microphone_permission(static_cast<AVAuthorizationStatus>(authorization_status));
+  }
+
   bool request_microphone_permission(AVAuthorizationStatus authorization_status, const microphone_permission_request_t &request_access) {
     if (authorization_status == AVAuthorizationStatusNotDetermined) {
       BOOST_LOG(info) << "Requesting microphone permission for the configured audio sink."sv;

@@ -61,6 +61,12 @@ namespace nvhttp {
    */
   void setup(const std::string &pkey, const std::string &cert);
 
+  /**
+   * @brief Worker thread pool sizes for the nvhttp HTTPS and HTTP servers.
+   */
+  constexpr std::size_t HTTPS_THREAD_POOL_SIZE = 4;
+  constexpr std::size_t HTTP_THREAD_POOL_SIZE = 2;
+
   class SunshineHTTPS: public SimpleWeb::HTTPS {
   public:
     SunshineHTTPS(boost::asio::io_context &io_context, boost::asio::ssl::context &ctx):
@@ -68,9 +74,106 @@ namespace nvhttp {
     }
 
     virtual ~SunshineHTTPS() {
-      // Gracefully shutdown the TLS connection
+      // Best-effort, strictly non-blocking TLS close_notify.
+      // Blocking in boost::asio::ssl::stream::shutdown() waits indefinitely in
+      // sync_recv/sync_send for the peer's close_notify (with no timeout), which
+      // can permanently wedge nvhttp io_context worker threads on keep-alive,
+      // half-open, or abruptly terminated clients.
       SimpleWeb::error_code ec;
-      shutdown(ec);
+      auto &tcp_socket = lowest_layer();
+      if (!tcp_socket.is_open()) {
+        return;
+      }
+
+      SSL *ssl = native_handle();
+      if (ssl && !SSL_in_init(ssl) && (SSL_get_shutdown(ssl) & SSL_SENT_SHUTDOWN) == 0) {
+        tcp_socket.non_blocking(true, ec);
+        if (!ec) {
+          // Shut down the receive side first so SSL_shutdown()'s second pass
+          // observes EOF immediately instead of blocking on or draining peer data,
+          // while still allowing the outbound TLS close_notify alert to be flushed.
+          SimpleWeb::error_code rd_ec;
+          tcp_socket.shutdown(boost::asio::ip::tcp::socket::shutdown_receive, rd_ec);
+          shutdown(ec);
+        }
+      }
+
+      tcp_socket.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+      tcp_socket.close(ec);
+    }
+  };
+
+  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+  public:
+    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+        ServerBase<SunshineHTTPS>::ServerBase(443),
+        context(boost::asio::ssl::context::tls_server) {
+      // Disabling TLS 1.0 and 1.1 (see RFC 8996)
+      context.set_options(boost::asio::ssl::context::no_tlsv1);
+      context.set_options(boost::asio::ssl::context::no_tlsv1_1);
+      context.use_certificate_chain_file(certification_file);
+      context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+    }
+
+    std::function<int(SSL *)> verify;
+    std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;
+
+  protected:
+    boost::asio::ssl::context context;
+
+    void after_bind() override {
+      if (verify) {
+        context.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert | boost::asio::ssl::verify_client_once);
+        context.set_verify_callback([](int verified, boost::asio::ssl::verify_context &ctx) {
+          // To respond with an error message, a connection must be established
+          return 1;
+        });
+      }
+    }
+
+    // This is Server<HTTPS>::accept() with SSL validation support added
+    void accept() override {
+      auto connection = create_connection(*io_service, context);
+
+      acceptor->async_accept(connection->socket->lowest_layer(), [this, connection](const SimpleWeb::error_code &ec) {
+        auto lock = connection->handler_runner->continue_lock();
+        if (!lock) {
+          return;
+        }
+
+        if (ec != SimpleWeb::error::operation_aborted) {
+          this->accept();
+        }
+
+        auto session = std::make_shared<Session>(config.max_request_streambuf_size, connection);
+
+        if (!ec) {
+          boost::asio::ip::tcp::no_delay option(true);
+          SimpleWeb::error_code opt_ec;
+          session->connection->socket->lowest_layer().set_option(option, opt_ec);
+
+          session->connection->set_timeout(config.timeout_request);
+          session->connection->socket->async_handshake(boost::asio::ssl::stream_base::server, [this, session](const SimpleWeb::error_code &handshake_ec) {
+            session->connection->cancel_timeout();
+            auto handshake_lock = session->connection->handler_runner->continue_lock();
+            if (!handshake_lock) {
+              return;
+            }
+            if (!handshake_ec) {
+              if (verify && !verify(session->connection->socket->native_handle())) {
+                session->connection->set_timeout(config.timeout_request);
+                this->write(session, on_verify_failed);
+              } else {
+                this->read(session);
+              }
+            } else if (this->on_error) {
+              this->on_error(session->request, handshake_ec);
+            }
+          });
+        } else if (this->on_error) {
+          this->on_error(session->request, ec);
+        }
+      });
     }
   };
 

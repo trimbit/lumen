@@ -2392,6 +2392,9 @@ namespace stream {
       }
 
       if (!mic_device_initialized) {
+        if (broadcast_shutdown_event->peek()) {
+          break;
+        }
         mic_audio_ref = audio::get_audio_ctx_ref();
         if (!mic_audio_ref) {
           (void) broadcast_shutdown_event->view(retry_delay);

@@ -8,10 +8,12 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <future>
 #include <string>
 #include <string_view>
@@ -19,6 +21,7 @@
 #include <utility>
 
 // lib includes
+#include <boost/asio/ssl.hpp>
 #include <Simple-Web-Server/client_http.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 
@@ -379,3 +382,249 @@ INSTANTIATE_TEST_SUITE_P(
     flags_case_t {codec_e::av1, 3, true, true, true, SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444}
   )
 );
+
+namespace {
+  class SunshineHttpsServerResilienceTest: public testing::Test {
+  protected:
+    std::filesystem::path temp_dir;
+    std::filesystem::path cert_path;
+    std::filesystem::path key_path;
+
+    void SetUp() override {
+      temp_dir = std::filesystem::temp_directory_path() / "lumen_test_nvhttp_https_resilience";
+      std::filesystem::remove_all(temp_dir);
+      std::filesystem::create_directories(temp_dir);
+
+      cert_path = temp_dir / "server.pem";
+      key_path = temp_dir / "server.key";
+      {
+        std::ofstream cert_out(cert_path, std::ios::binary);
+        cert_out << TEST_SERVER_PUBLIC_CERT;
+      }
+      {
+        std::ofstream key_out(key_path, std::ios::binary);
+        key_out << TEST_SERVER_PRIVATE_KEY;
+      }
+    }
+
+    void TearDown() override {
+      std::error_code ec;
+      std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    static std::pair<std::string, boost::system::error_code> read_http_response_headers_and_body(
+      boost::asio::ssl::stream<boost::asio::ip::tcp::socket> &stream
+    ) {
+      boost::asio::streambuf buf;
+      boost::system::error_code ec;
+      const auto header_end = boost::asio::read_until(stream, buf, "\r\n\r\n", ec);
+      if (ec) {
+        return {{}, ec};
+      }
+      std::string data(
+        boost::asio::buffers_begin(buf.data()),
+        boost::asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(buf.size())
+      );
+      buf.consume(buf.size());
+
+      std::size_t content_length = 0;
+      const auto headers_view = std::string_view(data).substr(0, header_end);
+      const auto cl_pos = headers_view.find("Content-Length:");
+      if (cl_pos != std::string_view::npos) {
+        auto val_start = cl_pos + std::string_view("Content-Length:").size();
+        while (val_start < headers_view.size() && headers_view[val_start] == ' ') {
+          ++val_start;
+        }
+        const auto val_end = headers_view.find("\r\n", val_start);
+        content_length = std::stoull(std::string(headers_view.substr(val_start, val_end - val_start)));
+      }
+
+      while (data.size() - header_end < content_length) {
+        std::array<char, 1024> chunk {};
+        const auto n = stream.read_some(boost::asio::buffer(chunk), ec);
+        if (n > 0) {
+          data.append(chunk.data(), n);
+        }
+        if (ec) {
+          break;
+        }
+      }
+      return {data, ec};
+    }
+  };
+}  // namespace
+
+TEST_F(SunshineHttpsServerResilienceTest, KeepAlivePeerWithoutCloseNotifyDoesNotBlockServer) {
+  nvhttp::SunshineHTTPSServer server(cert_path.string(), key_path.string());
+  server.config.address = "127.0.0.1";
+  server.config.port = 0;
+  server.config.reuse_address = true;
+  // Single-thread io_context is the strictest test: any blocking shutdown in
+  // ~SunshineHTTPS() would immediately wedge the entire server.
+  server.config.thread_pool_size = 1;
+  server.config.timeout_request = 2;
+
+  server.resource["^/serverinfo$"]["GET"] = [](auto response, auto /*request*/) {
+    static const SimpleWeb::CaseInsensitiveMultimap headers {{"Connection", "close"}};
+    response->write("<root status_code=\"200\"/>", headers);
+    response->close_connection_after_response = true;
+  };
+
+  std::promise<unsigned short> port_promise;
+  auto port_future = port_promise.get_future();
+  std::thread server_thread([&]() {
+    server.start([&](unsigned short assigned_port) {
+      port_promise.set_value(assigned_port);
+    });
+  });
+
+  ASSERT_EQ(port_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto port = port_future.get();
+  ASSERT_NE(port, 0);
+
+  auto stop_guard = util::fail_guard([&]() {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+  });
+
+  boost::asio::io_context client_io;
+  boost::asio::ssl::context ssl_ctx(boost::asio::ssl::context::tls_client);
+  ssl_ctx.set_verify_mode(boost::asio::ssl::verify_none);
+
+  // Client 1 completes TLS, reads the response, and deliberately holds its TCP
+  // socket open without sending TLS close_notify or FIN (simulating an idle
+  // HTTP/1.1 keep-alive pool or stalled peer).
+  boost::asio::ssl::stream<boost::asio::ip::tcp::socket> client1(client_io, ssl_ctx);
+  client1.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port});
+  client1.handshake(boost::asio::ssl::stream_base::client);
+  const std::string req = "GET /serverinfo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  boost::asio::write(client1, boost::asio::buffer(req));
+  const auto [resp1, ec1] = read_http_response_headers_and_body(client1);
+  ASSERT_FALSE(ec1) << ec1.message();
+  EXPECT_NE(resp1.find("Connection: close"), std::string::npos);
+  EXPECT_NE(resp1.find("status_code=\"200\""), std::string::npos);
+
+  // While Client 1 is still open and silent, Client 2 must be served promptly.
+  auto client2_future = std::async(std::launch::async, [port, &req]() {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);
+    ctx.set_verify_mode(boost::asio::ssl::verify_none);
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> s(io, ctx);
+    s.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port});
+    s.handshake(boost::asio::ssl::stream_base::client);
+    boost::asio::write(s, boost::asio::buffer(req));
+    return read_http_response_headers_and_body(s);
+  });
+
+  ASSERT_EQ(client2_future.wait_for(std::chrono::seconds(3)), std::future_status::ready)
+    << "47984 HTTPS server wedged waiting on peer close_notify";
+  const auto [resp2, ec2] = client2_future.get();
+  ASSERT_FALSE(ec2) << ec2.message();
+  EXPECT_NE(resp2.find("status_code=\"200\""), std::string::npos);
+
+  // Verify Client 1 also received a clean TLS close_notify (EOF, not stream_truncated).
+  std::array<char, 64> drain {};
+  boost::system::error_code eof_ec;
+  client1.read_some(boost::asio::buffer(drain), eof_ec);
+  EXPECT_EQ(eof_ec, boost::asio::error::eof);
+}
+
+TEST_F(SunshineHttpsServerResilienceTest, ThreadPoolServesFastRequestWhileSlowHandlerBlocks) {
+  nvhttp::SunshineHTTPSServer server(cert_path.string(), key_path.string());
+  server.config.address = "127.0.0.1";
+  server.config.port = 0;
+  server.config.reuse_address = true;
+  server.config.thread_pool_size = nvhttp::HTTPS_THREAD_POOL_SIZE;
+  server.config.timeout_request = 2;
+
+  std::promise<void> slow_entered;
+  auto slow_entered_future = slow_entered.get_future();
+  std::promise<void> release_slow;
+  auto release_slow_future = release_slow.get_future().share();
+  std::atomic<bool> slow_signaled {false};
+
+  server.resource["^/slow$"]["GET"] = [&](auto response, auto /*request*/) {
+    if (!slow_signaled.exchange(true)) {
+      slow_entered.set_value();
+    }
+    release_slow_future.wait_for(std::chrono::seconds(5));
+    static const SimpleWeb::CaseInsensitiveMultimap headers {{"Connection", "close"}};
+    response->write("<root slow=\"1\"/>", headers);
+    response->close_connection_after_response = true;
+  };
+  server.resource["^/serverinfo$"]["GET"] = [](auto response, auto /*request*/) {
+    static const SimpleWeb::CaseInsensitiveMultimap headers {{"Connection", "close"}};
+    response->write("<root fast=\"1\"/>", headers);
+    response->close_connection_after_response = true;
+  };
+
+  std::promise<unsigned short> port_promise;
+  auto port_future = port_promise.get_future();
+  std::thread server_thread([&]() {
+    server.start([&](unsigned short assigned_port) {
+      port_promise.set_value(assigned_port);
+    });
+  });
+
+  ASSERT_EQ(port_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto port = port_future.get();
+  ASSERT_NE(port, 0);
+
+  auto stop_guard = util::fail_guard([&]() {
+    if (!slow_signaled.load()) {
+      try {
+        release_slow.set_value();
+      } catch (...) {
+      }
+    }
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+  });
+
+  // Also open a stalled raw TCP connection (no TLS ClientHello) alongside /slow.
+  boost::asio::io_context raw_io;
+  boost::asio::ip::tcp::socket stalled_tcp(raw_io);
+  stalled_tcp.connect({boost::asio::ip::make_address("127.0.0.1"), port});
+
+  auto slow_client = std::async(std::launch::async, [port]() {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);
+    ctx.set_verify_mode(boost::asio::ssl::verify_none);
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> s(io, ctx);
+    s.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port});
+    s.handshake(boost::asio::ssl::stream_base::client);
+    const std::string req = "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    boost::asio::write(s, boost::asio::buffer(req));
+    return read_http_response_headers_and_body(s);
+  });
+
+  ASSERT_EQ(slow_entered_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+  auto fast_client = std::async(std::launch::async, [port]() {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);
+    ctx.set_verify_mode(boost::asio::ssl::verify_none);
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> s(io, ctx);
+    s.lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port});
+    s.handshake(boost::asio::ssl::stream_base::client);
+    const std::string req = "GET /serverinfo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    boost::asio::write(s, boost::asio::buffer(req));
+    return read_http_response_headers_and_body(s);
+  });
+
+  ASSERT_EQ(fast_client.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+    << "Fast HTTPS request starved by concurrent slow handler";
+  const auto [fast_resp, fast_ec] = fast_client.get();
+  ASSERT_FALSE(fast_ec) << fast_ec.message();
+  EXPECT_NE(fast_resp.find("fast=\"1\""), std::string::npos);
+
+  release_slow.set_value();
+  ASSERT_EQ(slow_client.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto [slow_resp, slow_ec] = slow_client.get();
+  ASSERT_FALSE(slow_ec) << slow_ec.message();
+  EXPECT_NE(slow_resp.find("slow=\"1\""), std::string::npos);
+}

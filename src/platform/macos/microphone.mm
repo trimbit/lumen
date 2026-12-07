@@ -380,6 +380,7 @@ namespace platf {
     TPCircularBuffer mic_ring_buffer_ {};
     bool mic_ring_buffer_initialized_ {false};
     std::atomic<bool> mic_primed_ {false};
+    std::atomic<bool> logged_mic_permission_missing_ {false};
     std::string active_mic_redirect_device_name_;
 
     static OSStatus mic_render_callback(
@@ -489,6 +490,21 @@ namespace platf {
         return 0;
       }
       release_mic_redirect_device_locked();
+
+      // Preflight macOS Microphone TCC without triggering a blocking prompt.
+      // Binding AUHAL to a duplex loopback device (e.g. BlackHole) causes
+      // CoreAudio HAL to synchronously wait on an unanswered TCC prompt in
+      // mach_msg2_trap, stalling micRecvThread and cascading into session teardown.
+      const auto mic_auth_status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+      if (!has_microphone_permission(mic_auth_status)) {
+        if (!logged_mic_permission_missing_.exchange(true, std::memory_order_relaxed)) {
+          BOOST_LOG(warning) << "Skipping macOS virtual microphone redirect: Microphone TCC permission is not authorized (status="sv
+                             << static_cast<long>(mic_auth_status)
+                             << "). Grant Microphone access in System Settings -> Privacy & Security -> Microphone."sv;
+        }
+        return -1;
+      }
+      logged_mic_permission_missing_.store(false, std::memory_order_relaxed);
 
       const auto target = find_virtual_mic_device(config::audio.virtual_sink);
       if (!target) {

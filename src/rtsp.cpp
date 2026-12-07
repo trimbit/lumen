@@ -516,18 +516,30 @@ namespace rtsp_stream {
         return;
       }
 
+      const auto launch_session_id = launch_session ? launch_session->id : 0;
+
       // Raise the new launch session to prepare for the RTSP handshake
       launch_event.raise(std::move(launch_session));
 
-      // Arm the timer to expire this launch session if the client times out
-      raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
-        if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
-          }
+      // Arm the timer on the RTSP io_context thread so concurrent nvhttp workers
+      // and rtsp::handler never race on raised_timer.
+      boost::asio::post(io_context, [this, launch_session_id]() {
+        auto current = launch_event.view(0s);
+        if (!current || current->id != launch_session_id) {
+          return;
         }
+        raised_timer.expires_after(config::stream.ping_timeout);
+        raised_timer.async_wait([this, launch_session_id](const boost::system::error_code &ec) {
+          if (!ec) {
+            auto pending = launch_event.view(0s);
+            if (pending && pending->id == launch_session_id) {
+              auto discarded = launch_event.pop(0s);
+              if (discarded) {
+                BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+              }
+            }
+          }
+        });
       });
     }
 
@@ -543,19 +555,51 @@ namespace rtsp_stream {
         if (launch_session->id != launch_session_id) {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
-          raised_timer.cancel();
-          launch_event.pop();
+          launch_event.pop(0s);
+          boost::asio::post(io_context, [this]() {
+            if (!launch_event.view(0s)) {
+              raised_timer.cancel();
+            }
+          });
         }
       }
     }
 
     /**
-     * @brief Get the number of active sessions.
-     * @return Count of active sessions.
+     * @brief Get the total number of session slots (including stopping sessions awaiting cleanup).
+     * @return Count of tracked session slots.
      */
     int session_count() {
       auto lg = _session_slots.lock();
       return (int) _session_slots->size();
+    }
+
+    /**
+     * @brief Get the number of active (non-stopping) sessions without blocking on teardown.
+     * @return Count of active sessions.
+     */
+    int active_session_count() {
+      bool has_stopping = false;
+      int active = 0;
+      {
+        auto lg = _session_slots.lock();
+        for (const auto &session : *_session_slots) {
+          if (!session) {
+            continue;
+          }
+          if (stream::session::state(*session) == stream::session::state_e::STOPPING) {
+            has_stopping = true;
+          } else {
+            ++active;
+          }
+        }
+      }
+      if (has_stopping) {
+        // Wake rtsp::handler promptly so stopped sessions are reaped off-lock
+        // on the RTSP thread rather than blocking nvhttp/confighttp callers.
+        boost::asio::post(io_context, []() {});
+      }
+      return active;
     }
 
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;
@@ -568,19 +612,28 @@ namespace rtsp_stream {
      * @examples_end
      */
     void clear(bool all = true) {
-      auto lg = _session_slots.lock();
+      std::vector<std::shared_ptr<stream::session_t>> sessions_to_clear;
+      {
+        auto lg = _session_slots.lock();
 
-      for (auto i = _session_slots->begin(); i != _session_slots->end();) {
-        auto &slot = *(*i);
-        if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
-          stream::session::stop(slot);
-          stream::session::join(slot);
-
-          i = _session_slots->erase(i);
-        } else {
-          i++;
+        for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+          auto &slot = *(*i);
+          if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
+            sessions_to_clear.emplace_back(_session_slots->extract(i++).value());
+          } else {
+            ++i;
+          }
         }
       }
+
+      // Stop, join, and destroy sessions strictly outside _session_slots lock so
+      // slow teardown (e.g. ~session_t() -> end_broadcast() thread joins) cannot
+      // stall or deadlock session_count() / nvhttp / confighttp callers.
+      for (auto &session : sessions_to_clear) {
+        stream::session::stop(*session);
+        stream::session::join(*session);
+      }
+      sessions_to_clear.clear();
     }
 
     /**
@@ -588,8 +641,14 @@ namespace rtsp_stream {
      * @param session The session to remove.
      */
     void remove(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
-      _session_slots->erase(session);
+      std::shared_ptr<stream::session_t> removed;
+      {
+        auto lg = _session_slots.lock();
+        auto it = _session_slots->find(session);
+        if (it != _session_slots->end()) {
+          removed = _session_slots->extract(it).value();
+        }
+      }
     }
 
     /**
@@ -647,15 +706,24 @@ namespace rtsp_stream {
   }
 
   int session_count() {
-    // Ensure session_count is up-to-date
-    server.clear(false);
-
-    return server.session_count();
+    return server.active_session_count();
   }
 
   void terminate_sessions() {
     server.clear(true);
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void insert_session(std::shared_ptr<stream::session_t> session) {
+      server.insert(std::move(session));
+    }
+
+    void clear_sessions(bool all) {
+      server.clear(all);
+    }
+  }  // namespace test_support
+#endif
 
   int send(tcp::socket &sock, const std::string_view &sv) {
     std::size_t bytes_send = 0;
