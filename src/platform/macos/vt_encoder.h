@@ -28,8 +28,8 @@ namespace video::vt {
   inline constexpr int kMaxInFlight = 2;
 
   /// Just-in-time lead window (microseconds) before estimated hardware completion to submit the 2nd frame.
-  /// 4ms absorbs Apple Silicon M4 4K@100-120 high-bitrate frame-to-frame variance without starving the HW pipeline.
-  inline constexpr int64_t kJitLeadUs = 4'000;
+  /// 2ms keeps the Apple Silicon M4 HW pipeline fed while minimizing in-flight queue age (~1.5ms lower 4K@120 latency than 4ms).
+  inline constexpr int64_t kJitLeadUs = 2'000;
 
   /// Upper bound on pre-pop JIT pacing wait (microseconds) so stall detection & shutdown remain responsive.
   inline constexpr int64_t kMaxJitWaitUs = 50'000;

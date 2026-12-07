@@ -753,6 +753,12 @@ TEST(DuplicateFramePacerTest, HighRefreshLowBitrateThresholdCoversMicroMotion) {
   // Very low bitrates still tighten the threshold proportionally.
   const auto threshold_1440p_144hz_1m = video::compute_micro_pframe_byte_threshold(2560, 1440, 1000, 144.0);
   EXPECT_EQ(threshold_1440p_144hz_1m, 512u);
+
+  // 4K/high-bitrate streams must cap the micro-motion byte ceiling near 1440p (~2.25 KB) rather than
+  // scaling linearly to ~5 KB (10 KB wake) and falsely throttling smooth full-screen 4K animations.
+  const auto threshold_4k_120hz_100m = video::compute_micro_pframe_byte_threshold(3840, 2160, 100000, 120.0);
+  EXPECT_GE(threshold_4k_120hz_100m, 1800u);
+  EXPECT_LE(threshold_4k_120hz_100m, 2300u);
 }
 
 TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOnLargeFrame) {

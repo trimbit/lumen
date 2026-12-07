@@ -520,7 +520,7 @@ namespace platf {
         if (!process_frame(sampleBuffer, img_out.get(), &age_ns)) {
           return true;  // skip this frame but continue capturing
         }
-        const int64_t age_us = age_ns > 0 ? (age_ns / 1000) : 0;
+        const int64_t age_us = age_ns / 1000;
         perf_stats->frames.fetch_add(1, std::memory_order_relaxed);
         perf_stats->age_sum_us.fetch_add(age_us, std::memory_order_relaxed);
         int64_t prev_max = perf_stats->age_max_us.load(std::memory_order_relaxed);

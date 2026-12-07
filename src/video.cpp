@@ -125,10 +125,14 @@ namespace video {
 
   std::size_t compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept {
     constexpr std::size_t kMinThresholdBytes = 512;
+    // Cap the pixel-scaled ceiling near 1440p (~2.25 KB): a tiny sidebar spinner does not scale
+    // to 5-10 KB/frame on 4K/5K displays where static backgrounds are skipped, whereas an uncapped
+    // 4K threshold (~5 KB, ~10 KB wake) falsely throttles smooth full-screen 4K HEVC animation.
+    constexpr double kMaxPixelCapBytes = 2250.0;
     const double pixels = static_cast<double>(std::max(width, 1)) * static_cast<double>(std::max(height, 1));
-    // ~0.0048 bits/pixel (~708B at 1422x830, ~1244B at 1080p) covers small animated icons/spinners
-    // while staying well below active video/scrolling P-frames.
-    const double pixel_cap = pixels * 0.0006;
+    // ~0.0048 bits/pixel (~708B at 1422x830, ~1244B at 1080p, ~2211B at 1440p) covers small
+    // animated icons/spinners while staying well below active video/scrolling P-frames.
+    const double pixel_cap = std::min(pixels * 0.0006, kMaxPixelCapBytes);
 
     double threshold = pixel_cap;
     if (bitrate_kbps > 0 && target_fps > 0.0) {
@@ -2362,7 +2366,13 @@ namespace video {
         config.bitrate,
         pacing.target_fps
       );
+      const bool was_micro_idle = pacer.is_bitstream_micro_idle();
       pacer.on_encoded_pframe_size(now, bytes, threshold, input_active, last_encoded_dirty_was_micro);
+      const bool now_micro_idle = pacer.is_bitstream_micro_idle();
+      if (now_micro_idle != was_micro_idle) {
+        BOOST_LOG(info) << "Video: bitstream micro-idle "sv << (now_micro_idle ? "entered"sv : "exited"sv)
+                        << " (pframe="sv << bytes << "B, threshold="sv << threshold << "B)"sv;
+      }
     };
 
     while (true) {

@@ -741,6 +741,9 @@ namespace video {
     std::uint64_t stats_cap_age_cnt_ {0};
     int64_t stats_cap_age_sum_us_ {0};
     int64_t stats_cap_age_max_us_ {0};
+    std::uint64_t stats_bp_cnt_ {0};
+    int64_t stats_bp_sum_us_ {0};
+    int64_t stats_bp_max_us_ {0};
     std::uint64_t stats_jit_cnt_ {0};
     int64_t stats_jit_sum_us_ {0};
     int64_t stats_jit_max_us_ {0};
@@ -992,8 +995,8 @@ namespace video {
       );
       bool should_log_stats = false;
       double window_sec = 0.0;
-      std::uint64_t encoded = 0, idr_cnt = 0, drop_cnt = 0, bytes = 0, cap_cnt = 0, jit_cnt = 0;
-      int64_t cap_sum = 0, cap_max = 0, jit_sum = 0, jit_max = 0;
+      std::uint64_t encoded = 0, idr_cnt = 0, drop_cnt = 0, bytes = 0, cap_cnt = 0, bp_cnt = 0, jit_cnt = 0;
+      int64_t cap_sum = 0, cap_max = 0, bp_sum = 0, bp_max = 0, jit_sum = 0, jit_max = 0;
       int64_t enc_sum = 0, enc_max = 0, annexb_sum = 0, annexb_max = 0, svc_us = 0;
       int win_max_if = 0;
       {
@@ -1021,6 +1024,9 @@ namespace video {
           cap_cnt = self->stats_cap_age_cnt_;
           cap_sum = self->stats_cap_age_sum_us_;
           cap_max = self->stats_cap_age_max_us_;
+          bp_cnt = self->stats_bp_cnt_;
+          bp_sum = self->stats_bp_sum_us_;
+          bp_max = self->stats_bp_max_us_;
           jit_cnt = self->stats_jit_cnt_;
           jit_sum = self->stats_jit_sum_us_;
           jit_max = self->stats_jit_max_us_;
@@ -1039,6 +1045,9 @@ namespace video {
           self->stats_cap_age_cnt_ = 0;
           self->stats_cap_age_sum_us_ = 0;
           self->stats_cap_age_max_us_ = 0;
+          self->stats_bp_cnt_ = 0;
+          self->stats_bp_sum_us_ = 0;
+          self->stats_bp_max_us_ = 0;
           self->stats_jit_cnt_ = 0;
           self->stats_jit_sum_us_ = 0;
           self->stats_jit_max_us_ = 0;
@@ -1053,6 +1062,8 @@ namespace video {
         const double fps = static_cast<double>(encoded) / window_sec;
         const double cap_avg_ms = cap_cnt > 0 ? (static_cast<double>(cap_sum) / static_cast<double>(cap_cnt) / 1000.0) : 0.0;
         const double cap_max_ms = static_cast<double>(cap_max) / 1000.0;
+        const double bp_avg_ms = bp_cnt > 0 ? (static_cast<double>(bp_sum) / static_cast<double>(bp_cnt) / 1000.0) : 0.0;
+        const double bp_max_ms = static_cast<double>(bp_max) / 1000.0;
         const double jit_avg_ms = jit_cnt > 0 ? (static_cast<double>(jit_sum) / static_cast<double>(jit_cnt) / 1000.0) : 0.0;
         const double jit_max_ms = static_cast<double>(jit_max) / 1000.0;
         const double enc_avg_ms = static_cast<double>(enc_sum) / static_cast<double>(encoded) / 1000.0;
@@ -1061,11 +1072,11 @@ namespace video {
         const double annexb_avg_ms = static_cast<double>(annexb_sum) / static_cast<double>(encoded) / 1000.0;
         const double annexb_max_ms = static_cast<double>(annexb_max) / 1000.0;
         const double mbps = (static_cast<double>(bytes) * 8.0 / 1e6) / window_sec;
-        char buf[320];
+        char buf[384];
         std::snprintf(
           buf,
           sizeof(buf),
-          "VideoToolbox: stats %.1fs fps=%.1f (idr=%llu drop=%llu max_if=%d) cap_age=%.2f/%.2fms jit_wait=%.2f/%.2fms vt_enc=%.2f/%.2fms vt_svc=%.2fms annexb=%.2f/%.2fms mbps=%.2f",
+          "VideoToolbox: stats %.1fs fps=%.1f (idr=%llu drop=%llu max_if=%d) cap_age=%.2f/%.2fms bp_wait=%.2f/%.2fms jit_wait=%.2f/%.2fms vt_enc=%.2f/%.2fms vt_svc=%.2fms annexb=%.2f/%.2fms mbps=%.2f",
           window_sec,
           fps,
           static_cast<unsigned long long>(idr_cnt),
@@ -1073,6 +1084,8 @@ namespace video {
           win_max_if,
           cap_avg_ms,
           cap_max_ms,
+          bp_avg_ms,
+          bp_max_ms,
           jit_avg_ms,
           jit_max_ms,
           enc_avg_ms,
@@ -1370,13 +1383,10 @@ namespace video {
       return;
     }
 
-    const auto wait_start_tp = std::chrono::steady_clock::now();
-    bool waited = false;
-
     // When saturated (in_flight == kMaxInFlight), wait briefly before popping `images` so
     // captureThread keeps overwriting with the freshest frame instead of stalling with a stale one.
     if (impl_->in_flight_ >= vt::kMaxInFlight) {
-      waited = true;
+      const auto bp_start_tp = std::chrono::steady_clock::now();
       impl_->in_flight_cv_.wait_for(
         lk,
         std::chrono::microseconds(vt::kMaxJitWaitUs),
@@ -1386,6 +1396,15 @@ namespace video {
                  impl_->shutting_down_.load(std::memory_order_acquire);
         }
       );
+      const int64_t bp_us = std::max<int64_t>(
+        0,
+        std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - bp_start_tp
+        ).count()
+      );
+      ++impl_->stats_bp_cnt_;
+      impl_->stats_bp_sum_us_ += bp_us;
+      impl_->stats_bp_max_us_ = std::max(impl_->stats_bp_max_us_, bp_us);
     }
 
     if (impl_->in_flight_ == 1 && !impl_->force_idr_ &&
@@ -1401,7 +1420,7 @@ namespace video {
         impl_->svc_est_us_
       );
       if (wait_us > 0) {
-        waited = true;
+        const auto jit_start_tp = std::chrono::steady_clock::now();
         impl_->in_flight_cv_.wait_for(
           lk,
           std::chrono::microseconds(wait_us),
@@ -1411,19 +1430,16 @@ namespace video {
                    impl_->shutting_down_.load(std::memory_order_acquire);
           }
         );
+        const int64_t actual_wait_us = std::max<int64_t>(
+          0,
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - jit_start_tp
+          ).count()
+        );
+        ++impl_->stats_jit_cnt_;
+        impl_->stats_jit_sum_us_ += actual_wait_us;
+        impl_->stats_jit_max_us_ = std::max(impl_->stats_jit_max_us_, actual_wait_us);
       }
-    }
-
-    if (waited) {
-      const int64_t actual_wait_us = std::max<int64_t>(
-        0,
-        std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - wait_start_tp
-        ).count()
-      );
-      ++impl_->stats_jit_cnt_;
-      impl_->stats_jit_sum_us_ += actual_wait_us;
-      impl_->stats_jit_max_us_ = std::max(impl_->stats_jit_max_us_, actual_wait_us);
     }
   }
 
