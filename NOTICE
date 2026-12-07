@@ -1,3 +1,140 @@
+Lumen — Native macOS Game Streaming Server for Apple Silicon
+https://github.com/trimbit/lumen
+Licensed under the GNU General Public License v3.0 only (GPL-3.0-only).
+See the LICENSE file in the root of this repository for the full license text.
+
+===============================================================================
+1. GPLv3 Section 5(a) Notice of Prominent Modifications
+===============================================================================
+
+Lumen is a derivative work originally forked from LizardByte/Sunshine
+(https://github.com/LizardByte/Sunshine), via saxlamen/Lumen
+(https://github.com/saxlamen/Lumen), and substantially modified in 2026 by
+Lumen Contributors (https://github.com/trimbit/lumen).
+
+Major modifications and additions made in 2026 include:
+- On-demand macOS virtual display subsystem (`vd_helper`, `CGVirtualDisplay`,
+  SkyLight activation, Retina/HiDPI geometry, stable ColorSync display
+  identity, and Apple Silicon macOS 15+ 10x/1000-nit HDR/EDR reference mode).
+- Native macOS VideoToolbox hardware encoder (`VTCompressionSession` with
+  zero-copy IOSurface `CVPixelBuffer` submission, bounded async backpressure,
+  H.264 reference buffer fix, HEVC 4:4:4 10-bit, AV1 support, live bitrate
+  control, and Metal 2-pass luminance analyzer for HDR10/HDR10+/HLG/Dolby
+  Vision dynamic HDR negotiation).
+- Native macOS system audio capture via Core Audio System Tap (macOS 14.2+)
+  with clock drift compensation, host mute, and ScreenCaptureKit fallback,
+  plus FEC-aligned audio silence gating and client microphone AUHAL mixing.
+- Built-in WebRTC browser streaming client (`/play`) with modular Vue 3 UI,
+  AV1/H.265/H.264 playback up to 500 Mbps, display fit modes, scene presets,
+  touch/pen passthrough, customizable on-screen button overlays, STUN/TURN
+  ephemeral credentials, and a shared WebRTC protocol/RTP/RTCP/RTX core.
+- Sandboxed HTTPS Web file transfer (`/api/files/*`) defaulting to
+  `~/Downloads/Lumen` with canonical path validation and sensitive-path
+  filtering, plus bidirectional Foundation clipboard and file sync (`0x5508`).
+- Adaptive bitrate (ABR), dynamic/auto Reed-Solomon video FEC, UDP large-frame
+  video pacing, staged idle FPS ramp-down, native macOS keyboard/media key
+  handling, and optional virtual HID gamepad support (`IOHIDUserDevice`).
+- Pure GPL-3.0-only dependency hygiene (removal of AGPL-licensed
+  `libdisplaydevice` and `@lizardbyte/shared-web` dependencies) and dedicated
+  macOS bundle identity (`io.github.trimbit.lumen`).
+
+===============================================================================
+2. Trademark Notices
+===============================================================================
+
 ©2018 Valve Corporation. Steam and the Steam logo are trademarks and/or
-registered trademarks of Valve Corporation in the U.S. and/or other countries. All
-rights reserved.
+registered trademarks of Valve Corporation in the U.S. and/or other countries.
+All rights reserved.
+
+Apple, macOS, Apple Silicon, Core Audio, Metal, ScreenCaptureKit, and
+VideoToolbox are trademarks of Apple Inc., registered in the U.S. and other
+countries. Dolby and Dolby Vision are trademarks of Dolby Laboratories.
+HDR10+ is a trademark of HDR10+ Technologies, LLC. Moonlight is a trademark of
+the Moonlight Game Streaming Project. Sunshine and LizardByte are associated
+with the LizardByte organization. Lumen is an independent open-source project
+and is not affiliated with, sponsored by, or endorsed by any of the above.
+
+===============================================================================
+3. Third-Party Software Licenses & Attributions
+===============================================================================
+
+Lumen includes or builds against the following third-party components. All
+bundled and linked dependencies are compatible with GPL-3.0-only.
+
+--- C / C++ / Objective-C++ Vendored & Linked Components ---
+
+- moonlight-common-c
+  License: GPL-3.0-only
+  Path: third-party/moonlight-common-c/LICENSE.txt
+  Includes enet:
+  License: MIT License
+  Copyright (c) 2002-2020 Lee Salzman
+  Path: third-party/moonlight-common-c/enet/LICENSE
+
+- libdatachannel
+  License: Mozilla Public License 2.0 (MPL-2.0)
+  Note: MPL-2.0 Exhibit B ("Incompatible With Secondary Licenses") is NOT
+  enabled; combined under GPL-3.0-only pursuant to MPL-2.0 Section 3.3.
+  Path: third-party/libdatachannel/LICENSE
+
+- libjuice (bundled with libdatachannel)
+  License: Mozilla Public License 2.0 (MPL-2.0)
+  Note: MPL-2.0 Exhibit B ("Incompatible With Secondary Licenses") is NOT
+  enabled; combined under GPL-3.0-only pursuant to MPL-2.0 Section 3.3.
+  Path: third-party/libdatachannel/deps/libjuice/LICENSE
+
+- libsrtp (bundled with libdatachannel)
+  License: BSD-3-Clause
+  Copyright (c) 2001-2017 Cisco Systems, Inc.
+  Path: third-party/libdatachannel/deps/libsrtp/LICENSE
+
+- usrsctp (bundled with libdatachannel)
+  License: BSD-3-Clause
+  Copyright (c) 2015 Randall Stewart and Michael Tuexen
+  Path: third-party/libdatachannel/deps/usrsctp/LICENSE.md
+
+- plog (bundled with libdatachannel)
+  License: MIT License
+  Copyright (c) 2022 Sergey Podobry
+  Path: third-party/libdatachannel/deps/plog/LICENSE
+
+- GoogleTest (googletest)
+  License: BSD-3-Clause
+  Copyright 2008 Google Inc.
+  Path: third-party/googletest/LICENSE
+
+- Simple-Web-Server
+  License: MIT License
+  Copyright (c) 2014-2020 Ole Christian Eidheim
+  Path: third-party/Simple-Web-Server/LICENSE
+
+- nanors
+  License: MIT License
+  Copyright (c) 2021 Joseph Calderon
+  Path: third-party/nanors/LICENSE
+
+- tray
+  License: MIT License
+  Copyright (c) 2017 Serge Zaitsev
+  Path: third-party/tray/LICENSE
+
+- TPCircularBuffer
+  License: zlib License
+  Copyright (c) Michael Tyson
+  Path: third-party/TPCircularBuffer/TPCircularBuffer.h
+
+- nv-codec-headers
+  License: MIT License
+  Path: third-party/nv-codec-headers/include/ffnvcodec/nvEncodeAPI.h
+
+--- Web UI (npm) Dependencies ---
+
+- bootstrap — MIT License
+- vue — MIT License
+- vue-i18n — MIT License
+- marked — MIT License
+- date-fns — MIT License
+- vue3-simple-icons — MIT License
+- lucide-vue-next — ISC License
+- dompurify — Dual-licensed under MPL-2.0 or Apache-2.0 (used under terms
+  compatible with GPL-3.0-only)

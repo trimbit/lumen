@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Lumen macOS LaunchAgent Template
+  ================================
+  1. Copy this file to ~/Library/LaunchAgents/com.lumen.stream.plist
+  2. Replace every occurrence of YOUR_USERNAME with your macOS username (run `id -un`).
+  3. Load and start at login:
+       launchctl load -w ~/Library/LaunchAgents/com.lumen.stream.plist
+  4. Restart after upgrading via `./install.sh --deploy`:
+       launchctl kickstart -k gui/$(id -u)/com.lumen.stream
+  5. Temporarily stop (e.g., for local development testing):
+       launchctl unload ~/Library/LaunchAgents/com.lumen.stream.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.lumen.stream</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USERNAME/.local/bin/lumen</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/YOUR_USERNAME</string>
+    <key>PATH</key>
+    <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/lumen.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/lumen.err.log</string>
+</dict>
+</plist>
