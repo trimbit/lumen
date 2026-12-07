@@ -1181,18 +1181,26 @@ namespace video::macos_hdr {
     ring_.discard(frame_index);
   }
 
+  bool dynamic_hdr_session_t::take(
+    std::uint64_t frame_index,
+    dynamic_hdr_format_e &out_format,
+    std::vector<std::uint8_t> &out_payload
+  ) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!enabled_) {
+      out_format = dynamic_hdr_format_e::none;
+      out_payload.clear();
+      return false;
+    }
+    out_format = format_;
+    return ring_.take(frame_index, out_payload);
+  }
+
   bool dynamic_hdr_session_t::inject(std::uint64_t frame_index, std::vector<std::uint8_t> &bitstream) {
     dynamic_hdr_format_e fmt = dynamic_hdr_format_e::none;
     std::vector<std::uint8_t> payload;
-    {
-      std::lock_guard<std::mutex> lk(mtx_);
-      if (!enabled_) {
-        return false;
-      }
-      fmt = format_;
-      if (!ring_.take(frame_index, payload)) {
-        return false;
-      }
+    if (!take(frame_index, fmt, payload)) {
+      return false;
     }
 
     if (fmt == dynamic_hdr_format_e::hdr10_plus) {

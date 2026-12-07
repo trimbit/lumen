@@ -373,6 +373,10 @@ namespace video::macos_hdr {
     /// Discard staged metadata for @p frame_index (e.g. dropped frame or encode failure).
     void discard(std::uint64_t frame_index);
 
+    /// Pop staged metadata for @p frame_index so the encoder can splice it inline during AVCC->Annex-B
+    /// conversion without scanning or memmoving the full encoded AU.
+    bool take(std::uint64_t frame_index, dynamic_hdr_format_e &out_format, std::vector<std::uint8_t> &out_payload);
+
     /// Splice staged metadata for @p frame_index into the encoded HEVC Annex-B AU.
     /// For non-DV sessions, also strips any unexpected UNSPEC62 if requested by caller.
     bool inject(std::uint64_t frame_index, std::vector<std::uint8_t> &bitstream);

@@ -773,19 +773,13 @@ static BOOL tryCreateActivateAndValidate(const char *stage,
     // Compatibility fallback for older WindowServer versions. Never use
     // this path for HiDPI: macOS 26 ignores/rejects virtual-display mode
     // switching, so HiDPI must be selected during creation.
-    NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
-    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(resultID, (CFDictionaryRef)opts);
-    if (allModes) {
-      for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
-        if (CGDisplayModeGetWidth(mode) == (size_t)logicalWidth && CGDisplayModeGetHeight(mode) == (size_t)logicalHeight &&
-            CGDisplayModeGetPixelWidth(mode) == (size_t)backingWidth && CGDisplayModeGetPixelHeight(mode) == (size_t)backingHeight) {
-          CGError modeErr = CGDisplaySetDisplayMode(resultID, mode, NULL);
-          fprintf(stderr, "[vd_helper] Native 1x compatibility mode switch: %d\n", modeErr);
-          break;
-        }
-      }
-      CFRelease(allModes);
+    CGDisplayModeRef wanted = copyMatchingDisplayMode(
+      resultID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps
+    );
+    if (wanted) {
+      CGError modeErr = CGDisplaySetDisplayMode(resultID, wanted, NULL);
+      fprintf(stderr, "[vd_helper] Native 1x compatibility mode switch: %d\n", modeErr);
+      CFRelease(wanted);
     }
     valid = waitForDisplayValidation(resultID, logicalWidth, logicalHeight,
                                      backingWidth, backingHeight, fps, NO,
@@ -844,20 +838,12 @@ static BOOL handleInPlaceResize(int logicalWidth, int logicalHeight,
                                         backingWidth, backingHeight, fps, NO,
                                         50, 300, NO);
   if (!valid) {
-    NSDictionary *opts = @{(NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
-    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)opts);
-    if (allModes) {
-      for (CFIndex i = 0; i < CFArrayGetCount(allModes); ++i) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
-        if (CGDisplayModeGetWidth(mode) == (size_t)logicalWidth &&
-            CGDisplayModeGetHeight(mode) == (size_t)logicalHeight &&
-            CGDisplayModeGetPixelWidth(mode) == (size_t)backingWidth &&
-            CGDisplayModeGetPixelHeight(mode) == (size_t)backingHeight) {
-          CGDisplaySetDisplayMode(displayID, mode, NULL);
-          break;
-        }
-      }
-      CFRelease(allModes);
+    CGDisplayModeRef wanted = copyMatchingDisplayMode(
+      displayID, logicalWidth, logicalHeight, backingWidth, backingHeight, fps
+    );
+    if (wanted) {
+      CGDisplaySetDisplayMode(displayID, wanted, NULL);
+      CFRelease(wanted);
     }
     valid = waitForDisplayValidation(displayID, logicalWidth, logicalHeight,
                                      backingWidth, backingHeight, fps, NO,

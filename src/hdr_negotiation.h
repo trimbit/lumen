@@ -185,9 +185,12 @@ namespace hdr {
    * @brief Negotiate the session dynamic HDR format and optional fallback reason.
    * @details Matches Foundation-Sunshine & MoonlightEnhanced.app selection precedence:
    *          - SDR (`dynamic_range_mode == 0`) or host HDR disabled: `{none, none}`.
+   *          - Standard clients that do not report `x-ss-video[0].dynamicHdrCaps` (`caps_reported == false`):
+   *            stay on static HDR10 (`{none, none}`) so they do not pay per-frame Metal GPU luminance
+   *            analysis overhead for HDR10+ SEI payloads they ignore.
    *          - `automatic` / `dolby_vision`: DV 8.1 (PQ + HEVC + 4:2:0 + direct surface) ->
-   *            DV 8.4 (HLG + HEVC + 4:2:0 + 8.4-only + direct surface) -> HDR10+ (PQ + HEVC/AV1) -> none.
-   *          - `hdr10_plus`: HDR10+ (PQ + HEVC/AV1) -> none (with `preference` fallback if DV-capable).
+   *            DV 8.4 (HLG + HEVC + 4:2:0 + 8.4-only + direct surface) -> HDR10+ (PQ + HEVC/AV1 + caps bit) -> none.
+   *          - `hdr10_plus`: HDR10+ (PQ + HEVC/AV1 + caps bit) -> none (with `preference` fallback if DV-capable).
    *          - `hdr10_only`: none (with `preference` fallback if DV-capable).
    */
   [[nodiscard]] inline dynamic_hdr_selection_t select_dynamic_hdr(
@@ -207,7 +210,7 @@ namespace hdr {
       dv_preferred && ((caps_81 || caps_84) || request.preference == dynamic_hdr_preference_e::dolby_vision);
 
     const bool hdr10_plus_capable =
-      !request.caps_reported || (request.caps_mask & DYNAMIC_HDR_CAPS_HDR10_PLUS) != 0;
+      request.caps_reported && (request.caps_mask & DYNAMIC_HDR_CAPS_HDR10_PLUS) != 0;
     const bool hdr10_plus_carriable = (gates.video_format == 1 || gates.video_format == 2);
 
     if (dv_preferred) {

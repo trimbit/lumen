@@ -1549,22 +1549,83 @@ TEST(VtEncoderLive, H264LowLatencyEncodesZeroDropsWithIdrAndPFrames) {
   EXPECT_EQ(session->flush(), 0);
 }
 
-TEST(VtEncoderUnit, ShouldUseVtRealtimeDisablesGovernorForHighPixelRateHevc) {
+TEST(VtEncoderUnit, ShouldUseVtRealtimeDisablesGovernorForHardwareSessions) {
   // Explicit config opt-out is always respected.
   EXPECT_FALSE(video::vt::should_use_vt_realtime(false, true, 1920, 1080, 60.0));
   EXPECT_FALSE(video::vt::should_use_vt_realtime(false, false, 1920, 1080, 60.0));
 
-  // H.264 uses LLRC (unaffected by M4's RealTime HEVC power governor) -> stays true.
-  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, false, 3840, 2160, 90.0));
-  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, false, 2560, 1440, 120.0));
-
-  // HEVC at 2K@144 (~531 MP/s) and 4K@60 (~498 MP/s) stays RealTime=true.
-  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, true, 2560, 1440, 144.0));
-  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 60.0));
-
-  // High-pixel-rate HEVC (>600 MP/s: 4K@90 ~746 MP/s, 4K@120 ~995 MP/s) switches to RealTime=false.
+  // Apple Silicon hardware VT disables RealTime=true (paired with MaximizePowerEfficiency=false)
+  // across H.264 and HEVC to prevent both the ~5s Media Engine power governor downclocking
+  // (observed on 2K@144, 3440x1440@120, and 4K@90/120) and low-bitrate VBV hard frame drops.
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, false, 2560, 1440, 120.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, false, 3840, 2160, 90.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 1920, 1080, 60.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 2560, 1440, 144.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3440, 1440, 120.0));
   EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 90.0));
   EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 120.0));
+}
+
+TEST(VtEncoderUnit, ComputeDataRateLimitUsesTight125x1sWindow) {
+  const auto r3m = video::vt::compute_data_rate_limit(3000);
+  EXPECT_DOUBLE_EQ(r3m.window_sec, 1.0);
+  EXPECT_EQ(r3m.bytes, 468750);  // 3,000,000 / 8 * 1.25 * 1.0
+
+  const auto r8m = video::vt::compute_data_rate_limit(8000);
+  EXPECT_DOUBLE_EQ(r8m.window_sec, 1.0);
+  EXPECT_EQ(r8m.bytes, 1250000);
+
+  const auto r120m = video::vt::compute_data_rate_limit(120000);
+  EXPECT_DOUBLE_EQ(r120m.window_sec, 1.0);
+  EXPECT_EQ(r120m.bytes, 18750000);
+
+  const auto rmin = video::vt::compute_data_rate_limit(100);  // clamps to 1000 kbps
+  EXPECT_EQ(rmin.bytes, 156250);
+}
+
+TEST(VtEncoderUnit, AvccToAnnexbHevcStripsUnspec62AndSplicesPrefixSeiInline) {
+  auto append_hvcc_nal = [](std::vector<std::uint8_t> &buf, std::initializer_list<std::uint8_t> nal) {
+    const std::uint32_t len = static_cast<std::uint32_t>(nal.size());
+    buf.push_back(static_cast<std::uint8_t>((len >> 24) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>((len >> 16) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFF));
+    buf.push_back(static_cast<std::uint8_t>(len & 0xFF));
+    buf.insert(buf.end(), nal.begin(), nal.end());
+  };
+
+  std::vector<std::uint8_t> hvcc;
+  append_hvcc_nal(hvcc, {static_cast<std::uint8_t>(35u << 1), 0x01u, 0x10u});       // AUD (non-VCL)
+  append_hvcc_nal(hvcc, {static_cast<std::uint8_t>(62u << 1), 0x01u, 0xAAu, 0xBBu});  // UNSPEC62 (must strip)
+  append_hvcc_nal(hvcc, {static_cast<std::uint8_t>(19u << 1), 0x01u, 0xCCu});       // IDR_W_RADL (first VCL)
+  append_hvcc_nal(hvcc, {static_cast<std::uint8_t>(62u << 1), 0x01u, 0xDDu});       // trailing UNSPEC62 (must strip)
+
+  const std::vector<std::uint8_t> sei1 {0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(39u << 1), 0x01, 0x89, 0x01, 0x80};
+  const std::vector<std::uint8_t> sei2 {0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(39u << 1), 0x01, 0x04, 0x01, 0x80};
+
+  std::vector<std::uint8_t> out;
+  bool saw_vcl = false;
+  ASSERT_TRUE(video::vt::avcc_to_annexb_hevc(
+    hvcc.data(),
+    hvcc.size(),
+    4,
+    out,
+    true,
+    sei1.data(),
+    sei1.size(),
+    sei2.data(),
+    sei2.size(),
+    &saw_vcl
+  ));
+  EXPECT_TRUE(saw_vcl);
+
+  // Expected order: AUD -> sei1 -> sei2 -> IDR_W_RADL (zero UNSPEC62 NALs)
+  const std::vector<std::uint8_t> expected {
+    0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(35u << 1), 0x01, 0x10,
+    0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(39u << 1), 0x01, 0x89, 0x01, 0x80,
+    0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(39u << 1), 0x01, 0x04, 0x01, 0x80,
+    0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(19u << 1), 0x01, 0xCC,
+  };
+  EXPECT_EQ(out, expected);
 }
 
 TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {

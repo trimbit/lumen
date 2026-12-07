@@ -770,9 +770,18 @@ TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOn
   const auto t0 = steady_clock::time_point {};
   pacer.on_frame_encoded(t0, true, true);
 
-  // Enter bitstream micro-idle with ~1400-byte spinner P-frames at 144Hz.
+  // Brief (<500ms) bursts of tiny P-frames at 144Hz (e.g. post-scene-cut QP recovery dip at low
+  // bitrate) must NOT falsely enter bitstream micro-idle.
   for (int i = 1; i <= 8; ++i) {
     const auto now = t0 + milliseconds(i * 10);
+    pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
+    pacer.on_encoded_pframe_size(now, 450, threshold, false, false);
+  }
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+
+  // Sustained (>=500ms and >=6 frames) ~1400-byte spinner P-frames cleanly enter bitstream micro-idle.
+  for (int i = 1; i <= 8; ++i) {
+    const auto now = t0 + milliseconds(100 + i * 80);
     pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
     pacer.on_encoded_pframe_size(now, 1400, threshold, false, false);
   }

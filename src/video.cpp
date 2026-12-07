@@ -249,6 +249,7 @@ namespace video {
     constexpr std::size_t kSmallPframeConfirmCount = 6;
     if (input_active || dirty_was_micro || micro_threshold_bytes == 0) {
       _consecutive_small_pframes = 0;
+      _small_pframe_streak_start.reset();
       _bitstream_micro_idle = false;
       return;
     }
@@ -263,14 +264,24 @@ namespace video {
 
     if (bytes <= effective_limit) {
       if (!_bitstream_micro_idle) {
+        if (_consecutive_small_pframes == 0) {
+          _small_pframe_streak_start = now;
+        }
         ++_consecutive_small_pframes;
-        if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
+        // Require BOTH >=6 consecutive small P-frames AND a sustained duration (default 500ms)
+        // so brief 40-100ms post-scene-cut QP recovery dips at 120/144Hz never falsely enter
+        // bitstream micro-idle during active low-bitrate streaming.
+        const bool hold_satisfied =
+          _pacing.micro_pframe_confirm_hold.count() <= 0 ||
+          (_small_pframe_streak_start && (now - *_small_pframe_streak_start) >= _pacing.micro_pframe_confirm_hold);
+        if (_consecutive_small_pframes >= kSmallPframeConfirmCount && hold_satisfied) {
           _bitstream_micro_idle = true;
         }
       }
     } else {
       const bool was_micro_idle = _bitstream_micro_idle;
       _consecutive_small_pframes = 0;
+      _small_pframe_streak_start.reset();
       _bitstream_micro_idle = false;
       if (was_micro_idle) {
         _last_active_time = now;

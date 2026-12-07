@@ -546,14 +546,22 @@ TEST(MacosHdrColorspace, MapsAllEightCoreVideoBiPlanarPixelFormats) {
 }
 
 TEST(DynamicHdrNegotiation, MatchesFoundationAndMoonlightEnhancedRules) {
-  // Legacy client (no caps reported): never DV, allows HDR10+ on PQ HEVC, plain on HLG.
+  // Standard / legacy client (no dynamicHdrCaps reported): stays on static HDR10 (none) on both
+  // PQ and HLG so standard Moonlight does not pay per-frame Metal HDR10+ analysis overhead.
   const auto legacy_req = hdr::parse_dynamic_hdr_request(std::nullopt, std::nullopt, std::nullopt);
   EXPECT_FALSE(legacy_req.caps_reported);
   const auto legacy_pq = hdr::select_dynamic_hdr(legacy_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
-  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, legacy_pq.format);
+  EXPECT_EQ(video::dynamic_hdr_format_e::none, legacy_pq.format);
   EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, legacy_pq.fallback_reason);
   const auto legacy_hlg = hdr::select_dynamic_hdr(legacy_req, {.video_format = 1, .dynamic_range_mode = 2, .chroma_sampling_type = 0});
   EXPECT_EQ(video::dynamic_hdr_format_e::none, legacy_hlg.format);
+
+  // Explicit HDR10+ capability bit enables HDR10+ on PQ HEVC without DV fallback.
+  const auto explicit_hdr10plus_req = hdr::parse_dynamic_hdr_request("1"sv, std::nullopt, std::nullopt);
+  EXPECT_TRUE(explicit_hdr10plus_req.caps_reported);
+  const auto explicit_hdr10plus = hdr::select_dynamic_hdr(explicit_hdr10plus_req, {.video_format = 1, .dynamic_range_mode = 1, .chroma_sampling_type = 0});
+  EXPECT_EQ(video::dynamic_hdr_format_e::hdr10_plus, explicit_hdr10plus.format);
+  EXPECT_EQ(hdr::dynamic_hdr_fallback_e::none, explicit_hdr10plus.fallback_reason);
 
   // Unknown upper bits masked off while preserving caps_reported = true.
   const auto masked_req = hdr::parse_dynamic_hdr_request("255"sv, "1"sv, "0"sv);

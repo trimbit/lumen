@@ -575,6 +575,7 @@ namespace video {
     std::chrono::milliseconds input_active_hold {2000};
     float micro_dirty_area_threshold {0.02f};
     std::chrono::milliseconds micro_motion_probe_max {1000};
+    std::chrono::milliseconds micro_pframe_confirm_hold {500};
   };
 
   /**
@@ -651,6 +652,7 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
     std::deque<std::chrono::steady_clock::time_point> _recent_motion_frames;
     std::size_t _consecutive_small_pframes {0};
+    std::optional<std::chrono::steady_clock::time_point> _small_pframe_streak_start;
     bool _bitstream_micro_idle {false};
   };
 

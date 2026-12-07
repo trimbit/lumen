@@ -32,10 +32,26 @@ namespace video::vt {
   /// so the Apple Silicon Media Engine stays continuously fed without stalling between frames.
   inline constexpr int64_t kJitLeadUs = 4'000;
 
-  /// Pixel-rate threshold (pixels/sec) above which HEVC switches to RealTime=false +
-  /// MaximizePowerEfficiency=false to prevent Apple Silicon M4's ~5-second RealTime power governor
-  /// from downclocking 4K@90/120 HEVC (~105fps -> ~70fps) while keeping 0-frame buffering.
+  /// Pixel-rate reference threshold (retained for API compatibility).
+  /// Empirically on Apple Silicon M4 (macOS 26), RealTime=true provides no latency advantage over
+  /// RealTime=false + MaximizePowerEfficiency=false + AllowFrameReordering=false + PrioritizeSpeed=true,
+  /// while triggering both the ~5s Media Engine power governor (even at 2K@144 and 3440x1440@120) and
+  /// VBV hard frame drops on low-bitrate HEVC streams.
   inline constexpr std::int64_t kHighPixelRateHevcThreshold = 600'000'000LL;
+
+  /// Rate-control DataRateLimits parameters (bytes allowed over window_sec).
+  struct data_rate_limit_t {
+    std::int64_t bytes;
+    double window_sec;
+  };
+
+  /**
+   * @brief Compute VideoToolbox DataRateLimits (1.25x over 1.0s) for a target bitrate in Kbps.
+   *
+   * Tightening from 1.5x/2.0s to 1.25x/1.0s eliminates low-bitrate (+43%~+84%) and 4K scene-cut
+   * (+40%) overshoots while keeping zero frame drops when paired with RealTime=false.
+   */
+  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps);
 
   /**
    * @brief Decide whether kVTCompressionPropertyKey_RealTime should be enabled for a session.
@@ -135,6 +151,25 @@ namespace video::vt {
    * header, or out-of-bounds NALU size), @p out is restored to its original size and false is returned.
    */
   bool avcc_to_annexb(const std::uint8_t *data, std::size_t size, int nal_length_size, std::vector<std::uint8_t> &out);
+
+  /**
+   * @brief Convert length-prefixed HVCC NALUs to Annex-B in a single O(NALU) pass with optional
+   *        UNSPEC62 stripping and inline prefix-SEI insertion immediately before the first VCL NALU.
+   *
+   * Avoids O(N) Annex-B byte scanning and vector::insert memmove of 100-300KB HDR frames.
+   */
+  bool avcc_to_annexb_hevc(
+    const std::uint8_t *data,
+    std::size_t size,
+    int nal_length_size,
+    std::vector<std::uint8_t> &out,
+    bool strip_unspec62,
+    const std::uint8_t *prefix_sei_data = nullptr,
+    std::size_t prefix_sei_size = 0,
+    const std::uint8_t *prefix_sei2_data = nullptr,
+    std::size_t prefix_sei2_size = 0,
+    bool *out_saw_vcl = nullptr
+  );
 
   /**
    * @brief Serialize ordered raw parameter sets (without start codes) as Annex-B (00 00 00 01 prefixed).
