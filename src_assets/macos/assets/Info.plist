@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>dev.lizardbyte.lumen</string>
+  <string>io.github.trimbit.lumen</string>
   <key>CFBundleExecutable</key>
   <string>sunshine</string>
   <key>CFBundlePackageType</key>

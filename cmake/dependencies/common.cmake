@@ -12,9 +12,6 @@ add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/enet")
 # web server
 add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/Simple-Web-Server")
 
-# libdisplaydevice
-add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libdisplaydevice")
-
 # common dependencies
 include("${CMAKE_MODULE_PATH}/dependencies/nlohmann_json.cmake")
 find_package(OpenSSL REQUIRED)
@@ -89,14 +86,10 @@ include_directories(SYSTEM ${OPUS_PARENT_INCLUDE_DIR})
 include("${CMAKE_MODULE_PATH}/dependencies/ffmpeg.cmake")
 
 # platform specific dependencies
-if(WIN32)
-    include("${CMAKE_MODULE_PATH}/dependencies/windows.cmake")
-elseif(UNIX)
+if(UNIX)
     include("${CMAKE_MODULE_PATH}/dependencies/unix.cmake")
 
     if(APPLE)
         include("${CMAKE_MODULE_PATH}/dependencies/macos.cmake")
-    else()
-        include("${CMAKE_MODULE_PATH}/dependencies/linux.cmake")
     endif()
 endif()

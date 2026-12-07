@@ -5,12 +5,24 @@
 #pragma once
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <regex>
 #include <src/logging.h>
 #include <string>
 
 namespace log_checker {
+
+  inline std::filesystem::path resolve_log_path(const std::string &log_file) {
+    std::filesystem::path path(log_file);
+    if (path.is_relative() && !std::filesystem::exists(path)) {
+      const auto temp_path = std::filesystem::temp_directory_path() / path;
+      if (std::filesystem::exists(temp_path)) {
+        return temp_path;
+      }
+    }
+    return path;
+  }
 
   /**
    * @brief Remove the timestamp prefix from a log line.
@@ -31,7 +43,7 @@ namespace log_checker {
   inline bool line_starts_with(const std::string &log_file, const std::string_view &start_str) {
     logging::log_flush();
 
-    std::ifstream input(log_file);
+    std::ifstream input(resolve_log_path(log_file));
     if (!input.is_open()) {
       return false;
     }
@@ -54,7 +66,7 @@ namespace log_checker {
   inline bool line_ends_with(const std::string &log_file, const std::string_view &end_str) {
     logging::log_flush();
 
-    std::ifstream input(log_file);
+    std::ifstream input(resolve_log_path(log_file));
     if (!input.is_open()) {
       return false;
     }
@@ -78,7 +90,7 @@ namespace log_checker {
   inline bool line_equals(const std::string &log_file, const std::string_view &str) {
     logging::log_flush();
 
-    std::ifstream input(log_file);
+    std::ifstream input(resolve_log_path(log_file));
     if (!input.is_open()) {
       return false;
     }
@@ -102,7 +114,7 @@ namespace log_checker {
   inline bool line_contains(const std::string &log_file, const std::string_view &substr, bool case_insensitive = false) {
     logging::log_flush();
 
-    std::ifstream input(log_file);
+    std::ifstream input(resolve_log_path(log_file));
     if (!input.is_open()) {
       return false;
     }

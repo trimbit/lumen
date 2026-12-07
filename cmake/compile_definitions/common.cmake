@@ -41,15 +41,11 @@ if(NOT SUNSHINE_ASSETS_DIR)
 endif()
 
 # platform specific compile definitions
-if(WIN32)
-    include(${CMAKE_MODULE_PATH}/compile_definitions/windows.cmake)
-elseif(UNIX)
+if(UNIX)
     include(${CMAKE_MODULE_PATH}/compile_definitions/unix.cmake)
 
     if(APPLE)
         include(${CMAKE_MODULE_PATH}/compile_definitions/macos.cmake)
-    else()
-        include(${CMAKE_MODULE_PATH}/compile_definitions/linux.cmake)
     endif()
 endif()
 
@@ -176,7 +172,6 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${MINIUPNP_LIBRARIES}
         ${CMAKE_THREAD_LIBS_INIT}
         enet
-        libdisplaydevice::display_device
         LibDataChannel::LibDataChannelStatic
         nlohmann_json::nlohmann_json
         ${OPUS_LIBRARIES}

@@ -5,20 +5,19 @@ cmake_minimum_required(VERSION 3.21)
 # vendored libdatachannel/libsrtp2 requires >= 3.21
 # todo - set this conditionally
 
-project(Sunshine VERSION 0.0.0
-        DESCRIPTION "Self-hosted game stream host for Moonlight"
-        HOMEPAGE_URL "https://app.lizardbyte.dev/Sunshine")
+project(Lumen VERSION 0.0.0
+        DESCRIPTION "Self-hosted game stream host for Moonlight on macOS"
+        HOMEPAGE_URL "https://github.com/trimbit/lumen")
 
 set(PROJECT_LICENSE "GPL-3.0-only")
 
-set(PROJECT_FQDN "dev.lizardbyte.app.Sunshine")
+set(PROJECT_FQDN "io.github.trimbit.lumen")
 
 set(PROJECT_BRIEF_DESCRIPTION "GameStream host for Moonlight")  # must be <= 35 characters
 
-set(PROJECT_LONG_DESCRIPTION "Offering low latency, cloud gaming server capabilities with support for AMD, Intel, \
-and Nvidia GPUs for hardware encoding. Software encoding is also available. You can connect to Sunshine from any \
-Moonlight client on a variety of devices. A web UI is provided to allow configuration, and client pairing, from \
-your favorite web browser. Pair from the local server or any mobile device.")
+set(PROJECT_LONG_DESCRIPTION "Offering low latency, self-hosted streaming capabilities on Apple Silicon macOS with \
+hardware VideoToolbox encoding, HDR virtual displays, native system audio capture, and a built-in WebRTC client. You \
+can connect to Lumen from Moonlight clients or a web browser.")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     message(STATUS "Setting build type to 'Release' as none was specified.")
@@ -63,6 +62,11 @@ include(${CMAKE_MODULE_PATH}/dependencies/common.cmake)
 
 # setup compile definitions
 include(${CMAKE_MODULE_PATH}/compile_definitions/common.cmake)
+
+# enable CTest at the top level so `ctest --test-dir build` discovers tests
+if(BUILD_TESTS)
+    enable_testing()
+endif()
 
 # target definitions
 include(${CMAKE_MODULE_PATH}/targets/common.cmake)

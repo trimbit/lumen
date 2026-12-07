@@ -1,60 +1,19 @@
 #
-# Loads FFmpeg pre-compiled binaries from GitHub releases or a user-specified path
+# Loads FFmpeg pre-compiled binaries from pinned GitHub releases or a user-specified path
 #
 include_guard(GLOBAL)
 
 # ffmpeg pre-compiled binaries
 if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
-    # Set platform-specific libraries
-    if(WIN32)
-        set(FFMPEG_PLATFORM_LIBRARIES mfplat ole32 strmiids mfuuid vpl)
-    elseif(FREEBSD)
-        # numa is not available on FreeBSD
-        set(FFMPEG_PLATFORM_LIBRARIES va va-drm va-x11 X11)
-    elseif(UNIX AND NOT APPLE)
-        set(FFMPEG_PLATFORM_LIBRARIES numa va va-drm va-x11 X11)
-    endif()
-
     # Determine download location
     set(FFMPEG_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/_deps")
 
-    # Get the current commit/tag from the build-deps submodule
-    execute_process(
-        COMMAND git -C "${CMAKE_SOURCE_DIR}/third-party/build-deps" describe --tags --exact-match
-        OUTPUT_VARIABLE FFMPEG_RELEASE_TAG
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-
-    # If no exact tag match, try to get the commit hash and look for a tag
-    if(NOT FFMPEG_RELEASE_TAG)
-        execute_process(
-            COMMAND git -C "${CMAKE_SOURCE_DIR}/third-party/build-deps" rev-parse HEAD
-            OUTPUT_VARIABLE BUILD_DEPS_COMMIT
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
-
-        # Try to find a tag that points to this commit
-        execute_process(
-            COMMAND git -C "${CMAKE_SOURCE_DIR}/third-party/build-deps" tag --points-at ${BUILD_DEPS_COMMIT}
-            OUTPUT_VARIABLE FFMPEG_RELEASE_TAG
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
-    endif()
-
-    # Set GitHub release URL
+    # Pinned GitHub release tag and verified SHA256 checksums
     set(FFMPEG_GITHUB_REPO "LizardByte/build-deps")
-    if(FFMPEG_RELEASE_TAG)
-        set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${FFMPEG_RELEASE_TAG}")
-        set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-${FFMPEG_RELEASE_TAG}")
-        message(STATUS "Using FFmpeg from build-deps tag: ${FFMPEG_RELEASE_TAG}")
-    else()
-        set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/latest/download")
-        set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-latest")
-        message(STATUS "Using FFmpeg from latest build-deps release")
-    endif()
+    set(FFMPEG_RELEASE_TAG "v2026.1207.15500")
+    set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${FFMPEG_RELEASE_TAG}")
+    set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-${FFMPEG_RELEASE_TAG}")
+    message(STATUS "Using pinned FFmpeg from ${FFMPEG_GITHUB_REPO} tag: ${FFMPEG_RELEASE_TAG}")
 
     # Set extraction directory and prepared binaries path
     set(FFMPEG_EXTRACT_DIR "${FFMPEG_DOWNLOAD_DIR}")
@@ -65,16 +24,36 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     set(FFMPEG_ARCHIVE_PATH "${FFMPEG_VERSION_DIR}/${FFMPEG_ARCHIVE_NAME}")
     set(FFMPEG_DOWNLOAD_URL "${FFMPEG_RELEASE_URL}/${FFMPEG_ARCHIVE_NAME}")
 
+    if(FFMPEG_ARCHIVE_NAME STREQUAL "Darwin-arm64-ffmpeg.tar.gz")
+        set(FFMPEG_EXPECTED_SHA256 "b0f936d78f0dc3b1436d1269d1d111a317d1998a7e037b86f86b4421d3b6d413")
+    elseif(FFMPEG_ARCHIVE_NAME STREQUAL "Darwin-x86_64-ffmpeg.tar.gz")
+        set(FFMPEG_EXPECTED_SHA256 "eaea446013ab6e03ae5956589b51684f1273ae35ad927a07c7cbc84f59e07a57")
+    else()
+        message(FATAL_ERROR "No pinned SHA256 configured for FFmpeg archive '${FFMPEG_ARCHIVE_NAME}' (tag ${FFMPEG_RELEASE_TAG}). Provide -DFFMPEG_PREPARED_BINARIES=<path> or pin its SHA256.")
+    endif()
+
     # Check if already downloaded and extracted
     if(NOT EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libavcodec.a")
-        # Check if we need to download the archive
-        if(NOT EXISTS "${FFMPEG_ARCHIVE_PATH}")
+        set(_FFMPEG_NEED_DOWNLOAD TRUE)
+        if(EXISTS "${FFMPEG_ARCHIVE_PATH}")
+            file(SHA256 "${FFMPEG_ARCHIVE_PATH}" _FFMPEG_CACHED_SHA256)
+            if(_FFMPEG_CACHED_SHA256 STREQUAL "${FFMPEG_EXPECTED_SHA256}")
+                message(STATUS "Using verified cached FFmpeg archive at ${FFMPEG_ARCHIVE_PATH}")
+                set(_FFMPEG_NEED_DOWNLOAD FALSE)
+            else()
+                message(WARNING "Cached FFmpeg archive SHA256 mismatch at ${FFMPEG_ARCHIVE_PATH}; re-downloading.")
+                file(REMOVE "${FFMPEG_ARCHIVE_PATH}")
+            endif()
+        endif()
+
+        if(_FFMPEG_NEED_DOWNLOAD)
             message(STATUS "Downloading FFmpeg binaries from ${FFMPEG_DOWNLOAD_URL}")
 
-            # Download the archive
+            # Download the archive with SHA256 integrity verification
             file(DOWNLOAD
                 "${FFMPEG_DOWNLOAD_URL}"
                 "${FFMPEG_ARCHIVE_PATH}"
+                EXPECTED_HASH "SHA256=${FFMPEG_EXPECTED_SHA256}"
                 SHOW_PROGRESS
                 STATUS FFMPEG_DOWNLOAD_STATUS
                 TIMEOUT 300
@@ -85,10 +64,9 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
             list(GET FFMPEG_DOWNLOAD_STATUS 1 FFMPEG_DOWNLOAD_STATUS_MESSAGE)
 
             if(NOT FFMPEG_DOWNLOAD_STATUS_CODE EQUAL 0)
-                message(FATAL_ERROR "Failed to download FFmpeg binaries: ${FFMPEG_DOWNLOAD_STATUS_MESSAGE}")
+                file(REMOVE "${FFMPEG_ARCHIVE_PATH}")
+                message(FATAL_ERROR "Failed to download or verify FFmpeg binaries: ${FFMPEG_DOWNLOAD_STATUS_MESSAGE}")
             endif()
-        else()
-            message(STATUS "Using cached FFmpeg archive at ${FFMPEG_ARCHIVE_PATH}")
         endif()
 
         # Extract the archive
@@ -103,7 +81,7 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
             message(FATAL_ERROR "FFmpeg extraction failed or unexpected directory structure")
         endif()
 
-        message(STATUS "FFmpeg binaries successfully downloaded and extracted")
+        message(STATUS "FFmpeg binaries successfully downloaded, verified, and extracted")
     else()
         message(STATUS "Using existing FFmpeg binaries at ${FFMPEG_PREPARED_BINARIES}")
     endif()
@@ -130,20 +108,10 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
         "${FFMPEG_PREPARED_BINARIES}/lib/libx264.a"
         "${FFMPEG_PREPARED_BINARIES}/lib/libx265.a"
         ${HDR10_PLUS_LIBRARY}
-        ${FFMPEG_PLATFORM_LIBRARIES}
     )
 else()
     # User provided FFMPEG_PREPARED_BINARIES path
     message(STATUS "Using user-specified FFmpeg binaries at ${FFMPEG_PREPARED_BINARIES}")
-
-    # Set platform-specific libraries
-    if(WIN32)
-        set(FFMPEG_PLATFORM_LIBRARIES mfplat ole32 strmiids mfuuid vpl)
-    elseif(FREEBSD)
-        set(FFMPEG_PLATFORM_LIBRARIES va va-drm va-x11 X11)
-    elseif(UNIX AND NOT APPLE)
-        set(FFMPEG_PLATFORM_LIBRARIES numa va va-drm va-x11 X11)
-    endif()
 
     # Set base FFmpeg libraries (always required)
     set(FFMPEG_LIBRARIES
@@ -172,9 +140,6 @@ else()
     if(EXISTS "${FFMPEG_PREPARED_BINARIES}/lib/libhdr10plus.a")
         list(APPEND FFMPEG_LIBRARIES "${FFMPEG_PREPARED_BINARIES}/lib/libhdr10plus.a")
     endif()
-
-    # Add platform libraries
-    list(APPEND FFMPEG_LIBRARIES ${FFMPEG_PLATFORM_LIBRARIES})
 endif()
 
 set(FFMPEG_INCLUDE_DIRS "${FFMPEG_PREPARED_BINARIES}/include")

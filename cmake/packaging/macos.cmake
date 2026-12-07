@@ -13,9 +13,6 @@ if(SUNSHINE_PACKAGE_MACOS)  # todo
     install(TARGETS sunshine
             BUNDLE DESTINATION . COMPONENT Runtime
             RUNTIME DESTINATION ${INSTALL_RUNTIME_DIR} COMPONENT Runtime)
-else()
-    install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/misc/uninstall_pkg.sh"
-            DESTINATION "${SUNSHINE_ASSETS_DIR}")
 endif()
 
 install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/assets/"
