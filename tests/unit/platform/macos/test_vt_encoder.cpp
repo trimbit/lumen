@@ -1356,13 +1356,13 @@ TEST(VtEncoderUnit, ComputeJitWaitSchedulesJustBeforeHardwareCompletion) {
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 5'000, video::vt::kJitLeadUs), 0);
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, -1, -1, 10'000), 0);
 
-  // Transition 0->1: submitted at 10ms, svc_est=10ms, default lead=2ms -> due at 18ms.
-  // At now=11ms -> wait 7ms; at now=18ms -> wait 0ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 7'000);
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 18'000, 10'000, 5'000, 10'000), 0);
+  // Transition 0->1: submitted at 10ms, svc_est=10ms, default lead=4ms -> due at 16ms.
+  // At now=11ms -> wait 5ms; at now=16ms -> wait 0ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 5'000);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 16'000, 10'000, 5'000, 10'000), 0);
 
-  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 28ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 7'500);
+  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 26ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 5'500);
 
   // Bounded by kMaxJitWaitUs (50ms).
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 0, 90'000), video::vt::kMaxJitWaitUs);
@@ -1547,6 +1547,24 @@ TEST(VtEncoderLive, H264LowLatencyEncodesZeroDropsWithIdrAndPFrames) {
   }
   EXPECT_EQ(p_frames, 9);
   EXPECT_EQ(session->flush(), 0);
+}
+
+TEST(VtEncoderUnit, ShouldUseVtRealtimeDisablesGovernorForHighPixelRateHevc) {
+  // Explicit config opt-out is always respected.
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(false, true, 1920, 1080, 60.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(false, false, 1920, 1080, 60.0));
+
+  // H.264 uses LLRC (unaffected by M4's RealTime HEVC power governor) -> stays true.
+  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, false, 3840, 2160, 90.0));
+  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, false, 2560, 1440, 120.0));
+
+  // HEVC at 2K@144 (~531 MP/s) and 4K@60 (~498 MP/s) stays RealTime=true.
+  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, true, 2560, 1440, 144.0));
+  EXPECT_TRUE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 60.0));
+
+  // High-pixel-rate HEVC (>600 MP/s: 4K@90 ~746 MP/s, 4K@120 ~995 MP/s) switches to RealTime=false.
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 90.0));
+  EXPECT_FALSE(video::vt::should_use_vt_realtime(true, true, 3840, 2160, 120.0));
 }
 
 TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {

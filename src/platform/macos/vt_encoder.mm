@@ -288,6 +288,23 @@ namespace video::vt {
     return num_ref_frames > 0 ? num_ref_frames : 1;
   }
 
+  bool should_use_vt_realtime(
+    bool config_realtime,
+    bool is_hevc,
+    int width,
+    int height,
+    double expected_fps
+  ) {
+    if (!config_realtime) {
+      return false;
+    }
+    if (!is_hevc || width <= 0 || height <= 0 || !(expected_fps > 0.0)) {
+      return true;
+    }
+    const double pixel_rate = static_cast<double>(width) * static_cast<double>(height) * expected_fps;
+    return pixel_rate <= static_cast<double>(kHighPixelRateHevcThreshold);
+  }
+
   int clamp_bitrate_kbps(int bitrate_kbps, int max_bitrate_kbps) {
     int effective = bitrate_kbps;
     if (max_bitrate_kbps > 0) {
@@ -1682,9 +1699,24 @@ namespace video {
     impl->session_ = session;
     impl->low_latency_ = h264_low_latency;
 
-    // Real-time & low-latency pipeline properties
-    const bool realtime = config::video.vt.vt_realtime != 0;
+    const double expected_fps = config.framerateX100 > 0 ?
+                                  static_cast<double>(config.framerateX100) / 100.0 :
+                                  static_cast<double>(config.framerate);
+
+    // Real-time & low-latency pipeline properties.
+    // On Apple Silicon M4 (macOS 26), RealTime=true triggers a ~5-second Media Engine power
+    // governor on high-pixel-rate HEVC (>600 MP/s, e.g. 4K@90/120), downclocking from ~105fps
+    // (9.5ms) to ~70fps (14.1ms). Switching to RealTime=false + MaximizePowerEfficiency=false
+    // preserves 0-frame buffering (with AllowFrameReordering=false + PrioritizeSpeed=true) and
+    // holds full sustained clock.
+    const bool config_realtime = config::video.vt.vt_realtime != 0;
+    const bool realtime = vt::should_use_vt_realtime(config_realtime, is_hevc, width, height, expected_fps);
     set_vt_bool(session, kVTCompressionPropertyKey_RealTime, realtime);
+    if (!realtime) {
+      if (@available(macOS 10.14, *)) {
+        set_vt_bool(session, kVTCompressionPropertyKey_MaximizePowerEfficiency, false);
+      }
+    }
     if (!h264_low_latency) {
       if (@available(macOS 11.0, *)) {
         set_vt_bool(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true);
@@ -1699,9 +1731,6 @@ namespace video {
     set_vt_int(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, std::numeric_limits<int>::max());
     set_vt_double(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 0.0);
 
-    const double expected_fps = config.framerateX100 > 0 ?
-                                  static_cast<double>(config.framerateX100) / 100.0 :
-                                  static_cast<double>(config.framerate);
     if (expected_fps > 0.0) {
       set_vt_double(session, kVTCompressionPropertyKey_ExpectedFrameRate, expected_fps);
     }

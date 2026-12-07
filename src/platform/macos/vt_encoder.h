@@ -28,8 +28,25 @@ namespace video::vt {
   inline constexpr int kMaxInFlight = 2;
 
   /// Just-in-time lead window (microseconds) before estimated hardware completion to submit the 2nd frame.
-  /// 2ms keeps the Apple Silicon M4 HW pipeline fed while minimizing in-flight queue age (~1.5ms lower 4K@120 latency than 4ms).
-  inline constexpr int64_t kJitLeadUs = 2'000;
+  /// 4ms hides macOS ScreenCaptureKit virtual-display GPU fence lead (~4ms) at 2K@144 and 4K@90-120
+  /// so the Apple Silicon Media Engine stays continuously fed without stalling between frames.
+  inline constexpr int64_t kJitLeadUs = 4'000;
+
+  /// Pixel-rate threshold (pixels/sec) above which HEVC switches to RealTime=false +
+  /// MaximizePowerEfficiency=false to prevent Apple Silicon M4's ~5-second RealTime power governor
+  /// from downclocking 4K@90/120 HEVC (~105fps -> ~70fps) while keeping 0-frame buffering.
+  inline constexpr std::int64_t kHighPixelRateHevcThreshold = 600'000'000LL;
+
+  /**
+   * @brief Decide whether kVTCompressionPropertyKey_RealTime should be enabled for a session.
+   */
+  bool should_use_vt_realtime(
+    bool config_realtime,
+    bool is_hevc,
+    int width,
+    int height,
+    double expected_fps
+  );
 
   /// Upper bound on pre-pop JIT pacing wait (microseconds) so stall detection & shutdown remain responsive.
   inline constexpr int64_t kMaxJitWaitUs = 50'000;
