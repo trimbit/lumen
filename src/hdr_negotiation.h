@@ -8,9 +8,12 @@
  */
 #pragma once
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string_view>
 
@@ -96,14 +99,30 @@ namespace hdr {
     }
 
     inline bool parse_finite_double(std::string_view text, double &out) noexcept {
-      if (text.empty()) {
+      if (text.empty() || text.size() >= 128) {
         return false;
       }
-      const char *begin = text.data();
-      const char *end = begin + text.size();
-      double value = 0.0;
-      const auto [pos, ec] = std::from_chars(begin, end, value, std::chars_format::general);
-      if (ec != std::errc {} || pos != end || !std::isfinite(value)) {
+      // Match std::from_chars(..., std::chars_format::general) strictness without requiring
+      // floating-point std::from_chars (absent in Xcode 16 / macOS 15 Apple libc++).
+      const unsigned char first = static_cast<unsigned char>(text.front());
+      if (first <= ' ' || first == '+') {
+        return false;
+      }
+      const std::size_t hex_offset = (first == '-') ? 1 : 0;
+      if (text.size() >= hex_offset + 2 && text[hex_offset] == '0' &&
+          (text[hex_offset + 1] == 'x' || text[hex_offset + 1] == 'X')) {
+        return false;
+      }
+      if (text.find('\0') != std::string_view::npos) {
+        return false;
+      }
+      char buf[128];
+      std::memcpy(buf, text.data(), text.size());
+      buf[text.size()] = '\0';
+      errno = 0;
+      char *end = nullptr;
+      const double value = std::strtod(buf, &end);
+      if (errno != 0 || end != buf + text.size() || !std::isfinite(value)) {
         return false;
       }
       out = value;

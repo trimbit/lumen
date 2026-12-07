@@ -9,7 +9,7 @@
 #pragma once
 
 // standard includes
-#include <charconv>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -314,9 +314,22 @@ namespace platf::macos_hdr {
     }
 
     const std::string_view text {value};
-    double parsed = fallback;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
-    if (result.ec != std::errc {} || result.ptr != text.data() + text.size() || !std::isfinite(parsed) || parsed < 0.0) {
+    if (text.empty()) {
+      return fallback;
+    }
+    const unsigned char first = static_cast<unsigned char>(text.front());
+    if (first <= ' ' || first == '+') {
+      return fallback;
+    }
+    const std::size_t hex_offset = (first == '-') ? 1 : 0;
+    if (text.size() >= hex_offset + 2 && text[hex_offset] == '0' &&
+        (text[hex_offset + 1] == 'x' || text[hex_offset + 1] == 'X')) {
+      return fallback;
+    }
+    errno = 0;
+    char *end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (errno != 0 || end != value + text.size() || !std::isfinite(parsed) || parsed < 0.0) {
       return fallback;
     }
     return parsed;
