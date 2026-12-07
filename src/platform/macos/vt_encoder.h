@@ -52,6 +52,30 @@ namespace video::vt {
   );
 
   /**
+   * @brief Align SDR planar YCbCr CVPixelBuffer colorimetry attachments with the encode session.
+   *
+   * On macOS 26 Apple Silicon, ScreenCaptureKit leaves CP/TF/YM unset on 4:4:4 (`444f`/`444v`)
+   * and SDR 10-bit (`xf20`/`xf44`), while on 4:2:0 (`420f`/`420v`) it often emits partial tags
+   * (YCbCrMatrix without CP/TF) or sRGB/display ICC profiles. Any partial or mismatched SDR
+   * attachment (including sRGB transfer or Rec.709 primaries against a Rec.601 SMPTE_C session)
+   * triggers an implicit ~2.5-7ms VTPixelTransfer pass per frame.
+   *
+   * When the buffer is planar and either has no YCbCrMatrix attachment or its YCbCrMatrix already
+   * matches @p matrix (configured via SCStreamConfiguration.colorMatrix), stamps the session's
+   * (primaries, transfer, matrix) and strips redundant ICC/CGColorSpace attachments so VT encodes
+   * zero-copy. If an existing YCbCrMatrix differs from @p matrix, preserves all attachments so VT
+   * performs accurate matrix conversion without hue shift.
+   *
+   * @return true if attachments were aligned/updated, false otherwise.
+   */
+  bool align_sdr_ycbcr_colorimetry(
+    CVPixelBufferRef pixel_buffer,
+    CFStringRef primaries,
+    CFStringRef transfer,
+    CFStringRef matrix
+  );
+
+  /**
    * @brief Update the hardware encode service-time EWMA (microseconds) from a completed non-IDR frame.
    *
    * Uses max(submit_us, prev_done_us) as the effective hardware start time so pipelined queue wait

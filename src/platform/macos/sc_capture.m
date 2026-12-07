@@ -123,6 +123,9 @@ API_AVAILABLE(macos(12.3))
 
 - (void)dealloc {
     [self stopCapture];
+    [_sdrColorMatrix release];
+    [_sdrColorSpaceName release];
+    [_hdrColorSpaceName release];
     [super dealloc];
 }
 
@@ -148,6 +151,24 @@ API_AVAILABLE(macos(12.3))
     os_unfair_lock_lock(&_stateLock);
     _captureDynamicRange = captureDynamicRange;
     os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)setSdrColorMatrix:(NSString *)sdrColorMatrix {
+    NSString *copied = [sdrColorMatrix copy];
+    os_unfair_lock_lock(&_stateLock);
+    NSString *old = _sdrColorMatrix;
+    _sdrColorMatrix = copied;
+    os_unfair_lock_unlock(&_stateLock);
+    [old release];
+}
+
+- (void)setSdrColorSpaceName:(NSString *)sdrColorSpaceName {
+    NSString *copied = [sdrColorSpaceName copy];
+    os_unfair_lock_lock(&_stateLock);
+    NSString *old = _sdrColorSpaceName;
+    _sdrColorSpaceName = copied;
+    os_unfair_lock_unlock(&_stateLock);
+    [old release];
 }
 
 - (void)setStopping:(BOOL)stopping {
@@ -258,6 +279,8 @@ API_AVAILABLE(macos(12.3))
         OSType capturePixelFormat;
         BOOL captureShowsCursor;
         NSInteger captureDynamicRange;
+        NSString *captureSdrColorMatrix = nil;
+        NSString *captureSdrColorSpaceName = nil;
 
         os_unfair_lock_lock(&_stateLock);
         captureWidth = _frameWidth;
@@ -268,6 +291,8 @@ API_AVAILABLE(macos(12.3))
         capturePixelFormat = _pixelFormat;
         captureShowsCursor = _showsCursor;
         captureDynamicRange = _captureDynamicRange;
+        captureSdrColorMatrix = [_sdrColorMatrix copy];
+        captureSdrColorSpaceName = [_sdrColorSpaceName copy];
         os_unfair_lock_unlock(&_stateLock);
 
         double displayHz = 0.0;
@@ -318,12 +343,15 @@ API_AVAILABLE(macos(12.3))
         // profile, which is a silent failure: the stream would carry SDR pixels under HDR labels. Only
         // Apple Silicon on macOS 15 or newer can deliver an HDR capture at all, which the caller has
         // already checked.
+        const char *appliedColorSpace = "<display>";
+        const char *appliedColorMatrix = "<default>";
         if (captureDynamicRange != 0) {
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
             if (@available(macOS 15.0, *)) {
                 config.captureDynamicRange = (SCCaptureDynamicRange) captureDynamicRange;
                 if (self.hdrColorSpaceName.length > 0) {
                     config.colorSpaceName = (__bridge CFStringRef) self.hdrColorSpaceName;
+                    appliedColorSpace = self.hdrColorSpaceName.UTF8String ?: "<unset>";
                 }
                 NSLog(@"[SCCapture] HDR capture requested: dynamicRange=%ld colorSpace=%s", (long) captureDynamicRange,
                       self.hdrColorSpaceName.UTF8String ?: "<unset>");
@@ -333,12 +361,36 @@ API_AVAILABLE(macos(12.3))
 #else
             NSLog(@"[SCCapture] HDR capture requested, but built without macOS 15 SDK; capturing SDR");
 #endif
+        } else {
+            // SCStreamConfiguration.colorMatrix is documented for 420v/420f only; align it with the
+            // session's negotiated YCbCr matrix so ScreenCaptureKit converts on the GPU in one pass
+            // instead of forcing VideoToolbox to run a per-frame VTPixelTransfer matrix conversion.
+            const BOOL is420_8bit = (capturePixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                                     capturePixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            if (is420_8bit && captureSdrColorMatrix.length > 0) {
+                config.colorMatrix = (__bridge CFStringRef) captureSdrColorMatrix;
+                appliedColorMatrix = captureSdrColorMatrix.UTF8String ?: "<default>";
+            }
+            if (captureSdrColorSpaceName.length > 0) {
+                config.colorSpaceName = (__bridge CFStringRef) captureSdrColorSpaceName;
+                appliedColorSpace = captureSdrColorSpaceName.UTF8String ?: "<display>";
+            }
         }
         const char *pacingLabel = (pacingPlan.mode == MACOS_SCK_PACING_NATIVE_ZERO) ? "zero" :
                                   (pacingPlan.mode == MACOS_SCK_PACING_FRACTIONAL) ? "fractional" : "divisor";
-        NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms)",
+        const char fourcc[5] = {
+            (char) ((capturePixelFormat >> 24) & 0xFF),
+            (char) ((capturePixelFormat >> 16) & 0xFF),
+            (char) ((capturePixelFormat >> 8) & 0xFF),
+            (char) (capturePixelFormat & 0xFF),
+            '\0',
+        };
+        NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms, pixfmt=%s, colorSpace=%s, colorMatrix=%s)",
               captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate,
-              displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0);
+              displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0,
+              fourcc, appliedColorSpace, appliedColorMatrix);
+        [captureSdrColorMatrix release];
+        [captureSdrColorSpaceName release];
 
         // Enable audio capture - this is the key feature!
         if (self.captureAudio) {

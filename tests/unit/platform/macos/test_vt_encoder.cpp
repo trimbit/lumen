@@ -19,6 +19,7 @@
   #include <libavutil/pixfmt.h>
   }
 
+  #include <CoreGraphics/CoreGraphics.h>
   #include <CoreMedia/CoreMedia.h>
   #include <CoreVideo/CoreVideo.h>
 
@@ -1422,6 +1423,130 @@ TEST(VtEncoderUnit, TagUntaggedYcbcrColorimetryOnlyTagsUntaggedPlanarBuffers) {
     kCVImageBufferTransferFunction_ITU_R_709_2,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2
   ));
+}
+
+TEST(VtEncoderUnit, AlignSdrYcbcrColorimetryHandlesPartialIccAndPreservesMismatch) {
+  auto check_str = [](CVPixelBufferRef pb, CFStringRef key, CFStringRef expected) {
+    CFTypeRef actual = CVBufferCopyAttachment(pb, key, nullptr);
+    ASSERT_NE(actual, nullptr);
+    EXPECT_TRUE(CFEqual(actual, expected));
+    CFRelease(actual);
+  };
+  auto check_absent = [](CVPixelBufferRef pb, CFStringRef key) {
+    CFTypeRef actual = CVBufferCopyAttachment(pb, key, nullptr);
+    EXPECT_EQ(actual, nullptr);
+    if (actual) {
+      CFRelease(actual);
+    }
+  };
+
+  // 1. Partial Rec.601 buffer (only YCbCrMatrix=601 + Display P3 ICC + CGColorSpace) into Rec.601 session:
+  //    must align CP/TF to session and strip ICC/CGColorSpace.
+  auto rec601_partial = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  ASSERT_NE(rec601_partial.pb, nullptr);
+  CVBufferSetAttachment(
+    rec601_partial.pb,
+    kCVImageBufferYCbCrMatrixKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVAttachmentMode_ShouldPropagate
+  );
+  CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+  ASSERT_NE(p3, nullptr);
+  CFDataRef icc = CGColorSpaceCopyICCData(p3);
+  ASSERT_NE(icc, nullptr);
+  CVBufferSetAttachment(rec601_partial.pb, kCVImageBufferICCProfileKey, icc, kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(rec601_partial.pb, kCVImageBufferCGColorSpaceKey, p3, kCVAttachmentMode_ShouldPropagate);
+  CFRelease(icc);
+  CGColorSpaceRelease(p3);
+
+  EXPECT_TRUE(video::vt::align_sdr_ycbcr_colorimetry(
+    rec601_partial.pb,
+    kCVImageBufferColorPrimaries_SMPTE_C,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4
+  ));
+  check_str(rec601_partial.pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_SMPTE_C);
+  check_str(rec601_partial.pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
+  check_str(rec601_partial.pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+  check_absent(rec601_partial.pb, kCVImageBufferICCProfileKey);
+  check_absent(rec601_partial.pb, kCVImageBufferCGColorSpaceKey);
+
+  // Already aligned buffer should be a no-op (returns false).
+  EXPECT_FALSE(video::vt::align_sdr_ycbcr_colorimetry(
+    rec601_partial.pb,
+    kCVImageBufferColorPrimaries_SMPTE_C,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4
+  ));
+
+  // 2. Genuinely mismatched YCbCrMatrix (601 buffer into 709 session) must be preserved to avoid hue shift.
+  auto mismatch = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  ASSERT_NE(mismatch.pb, nullptr);
+  CVBufferSetAttachment(
+    mismatch.pb,
+    kCVImageBufferYCbCrMatrixKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVAttachmentMode_ShouldPropagate
+  );
+  EXPECT_FALSE(video::vt::align_sdr_ycbcr_colorimetry(
+    mismatch.pb,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2
+  ));
+  check_str(mismatch.pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+
+  // 3. Non-planar RGB buffer must never be modified.
+  auto bgra = make_iosurface_pixel_buffer(64, 64, kCVPixelFormatType_32BGRA);
+  ASSERT_NE(bgra.pb, nullptr);
+  EXPECT_FALSE(video::vt::align_sdr_ycbcr_colorimetry(
+    bgra.pb,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2
+  ));
+}
+
+TEST(VtEncoderLive, H264LowLatencyEncodesZeroDropsWithIdrAndPFrames) {
+  auto buf = make_iosurface_pixel_buffer(1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  ASSERT_NE(buf.pb, nullptr);
+  fill_nv12_pattern(buf.pb, 1, false);
+  // Simulate SCK SDR Rec.601 partial attachment to exercise align_sdr_ycbcr_colorimetry live.
+  CVBufferSetAttachment(
+    buf.pb,
+    kCVImageBufferYCbCrMatrixKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVAttachmentMode_ShouldPropagate
+  );
+
+  auto cfg = make_base_config(1920, 1080, 120, 60000, 0, 0);
+  auto device = std::make_unique<platf::vt_encode_device_t>();
+  device->colorspace = {video::colorspace_e::rec601, true, 8};
+
+  auto session = video::make_vt_encode_session(nullptr, video::videotoolbox, cfg, 1920, 1080, std::move(device));
+  ASSERT_NE(session, nullptr);
+  auto queue = make_isolated_packet_queue();
+
+  session->request_idr_frame();
+  const auto now = std::chrono::steady_clock::now();
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 1, queue, nullptr, now), 0);
+  auto pkt1 = queue->pop(std::chrono::seconds(5));
+  ASSERT_NE(pkt1, nullptr);
+  EXPECT_TRUE(pkt1->is_idr());
+
+  session->request_normal_frame();
+  int p_frames = 0;
+  for (int i = 2; i <= 10; ++i) {
+    fill_nv12_pattern(buf.pb, i, false);
+    ASSERT_EQ(session->encode_pixel_buffer(buf.pb, i, queue, nullptr, std::chrono::steady_clock::now()), 0);
+    auto pkt = queue->pop(std::chrono::seconds(5));
+    ASSERT_NE(pkt, nullptr);
+    if (!pkt->is_idr()) {
+      ++p_frames;
+    }
+  }
+  EXPECT_EQ(p_frames, 9);
+  EXPECT_EQ(session->flush(), 0);
 }
 
 TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {

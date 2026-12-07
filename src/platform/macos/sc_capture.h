@@ -31,6 +31,16 @@ API_AVAILABLE(macos(12.3))
 /// which is a silent failure rather than an error. This is set once while the capture object is being
 /// created and never changes, so the capture path reads it without the state lock.
 @property (nonatomic, copy) NSString *hdrColorSpaceName;
+
+/// Optional YCbCr conversion matrix for SDR 4:2:0 capture (`420v`/`420f`), e.g.
+/// `kCGDisplayStreamYCbCrMatrix_ITU_R_709_2` or `kCGDisplayStreamYCbCrMatrix_ITU_R_601_4`.
+/// Ignored when capturing HDR or non-4:2:0 pixel formats.
+@property (nonatomic, copy) NSString *sdrColorMatrix;
+
+/// Optional CGColorSpace name for SDR capture (e.g. `kCGColorSpaceSRGB`) so wide-gamut displays
+/// convert to standard sRGB/Rec.709 gamut on the GPU instead of attaching display ICC profiles.
+/// Ignored when capturing HDR.
+@property (nonatomic, copy) NSString *sdrColorSpaceName;
 @property (nonatomic, assign) int frameWidth;
 @property (nonatomic, assign) int frameHeight;
 @property (nonatomic, assign) int sourceWidth;

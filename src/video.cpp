@@ -2326,19 +2326,24 @@ namespace video {
     bool last_encoded_was_real = false;
     bool last_encoded_dirty_was_micro = false;
 
+    auto last_local_input_poll = std::chrono::steady_clock::time_point {};
+    bool cached_local_input_active = false;
     auto is_user_input_active = [&](std::chrono::steady_clock::time_point now) -> bool {
       if (auto last_remote = input::last_activity_time()) {
         if (now >= *last_remote && (now - *last_remote) < pacing.input_active_hold) {
           return true;
         }
       }
-      if (auto local_sec = platf::seconds_since_last_local_input()) {
-        const double hold_sec = static_cast<double>(pacing.input_active_hold.count()) / 1000.0;
-        if (*local_sec < hold_sec) {
-          return true;
+      if (last_local_input_poll == std::chrono::steady_clock::time_point {} ||
+          now - last_local_input_poll >= 100ms) {
+        last_local_input_poll = now;
+        cached_local_input_active = false;
+        if (auto local_sec = platf::seconds_since_last_local_input()) {
+          const double hold_sec = static_cast<double>(pacing.input_active_hold.count()) / 1000.0;
+          cached_local_input_active = (*local_sec < hold_sec);
         }
       }
-      return false;
+      return cached_local_input_active;
     };
 
     auto sync_pframe_feedback = [&](std::chrono::steady_clock::time_point now, bool input_active) {

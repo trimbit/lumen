@@ -3,7 +3,9 @@
  * @brief Definitions for display capture on macOS.
  */
 // system includes
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -135,7 +137,7 @@ namespace platf {
    * @brief Process a CMSampleBuffer frame into an img_t for the encoder pipeline.
    * Shared between AVFoundation and ScreenCaptureKit capture backends.
    */
-  static bool process_frame(CMSampleBufferRef sampleBuffer, img_t *img) {
+  static bool process_frame(CMSampleBufferRef sampleBuffer, img_t *img, int64_t *out_age_ns = nullptr) {
     // Check for valid pixel data before processing (SCK can deliver status frames without image content)
     CVPixelBufferRef pixBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixBuf) {
@@ -171,6 +173,9 @@ namespace platf {
       pts_valid ? CMTimeGetSeconds(sample_pts) : 0.0,
       pts_valid
     );
+    if (out_age_ns) {
+      *out_age_ns = age_ns;
+    }
     img->frame_timestamp = steady_now - std::chrono::nanoseconds(age_ns);
 
     old_data_retainer = nullptr;
@@ -499,14 +504,27 @@ namespace platf {
         [guard release];
       });
 
+      struct sck_perf_stats_t {
+        std::atomic<std::uint64_t> frames {0};
+        std::atomic<std::int64_t> age_sum_us {0};
+        std::atomic<std::int64_t> age_max_us {0};
+      };
+      auto perf_stats = std::make_shared<sck_perf_stats_t>();
+
       auto signal = [sc_capture captureVideo:^(CMSampleBufferRef sampleBuffer) {
         std::shared_ptr<img_t> img_out;
         if (![guard pullImage:&img_out]) {
           return false;
         }
-        if (!process_frame(sampleBuffer, img_out.get())) {
+        int64_t age_ns = 0;
+        if (!process_frame(sampleBuffer, img_out.get(), &age_ns)) {
           return true;  // skip this frame but continue capturing
         }
+        const int64_t age_us = age_ns > 0 ? (age_ns / 1000) : 0;
+        perf_stats->frames.fetch_add(1, std::memory_order_relaxed);
+        perf_stats->age_sum_us.fetch_add(age_us, std::memory_order_relaxed);
+        int64_t prev_max = perf_stats->age_max_us.load(std::memory_order_relaxed);
+        while (age_us > prev_max && !perf_stats->age_max_us.compare_exchange_weak(prev_max, age_us, std::memory_order_relaxed)) {}
         if (![guard pushImage:&img_out captured:YES]) {
           return false;
         }
@@ -523,6 +541,8 @@ namespace platf {
       bool was_locked = platf::is_screen_locked();
       std::uint64_t reported_idle_skips {};
       auto next_idle_report = std::chrono::steady_clock::now() + idle_report_interval;
+      auto perf_window_start = std::chrono::steady_clock::now();
+      std::uint64_t prev_perf_idle_skips = 0;
 
       while (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
         // If cursor toggle occurred (even while screen is idle), stop capture cleanly so video loop reinitializes
@@ -537,10 +557,41 @@ namespace platf {
           return capture_e::reinit;
         }
 
+        const auto poll_now = std::chrono::steady_clock::now();
+        const auto perf_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(poll_now - perf_window_start).count();
+        if (perf_elapsed_ms >= 5000) {
+          const std::uint64_t delivered = perf_stats->frames.exchange(0, std::memory_order_relaxed);
+          const int64_t age_sum = perf_stats->age_sum_us.exchange(0, std::memory_order_relaxed);
+          const int64_t age_max = perf_stats->age_max_us.exchange(0, std::memory_order_relaxed);
+          const auto total_idle_skips = (std::uint64_t) [sc_capture idleSampleBuffersSkipped];
+          const auto window_idle_skips = total_idle_skips - prev_perf_idle_skips;
+          prev_perf_idle_skips = total_idle_skips;
+          perf_window_start = poll_now;
+          if (delivered >= 10) {
+            const double sec = static_cast<double>(perf_elapsed_ms) / 1000.0;
+            const double fps = static_cast<double>(delivered) / sec;
+            const double avg_ms = static_cast<double>(age_sum) / static_cast<double>(delivered) / 1000.0;
+            const double max_ms = static_cast<double>(age_max) / 1000.0;
+            char buf[200];
+            std::snprintf(
+              buf,
+              sizeof(buf),
+              "ScreenCaptureKit: stats %.1fs delivered=%llu (%.1f fps) sck_age=%.2f/%.2fms skipped_idle=%llu",
+              sec,
+              static_cast<unsigned long long>(delivered),
+              fps,
+              avg_ms,
+              max_ms,
+              static_cast<unsigned long long>(window_idle_skips)
+            );
+            BOOST_LOG(info) << buf;
+          }
+        }
+
         // Report how many status deliveries were skipped, so the effect of not re-delivering the
         // cached frame is visible in the log instead of inferred from the client's frame rate.
-        if (auto now = std::chrono::steady_clock::now(); now >= next_idle_report) {
-          next_idle_report = now + idle_report_interval;
+        if (poll_now >= next_idle_report) {
+          next_idle_report = poll_now + idle_report_interval;
           const auto skipped = (std::uint64_t) [sc_capture idleSampleBuffersSkipped];
           if (skipped != reported_idle_skips) {
             BOOST_LOG(debug) << "Video: skipped "sv << (skipped - reported_idle_skips) << " idle sample buffers, "sv << skipped << " total"sv;
@@ -776,6 +827,22 @@ namespace platf {
               initial_cs.bit_depth == 10,
               initial_cs.full_range
             );
+            if (!disp->hdr_capture) {
+              switch (initial_cs.colorspace) {
+                case video::colorspace_e::rec601:
+                  disp->sc_capture.sdrColorMatrix = (NSString *) kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+                  disp->sc_capture.sdrColorSpaceName = (NSString *) kCGColorSpaceSRGB;
+                  break;
+                case video::colorspace_e::rec709:
+                  disp->sc_capture.sdrColorMatrix = (NSString *) kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+                  disp->sc_capture.sdrColorSpaceName = (NSString *) kCGColorSpaceSRGB;
+                  break;
+                default:
+                  disp->sc_capture.sdrColorMatrix = nil;
+                  disp->sc_capture.sdrColorSpaceName = nil;
+                  break;
+              }
+            }
           }
           disp->width = config.width;
           disp->height = config.height;
