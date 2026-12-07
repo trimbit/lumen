@@ -3517,6 +3517,9 @@ namespace confighttp {
     };
   }
 
+  std::mutex g_web_files_init_mutex;
+  std::atomic<bool> g_web_files_initialized {false};
+
   web_files::transfer_service_t &web_files_service() {
     auto &svc = web_files::default_service();
     const bool allow_home = config::sunshine.web_files_allow_home;
@@ -3529,6 +3532,27 @@ namespace confighttp {
     }
     if (!svc.has_extra_blocked_paths_provider()) {
       svc.set_extra_blocked_paths_provider(host_web_files_blocked_paths);
+    }
+    // Lazily seed default dir and prune orphaned .part files on first /api/files/* access
+    // rather than during confighttp::start(), because touching ~/Downloads on macOS can
+    // block on a TCC folder permission prompt and prevent Web UI port 47990 from binding.
+    if (!g_web_files_initialized.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(g_web_files_init_mutex);
+      if (!g_web_files_initialized.load(std::memory_order_relaxed)) {
+        if (!config::stream.web_file_transfer_dir.empty()) {
+          const auto init_dir_res = svc.set_default_dir(config::stream.web_file_transfer_dir);
+          if (init_dir_res.http_status != 200) {
+            BOOST_LOG(warning) << "FileTransfer: ignoring invalid web_file_transfer_dir ["sv
+                               << config::stream.web_file_transfer_dir << "]: "sv
+                               << init_dir_res.body.value("error", "unknown error");
+          }
+        }
+        const auto orphans_removed = svc.cleanup_orphaned_part_files();
+        if (orphans_removed > 0) {
+          BOOST_LOG(info) << "FileTransfer: cleaned up "sv << orphans_removed << " orphaned .part staging file(s)"sv;
+        }
+        g_web_files_initialized.store(true, std::memory_order_release);
+      }
     }
     return svc;
   }
@@ -4004,19 +4028,6 @@ namespace confighttp {
     server.resource["^/api/files/upload/finish$"]["POST"] = finishFileUpload;
     server.resource["^/api/files/upload/abort$"]["POST"] = abortFileUpload;
 
-    auto &wf_svc = web_files_service();
-    if (!config::stream.web_file_transfer_dir.empty()) {
-      const auto init_dir_res = wf_svc.set_default_dir(config::stream.web_file_transfer_dir);
-      if (init_dir_res.http_status != 200) {
-        BOOST_LOG(warning) << "FileTransfer: ignoring invalid web_file_transfer_dir ["sv
-                           << config::stream.web_file_transfer_dir << "]: "sv
-                           << init_dir_res.body.value("error", "unknown error");
-      }
-    }
-    const auto orphans_removed = wf_svc.cleanup_orphaned_part_files();
-    if (orphans_removed > 0) {
-      BOOST_LOG(info) << "FileTransfer: cleaned up "sv << orphans_removed << " orphaned .part staging file(s)"sv;
-    }
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
     server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
     server.resource["^/images/sunshine-playing.svg$"]["GET"] = getSunshinePlayingSvg;
@@ -4072,7 +4083,9 @@ namespace confighttp {
     shutdown_event->view();
 
     webrtc::terminate_sessions();
-    wf_svc.cleanup_all();
+    if (g_web_files_initialized.load(std::memory_order_acquire)) {
+      web_files::default_service().cleanup_all();
+    }
     server.stop();
 
     tcp.join();
