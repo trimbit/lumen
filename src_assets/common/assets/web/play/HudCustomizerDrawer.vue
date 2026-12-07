@@ -451,7 +451,6 @@
           </div>
         </div>
       </div>
-      <div class="hc-hint">{{ $t('play.hud_fixed_buttons_hint') }}</div>
     </div>
   </PlayDrawer>
 </template>

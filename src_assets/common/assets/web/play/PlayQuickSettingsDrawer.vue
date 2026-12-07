@@ -199,7 +199,7 @@
 
       <!-- Mobile Portrait Split Layout Toggle -->
       <div class="play-drawer-section play-drawer-section-last">
-        <div class="play-drawer-row mb-1">
+        <div class="play-drawer-row">
           <span>{{ $t('play.portrait_split_layout') }}</span>
           <button
             type="button"
@@ -210,7 +210,6 @@
             {{ form.portraitSplitLayout ? $t('play.custom_enabled') : $t('play.custom_disabled') }}
           </button>
         </div>
-        <div class="play-drawer-hint">{{ $t('play.portrait_split_layout_hint') }}</div>
       </div>
     </template>
 
@@ -827,7 +826,6 @@
             </div>
           </div>
         </div>
-        <div class="play-drawer-hint mt-2">{{ $t('play.hud_drag_reorder_hint') }}</div>
       </div>
     </template>
   </PlayDrawer>
