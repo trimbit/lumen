@@ -9,8 +9,11 @@
 #endif
 
 // standard includes
+#include <atomic>
+#include <chrono>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
@@ -594,9 +597,258 @@ namespace platf {
     return saddr_v6;
   }
 
+  namespace {
+    // Private Darwin XNU ABI (bsd/sys/socket_private.h, available since macOS 10.11 / Darwin 15).
+    // Resolved dynamically via dlsym so builds never depend on private SDK headers and fall back
+    // cleanly if unavailable or rejected at runtime.
+    struct darwin_msghdr_x {
+      void *msg_name;
+      socklen_t msg_namelen;
+      struct iovec *msg_iov;
+      int msg_iovlen;
+      void *msg_control;
+      socklen_t msg_controllen;
+      int msg_flags;
+      size_t msg_datalen;
+    };
+    static_assert(sizeof(darwin_msghdr_x) == sizeof(struct msghdr) + sizeof(size_t));
+
+    using sendmsg_x_fn_t = ssize_t (*)(int s, const darwin_msghdr_x *msgp, unsigned int cnt, int flags);
+
+    sendmsg_x_fn_t resolve_sendmsg_x() {
+      static const sendmsg_x_fn_t fn = reinterpret_cast<sendmsg_x_fn_t>(dlsym(RTLD_DEFAULT, "sendmsg_x"));
+      return fn;
+    }
+
+    std::atomic<bool> sendmsg_x_unsupported {false};
+
+    // Bounded retry policy for macOS UDP transmit pressure.
+    // On Darwin, transient NIC/mbuf ring exhaustion returns ENOBUFS (55) rather than EAGAIN;
+    // poll(POLLOUT) returns immediately writable for UDP sockets in that state, so ENOBUFS uses
+    // a short bounded exponential microsecond sleep instead of spinning or silently dropping.
+    constexpr int kMaxSendTransientRetries = 8;
+    constexpr int kMaxSendIntrRetries = 4;
+    constexpr auto kInitialEnobufsBackoff = std::chrono::microseconds {50};
+    constexpr auto kMaxEnobufsBackoff = std::chrono::microseconds {500};
+    constexpr auto kMaxSendRetryBudget = std::chrono::milliseconds {4};
+    constexpr int kPollOutTimeoutMs = 2;
+
+    struct pktinfo_cmsg_t {
+      union {
+        char buf[std::max(CMSG_SPACE(sizeof(struct in_pktinfo)), CMSG_SPACE(sizeof(struct in6_pktinfo)))];
+        struct cmsghdr alignment;
+      } storage {};
+      socklen_t len = 0;
+    };
+
+    void prepare_pktinfo_cmsg(
+      const boost::asio::ip::address &source_address,
+      const boost::asio::ip::address &target_address,
+      pktinfo_cmsg_t &out
+    ) {
+      out.len = 0;
+      if (source_address.is_unspecified() || source_address.is_v6() != target_address.is_v6()) {
+        return;
+      }
+
+      struct msghdr tmp = {};
+      tmp.msg_control = out.storage.buf;
+      tmp.msg_controllen = static_cast<socklen_t>(sizeof(out.storage.buf));
+      auto *pktinfo_cm = CMSG_FIRSTHDR(&tmp);
+      if (!pktinfo_cm) {
+        return;
+      }
+
+      if (source_address.is_v6()) {
+        struct in6_pktinfo pktInfo {};
+        struct sockaddr_in6 saddr_v6 = to_sockaddr(source_address.to_v6(), 0);
+        pktInfo.ipi6_addr = saddr_v6.sin6_addr;
+        pktInfo.ipi6_ifindex = 0;
+
+        out.len = static_cast<socklen_t>(CMSG_SPACE(sizeof(pktInfo)));
+        pktinfo_cm->cmsg_level = IPPROTO_IPV6;
+        pktinfo_cm->cmsg_type = IPV6_PKTINFO;
+        pktinfo_cm->cmsg_len = static_cast<socklen_t>(CMSG_LEN(sizeof(pktInfo)));
+        memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
+      } else {
+        struct in_pktinfo pktInfo {};
+        struct sockaddr_in saddr_v4 = to_sockaddr(source_address.to_v4(), 0);
+        pktInfo.ipi_spec_dst = saddr_v4.sin_addr;
+        pktInfo.ipi_ifindex = 0;
+
+        out.len = static_cast<socklen_t>(CMSG_SPACE(sizeof(pktInfo)));
+        pktinfo_cm->cmsg_level = IPPROTO_IP;
+        pktinfo_cm->cmsg_type = IP_PKTINFO;
+        pktinfo_cm->cmsg_len = static_cast<socklen_t>(CMSG_LEN(sizeof(pktInfo)));
+        memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
+      }
+    }
+
+    struct send_retry_state_t {
+      int transient_retries = 0;
+      int intr_retries = 0;
+      std::chrono::microseconds enobufs_backoff = kInitialEnobufsBackoff;
+      std::chrono::steady_clock::time_point first_retry_at {};
+
+      void reset() {
+        transient_retries = 0;
+        intr_retries = 0;
+        enobufs_backoff = kInitialEnobufsBackoff;
+        first_retry_at = {};
+      }
+    };
+
+    bool wait_for_send_retry(int sockfd, int err, send_retry_state_t &state) {
+      if (err == EINTR) {
+        if (state.intr_retries >= kMaxSendIntrRetries) {
+          return false;
+        }
+        ++state.intr_retries;
+        return true;
+      }
+
+      if (err != ENOBUFS && err != EAGAIN && err != EWOULDBLOCK) {
+        return false;
+      }
+
+      if (state.transient_retries >= kMaxSendTransientRetries) {
+        return false;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (state.transient_retries == 0) {
+        state.first_retry_at = now;
+      } else if (now - state.first_retry_at >= kMaxSendRetryBudget) {
+        return false;
+      }
+
+      ++state.transient_retries;
+
+      if (err == ENOBUFS) {
+        std::this_thread::sleep_for(state.enobufs_backoff);
+        state.enobufs_backoff = std::min(state.enobufs_backoff * 2, kMaxEnobufsBackoff);
+        return true;
+      }
+
+      struct pollfd pfd {};
+      pfd.fd = sockfd;
+      pfd.events = POLLOUT;
+      const int poll_ret = poll(&pfd, 1, kPollOutTimeoutMs);
+      if (poll_ret < 0 && errno != EINTR) {
+        BOOST_LOG(warning) << "poll() failed: "sv << errno;
+        return false;
+      }
+      return true;
+    }
+  }  // namespace
+
   bool send_batch(batched_send_info_t &send_info) {
-    // Fall back to unbatched send calls
-    return false;
+    if (send_info.block_count == 0) {
+      return true;
+    }
+
+    if (sendmsg_x_unsupported.load(std::memory_order_relaxed)) {
+      return false;
+    }
+
+    const auto sendmsg_x_fn = resolve_sendmsg_x();
+    if (!sendmsg_x_fn) {
+      sendmsg_x_unsupported.store(true, std::memory_order_relaxed);
+      return false;
+    }
+
+    const auto sockfd = static_cast<int>(send_info.native_socket);
+
+    // Prepare destination sockaddr and optional IP_PKTINFO/IPV6_PKTINFO once per batch.
+    struct sockaddr_in taddr_v4 = {};
+    struct sockaddr_in6 taddr_v6 = {};
+    void *target_name = nullptr;
+    socklen_t target_namelen = 0;
+    if (send_info.target_address.is_v6()) {
+      taddr_v6 = to_sockaddr(send_info.target_address.to_v6(), send_info.target_port);
+      target_name = &taddr_v6;
+      target_namelen = sizeof(taddr_v6);
+    } else {
+      taddr_v4 = to_sockaddr(send_info.target_address.to_v4(), send_info.target_port);
+      target_name = &taddr_v4;
+      target_namelen = sizeof(taddr_v4);
+    }
+
+    pktinfo_cmsg_t cmsg {};
+    prepare_pktinfo_cmsg(send_info.source_address, send_info.target_address, cmsg);
+
+    const bool has_headers = send_info.headers != nullptr && send_info.header_size > 0;
+
+    constexpr size_t kMaxChunk = 64;
+    darwin_msghdr_x msgs[kMaxChunk];
+    struct iovec iovs[kMaxChunk][2];
+
+    size_t total_sent = 0;
+    for (size_t chunk_offset = 0; chunk_offset < send_info.block_count; chunk_offset += kMaxChunk) {
+      const size_t chunk_count = std::min(kMaxChunk, send_info.block_count - chunk_offset);
+
+      for (size_t i = 0; i < chunk_count; ++i) {
+        const size_t block_idx = send_info.block_offset + chunk_offset + i;
+        const auto payload_desc = send_info.buffer_for_payload_offset(
+          static_cast<ptrdiff_t>(block_idx * send_info.payload_size)
+        );
+        if (!payload_desc.buffer || payload_desc.size < send_info.payload_size) {
+          BOOST_LOG(warning) << "send_batch() encountered out-of-range payload offset for block "sv << block_idx;
+          return total_sent > 0;
+        }
+
+        int iovlen = 0;
+        if (has_headers) {
+          iovs[i][iovlen].iov_base = const_cast<char *>(send_info.headers + block_idx * send_info.header_size);
+          iovs[i][iovlen].iov_len = send_info.header_size;
+          ++iovlen;
+        }
+        iovs[i][iovlen].iov_base = const_cast<char *>(payload_desc.buffer);
+        iovs[i][iovlen].iov_len = send_info.payload_size;
+        ++iovlen;
+
+        msgs[i].msg_name = target_name;
+        msgs[i].msg_namelen = target_namelen;
+        msgs[i].msg_iov = iovs[i];
+        msgs[i].msg_iovlen = iovlen;
+        msgs[i].msg_control = cmsg.len > 0 ? cmsg.storage.buf : nullptr;
+        msgs[i].msg_controllen = cmsg.len;
+        msgs[i].msg_flags = 0;
+        msgs[i].msg_datalen = 0;
+      }
+
+      size_t sent_in_chunk = 0;
+      send_retry_state_t retry_state;
+      while (sent_in_chunk < chunk_count) {
+        const auto remaining = static_cast<unsigned int>(chunk_count - sent_in_chunk);
+        const ssize_t ret = sendmsg_x_fn(sockfd, &msgs[sent_in_chunk], remaining, 0);
+        if (ret > 0) {
+          sent_in_chunk += static_cast<size_t>(ret);
+          total_sent += static_cast<size_t>(ret);
+          retry_state.reset();
+          continue;
+        }
+
+        const int err = (ret < 0) ? errno : EAGAIN;
+        if (total_sent == 0 && (err == ENOSYS || err == EOPNOTSUPP || err == ENOTSUP)) {
+          sendmsg_x_unsupported.store(true, std::memory_order_relaxed);
+          BOOST_LOG(warning) << "sendmsg_x() unavailable (errno="sv << err << "), falling back to per-packet sendmsg()"sv;
+          return false;
+        }
+
+        if (wait_for_send_retry(sockfd, err, retry_state)) {
+          continue;
+        }
+
+        BOOST_LOG(warning) << "sendmsg_x() failed after sending "sv << total_sent
+                           << "/"sv << send_info.block_count << " packets: errno="sv << err;
+        // Return true if any packets were already sent so the caller does not duplicate them;
+        // return false only if zero packets left the socket and fallback send() might succeed.
+        return total_sent > 0;
+      }
+    }
+
+    return true;
   }
 
   bool send(send_info_t &send_info) {
@@ -618,48 +870,14 @@ namespace platf {
       msg.msg_namelen = sizeof(taddr_v4);
     }
 
-    union {
-      char buf[std::max(CMSG_SPACE(sizeof(struct in_pktinfo)), CMSG_SPACE(sizeof(struct in6_pktinfo)))];
-      struct cmsghdr alignment;
-    } cmbuf {};
-
-    socklen_t cmbuflen = 0;
-
-    msg.msg_control = cmbuf.buf;
-    msg.msg_controllen = sizeof(cmbuf.buf);
-
-    auto pktinfo_cm = CMSG_FIRSTHDR(&msg);
-    if (send_info.source_address.is_v6()) {
-      struct in6_pktinfo pktInfo {};
-
-      struct sockaddr_in6 saddr_v6 = to_sockaddr(send_info.source_address.to_v6(), 0);
-      pktInfo.ipi6_addr = saddr_v6.sin6_addr;
-      pktInfo.ipi6_ifindex = 0;
-
-      cmbuflen += CMSG_SPACE(sizeof(pktInfo));
-
-      pktinfo_cm->cmsg_level = IPPROTO_IPV6;
-      pktinfo_cm->cmsg_type = IPV6_PKTINFO;
-      pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
-      memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
-    } else {
-      struct in_pktinfo pktInfo {};
-
-      struct sockaddr_in saddr_v4 = to_sockaddr(send_info.source_address.to_v4(), 0);
-      pktInfo.ipi_spec_dst = saddr_v4.sin_addr;
-      pktInfo.ipi_ifindex = 0;
-
-      cmbuflen += CMSG_SPACE(sizeof(pktInfo));
-
-      pktinfo_cm->cmsg_level = IPPROTO_IP;
-      pktinfo_cm->cmsg_type = IP_PKTINFO;
-      pktinfo_cm->cmsg_len = CMSG_LEN(sizeof(pktInfo));
-      memcpy(CMSG_DATA(pktinfo_cm), &pktInfo, sizeof(pktInfo));
-    }
+    pktinfo_cmsg_t cmsg {};
+    prepare_pktinfo_cmsg(send_info.source_address, send_info.target_address, cmsg);
+    msg.msg_control = cmsg.len > 0 ? cmsg.storage.buf : nullptr;
+    msg.msg_controllen = cmsg.len;
 
     struct iovec iovs[2] = {};
     int iovlen = 0;
-    if (send_info.header) {
+    if (send_info.header && send_info.header_size > 0) {
       iovs[iovlen].iov_base = (void *) send_info.header;
       iovs[iovlen].iov_len = send_info.header_size;
       iovlen++;
@@ -671,33 +889,37 @@ namespace platf {
     msg.msg_iov = iovs;
     msg.msg_iovlen = iovlen;
 
-    msg.msg_controllen = cmbuflen;
-
-    auto bytes_sent = sendmsg(sockfd, &msg, 0);
-
-    // If there's no send buffer space, wait for some to be available
-    while (bytes_sent < 0 && errno == EAGAIN) {
-      struct pollfd pfd;
-
-      pfd.fd = sockfd;
-      pfd.events = POLLOUT;
-
-      if (poll(&pfd, 1, -1) != 1) {
-        BOOST_LOG(warning) << "poll() failed: "sv << errno;
-        break;
+    send_retry_state_t retry_state;
+    while (true) {
+      const auto bytes_sent = sendmsg(sockfd, &msg, 0);
+      if (bytes_sent >= 0) {
+        return true;
       }
 
-      // Try to send again
-      bytes_sent = sendmsg(sockfd, &msg, 0);
-    }
+      const int err = errno;
+      if (wait_for_send_retry(sockfd, err, retry_state)) {
+        continue;
+      }
 
-    if (bytes_sent < 0) {
-      BOOST_LOG(warning) << "sendmsg() failed: "sv << errno;
+      BOOST_LOG(warning) << "sendmsg() failed: "sv << err;
       return false;
     }
+  }
 
+#ifdef SUNSHINE_TESTS
+  bool test_macos_send_retry_policy(int simulated_errno, int fail_count, int &attempts_out) {
+    send_retry_state_t state;
+    attempts_out = 0;
+    for (int i = 0; i < fail_count; ++i) {
+      ++attempts_out;
+      if (!wait_for_send_retry(-1, simulated_errno, state)) {
+        return false;
+      }
+    }
+    ++attempts_out;
     return true;
   }
+#endif
 
   // We can't track QoS state separately for each destination on this OS,
   // so we keep a ref count to only disable QoS options when all clients

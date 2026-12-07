@@ -9,6 +9,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <list>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -508,6 +509,9 @@ namespace stream {
 
     video_fec::controller_t fec_controller;
     std::atomic<int> last_logged_fec_percentage {-1};
+    std::atomic<int> last_budget_fec_percentage {-1};
+    std::atomic<bool> fec_feedback_received {false};
+    std::mutex bitrate_sync_mutex;
     std::atomic<int> wanted_total_bitrate_kbps {0};
     std::atomic<int> current_total_bitrate_kbps {0};
     std::atomic<int> current_video_bitrate_kbps {0};
@@ -547,33 +551,40 @@ namespace stream {
         return false;
       }
 
-      if (update_wanted) {
-        session.wanted_total_bitrate_kbps.store(total_bitrate_kbps, std::memory_order_relaxed);
+      int effective_total = 0;
+      int video_kbps = 0;
+      {
+        std::lock_guard lg {session.bitrate_sync_mutex};
+
+        if (update_wanted) {
+          session.wanted_total_bitrate_kbps.store(total_bitrate_kbps, std::memory_order_relaxed);
+        }
+
+        const int host_max = config::host_max_bitrate_kbps();
+        effective_total = total_bitrate_kbps;
+        if (host_max > 0) {
+          effective_total = std::min(effective_total, host_max);
+        }
+        const int floor_kbps = (host_max > 0 && host_max < dynamic_param::min_bitrate_kbps) ?
+                                 std::max(1, host_max) :
+                                 dynamic_param::min_bitrate_kbps;
+        effective_total = std::max(effective_total, floor_kbps);
+
+        // WebRTC does not use Moonlight RS-FEC; do not subtract a phantom FEC overhead from its video budget.
+        const int budget_fec = session.webrtc ? 0 : static_cast<int>(session.fec_controller.percentage(100, 0, steady_now_ms()));
+        video_kbps = dynamic_param::compute_video_bitrate_kbps(
+          effective_total,
+          budget_fec,
+          session.config.audio.channels,
+          session.config.audio.flags[audio::config_t::HIGH_QUALITY],
+          host_max
+        );
+
+        session.last_budget_fec_percentage.store(budget_fec, std::memory_order_relaxed);
+        session.current_total_bitrate_kbps.store(effective_total, std::memory_order_relaxed);
+        session.current_video_bitrate_kbps.store(video_kbps, std::memory_order_relaxed);
+        session.video.bitrate_events->raise(video_kbps);
       }
-
-      const int host_max = config::host_max_bitrate_kbps();
-      int effective_total = total_bitrate_kbps;
-      if (host_max > 0) {
-        effective_total = std::min(effective_total, host_max);
-      }
-      const int floor_kbps = (host_max > 0 && host_max < dynamic_param::min_bitrate_kbps) ?
-                               std::max(1, host_max) :
-                               dynamic_param::min_bitrate_kbps;
-      effective_total = std::max(effective_total, floor_kbps);
-
-      // WebRTC does not use Moonlight RS-FEC; do not subtract a phantom FEC overhead from its video budget.
-      const int budget_fec = session.webrtc ? 0 : static_cast<int>(session.fec_controller.percentage(100, 0, steady_now_ms()));
-      const int video_kbps = dynamic_param::compute_video_bitrate_kbps(
-        effective_total,
-        budget_fec,
-        session.config.audio.channels,
-        session.config.audio.flags[audio::config_t::HIGH_QUALITY],
-        host_max
-      );
-
-      session.current_total_bitrate_kbps.store(effective_total, std::memory_order_relaxed);
-      session.current_video_bitrate_kbps.store(video_kbps, std::memory_order_relaxed);
-      session.video.bitrate_events->raise(video_kbps);
 
       if (session.webrtc) {
         session.webrtc->on_bitrate_updated(video_kbps);
@@ -584,6 +595,54 @@ namespace stream {
           (static_cast<std::uint32_t>(session.config.mlFeatureFlags) & platf::platform_caps::bitrate_callback) != 0) {
         session.control.host_bitrate_notify_events->raise(effective_total);
       }
+      return true;
+    }
+
+    bool sync_video_bitrate_for_fec(session_t &session, std::int64_t now_ms) {
+      if (session.webrtc) {
+        return false;
+      }
+
+      int prev_fec = -1;
+      int budget_fec = 0;
+      int prev_video = 0;
+      int new_video = 0;
+      int current_total = 0;
+      {
+        std::lock_guard lg {session.bitrate_sync_mutex};
+
+        current_total = session.current_total_bitrate_kbps.load(std::memory_order_relaxed);
+        if (current_total <= 0) {
+          return false;
+        }
+
+        budget_fec = static_cast<int>(session.fec_controller.percentage(100, 0, now_ms));
+        prev_fec = session.last_budget_fec_percentage.load(std::memory_order_relaxed);
+        prev_video = session.current_video_bitrate_kbps.load(std::memory_order_relaxed);
+
+        const auto recomputed = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(
+          current_total,
+          prev_video,
+          budget_fec,
+          prev_fec,
+          session.config.audio.channels,
+          session.config.audio.flags[audio::config_t::HIGH_QUALITY],
+          config::host_max_bitrate_kbps()
+        );
+        if (!recomputed) {
+          return false;
+        }
+
+        new_video = *recomputed;
+        session.last_budget_fec_percentage.store(budget_fec, std::memory_order_relaxed);
+        session.current_video_bitrate_kbps.store(new_video, std::memory_order_relaxed);
+        session.video.bitrate_events->raise(new_video);
+      }
+
+      BOOST_LOG(info) << "Video bitrate re-budgeted for "sv << session.client_key
+                      << " (FEC "sv << prev_fec << "% -> "sv << budget_fec << "%): "sv
+                      << prev_video << " -> "sv << new_video
+                      << " Kbps (total="sv << current_total << " Kbps)"sv;
       return true;
     }
 
@@ -617,8 +676,13 @@ namespace stream {
         }
       }
 
-      session->fec_controller.report_loss_stats(5, 100, steady_now_ms());
+      const auto now_ms = steady_now_ms();
+      const bool fec_updated = session->fec_controller.report_loss_stats(5, 100, now_ms);
+      if (fec_updated) {
+        session->fec_feedback_received.store(true, std::memory_order_relaxed);
+      }
 
+      bool bitrate_applied = false;
       if (can_notify_abr && config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
         const double synthetic_loss = (burst >= 2) ? 6.0 : 2.5;
         const auto action = abr::process_feedback(
@@ -635,7 +699,12 @@ namespace stream {
         if (action.new_bitrate_kbps > 0) {
           BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
           apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
+          bitrate_applied = true;
         }
+      }
+
+      if (fec_updated && !bitrate_applied) {
+        sync_video_bitrate_for_fec(*session, now_ms);
       }
     }
   }  // namespace
@@ -987,6 +1056,137 @@ namespace stream {
       reed_solomon_release(rs);
     }>;
 
+    // reed_solomon_encode() is strictly read-only on reed_solomon* (it only reads the
+    // precomputed Cauchy parity matrix rs->p). Caching instances per sender thread by
+    // (data_shards, parity_shards) avoids 120~240 malloc+free+matrix-build calls/sec at
+    // high bitrates while remaining lock-free on the hot path and bounded in memory.
+    class rs_encoder_cache_t {
+    public:
+      static constexpr size_t kMaxEntries = 64;
+
+      reed_solomon *acquire(size_t data_shards, size_t parity_shards) {
+        if (data_shards == 0 || parity_shards == 0 || data_shards + parity_shards > DATA_SHARDS_MAX) {
+          return nullptr;
+        }
+        const auto key = make_key(data_shards, parity_shards);
+        if (auto it = index_.find(key); it != index_.end()) {
+          ++hits_;
+          lru_.splice(lru_.begin(), lru_, it->second);
+          return it->second->rs.get();
+        }
+
+        rs_t created {reed_solomon_new(static_cast<int>(data_shards), static_cast<int>(parity_shards))};
+        if (!created) {
+          return nullptr;
+        }
+
+        ++misses_;
+        if (lru_.size() >= kMaxEntries) {
+          index_.erase(lru_.back().key);
+          lru_.pop_back();
+        }
+
+        auto *raw = created.get();
+        lru_.push_front(entry_t {key, std::move(created)});
+        index_.emplace(key, lru_.begin());
+        return raw;
+      }
+
+      void clear() {
+        index_.clear();
+        lru_.clear();
+        hits_ = 0;
+        misses_ = 0;
+      }
+
+      size_t size() const {
+        return lru_.size();
+      }
+
+      uint64_t hits() const {
+        return hits_;
+      }
+
+      uint64_t misses() const {
+        return misses_;
+      }
+
+    private:
+      struct entry_t {
+        uint32_t key;
+        rs_t rs;
+      };
+
+      static uint32_t make_key(size_t data_shards, size_t parity_shards) {
+        return (static_cast<uint32_t>(data_shards) << 16) | static_cast<uint32_t>(parity_shards);
+      }
+
+      std::list<entry_t> lru_;
+      std::unordered_map<uint32_t, std::list<entry_t>::iterator> index_;
+      uint64_t hits_ = 0;
+      uint64_t misses_ = 0;
+    };
+
+    inline rs_encoder_cache_t &thread_rs_cache() {
+      thread_local rs_encoder_cache_t cache;
+      return cache;
+    }
+
+    struct fec_block_plan_t {
+      int fec_percentage = 0;
+      size_t fec_blocks_needed = 1;
+      size_t unconstrained_blocks_needed = 1;
+      bool degraded = false;
+      bool skipped = false;
+    };
+
+    // Moonlight's 2-bit multiFecBlocks header allows at most 4 FEC blocks per frame.
+    // When FEC is 0%, there is no RS(255) shard cap (10-bit fecInfo supports up to 1023
+    // shards per block) so we never falsely report "Skipping FEC". When FEC > 0% and a large
+    // frame would need > 4 blocks at the requested percentage, gracefully lower the FEC
+    // percentage to the highest level that fits within 4 RS(255) blocks before dropping to 0%.
+    static fec_block_plan_t plan_video_fec_blocks(
+      size_t frame_data_shards,
+      int requested_fec_pct,
+      int min_parity_shards
+    ) {
+      constexpr size_t kMaxFecBlocks = 4;
+      const size_t safe_shards = std::max<size_t>(1, frame_data_shards);
+
+      if (requested_fec_pct <= 0) {
+        const size_t blocks = std::clamp<size_t>(
+          (safe_shards + DATA_SHARDS_MAX - 1) / DATA_SHARDS_MAX,
+          1,
+          kMaxFecBlocks
+        );
+        return fec_block_plan_t {0, blocks, blocks, false, false};
+      }
+
+      const size_t max_data_shards_per_block =
+        (static_cast<size_t>(DATA_SHARDS_MAX) * 100) / static_cast<size_t>(100 + requested_fec_pct);
+      const size_t safe_max_per_block = std::max<size_t>(1, max_data_shards_per_block);
+      const size_t blocks_needed = (safe_shards + safe_max_per_block - 1) / safe_max_per_block;
+
+      if (blocks_needed <= kMaxFecBlocks) {
+        return fec_block_plan_t {requested_fec_pct, blocks_needed, blocks_needed, false, false};
+      }
+
+      // Try fitting within 4 RS(255) blocks by reducing the FEC percentage before disabling it.
+      const size_t max_block_data = (safe_shards + kMaxFecBlocks - 1) / kMaxFecBlocks;
+      const size_t avail_parity =
+        (max_block_data < DATA_SHARDS_MAX) ? (static_cast<size_t>(DATA_SHARDS_MAX) - max_block_data) : 0;
+      const size_t required_min_parity = std::max<size_t>(1, static_cast<size_t>(std::max(0, min_parity_shards)));
+
+      if (avail_parity >= required_min_parity) {
+        const int reduced_pct = static_cast<int>((avail_parity * 100) / max_block_data);
+        if (reduced_pct >= 1) {
+          return fec_block_plan_t {reduced_pct, kMaxFecBlocks, blocks_needed, true, false};
+        }
+      }
+
+      return fec_block_plan_t {0, kMaxFecBlocks, blocks_needed, false, true};
+    }
+
     struct fec_t {
       size_t data_shards;
       size_t nr_shards;
@@ -1088,9 +1288,12 @@ namespace stream {
         }
 
         // packets = parity_shards + data_shards
-        rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
-
-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
+        if (auto *rs = thread_rs_cache().acquire(data_shards, parity_shards)) {
+          reed_solomon_encode(rs, shards_p.begin(), (int) nr_shards, (int) blocksize);
+        } else {
+          BOOST_LOG(error) << "Failed to acquire RS encoder for data_shards="sv << data_shards
+                           << ", parity_shards="sv << parity_shards;
+        }
       }
 
       return {
@@ -1118,6 +1321,74 @@ namespace stream {
     }
     return sizes;
   }
+
+#ifdef SUNSHINE_TESTS
+  struct test_fec_cache_stats_t {
+    size_t entries = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+  };
+
+  void test_fec_rs_cache_clear() {
+    fec::thread_rs_cache().clear();
+  }
+
+  test_fec_cache_stats_t test_fec_rs_cache_stats() {
+    const auto &c = fec::thread_rs_cache();
+    return {c.size(), c.hits(), c.misses()};
+  }
+
+  bool test_fec_cached_matches_fresh(size_t payload_size, size_t blocksize, size_t fecpercentage, size_t minparityshards) {
+    std::string buf(payload_size, '\0');
+    for (size_t i = 0; i < buf.size(); ++i) {
+      buf[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+    }
+
+    auto cached = fec::encode(buf, blocksize, fecpercentage, minparityshards, 0);
+    const size_t data_shards = cached.data_shards;
+    const size_t parity_shards = cached.size() - data_shards;
+    if (parity_shards == 0) {
+      return true;
+    }
+
+    std::vector<std::vector<uint8_t>> fresh_bufs(cached.size(), std::vector<uint8_t>(blocksize, 0));
+    std::vector<uint8_t *> fresh_ptrs(cached.size(), nullptr);
+    for (size_t i = 0; i < data_shards; ++i) {
+      std::memcpy(fresh_bufs[i].data(), cached.data(i), blocksize);
+      fresh_ptrs[i] = fresh_bufs[i].data();
+    }
+    for (size_t i = data_shards; i < cached.size(); ++i) {
+      fresh_ptrs[i] = fresh_bufs[i].data();
+    }
+
+    fec::rs_t fresh_rs {reed_solomon_new(static_cast<int>(data_shards), static_cast<int>(parity_shards))};
+    if (!fresh_rs) {
+      return false;
+    }
+    if (reed_solomon_encode(fresh_rs.get(), fresh_ptrs.data(), static_cast<int>(cached.size()), static_cast<int>(blocksize)) != 0) {
+      return false;
+    }
+
+    for (size_t i = data_shards; i < cached.size(); ++i) {
+      if (std::memcmp(cached.data(i), fresh_bufs[i].data(), blocksize) != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  struct test_fec_block_plan_result_t {
+    int fec_percentage = 0;
+    size_t fec_blocks_needed = 0;
+    bool degraded = false;
+    bool skipped = false;
+  };
+
+  test_fec_block_plan_result_t test_plan_video_fec_blocks(size_t frame_data_shards, int requested_fec_pct, int min_parity_shards) {
+    const auto plan = fec::plan_video_fec_blocks(frame_data_shards, requested_fec_pct, min_parity_shards);
+    return {plan.fec_percentage, plan.fec_blocks_needed, plan.degraded, plan.skipped};
+  }
+#endif
 
   /**
    * @brief Combines two buffers and inserts new buffers at each slice boundary of the result.
@@ -1432,8 +1703,12 @@ namespace stream {
       if (count > 0) {
         const auto lost = static_cast<std::uint32_t>(count);
         const auto total_sent = std::max(sent, lost);
-        session->fec_controller.report_loss_stats(lost, total_sent, now_ms);
+        const bool fec_updated = session->fec_controller.report_loss_stats(lost, total_sent, now_ms);
+        if (fec_updated) {
+          session->fec_feedback_received.store(true, std::memory_order_relaxed);
+        }
 
+        bool bitrate_applied = false;
         if (config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed) && total_sent > 0) {
           const double loss_pct = std::clamp(100.0 * static_cast<double>(lost) / static_cast<double>(total_sent), 0.0, 100.0);
           const auto action = abr::process_feedback(
@@ -1450,11 +1725,19 @@ namespace stream {
           if (action.new_bitrate_kbps > 0) {
             BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
             apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
+            bitrate_applied = true;
           }
         }
+        if (fec_updated && !bitrate_applied) {
+          sync_video_bitrate_for_fec(*session, now_ms);
+        }
       } else if (!recent_idr_loss && sent > 0) {
-        session->fec_controller.report_loss_stats(0, sent, now_ms);
+        const bool fec_updated = session->fec_controller.report_loss_stats(0, sent, now_ms);
+        if (fec_updated) {
+          session->fec_feedback_received.store(true, std::memory_order_relaxed);
+        }
 
+        bool bitrate_applied = false;
         if (can_probe_recovery && config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
           const auto action = abr::process_feedback(
             session->client_key,
@@ -1470,7 +1753,11 @@ namespace stream {
           if (action.new_bitrate_kbps > 0) {
             BOOST_LOG(info) << "Fallback ABR ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
             apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
+            bitrate_applied = true;
           }
+        }
+        if (fec_updated && !bitrate_applied) {
+          sync_video_bitrate_for_fec(*session, now_ms);
         }
       }
     });
@@ -1510,7 +1797,9 @@ namespace stream {
       const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 
       if (session->fec_controller.report_fec_summary(seq, data, missing, now_ms)) {
+        session->fec_feedback_received.store(true, std::memory_order_relaxed);
         BOOST_LOG(verbose) << "0x5510 FEC summary: seq="sv << seq << ", data="sv << data << ", missing="sv << missing;
+        bool bitrate_applied = false;
         if (config::stream.auto_bitrate && !session->client_abr_active.load(std::memory_order_relaxed)) {
           bool can_eval = false;
           {
@@ -1537,8 +1826,12 @@ namespace stream {
             if (action.new_bitrate_kbps > 0) {
               BOOST_LOG(info) << "Host ABR from 0x5510 ("sv << action.reason << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
               apply_session_total_bitrate(*session, action.new_bitrate_kbps, true, false);
+              bitrate_applied = true;
             }
           }
+        }
+        if (!bitrate_applied) {
+          sync_video_bitrate_for_fec(*session, now_ms);
         }
       }
     });
@@ -1564,7 +1857,9 @@ namespace stream {
           break;
         case dynamic_param::type_e::fec_percentage:
           if (session->fec_controller.set_runtime_preference(param_value)) {
+            session->fec_feedback_received.store(true, std::memory_order_relaxed);
             BOOST_LOG(info) << "Dynamic 0x5506 FEC preference changed to "sv << param_value;
+            sync_video_bitrate_for_fec(*session, steady_now_ms());
           } else {
             BOOST_LOG(warning) << "Rejected invalid 0x5506 FEC preference: "sv << param_value;
           }
@@ -2740,31 +3035,28 @@ namespace stream {
       );
       if (fecPercentage != session->last_logged_fec_percentage.exchange(fecPercentage, std::memory_order_relaxed)) {
         BOOST_LOG(info) << "Video FEC percentage active for "sv << session->client_key << ": "sv << fecPercentage << '%';
+        if (session->fec_feedback_received.load(std::memory_order_relaxed)) {
+          sync_video_bitrate_for_fec(*session, fec_now_ms);
+        }
       }
 
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
       constexpr auto MAX_FEC_BLOCKS = 4;
-
-      // The max number of data shards per block is found by solving this system of equations for D:
-      // D = 255 - P
-      // P = D * F
-      // which results in the solution:
-      // D = 255 / (1 + F)
-      // multiplied by 100 since F is the percentage as an integer:
-      // D = (255 * 100) / (100 + F)
-      auto max_data_shards_per_fec_block = (DATA_SHARDS_MAX * 100) / (100 + fecPercentage);
-
-      // Compute the number of FEC blocks needed for this frame using the block size and max shards
-      auto max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
-      auto fec_blocks_needed = (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block;
-
-      // If the number of FEC blocks needed exceeds the protocol limit, turn off FEC for this frame.
-      // For normal FEC percentages, this should only happen for enormous frames (over 800 packets at 20%).
-      if (fec_blocks_needed > MAX_FEC_BLOCKS) {
-        BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
-        fecPercentage = 0;
-        fec_blocks_needed = MAX_FEC_BLOCKS;
+      const auto fec_plan = fec::plan_video_fec_blocks(
+        frame_data_shards,
+        fecPercentage,
+        session->config.minRequiredFecPackets
+      );
+      if (fec_plan.degraded) {
+        BOOST_LOG(debug) << "Capping FEC percentage for large encoded frame ("sv << frame_data_shards
+                         << " shards, would need "sv << fec_plan.unconstrained_blocks_needed
+                         << " blocks at "sv << fecPercentage << "%) -> "sv << fec_plan.fec_percentage << '%';
+      } else if (fec_plan.skipped) {
+        BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv
+                           << fec_plan.unconstrained_blocks_needed << " FEC blocks)"sv;
       }
+      fecPercentage = fec_plan.fec_percentage;
+      auto fec_blocks_needed = fec_plan.fec_blocks_needed;
 
       std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks;
       decltype(fec_blocks)::iterator
@@ -2799,11 +3091,11 @@ namespace stream {
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
         // appear in "Other I/O" and begin waiting for interrupts.
         // This gives inconsistent performance so we'd rather avoid it.
-        size_t send_batch_size = 64 * 1024 / blocksize;
+        size_t max_send_batch_size = 64 * 1024 / blocksize;
         // Also don't exceed 64 packets, which can happen when Moonlight requests
         // unusually small packet size.
         // Generic Segmentation Offload on Linux can't do more than 64.
-        send_batch_size = std::min<size_t>(64, send_batch_size);
+        max_send_batch_size = std::clamp<size_t>(max_send_batch_size, 1, 64);
 
         const int active_video_kbps = session->current_video_bitrate_kbps.load(std::memory_order_relaxed);
         const int configured_kbps = active_video_kbps > 0 ? active_video_kbps : session->config.monitor.bitrate;
@@ -2819,22 +3111,37 @@ namespace stream {
         const std::size_t wire_bytes = planned_layout
                                          ? streaming::video_pacing_wire_bytes(*planned_layout, blocksize)
                                          : frame_data_shards * blocksize;
+        const auto sustained_pacing_bps = streaming::video_pacing_rate_bps(
+          session->last_measured_video_kbps,
+          configured_kbps
+        );
+        const auto effective_pacing_threshold = streaming::video_pacing_effective_threshold_bytes(
+          static_cast<std::size_t>(std::max(0, config::video.video_pacing_threshold)),
+          sustained_pacing_bps,
+          frame_interval
+        );
         const auto pacing = video_pacer.begin_frame(
           std::chrono::steady_clock::now(),
           packets->peek(),
           streaming::should_pace_video_frame(
             packet->is_idr(),
             encoded_bytes,
-            static_cast<std::size_t>(std::max(0, config::video.video_pacing_threshold))
+            effective_pacing_threshold
           ),
-          streaming::video_pacing_rate_bps(session->last_measured_video_kbps, configured_kbps),
+          sustained_pacing_bps,
           wire_bytes,
           frame_interval
         );
+        // For paced frames, use fine-grained ~16KB sub-batches so pacing smooths out
+        // micro-bursts instead of firing 64KB bursts; unpaced frames use the full batch.
+        const size_t send_batch_size = pacing.paced
+                                         ? streaming::video_pacing_batch_packets(blocksize, max_send_batch_size)
+                                         : max_send_batch_size;
 
         size_t ratecontrol_frame_packets_sent = 0;
 
         auto blockIndex = 0;
+        const auto &video_packets_queue = packets;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
           auto packets = (current_payload.size() + (blocksize - 1)) / blocksize;
 
@@ -2927,10 +3234,9 @@ namespace stream {
 
             if (x - next_shard_to_send + 1 >= send_batch_size ||
                 x + 1 == shards.size()) {
-              // Do pacing within the frame.
-              // Also trigger pacing before the first send_batch() of the frame
-              // to account for the last send_batch() of the previous frame.
-              if (pacing.paced) {
+              // Do pacing within the frame, stopping immediately if another encoded frame is
+              // already waiting behind this one so pacing never turns into a send queue.
+              if (pacing.paced && !video_packets_queue->peek()) {
                 const auto due = video_pacer.due(pacing, ratecontrol_frame_packets_sent, blocksize);
                 const auto now = std::chrono::steady_clock::now();
                 if (now < due) {
@@ -3170,11 +3476,27 @@ namespace stream {
       return -1;
     }
 
-    // Set video socket send buffer size (SO_SENDBUF) to 1MB
-    try {
-      ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(1024 * 1024));
-    } catch (...) {
-      BOOST_LOG(error) << "Failed to set video socket send buffer size (SO_SENDBUF)";
+    // Set video socket send buffer size (SO_SNDBUF) to 4MB with graceful fallback
+    // so 120Mbps+ high-bitrate scene-cut frames do not overflow a 1MB kernel buffer.
+    {
+      constexpr std::array<int, 3> kSendBufCandidates = {4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024};
+      bool set_ok = false;
+      for (const int candidate : kSendBufCandidates) {
+        boost::system::error_code buf_ec;
+        ctx.video_sock.set_option(boost::asio::socket_base::send_buffer_size(candidate), buf_ec);
+        if (!buf_ec) {
+          boost::asio::socket_base::send_buffer_size actual {};
+          boost::system::error_code get_ec;
+          ctx.video_sock.get_option(actual, get_ec);
+          BOOST_LOG(info) << "Video UDP SO_SNDBUF configured: requested="sv << (candidate / 1024)
+                          << "KB, actual="sv << (!get_ec ? (actual.value() / 1024) : (candidate / 1024)) << "KB"sv;
+          set_ok = true;
+          break;
+        }
+      }
+      if (!set_ok) {
+        BOOST_LOG(error) << "Failed to set video socket send buffer size (SO_SNDBUF)"sv;
+      }
     }
 
     auto bind_addr_str = net::get_bind_address(address_family);
@@ -3574,6 +3896,14 @@ namespace stream {
       session->wanted_total_bitrate_kbps.store(initial_total_kbps, std::memory_order_relaxed);
       session->current_total_bitrate_kbps.store(effective_initial_kbps, std::memory_order_relaxed);
       session->current_video_bitrate_kbps.store(config.monitor.bitrate, std::memory_order_relaxed);
+      session->last_budget_fec_percentage.store(
+        dynamic_param::compute_initial_fec_percentage(
+          config.client_fec_preference,
+          config::stream.fec_percentage,
+          config::stream.auto_fec
+        ),
+        std::memory_order_relaxed
+      );
 
       video_fec::mode_e fec_mode = video_fec::mode_e::host;
       unsigned fixed_fec_pct = static_cast<unsigned>(std::clamp(config::stream.fec_percentage, 0, 100));
@@ -3791,7 +4121,12 @@ namespace stream {
           continue;
         }
         if (session->client_key == client_key) {
-          return session->fec_controller.set_runtime_preference(fec_preference);
+          if (session->fec_controller.set_runtime_preference(fec_preference)) {
+            session->fec_feedback_received.store(true, std::memory_order_relaxed);
+            sync_video_bitrate_for_fec(*session, steady_now_ms());
+            return true;
+          }
+          return false;
         }
       }
       return false;

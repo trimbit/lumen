@@ -42,6 +42,31 @@ namespace dynamic_param {
     bool high_quality_audio,
     int host_max_bitrate_kbps
   );
+
+  /**
+   * @brief Compute the initial FEC percentage used for startup video bitrate budgeting.
+   */
+  int compute_initial_fec_percentage(
+    std::optional<int> client_fec_preference,
+    int host_fec_percentage,
+    bool host_auto_fec
+  ) noexcept;
+
+  /**
+   * @brief Recompute video encoder bitrate when active FEC percentage changes, keeping total budget intact.
+   *
+   * Always returns a new video bitrate immediately when FEC increases (to prevent exceeding the
+   * total budget) or when FEC drops to 0% (to reclaim released headroom). Ignores 1% downward jitter.
+   */
+  std::optional<int> compute_fec_rebudget_video_bitrate_kbps(
+    int current_total_bitrate_kbps,
+    int current_video_bitrate_kbps,
+    int active_fec_percentage,
+    int last_budget_fec_percentage,
+    int audio_channels,
+    bool high_quality_audio,
+    int host_max_bitrate_kbps
+  ) noexcept;
 }  // namespace dynamic_param
 
 namespace abr {

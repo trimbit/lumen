@@ -43,6 +43,64 @@ TEST(DynamicParamBitrateMath, AccountsForFecAudioAndHostCeiling) {
 
   const int floored = dynamic_param::compute_video_bitrate_kbps(1200, 20, 2, true, 0);
   EXPECT_EQ(floored, dynamic_param::min_bitrate_kbps);
+
+  // High FEC (>80%) stays monotonically bounded rather than skipping FEC subtraction.
+  const int with_80_fec = dynamic_param::compute_video_bitrate_kbps(50000, 80, 2, true, 0);
+  const int with_100_fec = dynamic_param::compute_video_bitrate_kbps(50000, 100, 2, true, 0);
+  EXPECT_EQ(with_100_fec, with_80_fec);
+  EXPECT_LT(with_100_fec, with_20_fec);
+}
+
+TEST(DynamicParamBitrateMath, InitialFecAndDynamicFecRebudgetPreserveTotalBudget) {
+  // Initial FEC matches host/client preference rules.
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(std::nullopt, 20, false), 20);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(std::nullopt, 20, true), 10);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(-1, 20, false), 10);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(-2, 20, true), 10);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(-2, 20, false), 20);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(0, 20, true), 0);
+  EXPECT_EQ(dynamic_param::compute_initial_fec_percentage(35, 20, true), 35);
+
+  // LAN auto_fec release (10% -> 0%) reclaims full video budget for 80M, 120M, and 3M without exceeding requested total.
+  const int init_80m = dynamic_param::compute_video_bitrate_kbps(80000, 10, 2, true, 0);
+  const auto reclaimed_80m = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, init_80m, 0, 10, 2, true, 0);
+  ASSERT_TRUE(reclaimed_80m.has_value());
+  EXPECT_EQ(*reclaimed_80m, 80000 - 512 - 500);
+  EXPECT_LE(*reclaimed_80m + 512 + 500, 80000);
+
+  const int init_120m = dynamic_param::compute_video_bitrate_kbps(120000, 10, 2, true, 0);
+  const auto reclaimed_120m = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(120000, init_120m, 0, 10, 2, true, 0);
+  ASSERT_TRUE(reclaimed_120m.has_value());
+  EXPECT_EQ(*reclaimed_120m, 120000 - 512 - 500);
+  EXPECT_LE(*reclaimed_120m + 512 + 500, 120000);
+
+  const int init_3m = dynamic_param::compute_video_bitrate_kbps(3000, 10, 2, false, 0);
+  const auto reclaimed_3m = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(3000, init_3m, 0, 10, 2, false, 0);
+  ASSERT_TRUE(reclaimed_3m.has_value());
+  EXPECT_GT(*reclaimed_3m, init_3m);
+  // Video + low-quality stereo audio (192) + 10% protocol headroom must stay <= 3000 Kbps.
+  EXPECT_LE(*reclaimed_3m + 192, 3000);
+
+  // Packet loss ramps FEC up (0% -> 25%): immediately reduces video bitrate so video*(1+fec)+audio <= total.
+  const auto throttled_80m = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, *reclaimed_80m, 25, 0, 2, true, 0);
+  ASSERT_TRUE(throttled_80m.has_value());
+  EXPECT_LT(*throttled_80m, *reclaimed_80m);
+  EXPECT_LE(static_cast<int>(*throttled_80m * 1.25) + 512 + 500, 80000);
+
+  // Small 1% downward FEC jitter (25% -> 24%) is ignored to prevent encoder churn.
+  EXPECT_FALSE(dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, *throttled_80m, 24, 25, 2, true, 0).has_value());
+  // Meaningful >=2% drop (25% -> 23%) or final release to 0% (1% -> 0%) updates cleanly.
+  EXPECT_TRUE(dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, *throttled_80m, 23, 25, 2, true, 0).has_value());
+  const int at_1_fec = dynamic_param::compute_video_bitrate_kbps(80000, 1, 2, true, 0);
+  EXPECT_TRUE(dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, at_1_fec, 0, 1, 2, true, 0).has_value());
+
+  // Same FEC & bitrate produces no-op.
+  EXPECT_FALSE(dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, *reclaimed_80m, 0, 0, 2, true, 0).has_value());
+
+  // Respects host ceiling when re-budgeting.
+  const auto capped = dynamic_param::compute_fec_rebudget_video_bitrate_kbps(80000, init_80m, 0, 10, 2, true, 40000);
+  ASSERT_TRUE(capped.has_value());
+  EXPECT_EQ(*capped, 40000 - 512 - 500);
 }
 
 TEST(AbrEngine, HandlesEmergencyDropCooldownProbeUpAndCleanup) {

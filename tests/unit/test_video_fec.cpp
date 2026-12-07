@@ -234,25 +234,26 @@ TEST(VideoFecController, ToleratesMinorCrossThreadClockRace) {
 TEST(VideoPacing, RateSelectionFrameBudgetAndWaitingBypass) {
   using namespace std::chrono_literals;
 
-  // Sustained rate uses 80% of configured kbps when measured is lower, or measured when higher.
-  EXPECT_EQ(streaming::video_pacing_rate_bps(0, 50000), 40'000'000ULL);
-  EXPECT_EQ(streaming::video_pacing_rate_bps(20000, 50000), 40'000'000ULL);
-  EXPECT_EQ(streaming::video_pacing_rate_bps(80000, 50000), 80'000'000ULL);
+  // Sustained rate applies 125% headroom above max(measured, configured) so pacing never lags the stream.
+  EXPECT_EQ(streaming::video_pacing_rate_bps(0, 50000), 62'500'000ULL);
+  EXPECT_EQ(streaming::video_pacing_rate_bps(20000, 50000), 62'500'000ULL);
+  EXPECT_EQ(streaming::video_pacing_rate_bps(80000, 50000), 100'000'000ULL);
+  EXPECT_EQ(streaming::video_pacing_rate_bps(0, 0), 0ULL);
 
-  // Large frame raises pacing rate so the frame finishes within 50% of the 60fps interval (~8.33ms).
+  // Large frame raises pacing rate so the frame finishes within 35% of the 60fps interval (~5.83ms).
   const auto interval_60 = streaming::video_frame_interval(60.0);
-  const auto raised = streaming::video_pacing_frame_rate_bps(40'000'000ULL, 200'000, interval_60);
-  EXPECT_GT(raised, 190'000'000ULL);
+  const auto raised = streaming::video_pacing_frame_rate_bps(62'500'000ULL, 200'000, interval_60);
+  EXPECT_GT(raised, 270'000'000ULL);
 
   const auto t0 = streaming::video_pacer_t::clock::time_point {10s};
   streaming::video_pacer_t pacer {t0};
 
   // Frame waiting behind disables pacing so we catch up immediately.
-  const auto skipped = pacer.begin_frame(t0, /*frame_waiting=*/true, /*large_enough=*/true, 40'000'000ULL, 100'000, interval_60);
+  const auto skipped = pacer.begin_frame(t0, /*frame_waiting=*/true, /*large_enough=*/true, 62'500'000ULL, 100'000, interval_60);
   EXPECT_FALSE(skipped.paced);
 
   // Normal large frame is paced and due times increase monotonically.
-  const auto paced = pacer.begin_frame(t0, /*frame_waiting=*/false, /*large_enough=*/true, 40'000'000ULL, 100'000, interval_60);
+  const auto paced = pacer.begin_frame(t0, /*frame_waiting=*/false, /*large_enough=*/true, 62'500'000ULL, 100'000, interval_60);
   EXPECT_TRUE(paced.paced);
   const auto d0 = pacer.due(paced, 0, 1400);
   const auto d10 = pacer.due(paced, 10, 1400);
@@ -276,4 +277,46 @@ TEST(VideoPacing, RateSelectionFrameBudgetAndWaitingBypass) {
     streaming::video_pacing_frame_rate_bps(1000, std::numeric_limits<std::size_t>::max(), std::chrono::nanoseconds {1}),
     std::numeric_limits<std::uint64_t>::max()
   );
+}
+
+TEST(VideoPacing, AdaptiveThresholdAndFineGrainedBatchSize) {
+  const auto interval_144 = streaming::video_frame_interval(144.0);
+  const auto interval_120 = streaming::video_frame_interval(120.0);
+  const auto interval_90 = streaming::video_frame_interval(90.0);
+
+  // Zero configured threshold disables pacing unconditionally.
+  EXPECT_EQ(streaming::video_pacing_effective_threshold_bytes(0, 6'250'000ULL, interval_144), 0U);
+
+  // Low bitrate 5M@144fps: normal ~4KB P-frames stay unpaced, while 20KB+ scene-cut spikes get paced (16KB floor).
+  const auto low_5m_thresh = streaming::video_pacing_effective_threshold_bytes(
+    64 * 1024,
+    streaming::video_pacing_rate_bps(0, 5000),
+    interval_144
+  );
+  EXPECT_EQ(low_5m_thresh, 16 * 1024U);
+  EXPECT_FALSE(streaming::should_pace_video_frame(false, 5000, low_5m_thresh));
+  EXPECT_TRUE(streaming::should_pace_video_frame(false, 24000, low_5m_thresh));
+
+  // Low bitrate 8M@120fps: adapts to ~20.8KB (< 64KB), pacing 30KB scene-cut spikes without touching 8KB P-frames.
+  const auto low_8m_thresh = streaming::video_pacing_effective_threshold_bytes(
+    64 * 1024,
+    streaming::video_pacing_rate_bps(0, 8000),
+    interval_120
+  );
+  EXPECT_GE(low_8m_thresh, 16 * 1024U);
+  EXPECT_LT(low_8m_thresh, 30 * 1024U);
+
+  // High bitrate 120M@90fps: keeps configured 64KB cap.
+  const auto high_120m_thresh = streaming::video_pacing_effective_threshold_bytes(
+    64 * 1024,
+    streaming::video_pacing_rate_bps(0, 120000),
+    interval_90
+  );
+  EXPECT_EQ(high_120m_thresh, 64 * 1024U);
+
+  // Fine-grained pacing batch size splits 64KB (~46 pkts @ 1408B) into ~16KB (11 pkts) sub-batches.
+  EXPECT_EQ(streaming::video_pacing_batch_packets(1408, 46), 11U);
+  EXPECT_EQ(streaming::video_pacing_batch_packets(1408, 8), 8U);
+  EXPECT_EQ(streaming::video_pacing_batch_packets(32768, 46), 1U);
+  EXPECT_EQ(streaming::video_pacing_batch_packets(1408, 0), 0U);
 }

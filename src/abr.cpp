@@ -70,8 +70,9 @@ namespace dynamic_param {
     }
 
     double adjusted = static_cast<double>(effective_total);
-    if (fec_percentage > 0 && fec_percentage <= 80) {
-      adjusted /= 100.0 / static_cast<double>(100 - fec_percentage);
+    if (fec_percentage > 0) {
+      const int clamped_fec = std::min(fec_percentage, 80);
+      adjusted /= 100.0 / static_cast<double>(100 - clamped_fec);
     }
 
     const int channels = std::max(0, audio_channels);
@@ -81,6 +82,75 @@ namespace dynamic_param {
 
     const int result = static_cast<int>(adjusted);
     return std::max(floor_kbps, result);
+  }
+
+  int compute_initial_fec_percentage(
+    std::optional<int> client_fec_preference,
+    int host_fec_percentage,
+    bool host_auto_fec
+  ) noexcept {
+    const int host_pct = std::clamp(host_fec_percentage, 0, 100);
+    if (client_fec_preference) {
+      if (*client_fec_preference >= 0) {
+        return std::clamp(*client_fec_preference, 0, 100);
+      }
+      // -1 = automatic_preference; -2 = host_preference
+      if (*client_fec_preference == -1 || host_auto_fec) {
+        return std::min(host_pct, 10);
+      }
+      return host_pct;
+    }
+    if (host_auto_fec) {
+      return std::min(host_pct, 10);
+    }
+    return host_pct;
+  }
+
+  std::optional<int> compute_fec_rebudget_video_bitrate_kbps(
+    int current_total_bitrate_kbps,
+    int current_video_bitrate_kbps,
+    int active_fec_percentage,
+    int last_budget_fec_percentage,
+    int audio_channels,
+    bool high_quality_audio,
+    int host_max_bitrate_kbps
+  ) noexcept {
+    if (current_total_bitrate_kbps <= 0) {
+      return std::nullopt;
+    }
+
+    const int clamped_active = std::clamp(active_fec_percentage, 0, 100);
+    const int target_video = compute_video_bitrate_kbps(
+      current_total_bitrate_kbps,
+      clamped_active,
+      audio_channels,
+      high_quality_audio,
+      host_max_bitrate_kbps
+    );
+    if (target_video == current_video_bitrate_kbps) {
+      return std::nullopt;
+    }
+
+    if (last_budget_fec_percentage < 0) {
+      return target_video;
+    }
+
+    // FEC increased -> immediately lower video bitrate so video + FEC + audio never exceeds budget.
+    if (clamped_active > last_budget_fec_percentage) {
+      return target_video;
+    }
+
+    // FEC fully released to 0% -> reclaim full video budget immediately.
+    if (clamped_active == 0 && last_budget_fec_percentage > 0) {
+      return target_video;
+    }
+
+    // Meaningful partial FEC reduction (>= 2% drop) -> reclaim headroom while avoiding 1% churn.
+    if (last_budget_fec_percentage - clamped_active >= 2) {
+      return target_video;
+    }
+
+    return std::nullopt;
   }
 }  // namespace dynamic_param
 

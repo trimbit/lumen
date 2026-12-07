@@ -19,22 +19,75 @@
 
 namespace streaming {
 
-  constexpr std::uint64_t video_pacing_headroom_percent = 80;
+  /// Sustained pacing headroom above target/measured bitrate (>100% prevents pacing slower than the stream).
+  constexpr std::uint64_t video_pacing_headroom_percent = 125;
 
   /// A paced frame is spread over at most this share of the frame interval, whatever its size.
-  constexpr std::uint64_t video_pacing_frame_share_percent = 50;
+  constexpr std::uint64_t video_pacing_frame_share_percent = 35;
+
+  /// Target maximum UDP burst size per paced send_batch() call (avoids 64KB micro-bursts).
+  constexpr std::size_t video_pacing_max_burst_bytes = 16 * 1024;
+
+  /// Floor for adaptive low-bitrate spike pacing threshold (avoids pacing tiny normal P-frames).
+  constexpr std::size_t video_pacing_min_adaptive_threshold_bytes = 16 * 1024;
 
   /**
    * @brief The sustained pacing rate: what a frame of ordinary size is paced at.
    */
   inline std::uint64_t video_pacing_rate_bps(int measured_kbps, int configured_kbps) noexcept {
-    if (measured_kbps > configured_kbps && measured_kbps > 0) {
-      return static_cast<std::uint64_t>(measured_kbps) * 1000;
-    }
-    if (configured_kbps <= 0) {
+    const int base_kbps = std::max(measured_kbps, configured_kbps);
+    if (base_kbps <= 0) {
       return 0;
     }
-    return static_cast<std::uint64_t>(configured_kbps) * 1000 * video_pacing_headroom_percent / 100;
+    return static_cast<std::uint64_t>(base_kbps) * 1000 * video_pacing_headroom_percent / 100;
+  }
+
+  /**
+   * @brief Compute the effective frame-size threshold for pacing.
+   *
+   * Preserves 0 (pacing disabled) and configured_threshold_bytes as an upper bound, while
+   * lowering the threshold at low bitrates so scene-cut/IDR spikes (>2x average frame size,
+   * at least 16KB) are paced instead of bursting at line rate.
+   */
+  inline std::size_t video_pacing_effective_threshold_bytes(
+    std::size_t configured_threshold_bytes,
+    std::uint64_t sustained_bps,
+    std::chrono::nanoseconds frame_interval
+  ) noexcept {
+    if (configured_threshold_bytes == 0) {
+      return 0;
+    }
+    if (sustained_bps == 0 || frame_interval.count() <= 0) {
+      return configured_threshold_bytes;
+    }
+    const long double avg_frame_bytes =
+      static_cast<long double>(sustained_bps) * static_cast<long double>(frame_interval.count()) / 8.0e9L;
+    const long double spike_threshold = avg_frame_bytes * 2.0L;
+    if (!(spike_threshold > 0.0L) || spike_threshold >= static_cast<long double>(configured_threshold_bytes)) {
+      return configured_threshold_bytes;
+    }
+    const auto adaptive = std::max<std::size_t>(
+      video_pacing_min_adaptive_threshold_bytes,
+      static_cast<std::size_t>(spike_threshold + 0.5L)
+    );
+    return std::min(configured_threshold_bytes, adaptive);
+  }
+
+  /**
+   * @brief Compute the fine-grained packet batch size for a paced frame (~16KB chunks).
+   */
+  inline std::size_t video_pacing_batch_packets(
+    std::size_t packet_bytes,
+    std::size_t max_batch_packets
+  ) noexcept {
+    if (max_batch_packets == 0) {
+      return 0;
+    }
+    if (packet_bytes == 0) {
+      return max_batch_packets;
+    }
+    const std::size_t target = std::max<std::size_t>(1, video_pacing_max_burst_bytes / packet_bytes);
+    return std::min(max_batch_packets, target);
   }
 
   /**

@@ -1308,16 +1308,11 @@ namespace rtsp_stream {
     if (configuredBitrateKbps > 0) {
       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
 
-      int initial_fec_pct = config::stream.fec_percentage;
-      if (config.client_fec_preference) {
-        if (*config.client_fec_preference >= 0) {
-          initial_fec_pct = *config.client_fec_preference;
-        } else if (*config.client_fec_preference == video_fec::automatic_preference || config::stream.auto_fec) {
-          initial_fec_pct = std::min(config::stream.fec_percentage, 10);
-        }
-      } else if (config::stream.auto_fec) {
-        initial_fec_pct = std::min(config::stream.fec_percentage, 10);
-      }
+      const int initial_fec_pct = dynamic_param::compute_initial_fec_percentage(
+        config.client_fec_preference,
+        config::stream.fec_percentage,
+        config::stream.auto_fec
+      );
 
       config.monitor.bitrate = dynamic_param::compute_video_bitrate_kbps(
         static_cast<int>(configuredBitrateKbps),
