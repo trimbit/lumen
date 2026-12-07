@@ -242,7 +242,7 @@ export class StreamInputHandler {
   sendKeyTap(vk, modifiers = 0) {
     if (!vk) return;
     this.session.sendControlBinary(encodeKeyboardPacket(vk, true, modifiers, 0));
-    this.session.sendControlBinary(encodeKeyboardPacket(vk, false, 0, 0));
+    this.session.sendControlBinary(encodeKeyboardPacket(vk, false, modifiers, 0));
   }
 
   sendKeyCombo(modifierVks = [], keyVk = 0, modifiersMask = 0) {
@@ -258,14 +258,14 @@ export class StreamInputHandler {
     }
   }
 
-  setVirtualModifier(vk, down) {
+  setVirtualModifier(vk, down, modifiersMask = 0) {
     if (!vk) return;
     if (down) {
       this.pressedVks.add(vk);
     } else {
       this.pressedVks.delete(vk);
     }
-    this.session.sendControlBinary(encodeKeyboardPacket(vk, Boolean(down), 0, 0));
+    this.session.sendControlBinary(encodeKeyboardPacket(vk, Boolean(down), modifiersMask, 0));
   }
 
   sendMouseClick(button) {

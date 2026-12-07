@@ -54,6 +54,7 @@
         <span>{{ tpl.label }}</span>
         <span v-if="tpl.trigger === 'toggle'" class="cb-pal-tag">锁</span>
         <span v-else-if="tpl.trigger === 'hold'" class="cb-pal-tag">按</span>
+        <span v-else-if="tpl.trigger === 'switcher'" class="cb-pal-tag">切</span>
         <span v-else-if="tpl.type === 'macro'" class="cb-pal-tag">宏</span>
       </button>
     </div>

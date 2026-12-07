@@ -10,7 +10,7 @@
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
-export const BUILTIN_PRESETS_VERSION = 4;
+export const BUILTIN_PRESETS_VERSION = 5;
 export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
 export const MAX_PROFILES_COUNT = 30;
 export const MAX_BUTTONS_PER_PROFILE = 80;
@@ -67,7 +67,7 @@ export const CLIENT_ACTION_OPTIONS = Object.freeze([
 
 export const SHAPE_OPTIONS = Object.freeze(['rounded', 'pill', 'circle']);
 export const TONE_OPTIONS = Object.freeze(['default', 'ghost', 'blue', 'green', 'amber', 'red']);
-export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle', 'autotap']);
+export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle', 'autotap', 'switcher']);
 
 export const SYMBOL_QUICK_PICKS = Object.freeze([
   '⌘', '⌃', '⌥', '⇧', '⌫', '↵', '⇥', '⎋', '␣',
@@ -177,7 +177,7 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: '⌘H', type: 'combo', modifiers: [0x5b], vk: 0x48, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
       { label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
-      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 62, height: 38 },
+      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 62, height: 38 },
       { label: '⌘⇧3', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x33, trigger: 'tap', width: 58, height: 38 },
       { label: '⌘⇧4', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', width: 58, height: 38 },
       { label: '⌘⌥⎋', type: 'combo', modifiers: [0x5b, 0xa4], vk: 0x1b, trigger: 'tap', tone: 'red', width: 62, height: 38 },
@@ -204,7 +204,7 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: 'Ctrl+F', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap', tone: 'blue', width: 62, height: 38, fontSize: 12 },
       { label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', tone: 'amber', width: 62, height: 38, fontSize: 12 },
       { label: 'Ctrl+T', type: 'combo', modifiers: [0xa2], vk: 0x54, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Alt+Tab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
+      { label: 'Alt+Tab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 68, height: 38, fontSize: 12 },
       { label: 'Alt+F4', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', tone: 'red', width: 64, height: 38, fontSize: 12 },
       { label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
       { label: 'Win+Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
@@ -231,7 +231,7 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap', width: 50, height: 38 },
       { label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap', width: 50, height: 38 },
       { label: '⌫', type: 'key', vk: 0x08, trigger: 'hold', width: 52, height: 38, fontSize: 14 },
-      { label: 'Del', type: 'key', vk: 0x2e, trigger: 'tap', width: 50, height: 38 },
+      { label: 'Del', type: 'key', vk: 0x2e, trigger: 'hold', width: 50, height: 38 },
       { label: '↵', type: 'key', vk: 0x0d, trigger: 'tap', tone: 'amber', width: 52, height: 38, fontSize: 14 },
       { label: 'Space', type: 'key', vk: 0x20, trigger: 'tap', width: 76, height: 38 },
       { label: '↑', type: 'key', vk: 0x26, trigger: 'hold', width: 46, height: 42, fontSize: 15 },
@@ -414,9 +414,12 @@ export function sanitizeButton(raw = {}) {
   const src = isPlainObject(raw) ? raw : {};
   const validTypes = ['key', 'combo', 'mouse', 'scroll', 'text', 'macro', 'action'];
   const type = validTypes.includes(src.type) ? src.type : 'key';
-  const trigger = TRIGGER_OPTIONS.includes(src.trigger)
+  let trigger = TRIGGER_OPTIONS.includes(src.trigger)
     ? src.trigger
     : 'tap';
+  if (trigger === 'switcher' && type !== 'combo') {
+    trigger = 'tap';
+  }
   const shape = SHAPE_OPTIONS.includes(src.shape) ? src.shape : 'rounded';
   const tone = TONE_OPTIONS.includes(src.tone) ? src.tone : 'default';
 
@@ -533,7 +536,7 @@ export function createBuiltinProfiles() {
       buttons: [
         // Right-edge compact rail (below default FAB at yPct=32, clear of top HUD & bottom Dock):
         // focuses strictly on macOS system/browser-intercepted shortcuts that physical keyboards lose in web tabs.
-        { id: 'ds-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 12, locked: true },
+        { id: 'ds-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 12, locked: true },
         { id: 'ds-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95.5, yPct: 49.5, width: 58, height: 34, shape: 'rounded', tone: 'green', fontSize: 12, locked: true },
         { id: 'ds-mc', label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', xPct: 95.5, yPct: 56, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
         { id: 'ds-sp-l', label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', xPct: 95.5, yPct: 62.5, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 12, locked: true },
@@ -550,7 +553,7 @@ export function createBuiltinProfiles() {
       builtin: true,
       buttons: [
         // Ultra-low-profile ghost corner badges for desktop users who mostly rely on physical keyboard pass-through.
-        { id: 'dm-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 62, width: 58, height: 34, shape: 'pill', tone: 'blue', fontSize: 12, locked: true },
+        { id: 'dm-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher', xPct: 95.5, yPct: 62, width: 58, height: 34, shape: 'pill', tone: 'blue', fontSize: 12, locked: true },
         { id: 'dm-spot', label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'pill', tone: 'green', fontSize: 12, locked: true },
         { id: 'dm-mc', label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', xPct: 95.5, yPct: 76, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 12, locked: true },
         { id: 'dm-close', label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 83, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 12, locked: true },
@@ -742,7 +745,7 @@ export function createBuiltinProfiles() {
           },
         },
         {
-          id: 'mo-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap',
+          id: 'mo-sw', label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher',
           xPct: 74.5, yPct: 88, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 12, locked: true,
           layouts: {
             landscape: { xPct: 74.5, yPct: 88, width: 56, height: 38 },
@@ -896,7 +899,7 @@ export function createBuiltinProfiles() {
       buttons: [
         { id: 'win-tab', label: 'WinTab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 11, locked: true },
         { id: 'win-d', label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', xPct: 95.5, yPct: 49.5, width: 58, height: 34, shape: 'rounded', tone: 'green', fontSize: 11, locked: true },
-        { id: 'win-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 56, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
+        { id: 'win-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', xPct: 95.5, yPct: 56, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
         { id: 'win-e', label: 'Win+E', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', xPct: 95.5, yPct: 62.5, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
         { id: 'win-v', label: 'Win+V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'rounded', tone: 'default', fontSize: 11, locked: true },
         { id: 'win-close', label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 75.5, width: 58, height: 34, shape: 'rounded', tone: 'amber', fontSize: 11, locked: true },
@@ -1015,7 +1018,7 @@ export function createBuiltinProfiles() {
           },
         },
         {
-          id: 'mwin-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'tap',
+          id: 'mwin-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher',
           xPct: 74.5, yPct: 88, width: 56, height: 38, shape: 'rounded', tone: 'default', fontSize: 11, locked: true,
           layouts: {
             landscape: { xPct: 74.5, yPct: 88, width: 56, height: 38 },
@@ -1226,6 +1229,24 @@ export function loadCustomButtonsState({ isTouch = false, hostPlatform = '' } = 
         if (additions.length > 0) {
           profiles = [...profiles, ...additions].slice(0, MAX_PROFILES_COUNT);
         }
+      }
+
+      if (storedPresetVer < 5) {
+        // v4 -> v5 upgrade: upgrade built-in Alt+Tab / Cmd+Tab buttons to hold-modifier switcher mode
+        // while preserving any user layout, size, or position customizations.
+        const switcherIds = new Set(['ds-sw', 'dm-sw', 'mo-sw', 'win-alttab', 'mwin-alttab']);
+        profiles = profiles.map((p) => {
+          if (!p.builtin || !Array.isArray(p.buttons)) return p;
+          let changed = false;
+          const nextButtons = p.buttons.map((b) => {
+            if (switcherIds.has(b.id) && b.type === 'combo' && b.vk === 0x09 && b.trigger === 'tap') {
+              changed = true;
+              return { ...b, trigger: 'switcher' };
+            }
+            return b;
+          });
+          return changed ? { ...p, buttons: nextButtons } : p;
+        });
       }
     }
 

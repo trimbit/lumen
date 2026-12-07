@@ -318,10 +318,13 @@ test('trigger mode helpers and adjustTemplateForPlatform respect hostPlatform', 
 
   assert.deepEqual(getAllowedTriggerModes('scroll'), ['tap', 'hold', 'autotap']);
   assert.deepEqual(getAllowedTriggerModes('macro'), ['tap', 'autotap']);
+  assert.deepEqual(getAllowedTriggerModes('combo'), ['tap', 'hold', 'toggle', 'autotap', 'switcher']);
   assert.deepEqual(getAllowedTriggerModes('key'), ['tap', 'hold', 'toggle', 'autotap']);
 
   assert.equal(getNextTriggerMode('macro', 'tap'), 'autotap');
   assert.equal(getNextTriggerMode('macro', 'autotap'), 'tap');
+  assert.equal(getNextTriggerMode('combo', 'autotap'), 'switcher');
+  assert.equal(getNextTriggerMode('combo', 'switcher'), 'tap');
   assert.equal(getNextTriggerMode('scroll', 'hold'), 'autotap');
 
   const copyAllTpl = {

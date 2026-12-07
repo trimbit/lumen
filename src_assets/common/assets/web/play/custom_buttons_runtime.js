@@ -5,6 +5,7 @@
  */
 
 import {
+  MODIFIER,
   WHEEL_DELTA,
   encodeHScrollPacket,
   encodeKeyboardPacket,
@@ -26,11 +27,28 @@ export function createCustomButtonsRuntime({
   setIntervalFn = setInterval,
   clearIntervalFn = clearInterval,
   delayFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onSwitcherChange = () => {},
 } = {}) {
   const activePointers = new Map(); // pointerId -> { btn, repeatTimer }
   const heldVks = new Set();
   const heldMouseButtons = new Set();
   let macroRunToken = 0;
+  let activeSwitcher = null; // { id, label, modifiers, vk, stepCount }
+
+  function emitSwitcherChange() {
+    onSwitcherChange(activeSwitcher ? { ...activeSwitcher, modifiers: [...activeSwitcher.modifiers] } : null);
+  }
+
+  function isModifierHeldByToggledButton(vk) {
+    const buttons = typeof getActiveButtons === 'function' ? getActiveButtons() : [];
+    for (const id of toggledIds) {
+      const b = buttons.find((item) => item.id === id);
+      if (!b) continue;
+      if (b.type === 'key' && b.vk === vk) return true;
+      if (b.type === 'combo' && Array.isArray(b.modifiers) && b.modifiers.includes(vk)) return true;
+    }
+    return false;
+  }
 
   function sendBinary(pkt) {
     const session = typeof getSession === 'function' ? getSession() : null;
@@ -98,8 +116,94 @@ export function createCustomButtonsRuntime({
       sendBinary(encodeKeyboardPacket(vk, false, mask, 0));
     }
     for (let i = modVks.length - 1; i >= 0; i--) {
-      sendBinary(encodeKeyboardPacket(modVks[i], false, 0, 0));
+      sendBinary(encodeKeyboardPacket(modVks[i], false, extraMask, 0));
     }
+  }
+
+  function getActiveSwitcher() {
+    return activeSwitcher ? { ...activeSwitcher, modifiers: [...activeSwitcher.modifiers] } : null;
+  }
+
+  function commitSwitcher() {
+    if (!activeSwitcher) return false;
+    const prev = activeSwitcher;
+    activeSwitcher = null;
+    const remainingMask = getActiveToggledModMask();
+    for (let i = prev.modifiers.length - 1; i >= 0; i--) {
+      const mvk = prev.modifiers[i];
+      if (!isModifierHeldByToggledButton(mvk)) {
+        setKeyDown(mvk, false, remainingMask);
+      }
+    }
+    emitSwitcherChange();
+    return true;
+  }
+
+  function cancelSwitcher() {
+    if (!activeSwitcher) return false;
+    const mask = modifiersToMask(activeSwitcher.modifiers) | getActiveToggledModMask();
+    sendBinary(encodeKeyboardPacket(0x1b, true, mask, 0));
+    sendBinary(encodeKeyboardPacket(0x1b, false, mask, 0));
+    return commitSwitcher();
+  }
+
+  function stepSwitcher(direction = 1) {
+    if (!activeSwitcher) return false;
+    const baseMask = modifiersToMask(activeSwitcher.modifiers) | getActiveToggledModMask();
+    const vk = activeSwitcher.vk;
+    if (direction < 0) {
+      const shiftAlreadyHeld =
+        activeSwitcher.modifiers.includes(0xa0) ||
+        activeSwitcher.modifiers.includes(0xa1) ||
+        (baseMask & MODIFIER.SHIFT) !== 0;
+      const shiftMask = baseMask | MODIFIER.SHIFT;
+      if (!shiftAlreadyHeld) {
+        sendBinary(encodeKeyboardPacket(0xa0, true, shiftMask, 0));
+      }
+      sendBinary(encodeKeyboardPacket(vk, true, shiftMask, 0));
+      sendBinary(encodeKeyboardPacket(vk, false, shiftMask, 0));
+      if (!shiftAlreadyHeld) {
+        sendBinary(encodeKeyboardPacket(0xa0, false, baseMask, 0));
+      }
+    } else {
+      sendBinary(encodeKeyboardPacket(vk, true, baseMask, 0));
+      sendBinary(encodeKeyboardPacket(vk, false, baseMask, 0));
+    }
+    activeSwitcher.stepCount += 1;
+    emitSwitcherChange();
+    return true;
+  }
+
+  function startOrStepSwitcher(spec = {}) {
+    const id = String(spec.id || 'switcher');
+    const modifiers = Array.isArray(spec.modifiers) ? spec.modifiers.filter(Boolean) : [];
+    const vk = Number(spec.vk) || 0;
+    const label = String(spec.label || '');
+    if (!modifiers.length || !vk) {
+      sendComboPulse(modifiers, vk, getActiveToggledModMask());
+      return false;
+    }
+    if (activeSwitcher && activeSwitcher.id === id) {
+      return stepSwitcher(1);
+    }
+    if (activeSwitcher) {
+      commitSwitcher();
+    }
+    const mask = modifiersToMask(modifiers) | getActiveToggledModMask();
+    for (const mvk of modifiers) {
+      setKeyDown(mvk, true, mask);
+    }
+    sendBinary(encodeKeyboardPacket(vk, true, mask, 0));
+    sendBinary(encodeKeyboardPacket(vk, false, mask, 0));
+    activeSwitcher = {
+      id,
+      label,
+      modifiers: [...modifiers],
+      vk,
+      stepCount: 1,
+    };
+    emitSwitcherChange();
+    return true;
   }
 
   async function runMacroSequence(btn) {
@@ -117,7 +221,7 @@ export function createCustomButtonsRuntime({
       } else if (step.kind === 'key') {
         const mask = getActiveToggledModMask();
         sendBinary(encodeKeyboardPacket(step.vk, true, mask, 0));
-        sendBinary(encodeKeyboardPacket(step.vk, false, 0, 0));
+        sendBinary(encodeKeyboardPacket(step.vk, false, mask, 0));
       } else {
         sendComboPulse(step.modifiers || [], step.vk || 0, getActiveToggledModMask());
       }
@@ -128,7 +232,7 @@ export function createCustomButtonsRuntime({
     if (btn.type === 'key') {
       const mask = getActiveToggledModMask();
       sendBinary(encodeKeyboardPacket(btn.vk, true, mask, 0));
-      sendBinary(encodeKeyboardPacket(btn.vk, false, 0, 0));
+      sendBinary(encodeKeyboardPacket(btn.vk, false, mask, 0));
     } else if (btn.type === 'combo') {
       sendComboPulse(btn.modifiers, btn.vk, getActiveToggledModMask());
     } else if (btn.type === 'mouse') {
@@ -192,27 +296,32 @@ export function createCustomButtonsRuntime({
     }
 
     if (btn.type === 'key') {
-      const activeModMask = getActiveToggledModMask();
       if (btn.trigger === 'toggle') {
         const next = !toggledIds.has(btn.id);
         if (next) {
           toggledIds.add(btn.id);
-          setKeyDown(btn.vk, true, activeModMask);
+          setKeyDown(btn.vk, true, getActiveToggledModMask());
         } else {
           toggledIds.delete(btn.id);
-          setKeyDown(btn.vk, false, 0);
+          setKeyDown(btn.vk, false, getActiveToggledModMask());
         }
       } else if (btn.trigger === 'hold') {
+        const activeModMask = getActiveToggledModMask();
         activePointers.set(pointerId, { btn, repeatTimer: null });
         setKeyDown(btn.vk, true, activeModMask);
       } else {
+        const activeModMask = getActiveToggledModMask();
         sendBinary(encodeKeyboardPacket(btn.vk, true, activeModMask, 0));
-        sendBinary(encodeKeyboardPacket(btn.vk, false, 0, 0));
+        sendBinary(encodeKeyboardPacket(btn.vk, false, activeModMask, 0));
       }
       return;
     }
 
     if (btn.type === 'combo') {
+      if (btn.trigger === 'switcher') {
+        startOrStepSwitcher(btn);
+        return;
+      }
       const mask = modifiersToMask(btn.modifiers) | getActiveToggledModMask();
       if (btn.trigger === 'toggle') {
         const next = !toggledIds.has(btn.id);
@@ -292,6 +401,8 @@ export function createCustomButtonsRuntime({
     }
     autoTapTimers.clear();
     toggledIds.clear();
+    const hadSwitcher = activeSwitcher !== null;
+    activeSwitcher = null;
 
     for (const vk of heldVks) {
       sendBinary(encodeKeyboardPacket(vk, false, 0, 0));
@@ -302,6 +413,10 @@ export function createCustomButtonsRuntime({
       sendBinary(encodeMouseButtonPacket(mb, false));
     }
     heldMouseButtons.clear();
+
+    if (hadSwitcher) {
+      emitSwitcherChange();
+    }
   }
 
   return {
@@ -311,5 +426,10 @@ export function createCustomButtonsRuntime({
     releaseAllInputs,
     runMacroSequence,
     getActiveToggledModMask,
+    startOrStepSwitcher,
+    stepSwitcher,
+    commitSwitcher,
+    cancelSwitcher,
+    getActiveSwitcher,
   };
 }

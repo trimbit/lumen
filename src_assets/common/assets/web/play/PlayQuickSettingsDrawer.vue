@@ -341,7 +341,13 @@
               {{ $t('play.action_switch_ime') }}
             </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x20, 0x08)">⌘ Space</button>
-            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x09, 0x08)">⌘ Tab</button>
+            <button
+              type="button"
+              class="play-chip"
+              @click="emit('start-host-switcher', { label: '⌘ Tab', modifiers: [0x5b], vk: 0x09 })"
+            >
+              ⌘ Tab
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b, 0xa4], 0x1b, 0x0c)">
               {{ $t('play.action_force_quit') }}
             </button>
@@ -356,7 +362,13 @@
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x44, 0x08)">
               {{ $t('play.action_show_desktop') }}
             </button>
-            <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa4], 0x09, 0x04)">Alt+Tab</button>
+            <button
+              type="button"
+              class="play-chip"
+              @click="emit('start-host-switcher', { label: 'Alt+Tab', modifiers: [0xa4], vk: 0x09 })"
+            >
+              Alt+Tab
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa2, 0xa0], 0x1b, 0x03)">
               {{ $t('play.action_task_manager') }}
             </button>
@@ -967,6 +979,7 @@ const emit = defineEmits([
   'open-hud-customizer',
   'set-hud-state',
   'send-host-combo',
+  'start-host-switcher',
   'send-host-action',
   'tap-key',
   'disconnect',

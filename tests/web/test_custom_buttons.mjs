@@ -503,3 +503,53 @@ test('loadCustomButtonsState migrates unmodified v3 mobile presets to v4 while p
     assert.deepEqual(reloaded.fabPosByOrientation.landscape, { xPct: 94, yPct: 35 });
   });
 });
+
+test('built-in Alt+Tab / Cmd+Tab presets default to switcher trigger and migrate smoothly from v4', () => {
+  // sanitizeButton permits switcher only for combo buttons
+  assert.equal(
+    sanitizeButton({ type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher' }).trigger,
+    'switcher'
+  );
+  assert.equal(sanitizeButton({ type: 'key', vk: 0x09, trigger: 'switcher' }).trigger, 'tap');
+
+  const builtins = createBuiltinProfiles();
+  for (const [profileId, btnId] of [
+    ['desktop-shortcuts', 'ds-sw'],
+    ['desktop-minimal', 'dm-sw'],
+    ['mobile-office', 'mo-sw'],
+    ['desktop-windows-shortcuts', 'win-alttab'],
+    ['mobile-windows-office', 'mwin-alttab'],
+  ]) {
+    const profile = builtins.find((p) => p.id === profileId);
+    const btn = profile?.buttons.find((b) => b.id === btnId);
+    assert.equal(btn?.trigger, 'switcher', `${profileId}/${btnId} should default to switcher`);
+  }
+
+  withMockLocalStorage((map) => {
+    const v4WinDesktop = JSON.parse(
+      JSON.stringify(builtins.find((p) => p.id === 'desktop-windows-shortcuts'))
+    );
+    const altTab = v4WinDesktop.buttons.find((b) => b.id === 'win-alttab');
+    altTab.trigger = 'tap';
+    altTab.xPct = 88.5; // user repositioned it
+
+    map.set(
+      CUSTOM_BUTTONS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        builtinPresetsVersion: 4,
+        enabled: true,
+        activeProfileId: 'desktop-windows-shortcuts',
+        profiles: [v4WinDesktop],
+      })
+    );
+
+    const upgraded = loadCustomButtonsState({ isTouch: false, hostPlatform: 'windows' });
+    assert.equal(upgraded.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+    const upgradedBtn = upgraded.profiles
+      .find((p) => p.id === 'desktop-windows-shortcuts')
+      ?.buttons.find((b) => b.id === 'win-alttab');
+    assert.equal(upgradedBtn?.trigger, 'switcher');
+    assert.equal(upgradedBtn?.xPct, 88.5);
+  });
+});

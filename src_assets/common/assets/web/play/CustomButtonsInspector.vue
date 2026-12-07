@@ -295,6 +295,15 @@
               {{ $t('play.custom_trigger_toggle') }}
             </button>
             <button
+              v-if="button.type === 'combo'"
+              type="button"
+              class="cb-seg-btn"
+              :class="{ active: button.trigger === 'switcher' }"
+              @click="setTriggerMode(button, 'switcher')"
+            >
+              {{ $t('play.custom_trigger_switcher') }}
+            </button>
+            <button
               type="button"
               class="cb-seg-btn"
               :class="{ active: button.trigger === 'autotap' }"
@@ -302,6 +311,9 @@
             >
               {{ $t('play.custom_trigger_autotap') }}
             </button>
+          </div>
+          <div v-if="button.trigger === 'switcher'" class="cb-ins-hint mt-1">
+            {{ $t('play.custom_switcher_hint') }}
           </div>
         </div>
 
@@ -656,6 +668,7 @@ function changeButtonType(btn, nextType) {
   btn.type = nextType;
   if (nextType === 'key') {
     if (!btn.vk) btn.vk = 0x1b;
+    if (btn.trigger === 'switcher') btn.trigger = 'tap';
     btn.label = vkToShortLabel(btn.vk);
   } else if (nextType === 'combo') {
     if (!btn.modifiers.length) btn.modifiers = [0x5b];

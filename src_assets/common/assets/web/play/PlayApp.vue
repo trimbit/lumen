@@ -214,6 +214,7 @@
         @open-hud-customizer="openHudCustomizer"
         @set-hud-state="setHudState"
         @send-host-combo="sendMacCombo"
+        @start-host-switcher="startHostSwitcher"
         @send-host-action="sendHostAction"
         @tap-key="tapKey"
         @disconnect="disconnectStream"
@@ -1794,11 +1795,20 @@ function resetStickyMods() {
   stickyMods.shift = false;
 }
 
+function getStickyModMask() {
+  let mask = 0;
+  if (stickyMods.shift) mask |= 0x01;
+  if (stickyMods.ctrl) mask |= 0x02;
+  if (stickyMods.alt) mask |= 0x04;
+  if (stickyMods.cmd) mask |= 0x08;
+  return mask;
+}
+
 function releaseStickyModsOnly() {
   for (const [name, vk] of Object.entries(STICKY_MOD_VKS)) {
     if (stickyMods[name]) {
       stickyMods[name] = false;
-      inputHandler?.setVirtualModifier(vk, false);
+      inputHandler?.setVirtualModifier(vk, false, getStickyModMask());
     }
   }
 }
@@ -1810,15 +1820,22 @@ function releaseAllSessionInputs() {
 
 function toggleStickyMod(name, vk) {
   stickyMods[name] = !stickyMods[name];
-  inputHandler?.setVirtualModifier(vk, stickyMods[name]);
+  inputHandler?.setVirtualModifier(vk, stickyMods[name], getStickyModMask());
 }
 
 function tapKey(vk) {
-  inputHandler?.sendKeyTap(vk, 0);
+  inputHandler?.sendKeyTap(vk, getStickyModMask());
 }
 
 function sendMacCombo(modVks, keyVk, mask) {
   inputHandler?.sendKeyCombo(modVks, keyVk, mask);
+}
+
+function startHostSwitcher(spec) {
+  closeActiveDrawer(null, { restoreFocus: true });
+  nextTick(() => {
+    customOverlayRef.value?.startQuickSwitcher?.(spec);
+  });
 }
 
 function sendHostAction(action) {

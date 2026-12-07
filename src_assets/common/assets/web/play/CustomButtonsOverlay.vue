@@ -1,11 +1,12 @@
 <template>
   <div
-    v-if="visible"
+    v-if="visible || Boolean(activeSwitcher)"
     ref="rootRef"
     class="cb-layer"
     @mousedown="onLayerMouseDown"
     @contextmenu.prevent
   >
+    <template v-if="visible">
     <!-- Edit Mode Backdrop Grid (isolated below HUD & floating panels so .cb-layer needs no stacking context) -->
     <div
       v-if="editing"
@@ -61,10 +62,10 @@
 
         <!-- Runtime mode trigger indicator dots -->
         <span
-          v-if="!editing && (btn.trigger === 'toggle' || btn.trigger === 'autotap')"
+          v-if="!editing && (btn.trigger === 'toggle' || btn.trigger === 'autotap' || btn.trigger === 'switcher')"
           class="cb-dot-toggle"
           :class="{
-            active: toggledIds.has(btn.id) || autoTapTimers.has(btn.id),
+            active: toggledIds.has(btn.id) || autoTapTimers.has(btn.id) || activeSwitcher?.id === btn.id,
             autotap: btn.trigger === 'autotap',
           }"
         ></span>
@@ -251,12 +252,64 @@
       @apply-import="onApplyImport"
       @toast="(msg) => emit('toast', msg)"
     />
+    </template>
+
+    <!-- Active Hold-Modifier Switcher Control Bar (e.g. Alt+Tab / ⌘Tab) -->
+    <div
+      v-if="!editing && isStreaming && activeSwitcher"
+      ref="switcherBarRef"
+      class="cb-switcher-bar"
+      role="toolbar"
+      :aria-label="activeSwitcher.label || 'Switcher'"
+      @mousedown.prevent.stop
+      @pointerdown.stop
+      @pointerup.stop
+      @click.stop
+    >
+      <span class="cb-switcher-badge">
+        <span class="cb-switcher-dot"></span>
+        <span>{{ activeSwitcher.label || 'Alt+Tab' }}</span>
+      </span>
+      <button
+        type="button"
+        class="cb-sw-btn"
+        :title="$t('play.custom_switcher_prev')"
+        @pointerdown.prevent.stop="onSwitcherStep(-1)"
+      >
+        <ChevronLeft :size="15" />
+      </button>
+      <button
+        type="button"
+        class="cb-sw-btn"
+        :title="$t('play.custom_switcher_next')"
+        @pointerdown.prevent.stop="onSwitcherStep(1)"
+      >
+        <ChevronRight :size="15" />
+      </button>
+      <button
+        type="button"
+        class="cb-sw-btn cb-sw-btn-confirm"
+        :title="$t('play.custom_switcher_confirm')"
+        @pointerdown.prevent.stop="onSwitcherConfirm"
+      >
+        <Check :size="14" />
+        <span>{{ $t('play.custom_switcher_confirm') }}</span>
+      </button>
+      <button
+        type="button"
+        class="cb-sw-btn cb-sw-btn-cancel"
+        :title="$t('play.custom_switcher_cancel')"
+        @pointerdown.prevent.stop="onSwitcherCancel"
+      >
+        <X :size="14" />
+      </button>
+    </div>
   </div>
 </template>
 
 <script setup>
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { EyeOff, Layers, Lock, Move } from 'lucide-vue-next';
+import { Check, ChevronLeft, ChevronRight, EyeOff, Layers, Lock, Move, X } from 'lucide-vue-next';
 import './custom_buttons_ui.css';
 import CustomButtonsToolbar from './CustomButtonsToolbar.vue';
 import CustomButtonsProfilePanel from './CustomButtonsProfilePanel.vue';
@@ -883,6 +936,7 @@ function clearSelection() {
 function isButtonActiveVisual(btn) {
   if (toggledIds.has(btn.id)) return true;
   if (autoTapTimers.has(btn.id)) return true;
+  if (activeSwitcher.value?.id === btn.id) return true;
   if (btn.type === 'action' && btn.action === 'soft_keyboard' && props.softKeyboardOpen) return true;
   return false;
 }
@@ -925,6 +979,19 @@ function vibrateTap() {
   }
 }
 
+const switcherBarRef = ref(null);
+const activeSwitcher = ref(null);
+let switcherOutsidePointer = null;
+let switcherAutoCommitTimer = null;
+
+function clearSwitcherAutoCommit() {
+  if (switcherAutoCommitTimer) {
+    clearTimeout(switcherAutoCommitTimer);
+    switcherAutoCommitTimer = null;
+  }
+  switcherOutsidePointer = null;
+}
+
 const runtimeDispatcher = createCustomButtonsRuntime({
   getSession: () => props.session,
   getActiveButtons: () => activeButtons.value,
@@ -933,7 +1000,43 @@ const runtimeDispatcher = createCustomButtonsRuntime({
   vibrate: vibrateTap,
   toggledIds,
   autoTapTimers,
+  onSwitcherChange: (next) => {
+    activeSwitcher.value = next;
+    if (!next) {
+      clearSwitcherAutoCommit();
+    }
+  },
 });
+
+function onSwitcherStep(direction) {
+  clearSwitcherAutoCommit();
+  vibrateTap();
+  runtimeDispatcher.stepSwitcher(direction);
+}
+
+function onSwitcherConfirm() {
+  clearSwitcherAutoCommit();
+  vibrateTap();
+  runtimeDispatcher.commitSwitcher();
+}
+
+function onSwitcherCancel() {
+  clearSwitcherAutoCommit();
+  vibrateTap();
+  runtimeDispatcher.cancelSwitcher();
+}
+
+function startQuickSwitcher(spec) {
+  if (!props.isStreaming || props.editing) return false;
+  clearSwitcherAutoCommit();
+  vibrateTap();
+  return runtimeDispatcher.startOrStepSwitcher({
+    id: spec?.id || 'quick-switcher',
+    label: spec?.label || 'Alt+Tab',
+    modifiers: spec?.modifiers || [0xa4],
+    vk: spec?.vk || 0x09,
+  });
+}
 
 function fireSinglePulse(btn) {
   runtimeDispatcher.fireSinglePulse(btn);
@@ -958,6 +1061,7 @@ function clearRuntimeDrag(pointerId) {
 
 function releaseAllVirtualInputs() {
   clearRightHold();
+  clearSwitcherAutoCommit();
   for (const [, rd] of runtimeDrags.entries()) {
     if (rd.holdTimer) clearTimeout(rd.holdTimer);
   }
@@ -1886,7 +1990,23 @@ function isEditableEl(el) {
 }
 
 function onEditKeyDown(e) {
-  if (!props.editing) return;
+  if (!props.editing) {
+    if (activeSwitcher.value && !isEditableEl(e.target)) {
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onSwitcherCancel();
+        return;
+      }
+      if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onSwitcherConfirm();
+        return;
+      }
+    }
+    return;
+  }
   if (isEditableEl(e.target)) return;
 
   e.preventDefault();
@@ -1956,7 +2076,41 @@ function onWindowPointerMove(e) {
   }
 }
 
+function onWindowPointerDownCapture(e) {
+  if (props.editing || !activeSwitcher.value) return;
+  const target = e.target;
+  if (
+    target instanceof Element &&
+    (switcherBarRef.value?.contains(target) || target.closest('.cb-btn'))
+  ) {
+    switcherOutsidePointer = null;
+    return;
+  }
+  switcherOutsidePointer = {
+    id: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+  };
+}
+
 function onWindowPointerUp(e) {
+  if (
+    !props.editing &&
+    activeSwitcher.value &&
+    switcherOutsidePointer &&
+    switcherOutsidePointer.id === e.pointerId
+  ) {
+    const dx = e.clientX - switcherOutsidePointer.x;
+    const dy = e.clientY - switcherOutsidePointer.y;
+    switcherOutsidePointer = null;
+    if (e.type === 'pointerup' && Math.hypot(dx, dy) < 12) {
+      clearSwitcherAutoCommit();
+      switcherAutoCommitTimer = setTimeout(() => {
+        switcherAutoCommitTimer = null;
+        runtimeDispatcher.commitSwitcher();
+      }, 45);
+    }
+  }
   if (panelDragSession && panelDragSession.pointerId === e.pointerId) {
     finishPanelDrag(e);
     return;
@@ -1978,6 +2132,7 @@ onMounted(() => {
   updateMeasuredViewport();
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
+  window.addEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
   window.addEventListener('pointercancel', onWindowPointerUp);
@@ -1991,10 +2146,12 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearFabLongPress();
   clearRightHold();
+  clearSwitcherAutoCommit();
   finishPanelDrag();
   clearTimeout(suppressClickTimer);
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
+  window.removeEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerup', onWindowPointerUp);
   window.removeEventListener('pointercancel', onWindowPointerUp);
@@ -2036,6 +2193,7 @@ defineExpose({
   releaseAllVirtualInputs,
   openProfileManager,
   openTransferDialog,
+  startQuickSwitcher,
 });
 </script>
 
@@ -2328,6 +2486,86 @@ defineExpose({
   font-variant-numeric: tabular-nums;
 }
 
+/* Active Hold-Modifier Switcher Bar (Alt+Tab / ⌘Tab) */
+.cb-switcher-bar {
+  position: fixed;
+  left: 50%;
+  bottom: max(20px, calc(env(safe-area-inset-bottom) + 14px));
+  transform: translateX(-50%);
+  pointer-events: auto;
+  touch-action: none;
+  z-index: var(--play-z-fab);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-radius: var(--play-radius-pill);
+  border: 1px solid var(--play-accent-border);
+  background: var(--play-surface-bar);
+  color: var(--play-text);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
+  box-shadow: var(--play-shadow-bar);
+}
+
+.cb-switcher-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--play-text);
+  white-space: nowrap;
+}
+
+.cb-switcher-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--play-accent-fg);
+  box-shadow: 0 0 8px var(--play-accent-fg);
+}
+
+.cb-sw-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--play-radius-pill);
+  border: 1px solid var(--play-border-strong);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--play-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.cb-sw-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.cb-sw-btn:active {
+  transform: scale(0.95);
+}
+
+.cb-sw-btn-confirm {
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
+  padding: 0 11px;
+}
+
+.cb-sw-btn-cancel {
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
 @media (max-width: 768px), (pointer: coarse) {
   .cb-resize-handle {
     width: 22px;
@@ -2341,6 +2579,17 @@ defineExpose({
     height: 36px;
     padding: 0 10px;
     font-size: 12px;
+  }
+
+  .cb-sw-btn {
+    min-width: 36px;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  .cb-sw-btn-confirm {
+    padding: 0 13px;
   }
 }
 </style>

@@ -356,7 +356,7 @@
       v-if="supportsTriggerMode(singleSelectedButton.type)"
       type="button"
       class="cb-tbtn"
-      :class="{ active: singleSelectedButton.trigger === 'toggle' || singleSelectedButton.trigger === 'autotap' }"
+      :class="{ active: singleSelectedButton.trigger === 'toggle' || singleSelectedButton.trigger === 'autotap' || singleSelectedButton.trigger === 'switcher' }"
       @click="emit('cycle-trigger-mode', singleSelectedButton)"
       :title="$t('play.custom_trigger_mode')"
     >
@@ -639,6 +639,7 @@ function triggerModeLabel(trigger) {
   if (trigger === 'hold') return t('play.custom_trigger_hold');
   if (trigger === 'toggle') return t('play.custom_trigger_toggle');
   if (trigger === 'autotap') return t('play.custom_trigger_autotap');
+  if (trigger === 'switcher') return t('play.custom_trigger_switcher');
   return t('play.custom_trigger_tap');
 }
 

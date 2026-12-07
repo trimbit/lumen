@@ -863,6 +863,7 @@ export function supportsTriggerMode(type) {
 export function getAllowedTriggerModes(type) {
   if (type === 'scroll') return ['tap', 'hold', 'autotap'];
   if (type === 'macro') return ['tap', 'autotap'];
+  if (type === 'combo') return ['tap', 'hold', 'toggle', 'autotap', 'switcher'];
   return ['tap', 'hold', 'toggle', 'autotap'];
 }
 
