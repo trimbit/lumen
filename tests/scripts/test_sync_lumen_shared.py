@@ -398,6 +398,96 @@ class SyncLumenSharedTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("--dry-run", proc.stderr)
 
+    def test_check_mac_only_works_without_win_repo_and_detects_mac_drifts(self) -> None:
+        # First sync so Mac lockfile is generated, then delete Win repo completely.
+        self.assertEqual(
+            self._run_cli(
+                "--sync",
+                "--mac-repo",
+                str(self.mac_repo),
+                "--win-repo",
+                str(self.win_repo),
+            )[0],
+            0,
+        )
+        import shutil
+
+        shutil.rmtree(self.win_repo)
+        self.assertFalse(self.win_repo.exists())
+
+        # Passes cleanly without a Win repo present.
+        code_ok, out_ok, err_ok = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertEqual(code_ok, 0, msg=out_ok + err_ok)
+        self.assertIn("CHECK OK", out_ok)
+        self.assertIn("mac-only", out_ok)
+
+        # Editing non-play keys in Mac locale does not trigger false drift.
+        mac_en_path = self.mac_repo / "src_assets/common/assets/web/public/assets/locale/en.json"
+        mac_en = json.loads(mac_en_path.read_text("utf-8"))
+        mac_en["config"]["mac_only_option"] = "changed-on-mac-only"
+        _write_json(mac_en_path, mac_en)
+        code_nonplay, out_nonplay, _ = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertEqual(code_nonplay, 0, msg=out_nonplay)
+
+        # Drift 1: exact file changed on Mac.
+        audio_mac = self.mac_repo / "src/audio_silence_gate.h"
+        orig_audio = audio_mac.read_bytes()
+        _write_text(audio_mac, "// modified on mac\n")
+        code_d1, out_d1, _ = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertNotEqual(code_d1, 0)
+        self.assertIn("MAC LOCK DRIFT", out_d1)
+        self.assertIn("src/audio_silence_gate.h", out_d1)
+        audio_mac.write_bytes(orig_audio)
+
+        # Drift 2: rewrite file changed on Mac.
+        web_test_mac = self.mac_repo / "tests/web/test_cursor_controller.mjs"
+        orig_test = web_test_mac.read_bytes()
+        _write_text(web_test_mac, "// modified test\n")
+        code_d2, out_d2, _ = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertNotEqual(code_d2, 0)
+        self.assertIn("MAC LOCK DRIFT", out_d2)
+        self.assertIn("tests/web/test_cursor_controller.mjs", out_d2)
+        web_test_mac.write_bytes(orig_test)
+
+        # Drift 3: play.* locale key changed on Mac.
+        mac_en["play"]["connect"] = "Changed Connect"
+        _write_json(mac_en_path, mac_en)
+        code_d3, out_d3, _ = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertNotEqual(code_d3, 0)
+        self.assertIn("MAC LOCALE LOCK DRIFT", out_d3)
+        mac_en["play"]["connect"] = "Connect"
+        _write_json(mac_en_path, mac_en)
+
+        # Missing Mac lockfile fails cleanly.
+        (self.mac_repo / sync_mod.LOCK_FILENAME).unlink()
+        code_missing, out_missing, _ = self._run_cli(
+            "--check-mac-only",
+            "--mac-repo",
+            str(self.mac_repo),
+        )
+        self.assertNotEqual(code_missing, 0)
+        self.assertIn("LOCK MISSING", out_missing)
+
 
 if __name__ == "__main__":
     unittest.main()

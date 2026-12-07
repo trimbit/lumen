@@ -13,7 +13,8 @@ import os
 import subprocess
 
 project_name = 'Sunshine'
-project_owner = 'LizardByte'
+copyright_holder = 'Lumen Contributors'
+msgid_bugs_address = 'https://github.com/trimbit/lumen/issues'
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 root_dir = os.path.dirname(script_dir)
@@ -68,8 +69,8 @@ def x_extract():
         '--boost',
         '--from-code=utf-8',
         '-F',
-        f'--msgid-bugs-address=github.com/{project_owner.lower()}/{project_name.lower()}',
-        f'--copyright-holder={project_owner}',
+        f'--msgid-bugs-address={msgid_bugs_address}',
+        f'--copyright-holder={copyright_holder}',
         f'--package-name={project_name}',
         '--package-version=v0'
     ]

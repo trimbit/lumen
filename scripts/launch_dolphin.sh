@@ -4,10 +4,11 @@
 open -a Dolphin
 sleep 3
 
-# Read virtual display ID written by Sunshine
+# Read virtual display ID written by Lumen
+VD_ID_FILE="$HOME/.config/sunshine/sunshine_vd_id"
 VD_ID=""
-if [ -f /tmp/sunshine_vd_id ]; then
-    VD_ID=$(cat /tmp/sunshine_vd_id)
+if [ -f "$VD_ID_FILE" ]; then
+    VD_ID=$(cat "$VD_ID_FILE")
 fi
 
 if [ -z "$VD_ID" ] || [ "$VD_ID" = "0" ]; then
@@ -16,15 +17,14 @@ if [ -z "$VD_ID" ] || [ "$VD_ID" = "0" ]; then
 fi
 
 # Get the virtual display's origin coordinates
-SCRIPT_DIR="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")"
-GET_ORIGIN="$HOME/.local/share/lumen/get_display_origin"
+GET_ORIGIN="$HOME/.local/share/lumen/Lumen.app/Contents/MacOS/get_display_origin"
 
 if [ ! -x "$GET_ORIGIN" ]; then
     echo "get_display_origin not found at $GET_ORIGIN"
     exit 0
 fi
 
-BOUNDS=$($GET_ORIGIN "$VD_ID")
+BOUNDS=$("$GET_ORIGIN" "$VD_ID")
 X=$(echo "$BOUNDS" | awk '{print $1}')
 Y=$(echo "$BOUNDS" | awk '{print $2}')
 

@@ -44,10 +44,9 @@ fi
 echo "== Legacy Sunshine/Lumen ICC profiles =="
 echo "(selector: filename prefix 'Sunshine Virtual Display-'; nothing else matches;"
 echo " listing needs no sudo. Backup/deletion below will ask for sudo.)"
-PROFILES=( )
-while IFS= read -r f; do
-  PROFILES+=("$f")
-done < <(ls "$PROFILE_DIR"/Sunshine* 2>/dev/null || true)
+shopt -s nullglob
+PROFILES=("$PROFILE_DIR"/Sunshine*)
+shopt -u nullglob
 
 if [ "${#PROFILES[@]}" -eq 0 ]; then
   echo "No Sunshine profiles found. Nothing to clean."
@@ -80,7 +79,7 @@ else
 fi
 for f in "${PROFILES[@]}"; do
   echo "Deleting: $f"
-  sudo rm -f "$f"
+  sudo rm -f -- "$f"
 done
 echo "Done. The stable identity (serial 0x4C554E01) re-creates its single profile on next connect."
 

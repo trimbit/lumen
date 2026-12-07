@@ -39,6 +39,11 @@ if [ ! -x "$VD_HELPER" ]; then
   exit 1
 fi
 
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lumen-vd-verify.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+VD_STDOUT="$TMP_DIR/vd_verify.stdout"
+VD_STDERR="$TMP_DIR/vd_verify.stderr"
+
 count_devices() {
   # "n/a" when sudo is unavailable; callers compare numerically only when both
   # ends are numbers.
@@ -50,7 +55,11 @@ count_devices() {
 }
 
 count_profiles() {
-  ls "$PROFILE_DIR"/Sunshine* 2>/dev/null | wc -l | tr -d ' '
+  local matches=()
+  shopt -s nullglob
+  matches=("$PROFILE_DIR"/Sunshine*)
+  shopt -u nullglob
+  echo "${#matches[@]}"
 }
 
 # hidpi_product <logical_w> <logical_h> <backing_w> <backing_h>
@@ -77,12 +86,12 @@ run_once() {
   # Keep stdin open ~3s so vd_helper stays alive, validates, then exits on
   # stdin EOF by itself. No kill needed.
   sleep 3 | "$VD_HELPER" "$sw" "$sh" "$fps" "$lw" "$lh" "$bw" "$bh" "$product" \
-    >/tmp/vd_verify.stdout 2>/tmp/vd_verify.stderr || true
+    >"$VD_STDOUT" 2>"$VD_STDERR" || true
   icc_after="$(count_profiles)"
-  if grep -q "FOUND in active list" /tmp/vd_verify.stderr; then valid="yes"; else valid="NO"; fi
-  vendor="$(grep -o "vendor=0x[0-9A-F]*" /tmp/vd_verify.stderr | head -1 | cut -d= -f2)"
-  prod="$(grep -o "product=0x[0-9A-F]*" /tmp/vd_verify.stderr | head -1 | cut -d= -f2)"
-  serial="$(grep -o "serial=0x[0-9A-F]*" /tmp/vd_verify.stderr | head -1 | cut -d= -f2)"
+  if grep -q "FOUND in active list" "$VD_STDERR"; then valid="yes"; else valid="NO"; fi
+  vendor="$(grep -o "vendor=0x[0-9A-F]*" "$VD_STDERR" | head -1 | cut -d= -f2)"
+  prod="$(grep -o "product=0x[0-9A-F]*" "$VD_STDERR" | head -1 | cut -d= -f2)"
+  serial="$(grep -o "serial=0x[0-9A-F]*" "$VD_STDERR" | head -1 | cut -d= -f2)"
   new_icc="no"; [ "$icc_after" -gt "$icc_before" ] && new_icc="+1"
   printf '%-14s | %-7s | %-8s | %-12s | %-10s | %-5s | %s\n' \
     "$label" "${sw}x${sh}@${fps}" "$vendor" "$prod" "$serial" "$valid" "$new_icc"
@@ -158,13 +167,14 @@ echo "Each iteration holds the display ~3s (stdin pipe lifetime), then exits."
 FAIL=0
 for i in $(seq 1 "$ITERATIONS"); do
   sleep 3 | "$VD_HELPER" 1920 1080 60 1920 1080 1920 1080 "$PRODUCT_ID" \
-    >/tmp/vd_verify.stdout 2>/tmp/vd_verify.stderr || true
-  if ! grep -q "FOUND in active list" /tmp/vd_verify.stderr; then
-    echo "[$i] WARNING: display did not validate; see /tmp/vd_verify.stderr" >&2
+    >"$VD_STDOUT" 2>"$VD_STDERR" || true
+  if ! grep -q "FOUND in active list" "$VD_STDERR"; then
+    echo "[$i] WARNING: display did not validate (vd_helper stderr below):" >&2
+    sed "s/^/[$i] /" "$VD_STDERR" >&2
     FAIL=$((FAIL + 1))
   fi
-  grep -o "Identity descriptor:.*" /tmp/vd_verify.stderr | head -1 | sed "s/^/[$i] /"
-  grep -o "Identity live:.*" /tmp/vd_verify.stderr | head -1 | sed "s/^/[$i] /"
+  grep -o "Identity descriptor:.*" "$VD_STDERR" | head -1 | sed "s/^/[$i] /"
+  grep -o "Identity live:.*" "$VD_STDERR" | head -1 | sed "s/^/[$i] /"
   sleep 0.5
 done
 

@@ -1,7 +1,5 @@
 ---
-# This file is centrally managed in https://github.com/<organization>/.github/
-# Don't make changes to this file in this repo as they will be overwritten with changes made to the same file in
-# the above-mentioned repo.
+# C/C++/Objective-C++ formatting configuration for Lumen (https://github.com/trimbit/lumen)
 
 # Generated from CLion C/C++ Code Style settings
 BasedOnStyle: LLVM

@@ -8,6 +8,7 @@ Usage:
   python3 scripts/sync_lumen_shared.py --diff-win [--win-repo PATH]
   python3 scripts/sync_lumen_shared.py --sync [--dry-run] [--win-repo PATH]
   python3 scripts/sync_lumen_shared.py --check [--win-repo PATH]
+  python3 scripts/sync_lumen_shared.py --check-mac-only
 """
 
 from __future__ import annotations
@@ -421,6 +422,129 @@ def _describe_dict_diff(mac_dict: dict[str, Any], win_dict: dict[str, Any]) -> s
     return "; ".join(parts) if parts else "content differs"
 
 
+def _load_and_validate_mac_lock(
+    mac_repo: Path,
+    manifest: Sequence[SyncEntry],
+    issues: list[str],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], bytes | None]:
+    mac_lock_path = mac_repo / LOCK_FILENAME
+    lock_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    mac_lock_raw: bytes | None = None
+
+    if not mac_lock_path.is_file():
+        issues.append(f"[LOCK MISSING] Mac lockfile missing: {LOCK_FILENAME}")
+        return lock_by_key, mac_lock_raw
+
+    mac_lock_raw = mac_lock_path.read_bytes()
+    try:
+        lock_doc = json.loads(mac_lock_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        issues.append(f"[LOCK INVALID] Mac lockfile is not valid JSON: {exc}")
+        return lock_by_key, mac_lock_raw
+
+    if isinstance(lock_doc, dict):
+        if lock_doc.get("schema_version") != SCHEMA_VERSION:
+            issues.append(
+                f"[LOCK SCHEMA] Expected schema_version={SCHEMA_VERSION}, "
+                f"got {lock_doc.get('schema_version')!r}"
+            )
+        raw_entries = lock_doc.get("entries")
+        if not isinstance(raw_entries, list):
+            issues.append("[LOCK INVALID] 'entries' must be a list")
+        else:
+            for item in raw_entries:
+                if isinstance(item, dict) and "mac_path" in item and "win_path" in item:
+                    lock_by_key[(str(item["mac_path"]), str(item["win_path"]))] = item
+            manifest_keys = {(e.mac_path, e.win_path) for e in manifest}
+            extra_lock_keys = sorted(set(lock_by_key.keys()) - manifest_keys)
+            for m_path, w_path in extra_lock_keys:
+                issues.append(
+                    f"[LOCK STALE] Entry in lockfile is not in manifest: {m_path} -> {w_path}"
+                )
+    else:
+        issues.append("[LOCK INVALID] Root of lockfile must be a JSON object")
+
+    return lock_by_key, mac_lock_raw
+
+
+def run_check_mac_only(
+    mac_repo: Path,
+    manifest: Sequence[SyncEntry] = DEFAULT_MANIFEST,
+) -> int:
+    validate_manifest(manifest)
+    if not mac_repo.is_dir():
+        raise SyncError(f"Mac repository directory does not exist: {mac_repo}")
+
+    issues: list[str] = []
+    lock_by_key, _ = _load_and_validate_mac_lock(mac_repo, manifest, issues)
+
+    for entry in manifest:
+        mac_file = mac_repo / entry.mac_path
+        lock_item = lock_by_key.get((entry.mac_path, entry.win_path))
+
+        if lock_item is None:
+            issues.append(f"[LOCK MISSING ENTRY] {entry.mac_path} -> {entry.win_path}")
+        elif lock_item.get("mode") != entry.mode:
+            issues.append(
+                f"[LOCK MODE MISMATCH] {entry.mac_path}: manifest={entry.mode}, "
+                f"lock={lock_item.get('mode')!r}"
+            )
+
+        if not mac_file.is_file():
+            issues.append(f"[MAC MISSING] {entry.mac_path}")
+            continue
+
+        if entry.mode == "exact":
+            mac_sha = sha256_bytes(mac_file.read_bytes())
+            if lock_item is not None:
+                lock_sha = lock_item.get("sha256")
+                if mac_sha != lock_sha:
+                    issues.append(
+                        f"[MAC LOCK DRIFT] {entry.mac_path} changed since last sync "
+                        f"(mac={mac_sha[:12]}, lock={str(lock_sha)[:12]})"
+                    )
+
+        elif entry.mode == "rewrite":
+            mac_raw = mac_file.read_bytes()
+            mac_sha = sha256_bytes(mac_raw)
+            if lock_item is not None:
+                if mac_sha != lock_item.get("mac_sha256"):
+                    issues.append(
+                        f"[MAC LOCK DRIFT] {entry.mac_path} changed since last sync "
+                        f"(mac={mac_sha[:12]}, lock={str(lock_item.get('mac_sha256'))[:12]})"
+                    )
+
+        elif entry.mode == "locale_merge":
+            assert entry.json_key is not None
+            try:
+                mac_data = load_json_dict(mac_file, f"Mac locale {entry.mac_path}")
+                mac_sub = extract_json_subtree(mac_data, entry.json_key, f"Mac locale {entry.mac_path}")
+            except SyncError as exc:
+                issues.append(f"[MAC LOCALE INVALID] {exc}")
+                continue
+
+            mac_play_sha = sha256_canonical_json(mac_sub)
+            if lock_item is not None:
+                lock_play_sha = lock_item.get("play_sha256")
+                if mac_play_sha != lock_play_sha:
+                    issues.append(
+                        f"[MAC LOCALE LOCK DRIFT] {entry.mac_path} ({entry.json_key}.*) changed "
+                        f"(mac={mac_play_sha[:12]}, lock={str(lock_play_sha)[:12]})"
+                    )
+
+    if issues:
+        print(f"CHECK FAILED: {len(issues)} issue(s) found:")
+        for issue in issues:
+            print(f"  - {issue}")
+        return 1
+
+    print(
+        f"CHECK OK: {len(manifest)} shared Mac entries match {LOCK_FILENAME} "
+        "(mac-only mode)."
+    )
+    return 0
+
+
 def run_check(
     mac_repo: Path,
     win_repo: Path,
@@ -430,43 +554,8 @@ def run_check(
     _ensure_repos_exist(mac_repo, win_repo)
 
     issues: list[str] = []
-    mac_lock_path = mac_repo / LOCK_FILENAME
     win_lock_path = win_repo / LOCK_FILENAME
-
-    lock_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    mac_lock_raw: bytes | None = None
-
-    if not mac_lock_path.is_file():
-        issues.append(f"[LOCK MISSING] Mac lockfile missing: {LOCK_FILENAME}")
-    else:
-        mac_lock_raw = mac_lock_path.read_bytes()
-        try:
-            lock_doc = json.loads(mac_lock_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            issues.append(f"[LOCK INVALID] Mac lockfile is not valid JSON: {exc}")
-            lock_doc = None
-
-        if isinstance(lock_doc, dict):
-            if lock_doc.get("schema_version") != SCHEMA_VERSION:
-                issues.append(
-                    f"[LOCK SCHEMA] Expected schema_version={SCHEMA_VERSION}, "
-                    f"got {lock_doc.get('schema_version')!r}"
-                )
-            raw_entries = lock_doc.get("entries")
-            if not isinstance(raw_entries, list):
-                issues.append("[LOCK INVALID] 'entries' must be a list")
-            else:
-                for item in raw_entries:
-                    if isinstance(item, dict) and "mac_path" in item and "win_path" in item:
-                        lock_by_key[(str(item["mac_path"]), str(item["win_path"]))] = item
-                manifest_keys = {(e.mac_path, e.win_path) for e in manifest}
-                extra_lock_keys = sorted(set(lock_by_key.keys()) - manifest_keys)
-                for m_path, w_path in extra_lock_keys:
-                    issues.append(
-                        f"[LOCK STALE] Entry in lockfile is not in manifest: {m_path} -> {w_path}"
-                    )
-        elif lock_doc is not None:
-            issues.append("[LOCK INVALID] Root of lockfile must be a JSON object")
+    lock_by_key, mac_lock_raw = _load_and_validate_mac_lock(mac_repo, manifest, issues)
 
     if not win_lock_path.is_file():
         issues.append(f"[LOCK MISSING] Win lockfile missing: {LOCK_FILENAME}")
@@ -688,6 +777,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Read-only check of Mac source, Win target, and lockfile consistency.",
     )
     action.add_argument(
+        "--check-mac-only",
+        action="store_true",
+        help="Read-only check of Mac source files against Mac lockfile (no Win repo required).",
+    )
+    action.add_argument(
         "--diff-win",
         action="store_true",
         help="Read-only unified diff between current Win files and expected Mac sync output.",
@@ -727,6 +821,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_sync(mac_repo, win_repo, dry_run=args.dry_run)
         if args.check:
             return run_check(mac_repo, win_repo)
+        if args.check_mac_only:
+            return run_check_mac_only(mac_repo)
         if args.diff_win:
             return run_diff_win(mac_repo, win_repo)
     except SyncError as exc:

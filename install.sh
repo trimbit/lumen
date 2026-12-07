@@ -119,11 +119,9 @@ MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 [ "$MACOS_MAJOR" -ge 14 ] || error "Lumen requires macOS 14 or later."
 [ "$(uname -m)" = "arm64" ] || error "Lumen requires Apple Silicon."
 command -v brew >/dev/null || error "Homebrew is required. Install it before deploying Lumen."
-command -v cmake >/dev/null || error "cmake is required."
-command -v node >/dev/null || error "node is required."
 
 INSTALLED_FORMULAE="$(brew list --formula -1 2>/dev/null || true)"
-DEPS=(cmake boost pkg-config openssl@3 opus llvm doxygen graphviz node icu4c@78 miniupnpc)
+DEPS=(cmake boost pkg-config openssl@3 opus node miniupnpc)
 MISSING_DEPS=()
 for dep in "${DEPS[@]}"; do
     if printf '%s\n' "$INSTALLED_FORMULAE" | grep -qx "$dep"; then
@@ -135,6 +133,8 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
     info "Installing missing dependencies: ${MISSING_DEPS[*]}"
     brew install "${MISSING_DEPS[@]}"
 fi
+command -v cmake >/dev/null || error "cmake is required."
+command -v node >/dev/null || error "node is required."
 ok "All Homebrew dependencies present"
 
 BUILD_ARGS=()
@@ -218,6 +218,17 @@ if [[ "$AVAILABLE_IDENTITIES" == *"\"$SIGNING_IDENTITY\""* ]]; then
     ok "Signed staged app with persistent identity: $SIGNING_IDENTITY"
 else
     warn "Persistent identity '$SIGNING_IDENTITY' not found; using an ad-hoc signature"
+    cat <<EOF
+  Note: Ad-hoc signatures change on every rebuild, which resets macOS TCC
+  permissions (Screen Recording, Accessibility, System Audio, Microphone).
+  To keep permissions intact across upgrades, create a persistent self-signed
+  Code Signing certificate:
+    1. Open Keychain Access -> Certificate Assistant -> Create a Certificate...
+    2. Name: '$SIGNING_IDENTITY' (or set LUMEN_SIGNING_IDENTITY="<Cert Name>")
+    3. Identity Type: Self Signed Root
+    4. Certificate Type: Code Signing
+    5. Re-run: ./install.sh --deploy
+EOF
     if [ "$AMFI_OFF" = true ]; then
         codesign --force --deep --sign - --entitlements "$STAGED_ENTITLEMENTS" "$STAGED_APP"
     else
@@ -282,7 +293,7 @@ write_default_config() {
 audio_sink = system
 max_bitrate = 80000
 virtual_display = enabled
-upnp = enabled
+upnp = disabled
 CONF
     mv "$temporary" "$destination"
 }
