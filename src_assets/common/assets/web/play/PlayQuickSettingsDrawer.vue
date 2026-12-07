@@ -550,27 +550,22 @@
             </button>
           </div>
         </div>
-        <div class="play-drawer-chips mt-2">
-          <button
-            type="button"
-            class="play-chip"
-            :class="{ active: hudConfig.edgeDockIcon !== false }"
-            @click="hudConfig.edgeDockIcon = hudConfig.edgeDockIcon === false"
-          >
-            {{ $t('play.hud_edge_dock') }}
-          </button>
-          <button
-            type="button"
-            class="play-chip"
-            :class="{ active: Boolean(hudConfig.edgeAutoHide) }"
-            :title="$t('play.hud_edge_auto_hide_hint')"
-            @click="hudConfig.edgeAutoHide = !hudConfig.edgeAutoHide"
-          >
-            {{ $t('play.hud_edge_auto_hide') }}
-          </button>
-        </div>
-        <div v-if="hudConfig.edgeAutoHide" class="play-drawer-hint mt-1">
-          {{ $t('play.hud_edge_auto_hide_hint') }}
+        <div class="play-drawer-row mt-2">
+          <span>{{ $t('play.hud_edge_mode') }}</span>
+          <div class="play-qs-mini-group" role="radiogroup" :aria-label="$t('play.hud_edge_mode')">
+            <button
+              v-for="mode in HUD_EDGE_MODE_OPTIONS"
+              :key="mode.id"
+              type="button"
+              role="radio"
+              :aria-checked="edgeMode === mode.id"
+              class="play-qs-mini-chip"
+              :class="{ active: edgeMode === mode.id }"
+              @click="setHudEdgeMode(hudConfig, mode.id)"
+            >
+              {{ $t(mode.i18nKey) }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -874,6 +869,7 @@ import PlayDrawer from './PlayDrawer.vue';
 import {
   HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
+  HUD_EDGE_MODE_OPTIONS,
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
   HUD_OPACITY_STEP,
@@ -890,9 +886,11 @@ import {
   PANEL_OPACITY_STEP,
   PLAY_ACCENT_THEMES,
   applyHudPreset,
+  getHudEdgeMode,
   moveHudButton,
   moveHudButtonToIndex,
   resolveAccentHex,
+  setHudEdgeMode,
 } from './hud_config.js';
 import {
   BITRATE_MAX_MBPS,
@@ -1035,6 +1033,8 @@ function onConfirmSleepHost() {
 /* ---------- Embedded HUD Customization Helpers ---------- */
 
 const activeAccentHex = computed(() => resolveAccentHex(props.hudConfig));
+
+const edgeMode = computed(() => getHudEdgeMode(props.hudConfig));
 
 const enabledButtonCount = computed(() =>
   props.hudConfig.buttonOrder.filter((id) => Boolean(props.hudConfig.visibleButtons[id])).length

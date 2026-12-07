@@ -23,6 +23,38 @@ export const PANEL_BLUR_STEP = 2;
 
 export const HUD_AUTO_HIDE_OPTIONS = [0, 5, 10, 15];
 
+export const HUD_EDGE_MODE_OPTIONS = [
+  { id: 'off', i18nKey: 'play.off' },
+  { id: 'icon', i18nKey: 'play.hud_edge_mode_icon' },
+  { id: 'autohide', i18nKey: 'play.hud_edge_mode_autohide' },
+];
+
+export function getHudEdgeMode(config) {
+  if (!config || typeof config !== 'object') return 'icon';
+  if (config.edgeAutoHide) return 'autohide';
+  return config.edgeDockIcon !== false ? 'icon' : 'off';
+}
+
+export function setHudEdgeMode(config, mode) {
+  if (!config || typeof config !== 'object') return false;
+  if (mode === 'off') {
+    config.edgeDockIcon = false;
+    config.edgeAutoHide = false;
+    return true;
+  }
+  if (mode === 'icon') {
+    config.edgeDockIcon = true;
+    config.edgeAutoHide = false;
+    return true;
+  }
+  if (mode === 'autohide') {
+    config.edgeDockIcon = false;
+    config.edgeAutoHide = true;
+    return true;
+  }
+  return false;
+}
+
 export const PLAY_ACCENT_THEMES = [
   { id: 'violet', i18nKey: 'play.theme_accent_violet', hex: '#7c5cff' },
   { id: 'amber', i18nKey: 'play.theme_accent_amber', hex: '#e59a3a' },
@@ -391,7 +423,12 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
       typeof raw.autoHideSec === 'number' && HUD_AUTO_HIDE_OPTIONS.includes(raw.autoHideSec)
         ? raw.autoHideSec
         : defaults.autoHideSec,
-    edgeDockIcon: typeof raw.edgeDockIcon === 'boolean' ? raw.edgeDockIcon : defaults.edgeDockIcon,
+    edgeDockIcon:
+      (typeof raw.edgeAutoHide === 'boolean' ? raw.edgeAutoHide : defaults.edgeAutoHide)
+        ? false
+        : typeof raw.edgeDockIcon === 'boolean'
+          ? raw.edgeDockIcon
+          : defaults.edgeDockIcon,
     edgeAutoHide: typeof raw.edgeAutoHide === 'boolean' ? raw.edgeAutoHide : defaults.edgeAutoHide,
     stats: { ...defaults.stats },
     buttonOrder: [],
@@ -464,9 +501,9 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
   target.showGrip = next.showGrip;
   target.showStatusDot = next.showStatusDot;
   target.showBitrateTarget = next.showBitrateTarget;
-  target.edgeDockIcon = next.edgeDockIcon;
   if (includeTheme) {
     target.autoHideSec = next.autoHideSec;
+    target.edgeDockIcon = next.edgeDockIcon;
     target.edgeAutoHide = next.edgeAutoHide;
     target.backdropBlur = next.backdropBlur;
     target.panelOpacity = next.panelOpacity;

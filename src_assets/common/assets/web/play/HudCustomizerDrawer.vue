@@ -143,27 +143,22 @@
         </div>
       </div>
 
-      <div class="hc-chips mt-2">
-        <button
-          type="button"
-          class="hc-chip"
-          :class="{ active: config.edgeDockIcon !== false }"
-          @click="config.edgeDockIcon = config.edgeDockIcon === false"
-        >
-          {{ $t('play.hud_edge_dock') }}
-        </button>
-        <button
-          type="button"
-          class="hc-chip"
-          :class="{ active: Boolean(config.edgeAutoHide) }"
-          :title="$t('play.hud_edge_auto_hide_hint')"
-          @click="config.edgeAutoHide = !config.edgeAutoHide"
-        >
-          {{ $t('play.hud_edge_auto_hide') }}
-        </button>
-      </div>
-      <div v-if="config.edgeAutoHide" class="hc-hint mt-1">
-        {{ $t('play.hud_edge_auto_hide_hint') }}
+      <div class="hc-row mt-2">
+        <span>{{ $t('play.hud_edge_mode') }}</span>
+        <div class="hc-mini-group" role="radiogroup" :aria-label="$t('play.hud_edge_mode')">
+          <button
+            v-for="mode in HUD_EDGE_MODE_OPTIONS"
+            :key="mode.id"
+            type="button"
+            role="radio"
+            :aria-checked="edgeMode === mode.id"
+            class="hc-mini-chip"
+            :class="{ active: edgeMode === mode.id }"
+            @click="setHudEdgeMode(config, mode.id)"
+          >
+            {{ $t(mode.i18nKey) }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -492,6 +487,7 @@ import {
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
   HUD_OPACITY_STEP,
+  HUD_EDGE_MODE_OPTIONS,
   HUD_PRESETS,
   HUD_SCALE_MAX,
   HUD_SCALE_MIN,
@@ -505,10 +501,12 @@ import {
   PANEL_OPACITY_STEP,
   PLAY_ACCENT_THEMES,
   applyHudPreset,
+  getHudEdgeMode,
   hasAnyVisibleStat,
   moveHudButton,
   moveHudButtonToIndex,
   resolveAccentHex,
+  setHudEdgeMode,
 } from './hud_config.js';
 
 const props = defineProps({
@@ -547,6 +545,8 @@ const PANEL_OPACITY_SHORTCUTS = [0.4, 0.65, 0.82, 0.95];
 const PANEL_BLUR_SHORTCUTS = [0, 8, 16, 24];
 
 const activeAccentHex = computed(() => resolveAccentHex(props.config));
+
+const edgeMode = computed(() => getHudEdgeMode(props.config));
 
 function selectAccentTheme(id) {
   props.config.accentTheme = id;

@@ -4,6 +4,7 @@ import {
   HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
   HUD_CONFIG_STORAGE_KEY,
+  HUD_EDGE_MODE_OPTIONS,
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
   HUD_PRESETS,
@@ -21,6 +22,7 @@ import {
   createDefaultHudConfig,
   createHudStatWidthState,
   formatHudStats,
+  getHudEdgeMode,
   hasAnyVisibleStat,
   loadHudConfig,
   moveHudButton,
@@ -28,6 +30,7 @@ import {
   normalizeHudConfig,
   resolveAccentHex,
   saveHudConfig,
+  setHudEdgeMode,
   updateHudStatWidthState,
 } from '../../src_assets/common/assets/web/play/hud_config.js';
 
@@ -358,6 +361,33 @@ test('autoHideSec, edgeDockIcon, edgeAutoHide, touch defaults, mobile preset, an
   assert.equal(normalizedValid.autoHideSec, 10);
   assert.equal(normalizedValid.edgeDockIcon, false);
   assert.equal(normalizedValid.edgeAutoHide, true);
+  assert.equal(getHudEdgeMode(normalizedValid), 'autohide');
+
+  // Legacy configs with both flags enabled normalize cleanly to mutually exclusive autohide mode
+  const normalizedBoth = normalizeHudConfig({ edgeDockIcon: true, edgeAutoHide: true });
+  assert.equal(normalizedBoth.edgeDockIcon, false);
+  assert.equal(normalizedBoth.edgeAutoHide, true);
+  assert.equal(getHudEdgeMode(normalizedBoth), 'autohide');
+
+  // Edge mode helper switches cleanly across off / icon / autohide
+  assert.deepEqual(
+    HUD_EDGE_MODE_OPTIONS.map((m) => m.id),
+    ['off', 'icon', 'autohide']
+  );
+  const edgeCfg = createDefaultHudConfig();
+  assert.equal(getHudEdgeMode(edgeCfg), 'icon');
+  assert.equal(setHudEdgeMode(edgeCfg, 'off'), true);
+  assert.equal(edgeCfg.edgeDockIcon, false);
+  assert.equal(edgeCfg.edgeAutoHide, false);
+  assert.equal(getHudEdgeMode(edgeCfg), 'off');
+  assert.equal(setHudEdgeMode(edgeCfg, 'autohide'), true);
+  assert.equal(edgeCfg.edgeDockIcon, false);
+  assert.equal(edgeCfg.edgeAutoHide, true);
+  assert.equal(getHudEdgeMode(edgeCfg), 'autohide');
+  assert.equal(setHudEdgeMode(edgeCfg, 'icon'), true);
+  assert.equal(edgeCfg.edgeDockIcon, true);
+  assert.equal(edgeCfg.edgeAutoHide, false);
+  assert.equal(setHudEdgeMode(edgeCfg, 'invalid'), false);
 
   const normalizedInvalid = normalizeHudConfig({ autoHideSec: 7, edgeDockIcon: 'yes', edgeAutoHide: 'true' });
   assert.equal(normalizedInvalid.autoHideSec, 0);
@@ -368,14 +398,16 @@ test('autoHideSec, edgeDockIcon, edgeAutoHide, touch defaults, mobile preset, an
   assert.ok(HUD_PRESETS.some((p) => p.id === 'mobile'));
   const target = createDefaultHudConfig();
   target.autoHideSec = 15;
-  target.edgeAutoHide = true;
+  setHudEdgeMode(target, 'autohide');
   assert.equal(applyHudPreset(target, 'mobile'), true);
   assert.equal(target.visibleButtons.pointerLock, false);
   assert.equal(target.visibleButtons.touchMode, true);
   assert.equal(target.autoHideSec, 15); // includeTheme=false preserves user's autoHideSec
+  assert.equal(target.edgeDockIcon, false); // includeTheme=false preserves mutual exclusivity
   assert.equal(target.edgeAutoHide, true); // includeTheme=false preserves user's edgeAutoHide
   assert.equal(applyHudPreset(target, 'full', { includeTheme: true }), true);
   assert.equal(target.autoHideSec, 0);
+  assert.equal(target.edgeDockIcon, true);
   assert.equal(target.edgeAutoHide, false);
 
   // moveHudButtonToIndex reorders accurately and clamps bounds

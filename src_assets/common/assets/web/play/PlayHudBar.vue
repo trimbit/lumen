@@ -1031,6 +1031,7 @@ const currentOrientation = computed(() =>
 
 const effectiveIconDock = computed(() => {
   if (props.hudState !== 'icon') return 'none';
+  if (props.hudConfig.edgeAutoHide) return 'none';
   if (props.hudConfig.edgeDockIcon === false) return 'none';
   if (!props.hudPos.custom) return 'none';
   const oriDock = props.hudPos.orientations?.[currentOrientation.value]?.dock;
