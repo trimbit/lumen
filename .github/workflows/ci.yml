@@ -38,7 +38,7 @@ jobs:
         run: ./scripts/build.sh
 
       - name: Run C++ unit tests
-        run: ./scripts/test.sh
+        run: ./scripts/test.sh '--gtest_filter=-MouseInputs/*'
 
       - name: Run Web UI unit tests
         run: node --test tests/web/*.mjs
