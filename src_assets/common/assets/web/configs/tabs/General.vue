@@ -1,6 +1,7 @@
 <script setup>
 import Checkbox from '../../Checkbox.vue'
 import { ref } from 'vue'
+import { Play, Plus, RotateCcw, Shield, Trash2 } from 'lucide-vue-next'
 
 const props = defineProps({
   platform: String,
@@ -87,10 +88,10 @@ function removeCmd(index) {
       <table class="table" v-if="config.global_prep_cmd.length > 0">
         <thead>
         <tr>
-          <th scope="col"><i class="fas fa-play"></i> {{ $t('_common.do_cmd') }}</th>
-          <th scope="col"><i class="fas fa-undo"></i> {{ $t('_common.undo_cmd') }}</th>
+          <th scope="col"><Play :size="18" class="icon" /> {{ $t('_common.do_cmd') }}</th>
+          <th scope="col"><RotateCcw :size="18" class="icon" /> {{ $t('_common.undo_cmd') }}</th>
           <th scope="col" v-if="platform === 'windows'">
-            <i class="fas fa-shield-alt"></i> {{ $t('_common.run_as') }}
+            <Shield :size="18" class="icon" /> {{ $t('_common.run_as') }}
           </th>
           <th scope="col"></th>
         </tr>
@@ -112,10 +113,10 @@ function removeCmd(index) {
           </td>
           <td>
             <button class="btn btn-danger" @click="removeCmd(i)">
-              <i class="fas fa-trash"></i>
+              <Trash2 :size="16" class="icon" />
             </button>
             <button class="btn btn-success" @click="addCmd">
-              <i class="fas fa-plus"></i>
+              <Plus :size="16" class="icon" />
             </button>
           </td>
         </tr>

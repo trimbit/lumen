@@ -133,7 +133,7 @@
     "apply_note": "Click 'Apply' to restart Sunshine and apply changes. This will terminate any running sessions.",
     "audio_sink": "Audio Sink",
     "audio_sink_desc_linux": "The name of the audio sink used for Audio Loopback. If you do not specify this variable, pulseaudio will select the default monitor device. You can find the name of the audio sink using either command:",
-    "audio_sink_desc_macos": "The name of the audio sink used for Audio Loopback. Sunshine can only access microphones on macOS due to system limitations. To stream system audio using Soundflower or BlackHole.",
+    "audio_sink_desc_macos": "Manually specify an audio device to capture. On macOS, Lumen natively captures system audio via ScreenCaptureKit / Core Audio without requiring Soundflower or BlackHole. Leave this field blank for automatic system audio capture, or enter a specific Core Audio device name if needed.",
     "audio_sink_desc_windows": "Manually specify a specific audio device to capture. If unset, the device is chosen automatically. We strongly recommend leaving this field blank to use automatic device selection! If you have multiple audio devices with identical names, you can get the Device ID using the following command:",
     "audio_sink_placeholder_macos": "BlackHole 2ch",
     "audio_sink_placeholder_windows": "Speakers (High Definition Audio Device)",
@@ -319,7 +319,7 @@
     "native_pen_touch": "Native Pen/Touch Support",
     "native_pen_touch_desc": "When enabled, Sunshine will pass through native pen/touch events from Moonlight clients. This can be useful to disable for older applications without native pen/touch support.",
     "clipboard_sync": "Bidirectional Clipboard Sync",
-    "clipboard_sync_desc": "Synchronize text and PNG images with compatible Foundation Sunshine clients such as Moonlight V+ and VoidLink.",
+    "clipboard_sync_desc": "Synchronize text, PNG images, and cross-device file copy/paste with compatible clients such as Moonlight V+, VoidLink, and Web /play.",
     "notify_pre_releases": "PreRelease Notifications",
     "notify_pre_releases_desc": "Whether to be notified of new pre-release versions of Sunshine",
     "nvenc_h264_cavlc": "Prefer CAVLC over CABAC in H.264",
@@ -439,21 +439,21 @@
     "web_pkey_desc": "Optional PEM private key matching the Web UI / WebRTC TLS certificate."
   },
   "index": {
-    "description": "Sunshine is a self-hosted game stream host for Moonlight.",
+    "description": "Lumen is a self-hosted game stream host for Moonlight and Web browsers.",
     "download": "Download",
     "fix_now": "Fix Now",
-    "installed_version_not_stable": "You are running a pre-release version of Sunshine. You may experience bugs or other issues. Please report any issues you encounter. Thank you for helping to make Sunshine a better software!",
+    "installed_version_not_stable": "You are running a pre-release version of Lumen. You may experience bugs or other issues. Please report any issues you encounter. Thank you for helping to make Lumen better!",
     "loading_latest": "Loading latest release...",
     "new_pre_release": "A new Pre-Release Version is Available!",
     "new_stable": "A new Stable Version is Available!",
-    "startup_errors": "<b>Attention!</b> Sunshine detected these errors during startup. We <b>STRONGLY RECOMMEND</b> fixing them before streaming.",
-    "version_dirty": "Thank you for helping to make Sunshine a better software!",
-    "version_latest": "You are running the latest version of Sunshine",
+    "startup_errors": "<b>Attention!</b> Lumen detected these errors during startup. We <b>STRONGLY RECOMMEND</b> fixing them before streaming.",
+    "version_dirty": "Thank you for helping to make Lumen better!",
+    "version_latest": "You are running the latest version of Lumen",
     "vigembus_not_installed_desc": "Virtual gamepad support will not work without the ViGEmBus driver. Click the button below to install it.",
     "vigembus_not_installed_title": "ViGEmBus Driver Not Installed",
     "vigembus_outdated_desc": "You are running an outdated version of ViGEmBus (v{version}). Version 1.17 or higher is required for proper gamepad support. Click the button below to update.",
     "vigembus_outdated_title": "ViGEmBus Driver Outdated",
-    "welcome": "Hello, Sunshine!"
+    "welcome": "Hello, Lumen!"
   },
   "navbar": {
     "applications": "Applications",
@@ -500,12 +500,14 @@
   },
   "resource_card": {
     "github_discussions": "GitHub Discussions",
+    "github_issues": "GitHub Issues",
+    "github_repo": "Lumen on GitHub",
     "legal": "Legal",
+    "legal_attribution": "Lumen is a fork of Sunshine (LizardByte), licensed under the GNU General Public License v3.0 (GPL-3.0-only). This program comes with ABSOLUTELY NO WARRANTY.",
     "legal_desc": "By continuing to use this software you agree to the terms and conditions in the following documents.",
     "license": "License",
-    "lizardbyte_website": "LizardByte Website",
     "resources": "Resources",
-    "resources_desc": "Resources for Sunshine!",
+    "resources_desc": "Resources for Lumen!",
     "third_party_notice": "Third Party Notice"
   },
   "troubleshooting": {

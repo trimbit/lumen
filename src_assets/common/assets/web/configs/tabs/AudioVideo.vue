@@ -39,8 +39,6 @@ const config = ref(props.config)
             <pre>pactl info | grep Source</pre>
           </template>
           <template #macos>
-            <a href="https://github.com/mattingalls/Soundflower" target="_blank">Soundflower</a><br>
-            <a href="https://github.com/ExistentialAudio/BlackHole" target="_blank">BlackHole</a>.
           </template>
         </PlatformLayout>
       </div>

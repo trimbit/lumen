@@ -133,7 +133,7 @@
     "apply_note": "点击“应用”重启 Sunshine 并应用更改。这将终止任何正在运行的会话。",
     "audio_sink": "音频输出设备",
     "audio_sink_desc_linux": "手动指定需要抓取的音频输出设备。如果您没有指定此变量，PulseAudio 将选择默认监测设备。 您可以使用以下任何命令找到音频输出设备的名称：",
-    "audio_sink_desc_macos": "手动指定需要抓取的音频输出设备。由于系统限制，Sunshine 在 macOS 上只能访问麦克风。 使用 Soundflow 或 BlackHole 来串流系统音频。",
+    "audio_sink_desc_macos": "手动指定需要抓取的音频设备。Lumen 在 macOS 上通过 ScreenCaptureKit / Core Audio 原生捕获系统音频，无需安装 Soundflower 或 BlackHole。建议留空以自动捕获系统音频，如需指定特定 Core Audio 设备再填写设备名称。",
     "audio_sink_desc_windows": "手动指定要抓取的特定音频设备。如果未设置，则自动选择该设备。 我们强烈建议将此字段留空以使用自动选择设备！ 如果您有多个具有相同名称的音频设备，您可以使用以下命令获取设备ID：",
     "audio_sink_placeholder_macos": "BlackHole 2ch",
     "audio_sink_placeholder_windows": "扬声器（High Definition Audio Device）",
@@ -319,7 +319,7 @@
     "native_pen_touch": "原生笔/触摸支持",
     "native_pen_touch_desc": "启用后，Sunshine 将透传来自 Moonlight 客户端的原生笔/触控事件。对于不支持原生笔/触控的旧版应用程序来说，禁用此功能非常有用。",
     "clipboard_sync": "双向剪贴板同步",
-    "clipboard_sync_desc": "与 Moonlight V+、VoidLink 等兼容基地版 Sunshine 协议的客户端同步文本和 PNG 图片。",
+    "clipboard_sync_desc": "与 Moonlight V+、VoidLink 及网页端 /play 等兼容客户端双向同步文本、PNG 图片及跨设备文件复制粘贴。",
     "notify_pre_releases": "预发布通知",
     "notify_pre_releases_desc": "是否接收 Sunshine 新预发布版本的通知",
     "nvenc_h264_cavlc": "在 H.264 中，偏向 CAVLC 而不是 CABAC",
@@ -439,21 +439,21 @@
     "web_pkey_desc": "可选的 PEM 私钥，需与 Web UI / WebRTC TLS 证书匹配。"
   },
   "index": {
-    "description": "Sunshine 是供 Moonlight 使用的自建游戏串流服务。",
+    "description": "Lumen 是供 Moonlight 与网页浏览器使用的自建游戏串流服务。",
     "download": "下载",
     "fix_now": "立即修复",
-    "installed_version_not_stable": "您正在运行一个 Sunshine 的预发布版本。您可能会遇到 Bug 或其他问题。 请报告您遇到的任何问题。感谢您帮助将 Sunshine 变得更好！",
+    "installed_version_not_stable": "您正在运行 Lumen 的预发布版本。您可能会遇到 Bug 或其他问题，欢迎向我们反馈。感谢您帮助将 Lumen 变得更好！",
     "loading_latest": "正在检测最新版本...",
     "new_pre_release": "有新的预发布版本可用！",
     "new_stable": "新的稳定版本已发布！",
-    "startup_errors": "<b>请注意！</b>Sunshine 在启动过程中检测到这些错误。我们<b>强烈建议</b>您在串流之前修复这些错误。",
-    "version_dirty": "感谢您的帮助，让 Sunshine 变得更好！",
-    "version_latest": "您正在运行最新版本的 Sunshine",
+    "startup_errors": "<b>请注意！</b>Lumen 在启动过程中检测到这些错误。我们<b>强烈建议</b>您在串流之前修复这些错误。",
+    "version_dirty": "感谢您的帮助，让 Lumen 变得更好！",
+    "version_latest": "您正在运行最新版本的 Lumen",
     "vigembus_not_installed_desc": "ViGEmBus 驱动程序虚拟游戏板支持无法正常工作。点击下面的按钮安装它。",
     "vigembus_not_installed_title": "ViGEmBus 驱动程序未安装",
     "vigembus_outdated_desc": "您运行的是过时版本的 ViGEmBus (v{version})。需要 1.17 或更高版本才能正常支持游戏手柄。单击下面的按钮进行更新。",
     "vigembus_outdated_title": "ViGEmBus 驱动程序已过期",
-    "welcome": "你好，Sunshine！"
+    "welcome": "你好，Lumen！"
   },
   "navbar": {
     "applications": "应用程序",
@@ -499,13 +499,15 @@
     "warning_msg": "请确保您可以掌控您正在配对的客户端。该软件可以完全控制您的计算机，请务必小心！"
   },
   "resource_card": {
-    "github_discussions": "Github 讨论区",
+    "github_discussions": "GitHub 讨论区",
+    "github_issues": "GitHub 问题反馈",
+    "github_repo": "Lumen GitHub 仓库",
     "legal": "法律声明",
+    "legal_attribution": "Lumen 基于 Sunshine (LizardByte) 分支构建，采用 GNU 通用公共许可证 v3.0 (GPL-3.0-only) 授权发布，不提供任何担保。",
     "legal_desc": "继续使用本软件即表示您同意以下文档中的条款和条件。",
     "license": "许可协议",
-    "lizardbyte_website": "LizardByte 网站",
     "resources": "参考资源",
-    "resources_desc": "Sunshine 相关资源！",
+    "resources_desc": "Lumen 相关资源！",
     "third_party_notice": "第三方通知"
   },
   "troubleshooting": {
