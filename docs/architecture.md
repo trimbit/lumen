@@ -97,7 +97,7 @@ constraints. Spawning `vd_helper` isolates display ownership in a clean process:
 4. Validates the resulting logical/pixel dimensions (`CGDisplaySetDisplayMode`
    is kept only as a native 1x fallback; HiDPI never relies on post-create mode
    switching).
-5. Writes the display ID to stdout (consumed by Lumen) and `/tmp/sunshine_vd_id`
+5. Writes the display ID to stdout (consumed by Lumen) and `~/.config/sunshine/sunshine_vd_id`
    (usable by app launch scripts such as `scripts/launch_dolphin.sh`).
 6. Stays alive holding the display reference until terminated with `SIGTERM`.
 
