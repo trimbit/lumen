@@ -23,13 +23,21 @@ namespace streaming {
   constexpr std::uint64_t video_pacing_headroom_percent = 125;
 
   /// A paced frame is spread over at most this share of the frame interval, whatever its size.
-  constexpr std::uint64_t video_pacing_frame_share_percent = 35;
+  /// Kept tight (25%) so burst smoothing never injects multi-millisecond arrival jitter.
+  constexpr std::uint64_t video_pacing_frame_share_percent = 25;
 
-  /// Target maximum UDP burst size per paced send_batch() call (avoids 64KB micro-bursts).
-  constexpr std::size_t video_pacing_max_burst_bytes = 16 * 1024;
+  /// Target maximum UDP burst size per paced send_batch() call (~32KB balances burst smoothing
+  /// against macOS sleep_for() wakeup overhead without 64KB bursts or 10+ sleeps per frame).
+  constexpr std::size_t video_pacing_max_burst_bytes = 32 * 1024;
 
-  /// Floor for adaptive low-bitrate spike pacing threshold (avoids pacing tiny normal P-frames).
-  constexpr std::size_t video_pacing_min_adaptive_threshold_bytes = 16 * 1024;
+  /// Floor for adaptive low-bitrate spike pacing threshold on loss-prone / active-FEC paths.
+  constexpr std::size_t video_pacing_min_adaptive_threshold_bytes = 24 * 1024;
+
+  /// Minimum and maximum burst threshold on confirmed zero-loss paths (e.g. clean Gigabit LAN),
+  /// so normal steady frames are sent intact without artificial sleep_for() jitter while
+  /// genuinely huge IDR/scene-cut bursts are still gently smoothed.
+  constexpr std::size_t video_pacing_clean_path_min_threshold_bytes = 128 * 1024;
+  constexpr std::size_t video_pacing_clean_path_max_threshold_bytes = 384 * 1024;
 
   /**
    * @brief The sustained pacing rate: what a frame of ordinary size is paced at.
@@ -45,23 +53,40 @@ namespace streaming {
   /**
    * @brief Compute the effective frame-size threshold for pacing.
    *
-   * Preserves 0 (pacing disabled) and configured_threshold_bytes as an upper bound, while
-   * lowering the threshold at low bitrates so scene-cut/IDR spikes (>2x average frame size,
-   * at least 16KB) are paced instead of bursting at line rate.
+   * - Preserves 0 (pacing disabled).
+   * - On confirmed zero-loss paths (loss_free_path == true), raises the threshold to genuine
+   *   burst spikes (>= max(configured, 128KB, 2.5x avg_frame_bytes), capped at 384KB) so steady
+   *   LAN frames transmit without artificial sleep_for() jitter.
+   * - On loss-prone or unconfirmed paths (loss_free_path == false), preserves configured_threshold_bytes
+   *   as an upper bound while lowering the threshold at low bitrates so scene-cut/IDR spikes
+   *   (>2x average frame size, at least 24KB) are paced instead of bursting into small Wi-Fi queues.
    */
   inline std::size_t video_pacing_effective_threshold_bytes(
     std::size_t configured_threshold_bytes,
     std::uint64_t sustained_bps,
-    std::chrono::nanoseconds frame_interval
+    std::chrono::nanoseconds frame_interval,
+    bool loss_free_path = false
   ) noexcept {
     if (configured_threshold_bytes == 0) {
       return 0;
     }
     if (sustained_bps == 0 || frame_interval.count() <= 0) {
-      return configured_threshold_bytes;
+      return loss_free_path
+               ? std::max(configured_threshold_bytes, video_pacing_clean_path_min_threshold_bytes)
+               : configured_threshold_bytes;
     }
     const long double avg_frame_bytes =
       static_cast<long double>(sustained_bps) * static_cast<long double>(frame_interval.count()) / 8.0e9L;
+
+    if (loss_free_path) {
+      const long double burst_bytes = avg_frame_bytes * 2.5L;
+      const auto burst_u64 = (burst_bytes > 0.0L && burst_bytes < static_cast<long double>(video_pacing_clean_path_max_threshold_bytes))
+                               ? static_cast<std::size_t>(burst_bytes + 0.5L)
+                               : video_pacing_clean_path_max_threshold_bytes;
+      const auto clean_floor = std::max(video_pacing_clean_path_min_threshold_bytes, burst_u64);
+      return std::max(configured_threshold_bytes, std::min(clean_floor, video_pacing_clean_path_max_threshold_bytes));
+    }
+
     const long double spike_threshold = avg_frame_bytes * 2.0L;
     if (!(spike_threshold > 0.0L) || spike_threshold >= static_cast<long double>(configured_threshold_bytes)) {
       return configured_threshold_bytes;
@@ -74,7 +99,7 @@ namespace streaming {
   }
 
   /**
-   * @brief Compute the fine-grained packet batch size for a paced frame (~16KB chunks).
+   * @brief Compute the packet batch size for a paced frame (~32KB chunks).
    */
   inline std::size_t video_pacing_batch_packets(
     std::size_t packet_bytes,

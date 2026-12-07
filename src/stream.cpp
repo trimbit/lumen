@@ -3033,9 +3033,16 @@ namespace stream {
           fec_now_ms
         )
       );
-      if (fecPercentage != session->last_logged_fec_percentage.exchange(fecPercentage, std::memory_order_relaxed)) {
-        BOOST_LOG(info) << "Video FEC percentage active for "sv << session->client_key << ": "sv << fecPercentage << '%';
-        if (session->fec_feedback_received.load(std::memory_order_relaxed)) {
+      // Deduplicate active FEC logging and bitrate re-budgeting by the controller's canonical
+      // reference target (100 shards, 0 min_parity) rather than per-frame quantized fecPercentage,
+      // preventing 1%<->3% log spam when consecutive frames vary in shard count under mild loss.
+      const bool fec_feedback_ready = session->fec_feedback_received.load(std::memory_order_relaxed);
+      const int canonical_fec = (fecPercentage == 0)
+                                  ? 0
+                                  : static_cast<int>(session->fec_controller.percentage(100, 0, fec_now_ms));
+      if (canonical_fec != session->last_logged_fec_percentage.exchange(canonical_fec, std::memory_order_relaxed)) {
+        BOOST_LOG(info) << "Video FEC percentage active for "sv << session->client_key << ": "sv << canonical_fec << '%';
+        if (fec_feedback_ready) {
           sync_video_bitrate_for_fec(*session, fec_now_ms);
         }
       }
@@ -3115,10 +3122,12 @@ namespace stream {
           session->last_measured_video_kbps,
           configured_kbps
         );
+        const bool loss_free_path = fec_feedback_ready && canonical_fec == 0;
         const auto effective_pacing_threshold = streaming::video_pacing_effective_threshold_bytes(
           static_cast<std::size_t>(std::max(0, config::video.video_pacing_threshold)),
           sustained_pacing_bps,
-          frame_interval
+          frame_interval,
+          loss_free_path
         );
         const auto pacing = video_pacer.begin_frame(
           std::chrono::steady_clock::now(),
@@ -3132,8 +3141,8 @@ namespace stream {
           wire_bytes,
           frame_interval
         );
-        // For paced frames, use fine-grained ~16KB sub-batches so pacing smooths out
-        // micro-bursts instead of firing 64KB bursts; unpaced frames use the full batch.
+        // For paced frames, use ~32KB sub-batches so bursts stay smooth without introducing
+        // excessive sleep_for() wakeup jitter; unpaced frames send full batches via sendmsg_x().
         const size_t send_batch_size = pacing.paced
                                          ? streaming::video_pacing_batch_packets(blocksize, max_send_batch_size)
                                          : max_send_batch_size;
