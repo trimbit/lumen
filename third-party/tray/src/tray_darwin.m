@@ -93,15 +93,50 @@ int tray_loop(int blocking) {
   return 0;
 }
 
+static void _tray_apply_update_on_main(NSString *iconPath, struct tray_menu *menu) {
+  if (statusItem == nil) {
+    return;
+  }
+  if (iconPath != nil) {
+    NSImage *image = [[NSImage alloc] initWithContentsOfFile:iconPath];
+    [image setSize:NSMakeSize(16, 16)];
+    statusItem.button.image = image;
+  }
+  if (menu != NULL) {
+    [statusItem setMenu:_tray_menu(menu)];
+  }
+}
+
 void tray_update(struct tray *tray) {
-  NSImage *image = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:tray->icon]];
-  NSSize size = NSMakeSize(16, 16);
-  [image setSize:NSMakeSize(16, 16)];
-  statusItem.button.image = image;
-  [statusItem setMenu:_tray_menu(tray->menu)];
+  if (tray == NULL) {
+    return;
+  }
+
+  // AppKit NSStatusBarButton/NSView mutations must run on the main thread; mutating
+  // them from a background thread (e.g. rtsp::reaper) creates a thread-local
+  // CA::Transaction that crashes in _pthread_tsd_cleanup on thread exit.
+  if ([NSThread isMainThread]) {
+    @autoreleasepool {
+      NSString *iconPath = tray->icon != NULL ? [NSString stringWithUTF8String:tray->icon] : nil;
+      _tray_apply_update_on_main(iconPath, tray->menu);
+    }
+  } else {
+    @autoreleasepool {
+      NSString *iconPath = tray->icon != NULL ? [NSString stringWithUTF8String:tray->icon] : nil;
+      struct tray_menu *menu = tray->menu;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+          _tray_apply_update_on_main(iconPath, menu);
+        }
+      });
+    }
+  }
 }
 
 void tray_exit(void) {
+  if (app == nil) {
+    return;
+  }
   NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                       location:NSMakePoint(0, 0)
                                  modifierFlags:0
