@@ -1,0 +1,168 @@
+name: Release macOS Apple Silicon
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); defaults to git tag or v0.0.0-<sha>"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS Apple Silicon Release
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v0.0.0-${GITHUB_SHA::7}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Homebrew dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install cmake ninja ccache pkg-config node boost openssl@3 opus miniupnpc dylibbundler
+
+      - name: Build Lumen for /Applications/Lumen.app
+        env:
+          LUMEN_BUILD_DIR: ${{ github.workspace }}/build-release
+          LUMEN_RUNTIME_ASSETS_DIR: /Applications/Lumen.app/Contents/Resources/assets
+          LUMEN_BUILD_TESTS: "OFF"
+        run: ./scripts/build.sh --reconfigure
+
+      - name: Stage standalone Lumen.app and bundle dylibs
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/stage"
+          APP="${STAGE}/Lumen.app"
+          rm -rf dist
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources/assets/web" "${APP}/Contents/Frameworks"
+
+          cp -f src_assets/macos/assets/Info.plist "${APP}/Contents/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "${VERSION}" "${APP}/Contents/Info.plist"
+          plutil -replace CFBundleVersion -string "${VERSION}" "${APP}/Contents/Info.plist"
+          plutil -lint "${APP}/Contents/Info.plist"
+
+          cp -f build-release/lumen "${APP}/Contents/MacOS/sunshine"
+          cp -f build-release/vd_helper "${APP}/Contents/MacOS/vd_helper"
+          if [[ -f build-release/get_display_origin ]]; then
+            cp -f build-release/get_display_origin "${APP}/Contents/MacOS/get_display_origin"
+          fi
+          chmod +x "${APP}/Contents/MacOS/"*
+
+          cp -f sunshine.icns "${APP}/Contents/Resources/sunshine.icns"
+          cp -Rf build-release/assets/. "${APP}/Contents/Resources/assets/"
+          if [[ -d src_assets/common/assets/web/public ]]; then
+            cp -Rf src_assets/common/assets/web/public/. "${APP}/Contents/Resources/assets/web/"
+          fi
+
+          dylibbundler -od -b \
+            -x "${APP}/Contents/MacOS/sunshine" \
+            -d "${APP}/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks/"
+
+          # Verify zero remaining /opt/homebrew/ dynamic library references
+          for bin in "${APP}/Contents/MacOS/sunshine" "${APP}/Contents/MacOS/vd_helper" "${APP}/Contents/Frameworks/"*.dylib; do
+            [[ -f "$bin" ]] || continue
+            if otool -L "$bin" | grep -q "/opt/homebrew/"; then
+              echo "ERROR: Unbundled Homebrew dependency found in $bin:" >&2
+              otool -L "$bin" >&2
+              exit 1
+            fi
+          done
+
+          # Ad-hoc sign bundled dylibs and app bundle cleanly
+          for dylib in "${APP}/Contents/Frameworks/"*.dylib; do
+            [[ -f "$dylib" ]] || continue
+            codesign --force --sign - "$dylib"
+          done
+          codesign --force --deep --sign - "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+      - name: Package DMG, ZIP, and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/stage"
+          DMG_STAGE="dist/dmg-root"
+          mkdir -p "${DMG_STAGE}" dist/out
+          cp -R "${STAGE}/Lumen.app" "${DMG_STAGE}/Lumen.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+
+          DMG_NAME="Lumen-${TAG}-macos-arm64.dmg"
+          ZIP_NAME="Lumen-${TAG}-macos-arm64.zip"
+
+          hdiutil create -volname "Lumen ${TAG}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov -format UDZO \
+            "dist/out/${DMG_NAME}"
+
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE}/Lumen.app" "dist/out/${ZIP_NAME}"
+
+          (cd dist/out && shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt)
+          cat dist/out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > dist/release-notes.md <<EOF
+          ## Lumen ${TAG} (macOS Apple Silicon)
+
+          Standalone Apple Silicon (\`arm64\`) build of Lumen with all Homebrew runtime libraries bundled inside \`Lumen.app\`.
+
+          ### Installation
+          1. Download \`Lumen-${TAG}-macos-arm64.dmg\` (or \`.zip\`) and drag **\`Lumen.app\`** into **\`/Applications\`**.
+          2. Because this release is ad-hoc signed (not Apple notarized), remove the quarantine flag once:
+             \`\`\`bash
+             xattr -cr /Applications/Lumen.app
+             \`\`\`
+          3. Launch \`/Applications/Lumen.app\` and open the Web UI at \`https://localhost:47990\`.
+          4. Grant macOS permissions in **System Settings → Privacy & Security**: Screen Recording, Accessibility, System Audio Recording, and Microphone.
+
+          > **Tip:** To preserve macOS TCC permissions across future upgrades (or to build from source with a persistent self-signed certificate), see the [README](https://github.com/trimbit/lumen#persistent-code-signing-recommended).
+
+          ### Verification
+          Verify download integrity with \`SHA256SUMS.txt\`:
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/out/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${TAG}" --notes-file dist/release-notes.md --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" dist/out/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Lumen ${TAG} (macOS Apple Silicon)" \
+              --notes-file dist/release-notes.md
+          fi
