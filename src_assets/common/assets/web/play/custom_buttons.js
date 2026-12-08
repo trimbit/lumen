@@ -71,15 +71,17 @@ export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle', 'autotap'
 
 export const SYMBOL_QUICK_PICKS = Object.freeze([
   '⌘', '⌃', '⌥', '⇧', '⌫', '↵', '⇥', '⎋', '␣',
-  '↑', '↓', '←', '→', '⌨', '🖱', '📋', '✂', '🔍', '⛶', '⚙',
+  '+', '-', '↑', '↓', '←', '→', '⌨', '🖱', '📋', '✂', '🔍', '⛶', '⚙',
 ]);
+
+const DIGIT_SHIFT_SYMBOLS = Object.freeze([')', '!', '@', '#', '$', '%', '^', '&', '*', '(']);
 
 export const KEY_GROUPS = Object.freeze([
   {
     group: 'Modifiers',
     keys: [
-      { vk: 0x5b, label: '⌘ Cmd (Left)', short: '⌘' },
-      { vk: 0x5c, label: '⌘ Cmd (Right)', short: '⌘R' },
+      { vk: 0x5b, label: '⌘ Cmd / Win (Left)', short: '⌘' },
+      { vk: 0x5c, label: '⌘ Cmd / Win (Right)', short: '⌘R' },
       { vk: 0xa2, label: '⌃ Ctrl (Left)', short: '⌃' },
       { vk: 0xa3, label: '⌃ Ctrl (Right)', short: '⌃R' },
       { vk: 0xa4, label: '⌥ Option / Alt (Left)', short: '⌥' },
@@ -107,6 +109,11 @@ export const KEY_GROUPS = Object.freeze([
       { vk: 0x22, label: 'Page Down', short: 'PgDn' },
       { vk: 0x14, label: 'Caps Lock', short: 'Caps' },
       { vk: 0x2d, label: 'Insert', short: 'Ins' },
+      { vk: 0x2f, label: 'Help', short: 'Help' },
+      { vk: 0x5d, label: 'Menu / Apps', short: 'Menu' },
+      { vk: 0x2c, label: 'Print Screen (Win)', short: 'PrtSc' },
+      { vk: 0x91, label: 'Scroll Lock (Win)', short: 'ScrLk' },
+      { vk: 0x13, label: 'Pause / Break (Win)', short: 'Pause' },
     ],
   },
   {
@@ -120,36 +127,79 @@ export const KEY_GROUPS = Object.freeze([
     group: 'Digits (0-9)',
     keys: Array.from({ length: 10 }, (_, i) => ({
       vk: 0x30 + i,
-      label: String(i),
+      label: `${i} / ${DIGIT_SHIFT_SYMBOLS[i]}`,
       short: String(i),
     })),
   },
   {
-    group: 'Function (F1-F12)',
-    keys: Array.from({ length: 12 }, (_, i) => ({
+    group: 'Symbols & Punctuation',
+    keys: [
+      { vk: 0xbd, label: '- / _ (Minus)', short: '-' },
+      { vk: 0xbb, label: '= / + (Plus / Equal)', short: '=' },
+      { vk: 0xdb, label: '[ / { (Bracket Left)', short: '[' },
+      { vk: 0xdd, label: '] / } (Bracket Right)', short: ']' },
+      { vk: 0xdc, label: '\\ / | (Backslash)', short: '\\' },
+      { vk: 0xba, label: '; / : (Semicolon)', short: ';' },
+      { vk: 0xde, label: '\' / " (Quote)', short: "'" },
+      { vk: 0xbc, label: ', / < (Comma)', short: ',' },
+      { vk: 0xbe, label: '. / > (Period)', short: '.' },
+      { vk: 0xbf, label: '/ / ? (Slash)', short: '/' },
+      { vk: 0xc0, label: '` / ~ (Backquote)', short: '`' },
+      { vk: 0xe2, label: '§ / ± (ISO Section)', short: '§' },
+    ],
+  },
+  {
+    group: 'Numpad',
+    keys: [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        vk: 0x60 + i,
+        label: `Numpad ${i}`,
+        short: `Num${i}`,
+      })),
+      { vk: 0x6b, label: 'Numpad + (Add)', short: 'Num+' },
+      { vk: 0x6d, label: 'Numpad - (Subtract)', short: 'Num-' },
+      { vk: 0x6a, label: 'Numpad * (Multiply)', short: 'Num*' },
+      { vk: 0x6f, label: 'Numpad / (Divide)', short: 'Num/' },
+      { vk: 0x6e, label: 'Numpad . (Decimal)', short: 'Num.' },
+      { vk: 0x0c, label: 'Numpad Clear', short: 'Clear' },
+      { vk: 0x6c, label: 'Numpad , (Separator, Win)', short: 'Num,' },
+      { vk: 0x90, label: 'Num Lock (Win)', short: 'NumLk' },
+    ],
+  },
+  {
+    group: 'Function (F1-F24)',
+    keys: Array.from({ length: 24 }, (_, i) => ({
       vk: 0x70 + i,
-      label: `F${i + 1}`,
+      label: i >= 20 ? `F${i + 1} (Win)` : `F${i + 1}`,
       short: `F${i + 1}`,
     })),
   },
   {
-    group: 'Symbols & Media',
+    group: 'Media & Browser',
     keys: [
-      { vk: 0xbd, label: '- (Minus)', short: '-' },
-      { vk: 0xbb, label: '= (Equal)', short: '=' },
-      { vk: 0xdb, label: '[ (Bracket Left)', short: '[' },
-      { vk: 0xdd, label: '] (Bracket Right)', short: ']' },
-      { vk: 0xdc, label: '\\ (Backslash)', short: '\\' },
-      { vk: 0xba, label: '; (Semicolon)', short: ';' },
-      { vk: 0xde, label: "' (Quote)", short: "'" },
-      { vk: 0xbc, label: ', (Comma)', short: ',' },
-      { vk: 0xbe, label: '. (Period)', short: '.' },
-      { vk: 0xbf, label: '/ (Slash)', short: '/' },
-      { vk: 0xc0, label: '` (Backquote)', short: '`' },
       { vk: 0xad, label: 'Volume Mute', short: '🔇' },
       { vk: 0xae, label: 'Volume Down', short: '🔉' },
       { vk: 0xaf, label: 'Volume Up', short: '🔊' },
       { vk: 0xb3, label: 'Play / Pause', short: '⏯' },
+      { vk: 0xb0, label: 'Next Track', short: '⏭' },
+      { vk: 0xb1, label: 'Previous Track', short: '⏮' },
+      { vk: 0xb2, label: 'Media Stop (Win)', short: '⏹' },
+      { vk: 0xa6, label: 'Browser Back (Win)', short: 'Br←' },
+      { vk: 0xa7, label: 'Browser Forward (Win)', short: 'Br→' },
+      { vk: 0xa8, label: 'Browser Refresh (Win)', short: 'Br↻' },
+      { vk: 0xa9, label: 'Browser Stop (Win)', short: 'Br✕' },
+      { vk: 0xaa, label: 'Browser Search (Win)', short: 'Br🔍' },
+      { vk: 0xab, label: 'Browser Favorites (Win)', short: 'Br★' },
+      { vk: 0xac, label: 'Browser Home (Win)', short: 'Br🏠' },
+    ],
+  },
+  {
+    group: 'IME / Language',
+    keys: [
+      { vk: 0x15, label: 'Kana / Lang1', short: 'Kana' },
+      { vk: 0x19, label: 'Kanji / Hanja / Lang2 (Win)', short: 'Kanji' },
+      { vk: 0x1c, label: 'IME Convert (Win)', short: 'Conv' },
+      { vk: 0x1d, label: 'IME NonConvert (Win)', short: 'NoConv' },
     ],
   },
 ]);
@@ -174,6 +224,9 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: '⌘T', type: 'combo', modifiers: [0x5b], vk: 0x54, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘N', type: 'combo', modifiers: [0x5b], vk: 0x4e, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘R', type: 'combo', modifiers: [0x5b], vk: 0x52, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘+', type: 'combo', modifiers: [0x5b], vk: 0xbb, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘-', type: 'combo', modifiers: [0x5b], vk: 0xbd, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘0', type: 'combo', modifiers: [0x5b], vk: 0x30, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘H', type: 'combo', modifiers: [0x5b], vk: 0x48, trigger: 'tap', width: 52, height: 38 },
       { label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
       { label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
@@ -204,6 +257,9 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: 'Ctrl+F', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap', tone: 'blue', width: 62, height: 38, fontSize: 12 },
       { label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', tone: 'amber', width: 62, height: 38, fontSize: 12 },
       { label: 'Ctrl+T', type: 'combo', modifiers: [0xa2], vk: 0x54, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+', type: 'combo', modifiers: [0xa2], vk: 0xbb, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl-', type: 'combo', modifiers: [0xa2], vk: 0xbd, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+0', type: 'combo', modifiers: [0xa2], vk: 0x30, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
       { label: 'Alt+Tab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 68, height: 38, fontSize: 12 },
       { label: 'Alt+F4', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', tone: 'red', width: 64, height: 38, fontSize: 12 },
       { label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },

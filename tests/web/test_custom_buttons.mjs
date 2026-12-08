@@ -3,9 +3,11 @@ import test from 'node:test';
 import {
   BUILTIN_PRESETS_VERSION,
   CUSTOM_BUTTONS_STORAGE_KEY,
+  KEY_GROUPS,
   MAX_BUTTONS_PER_PROFILE,
   MAX_IMPORT_JSON_BYTES,
   MAX_PROFILES_COUNT,
+  WIDGET_PALETTE_GROUPS,
   createBuiltinProfiles,
   createDefaultCustomButtonsState,
   createNewButton,
@@ -22,7 +24,9 @@ import {
   sanitizeMacroStep,
   sanitizeProfile,
   saveCustomButtonsState,
+  vkToShortLabel,
 } from '../../src_assets/common/assets/web/play/custom_buttons.js';
+import { KEY_CODE_MAP } from '../../src_assets/common/assets/web/play/moonlight_input.js';
 import {
   computeButtonRectPx,
   getViewportOrientation,
@@ -552,4 +556,46 @@ test('built-in Alt+Tab / Cmd+Tab presets default to switcher trigger and migrate
     assert.equal(upgradedBtn?.trigger, 'switcher');
     assert.equal(upgradedBtn?.xPct, 88.5);
   });
+});
+
+test('KEY_GROUPS covers full server/protocol keyboard without duplicates and palette includes zoom shortcuts', () => {
+  const seen = new Set();
+  const byVk = new Map();
+  for (const group of KEY_GROUPS) {
+    assert.ok(group.group && group.keys.length > 0);
+    for (const entry of group.keys) {
+      assert.ok(!seen.has(entry.vk), `Duplicate VK 0x${entry.vk.toString(16)} in KEY_GROUPS`);
+      assert.ok(entry.label && entry.short, `Missing label/short for VK 0x${entry.vk.toString(16)}`);
+      seen.add(entry.vk);
+      byVk.set(entry.vk, entry);
+    }
+  }
+
+  for (const [code, vk] of Object.entries(KEY_CODE_MAP)) {
+    assert.ok(
+      seen.has(vk),
+      `KEY_CODE_MAP.${code} (0x${vk.toString(16)}) must be selectable in KEY_GROUPS`
+    );
+  }
+
+  // Plus/Minus keys (main + numpad), Numpad Clear, F13-F24, and macOS media track keys
+  assert.match(byVk.get(0xbb).label, /\+/);
+  assert.match(byVk.get(0xbd).label, /-/);
+  assert.equal(vkToShortLabel(0x6b), 'Num+');
+  assert.equal(vkToShortLabel(0x6d), 'Num-');
+  assert.equal(vkToShortLabel(0x0c), 'Clear');
+  assert.equal(vkToShortLabel(0x83), 'F20');
+  assert.equal(vkToShortLabel(0x87), 'F24');
+  assert.equal(vkToShortLabel(0xb0), '⏭');
+  assert.equal(vkToShortLabel(0xb1), '⏮');
+  assert.equal(vkToShortLabel(0xe2), '§');
+
+  const macItems = WIDGET_PALETTE_GROUPS.find((g) => g.id === 'macos')?.items || [];
+  const winItems = WIDGET_PALETTE_GROUPS.find((g) => g.id === 'windows')?.items || [];
+  assert.ok(macItems.some((item) => item.label === '⌘+' && item.vk === 0xbb));
+  assert.ok(macItems.some((item) => item.label === '⌘-' && item.vk === 0xbd));
+  assert.ok(macItems.some((item) => item.label === '⌘0' && item.vk === 0x30));
+  assert.ok(winItems.some((item) => item.label === 'Ctrl+' && item.vk === 0xbb));
+  assert.ok(winItems.some((item) => item.label === 'Ctrl-' && item.vk === 0xbd));
+  assert.ok(winItems.some((item) => item.label === 'Ctrl+0' && item.vk === 0x30));
 });

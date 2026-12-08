@@ -239,7 +239,7 @@
               </div>
               <select class="cb-select cb-macro-key" :value="step.vk" @change="onSelectMacroStepVk(step, Number($event.target.value))">
                 <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
-                  <option v-for="k in g.keys" :key="k.vk" :value="k.vk">{{ k.short }}</option>
+                  <option v-for="k in g.keys" :key="k.vk" :value="k.vk">{{ k.label }}</option>
                 </optgroup>
               </select>
             </template>
