@@ -270,6 +270,7 @@ namespace video {
     void on_idr_completed() override;
 
     bool set_bitrate(int bitrate_kbps) override;
+    bool set_background_bitrate(int bitrate_kbps) override;
     void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override;
 
     /// Current number of frames in-flight inside VTCompressionSession.

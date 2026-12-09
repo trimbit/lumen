@@ -347,6 +347,10 @@ namespace video {
       return false;
     }
 
+    virtual bool set_background_bitrate(int bitrate_kbps) {
+      return set_bitrate(bitrate_kbps);
+    }
+
     /**
      * @brief Optional pre-pop pacing hook called immediately before popping the next captured frame.
      * @details Async encoders (e.g. macOS VideoToolbox) can wait here until just-in-time before the
@@ -593,6 +597,11 @@ namespace video {
    * (such as a small spinning indicator in a full-window-composited app) while user input is idle.
    */
   std::size_t compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept;
+
+  /**
+   * @brief Compute the temporary encoder bitrate ceiling while a per-session FPS cap is active.
+   */
+  int compute_fps_cap_bitrate_kbps(int base_bitrate_kbps, double cap_fps, double target_fps) noexcept;
 
   /**
    * @brief Tracks duplicate-frame and idle micro-motion pacing without delaying active frames.

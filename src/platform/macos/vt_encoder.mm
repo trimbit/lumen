@@ -677,12 +677,20 @@ namespace video {
      * ~98% of target. H.264 omits DataRateLimits to avoid the Apple Silicon H.264 scene-cut
      * leaky-bucket latch bug that permanently explodes bitrate 4-14x.
      */
-    bool apply_vt_bitrate_locked(VTCompressionSessionRef session, int bitrate_kbps, bool is_hevc, bool log_update) {
+    bool apply_vt_bitrate_locked(
+      VTCompressionSessionRef session,
+      int bitrate_kbps,
+      bool is_hevc,
+      bool log_update,
+      bool allow_sub_mbps = false
+    ) {
       if (!session || bitrate_kbps <= 0) {
         return false;
       }
 
-      const int clamped_kbps = vt::clamp_bitrate_kbps(bitrate_kbps);
+      const int clamped_kbps = allow_sub_mbps ?
+                                 std::clamp(bitrate_kbps, 50, 800000) :
+                                 vt::clamp_bitrate_kbps(bitrate_kbps);
       const std::int64_t bps64 = static_cast<std::int64_t>(clamped_kbps) * 1000LL;
       const std::int32_t bps = static_cast<std::int32_t>(bps64);
 
@@ -693,7 +701,18 @@ namespace video {
       const OSStatus avg_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
       CFRelease(bitrate_num);
 
-      const auto drl = vt::compute_data_rate_limit(clamped_kbps, is_hevc);
+      vt::data_rate_limit_t drl {0, 0.0};
+      if (allow_sub_mbps && clamped_kbps < 1000) {
+        if (is_hevc) {
+          const std::int64_t limit_bytes = std::max<std::int64_t>(
+            4096,
+            static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * 1.25)
+          );
+          drl = {limit_bytes, 1.0};
+        }
+      } else {
+        drl = vt::compute_data_rate_limit(clamped_kbps, is_hevc);
+      }
       OSStatus drl_status = noErr;
       if (drl.bytes > 0 && drl.window_sec > 0.0) {
         drl_status = -1;
@@ -1656,7 +1675,18 @@ namespace video {
     if (!impl_->session_ || impl_->shutting_down_.load(std::memory_order_acquire)) {
       return false;
     }
-    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, impl_->is_hevc_, true);
+    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, impl_->is_hevc_, true, false);
+  }
+
+  bool vt_encode_session_t::set_background_bitrate(int bitrate_kbps) {
+    if (!impl_ || bitrate_kbps <= 0) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(impl_->session_mtx_);
+    if (!impl_->session_ || impl_->shutting_down_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    return apply_vt_bitrate_locked(impl_->session_, bitrate_kbps, impl_->is_hevc_, true, true);
   }
 
   void vt_encode_session_t::invalidate_ref_frames(int64_t first_frame, int64_t last_frame) {

@@ -148,6 +148,19 @@ namespace video {
     return std::max<std::size_t>(kMinThresholdBytes, static_cast<std::size_t>(std::max(0.0, threshold)));
   }
 
+  int compute_fps_cap_bitrate_kbps(int base_bitrate_kbps, double cap_fps, double target_fps) noexcept {
+    if (base_bitrate_kbps <= 0 || !std::isfinite(cap_fps) || cap_fps <= 0.0 ||
+        !std::isfinite(target_fps) || target_fps <= 0.0 || cap_fps >= target_fps) {
+      return base_bitrate_kbps;
+    }
+    constexpr int kMinBackgroundBitrateKbps = 50;
+    constexpr double kMaxKbpsPerFps = 64.0;
+    const double scaled = static_cast<double>(base_bitrate_kbps) * (cap_fps / target_fps);
+    const double per_fps_ceiling = cap_fps * kMaxKbpsPerFps;
+    const int capped = static_cast<int>(std::lround(std::min(scaled, per_fps_ceiling)));
+    return std::clamp(capped, std::min(kMinBackgroundBitrateKbps, base_bitrate_kbps), base_bitrate_kbps);
+  }
+
   duplicate_frame_pacer_t::duplicate_frame_pacer_t(min_fps_pacing_t pacing):
       _pacing {pacing} {
   }
@@ -2375,6 +2388,24 @@ namespace video {
     bool dummy_frame_sent = false;
     std::shared_ptr<platf::img_t> deferred_micro_img;
     bool deferred_by_fps_cap = false;
+    int base_bitrate_kbps = config.bitrate;
+    int applied_encoder_bitrate_kbps = config.bitrate;
+    auto sync_encoder_bitrate = [&]() {
+      const int target_kbps = pacer.has_fps_cap() ?
+                                compute_fps_cap_bitrate_kbps(base_bitrate_kbps, pacer.fps_cap(), pacing.target_fps) :
+                                base_bitrate_kbps;
+      if (target_kbps == applied_encoder_bitrate_kbps) {
+        return;
+      }
+      const bool ok = pacer.has_fps_cap() ?
+                        session->set_background_bitrate(target_kbps) :
+                        session->set_bitrate(target_kbps);
+      if (ok) {
+        applied_encoder_bitrate_kbps = target_kbps;
+      } else {
+        BOOST_LOG(warning) << "Encoder does not support live bitrate change to "sv << target_kbps << " Kbps"sv;
+      }
+    };
     std::uint64_t seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
     bool last_encoded_was_real = false;
     bool last_encoded_dirty_was_micro = false;
@@ -2455,9 +2486,8 @@ namespace video {
           }
           clamped_kbps = std::max(clamped_kbps, 1000);
           config.bitrate = clamped_kbps;
-          if (!session->set_bitrate(clamped_kbps)) {
-            BOOST_LOG(warning) << "Encoder does not support live bitrate change to "sv << clamped_kbps << " Kbps"sv;
-          }
+          base_bitrate_kbps = clamped_kbps;
+          sync_encoder_bitrate();
         }
       }
 
@@ -2468,10 +2498,13 @@ namespace video {
           if (was_capped && !pacer.has_fps_cap()) {
             pacer.reset_after_fps_cap_cleared(std::chrono::steady_clock::now());
           }
+          sync_encoder_bitrate();
           if (pacer.has_fps_cap()) {
-            BOOST_LOG(info) << "Video: session FPS cap set to "sv << pacer.fps_cap() << "fps"sv;
+            BOOST_LOG(info) << "Video: session FPS cap set to "sv << pacer.fps_cap()
+                            << "fps (bitrate="sv << applied_encoder_bitrate_kbps << "Kbps)"sv;
           } else {
-            BOOST_LOG(info) << "Video: session FPS cap cleared"sv;
+            BOOST_LOG(info) << "Video: session FPS cap cleared (bitrate="sv
+                            << applied_encoder_bitrate_kbps << "Kbps)"sv;
           }
         }
       }

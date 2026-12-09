@@ -852,3 +852,14 @@ TEST(DuplicateFramePacerTest, SessionFpsCapThrottlesAndClearsCleanly) {
   EXPECT_FALSE(pacer.has_fps_cap());
   EXPECT_DOUBLE_EQ(pacer.next_wait_timeout(t_idle + milliseconds(50), true, true).count(), 0.0);
 }
+
+TEST(DuplicateFramePacerTest, FpsCapBitrateScalingCapsHighBitratesAndRestoresWhenUncapped) {
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(5000, 0.0, 60.0), 5000);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(5000, 60.0, 60.0), 5000);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(5000, 1.0, 60.0), 64);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(60000, 1.0, 60.0), 64);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(60000, 5.0, 60.0), 320);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(60000, 10.0, 60.0), 640);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(5000, 1.0, 144.0), 50);
+  EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(2000, 10.0, 60.0), 333);
+}
