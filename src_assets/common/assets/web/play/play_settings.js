@@ -74,6 +74,10 @@ export const FPS_OPTIONS = [30, 60, 90, 120, 144];
 export const FPS_MIN = 15;
 export const FPS_MAX = 240;
 export const DEFAULT_FPS = 60;
+export const BACKGROUND_FPS_MODES = ['off', 'hidden', 'blur'];
+export const BACKGROUND_FPS_OPTIONS = [1, 5, 10, 15, 30];
+export const DEFAULT_BACKGROUND_FPS_MODE = 'off';
+export const DEFAULT_BACKGROUND_FPS = 10;
 export const PACKETSIZE_OPTIONS = [0, 1024, 1150, 1200, 1392];
 export const AUDIO_BITRATE_OPTIONS = [32, 48, 64, 96, 128, 192];
 export const AUDIO_PTIME_OPTIONS = [10, 20, 40];
@@ -112,6 +116,33 @@ export function clampStreamFps(fps, fallback = DEFAULT_FPS) {
   return Math.max(FPS_MIN, Math.min(FPS_MAX, Math.round(n)));
 }
 
+export function computeEffectiveBackgroundFpsCap({
+  mode = DEFAULT_BACKGROUND_FPS_MODE,
+  backgroundFps = DEFAULT_BACKGROUND_FPS,
+  streamFps = DEFAULT_FPS,
+  isHidden = false,
+  hasFocus = true,
+} = {}) {
+  if (!BACKGROUND_FPS_MODES.includes(mode) || mode === 'off') {
+    return 0;
+  }
+  const isInactive = mode === 'hidden' ? Boolean(isHidden) : Boolean(isHidden || !hasFocus);
+  if (!isInactive) {
+    return 0;
+  }
+  const target = BACKGROUND_FPS_OPTIONS.includes(Number(backgroundFps))
+    ? Number(backgroundFps)
+    : DEFAULT_BACKGROUND_FPS;
+  const activeStreamFps =
+    Number.isFinite(Number(streamFps)) && Number(streamFps) > 0
+      ? Math.round(Number(streamFps))
+      : DEFAULT_FPS;
+  if (target >= activeStreamFps) {
+    return 0;
+  }
+  return target;
+}
+
 export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
   return {
     appid: 0,
@@ -144,6 +175,8 @@ export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
     audioSilenceSuppression: true,
     volume: 100,
     muteOnFocusLoss: false,
+    backgroundFpsMode: DEFAULT_BACKGROUND_FPS_MODE,
+    backgroundFps: DEFAULT_BACKGROUND_FPS,
     keepAwake: false,
     autoReconnect: true,
     enableMic: false,
@@ -222,6 +255,8 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   if (typeof saved.audioSilenceSuppression === 'boolean') out.audioSilenceSuppression = saved.audioSilenceSuppression;
   if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 100) out.volume = saved.volume;
   if (typeof saved.muteOnFocusLoss === 'boolean') out.muteOnFocusLoss = saved.muteOnFocusLoss;
+  if (BACKGROUND_FPS_MODES.includes(saved.backgroundFpsMode)) out.backgroundFpsMode = saved.backgroundFpsMode;
+  if (BACKGROUND_FPS_OPTIONS.includes(saved.backgroundFps)) out.backgroundFps = saved.backgroundFps;
   if (typeof saved.keepAwake === 'boolean') out.keepAwake = saved.keepAwake;
   if (typeof saved.autoReconnect === 'boolean') out.autoReconnect = saved.autoReconnect;
   if (typeof saved.enableMic === 'boolean') out.enableMic = saved.enableMic;

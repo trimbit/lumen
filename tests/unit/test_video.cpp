@@ -801,3 +801,54 @@ TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOn
   EXPECT_FALSE(pacer.is_bitstream_micro_idle());
   EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake + milliseconds(10), 1.0f, false));
 }
+
+TEST(DuplicateFramePacerTest, SessionFpsCapThrottlesAndClearsCleanly) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer {pacing};
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  EXPECT_FALSE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.fps_cap(), 0.0);
+  EXPECT_FALSE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(5)));
+
+  // Cap to 10 FPS (100ms interval)
+  pacer.set_fps_cap(10.0);
+  EXPECT_TRUE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.fps_cap(), 10.0);
+  EXPECT_TRUE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(16)));
+  EXPECT_TRUE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(99)));
+  EXPECT_FALSE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(100)));
+
+  // Active-stage duplicate timeout should be raised to at least the cap interval (100ms)
+  const auto active_wait = pacer.next_wait_timeout(t0 + milliseconds(40), false, false);
+  EXPECT_NEAR(active_wait.count(), 60.0, 1.0);
+
+  // With a deferred non-micro frame waiting on the cap, wait expires at the 100ms boundary
+  const auto deferred_wait = pacer.next_wait_timeout(t0 + milliseconds(40), true, true);
+  EXPECT_NEAR(deferred_wait.count(), 60.0, 1.0);
+
+  // Deep idle (4000ms) must NOT be sped up by a 10 FPS cap when nothing is deferred
+  const auto t_idle = t0 + milliseconds(12000);
+  pacer.on_frame_encoded(t_idle, false, false);
+  const auto idle_wait = pacer.next_wait_timeout(t_idle + milliseconds(100), false, false);
+  EXPECT_NEAR(idle_wait.count(), 3900.0, 5.0);
+
+  // Even in deep idle, a deferred real frame blocked by the cap flushes at the cap cadence
+  const auto idle_deferred_wait = pacer.next_wait_timeout(t_idle + milliseconds(40), true, true);
+  EXPECT_NEAR(idle_deferred_wait.count(), 60.0, 1.0);
+
+  // Cap >= target FPS disables cap
+  pacer.set_fps_cap(60.0);
+  EXPECT_FALSE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.fps_cap(), 0.0);
+
+  // Clearing an active cap with a deferred cap frame flushes immediately (0ms wait)
+  pacer.set_fps_cap(5.0);
+  EXPECT_TRUE(pacer.has_fps_cap());
+  pacer.set_fps_cap(0.0);
+  EXPECT_FALSE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.next_wait_timeout(t_idle + milliseconds(50), true, true).count(), 0.0);
+}

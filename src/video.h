@@ -610,8 +610,23 @@ namespace video {
 
     std::chrono::duration<double, std::milli> next_wait_timeout(
       std::chrono::steady_clock::time_point now,
-      bool has_deferred_micro_frame = false
+      bool has_deferred_micro_frame = false,
+      bool has_deferred_cap_frame = false
     ) const;
+
+    void set_fps_cap(double max_fps) noexcept;
+
+    void reset_after_fps_cap_cleared(std::chrono::steady_clock::time_point now);
+
+    [[nodiscard]] double fps_cap() const noexcept {
+      return _fps_cap_fps;
+    }
+
+    [[nodiscard]] bool has_fps_cap() const noexcept {
+      return _fps_cap_interval.has_value();
+    }
+
+    [[nodiscard]] bool should_throttle_by_fps_cap(std::chrono::steady_clock::time_point now) const noexcept;
 
     void on_frame_encoded(
       std::chrono::steady_clock::time_point now,
@@ -654,6 +669,8 @@ namespace video {
     std::size_t _consecutive_small_pframes {0};
     std::optional<std::chrono::steady_clock::time_point> _small_pframe_streak_start;
     bool _bitstream_micro_idle {false};
+    double _fps_cap_fps {0.0};
+    std::optional<std::chrono::duration<double, std::milli>> _fps_cap_interval;
   };
 
   /**

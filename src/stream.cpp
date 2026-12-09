@@ -460,6 +460,7 @@ namespace stream {
       safe::mail_raw_t::event_t<bool> idr_events;
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
       safe::mail_raw_t::event_t<int> bitrate_events;
+      safe::mail_raw_t::event_t<int> fps_cap_events;
 
       std::unique_ptr<platf::deinit_t> qos;
     } video;
@@ -3951,6 +3952,7 @@ namespace stream {
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.bitrate_events = mail->event<int>(mail::bitrate);
+      session->video.fps_cap_events = mail->event<int>(mail::fps_cap);
       session->video.lowseq = 0;
       session->video.frame_index = 1;
       session->video.ping_payload = launch_session.av_ping_payload;
@@ -4166,6 +4168,15 @@ namespace stream {
       if (session.video.idr_events) {
         session.video.idr_events->raise(true);
       }
+    }
+
+    bool set_fps_cap(session_t &session, int max_fps) {
+      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING || !session.video.fps_cap_events) {
+        return false;
+      }
+      const int sanitized = (max_fps > 0) ? std::clamp(max_fps, 1, 240) : 0;
+      session.video.fps_cap_events->raise(sanitized);
+      return true;
     }
 
     bool resize_session(session_t &session, int &width_io, int &height_io, double &scale_io) {

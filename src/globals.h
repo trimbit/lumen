@@ -70,6 +70,7 @@ namespace mail {
   MAIL(video_resize);
   MAIL(invalidate_ref_frames);
   MAIL(bitrate);
+  MAIL(fps_cap);
   MAIL(host_bitrate_notify);
   MAIL(gamepad_feedback);
   MAIL(hdr);

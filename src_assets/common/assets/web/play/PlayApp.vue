@@ -348,6 +348,7 @@ import {
   applyServerCapabilitiesToForm,
   applySessionStats,
   buildConnectOptions,
+  computeEffectiveBackgroundFpsCap,
   computeKeyboardLift,
   computeLogicalResolution,
   computeViewportGesture,
@@ -600,6 +601,10 @@ let baselineViewportHeight = typeof window !== 'undefined' ? window.innerHeight 
 let pinchResetTimer = null;
 let kbFallbackTimer = null;
 let abrPulseTimer = null;
+let backgroundFpsTimer = null;
+let activeBackgroundFpsCap = 0;
+const BACKGROUND_FPS_DEBOUNCE_MS = 800;
+const isWindowFocused = ref(typeof document === 'undefined' ? true : document.hasFocus());
 
 let session = null;
 let inputHandler = null;
@@ -1087,7 +1092,67 @@ function onWindowPointerDown() {
   clipboardController.onWindowPointerDown();
 }
 
+function clearBackgroundFpsTimer() {
+  clearTimeout(backgroundFpsTimer);
+  backgroundFpsTimer = null;
+}
+
+function applyBackgroundFpsCap(targetCap) {
+  if (!isStreaming.value || !session) return;
+  const normalized = Math.max(0, Math.round(Number(targetCap) || 0));
+  if (normalized === activeBackgroundFpsCap) return;
+  if (session.setFpsCap(normalized)) {
+    activeBackgroundFpsCap = normalized;
+  }
+}
+
+function syncBackgroundFpsCap({ immediate = false } = {}) {
+  clearBackgroundFpsTimer();
+  if (!isStreaming.value || !session) {
+    activeBackgroundFpsCap = 0;
+    return;
+  }
+  const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  const desiredCap = computeEffectiveBackgroundFpsCap({
+    mode: form.backgroundFpsMode,
+    backgroundFps: form.backgroundFps,
+    streamFps: negotiated.value?.fps || form.fps,
+    isHidden,
+    hasFocus: isWindowFocused.value,
+  });
+
+  if (desiredCap === 0) {
+    applyBackgroundFpsCap(0);
+    return;
+  }
+  if (immediate || activeBackgroundFpsCap > 0) {
+    applyBackgroundFpsCap(desiredCap);
+    return;
+  }
+  backgroundFpsTimer = setTimeout(() => {
+    backgroundFpsTimer = null;
+    if (!isStreaming.value || !session || isUnmounted) return;
+    const stillHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const confirmedCap = computeEffectiveBackgroundFpsCap({
+      mode: form.backgroundFpsMode,
+      backgroundFps: form.backgroundFps,
+      streamFps: negotiated.value?.fps || form.fps,
+      isHidden: stillHidden,
+      hasFocus: isWindowFocused.value,
+    });
+    applyBackgroundFpsCap(confirmedCap);
+  }, BACKGROUND_FPS_DEBOUNCE_MS);
+}
+
+watch(
+  () => [form.backgroundFpsMode, form.backgroundFps],
+  () => {
+    syncBackgroundFpsCap({ immediate: true });
+  }
+);
+
 function onWindowFocus() {
+  isWindowFocused.value = true;
   clipboardController.onFocusSync();
   if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
     videoRef.value.muted = Boolean(form.muteAudio);
@@ -1095,13 +1160,16 @@ function onWindowFocus() {
   if (isStreaming.value && form.keepAwake && !wakeLockSentinel) {
     acquireWakeLock();
   }
+  syncBackgroundFpsCap({ immediate: true });
 }
 
 function onWindowBlur() {
+  isWindowFocused.value = false;
   clipboardController.cancelPendingPaste();
   if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
     videoRef.value.muted = true;
   }
+  syncBackgroundFpsCap();
 }
 
 async function acquireWakeLock() {
@@ -1291,12 +1359,14 @@ async function startStream(opts = {}) {
       if (label === 'control') {
         cursorShapeCache.clear();
         localCursorCss.value = 'auto';
+        activeBackgroundFpsCap = 0;
         if (serverConfig.capabilities.localCursor) {
           newSession.setCursorMode(
             effectiveCursorMode.value,
             effectiveCursorMode.value === CURSOR_MODE_LOCAL && localCursorSupported,
           );
         }
+        syncBackgroundFpsCap({ immediate: true });
       }
     },
     onHostCursorChanged: (msg) => {
@@ -1382,6 +1452,8 @@ async function startStream(opts = {}) {
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
     isStreaming.value = true;
+    activeBackgroundFpsCap = 0;
+    syncBackgroundFpsCap({ immediate: true });
     connectionLost.value = false;
     const adoptedActiveResolution =
       Boolean(resolvedDim.lockedToActive) ||
@@ -2181,6 +2253,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   adaptiveResState.height = 0;
   adaptiveResState.baseWidth = 0;
   adaptiveResState.baseHeight = 0;
+  clearBackgroundFpsTimer();
+  activeBackgroundFpsCap = 0;
   if (session) {
     const active = session;
     session = null;
@@ -2412,8 +2486,11 @@ function onVisibilityChange() {
       releaseAllSessionInputs();
     }
     reconnectController.onVisibilityHidden();
+    syncBackgroundFpsCap();
   } else {
+    isWindowFocused.value = document.hasFocus();
     reconnectController.onForegroundResume();
+    syncBackgroundFpsCap({ immediate: true });
   }
 }
 
@@ -2486,6 +2563,8 @@ onBeforeUnmount(() => {
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
   clearTimeout(abrPulseTimer);
+  clearBackgroundFpsTimer();
+  activeBackgroundFpsCap = 0;
   applyStreamingDocumentChrome(false);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('orientationchange', onOrientationChange);

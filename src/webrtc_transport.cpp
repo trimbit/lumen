@@ -906,6 +906,25 @@ namespace webrtc {
                 {"bitrateKbps", actual},
               });
             }
+          } else if (type == "set_fps_cap") {
+            const int raw_fps = json_int_or(msg, "fps", 0);
+            const int req_fps = (raw_fps > 0) ? std::clamp(raw_fps, 1, 240) : 0;
+            bool ok = false;
+            if (auto ss = lock_stream_session()) {
+              ok = stream::session::set_fps_cap(*ss, req_fps);
+              if (ok) {
+                if (req_fps > 0) {
+                  BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live FPS cap set to "sv << req_fps << " FPS"sv;
+                } else {
+                  BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live FPS cap cleared"sv;
+                }
+              }
+            }
+            send_control_json({
+              {"type", "fps_cap"},
+              {"ok", ok},
+              {"fps", req_fps},
+            });
           } else if (type == "set_abr") {
             const bool enabled = json_bool_or(msg, "enabled", false);
             enable_abr_.store(enabled, std::memory_order_release);

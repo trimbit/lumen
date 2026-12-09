@@ -744,6 +744,34 @@
                 <label class="form-check-label" for="play-auto-reconnect">{{ $t('play.auto_reconnect') }}</label>
               </div>
             </div>
+
+            <div class="col-md-6">
+              <label for="play-bg-fps-mode" class="form-label">{{ $t('play.background_fps_mode') }}</label>
+              <div class="d-flex gap-2">
+                <select
+                  id="play-bg-fps-mode"
+                  class="form-select"
+                  v-model="form.backgroundFpsMode"
+                  :disabled="connecting"
+                >
+                  <option value="off">{{ $t('play.background_fps_off') }}</option>
+                  <option value="hidden">{{ $t('play.background_fps_hidden') }}</option>
+                  <option value="blur">{{ $t('play.background_fps_blur') }}</option>
+                </select>
+                <select
+                  v-if="form.backgroundFpsMode !== 'off'"
+                  id="play-bg-fps-target"
+                  class="form-select w-auto"
+                  :aria-label="$t('play.background_fps_target')"
+                  v-model.number="form.backgroundFps"
+                  :disabled="connecting"
+                >
+                  <option v-for="fpsVal in BACKGROUND_FPS_OPTIONS" :key="fpsVal" :value="fpsVal">
+                    {{ fpsVal }} FPS
+                  </option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="d-flex flex-wrap gap-2 justify-content-end">
@@ -777,6 +805,7 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FolderUp, MonitorPlay, Play, Power, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import {
+  BACKGROUND_FPS_OPTIONS,
   BITRATE_MAX_MBPS,
   BITRATE_MIN_MBPS,
   BUILTIN_SCENE_PRESETS,

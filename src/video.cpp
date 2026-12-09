@@ -182,14 +182,50 @@ namespace video {
     return stage_timeout;
   }
 
+  void duplicate_frame_pacer_t::set_fps_cap(double max_fps) noexcept {
+    if (!std::isfinite(max_fps) || max_fps <= 0.0 || max_fps >= _pacing.target_fps) {
+      _fps_cap_fps = 0.0;
+      _fps_cap_interval.reset();
+      return;
+    }
+    const double clamped = std::clamp(max_fps, 0.5, _pacing.target_fps);
+    _fps_cap_fps = clamped;
+    _fps_cap_interval = std::chrono::duration<double, std::milli> {1000.0 / clamped};
+  }
+
+  void duplicate_frame_pacer_t::reset_after_fps_cap_cleared(std::chrono::steady_clock::time_point now) {
+    _last_active_time = now;
+    _recent_motion_frames.clear();
+    _recent_motion_frames.push_back(now);
+  }
+
+  bool duplicate_frame_pacer_t::should_throttle_by_fps_cap(
+    std::chrono::steady_clock::time_point now
+  ) const noexcept {
+    if (!_fps_cap_interval || !_last_frame_time) {
+      return false;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(now - *_last_frame_time);
+    return elapsed < *_fps_cap_interval;
+  }
+
   std::chrono::duration<double, std::milli> duplicate_frame_pacer_t::next_wait_timeout(
     std::chrono::steady_clock::time_point now,
-    bool has_deferred_micro_frame
+    bool has_deferred_micro_frame,
+    bool has_deferred_cap_frame
   ) const {
     auto stage_timeout = current_stage_timeout(now);
     if (has_deferred_micro_frame && _bitstream_micro_idle) {
       const std::chrono::duration<double, std::milli> probe_cap {_pacing.micro_motion_probe_max};
       stage_timeout = std::min(stage_timeout, probe_cap);
+    }
+    if (_fps_cap_interval) {
+      stage_timeout = std::max(stage_timeout, *_fps_cap_interval);
+      if (has_deferred_cap_frame) {
+        stage_timeout = std::min(stage_timeout, *_fps_cap_interval);
+      }
+    } else if (has_deferred_cap_frame) {
+      return std::chrono::duration<double, std::milli> {0.0};
     }
     if (!_last_frame_time) {
       return stage_timeout;
@@ -197,7 +233,7 @@ namespace video {
 
     const auto duplicate_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(stage_timeout);
     auto deadline = *_last_frame_time + duplicate_step;
-    if (_next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
+    if (!has_deferred_cap_frame && _next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
       deadline = *_next_allowed_duplicate;
     }
 
@@ -2321,6 +2357,7 @@ namespace video {
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
     auto bitrate_events = mail->event<int>(mail::bitrate);
+    auto fps_cap_events = mail->event<int>(mail::fps_cap);
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2337,6 +2374,7 @@ namespace video {
     bool waiting_for_first_real_frame = disp->has_cold_start_delay();
     bool dummy_frame_sent = false;
     std::shared_ptr<platf::img_t> deferred_micro_img;
+    bool deferred_by_fps_cap = false;
     std::uint64_t seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
     bool last_encoded_was_real = false;
     bool last_encoded_dirty_was_micro = false;
@@ -2396,6 +2434,7 @@ namespace video {
       // the blank dummy frame just to let Moonlight know that we're alive.
       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
         deferred_micro_img.reset();
+        deferred_by_fps_cap = false;
         break;
       }
 
@@ -2418,6 +2457,21 @@ namespace video {
           config.bitrate = clamped_kbps;
           if (!session->set_bitrate(clamped_kbps)) {
             BOOST_LOG(warning) << "Encoder does not support live bitrate change to "sv << clamped_kbps << " Kbps"sv;
+          }
+        }
+      }
+
+      if (fps_cap_events->peek()) {
+        if (auto new_fps_cap = fps_cap_events->pop(0ms)) {
+          const bool was_capped = pacer.has_fps_cap();
+          pacer.set_fps_cap(static_cast<double>(*new_fps_cap));
+          if (was_capped && !pacer.has_fps_cap()) {
+            pacer.reset_after_fps_cap_cleared(std::chrono::steady_clock::now());
+          }
+          if (pacer.has_fps_cap()) {
+            BOOST_LOG(info) << "Video: session FPS cap set to "sv << pacer.fps_cap() << "fps"sv;
+          } else {
+            BOOST_LOG(info) << "Video: session FPS cap cleared"sv;
           }
         }
       }
@@ -2446,7 +2500,10 @@ namespace video {
       // This avoids blank/white-screen cold start on virtual displays.
       auto wait_timeout = (waiting_for_first_real_frame && !dummy_frame_sent) ?
                             std::chrono::duration<double, std::milli> {1000.0} :
-                            pacer.next_wait_timeout(now, deferred_micro_img != nullptr);
+                            pacer.next_wait_timeout(now, deferred_micro_img != nullptr, deferred_by_fps_cap);
+      const bool chunked_cap_wait = !waiting_for_first_real_frame && pacer.has_fps_cap() &&
+                                    wait_timeout > std::chrono::duration<double, std::milli> {50.0};
+      const auto pop_timeout = chunked_cap_wait ? std::chrono::duration<double, std::milli> {50.0} : wait_timeout;
 
       // Encode at a minimum FPS to avoid image quality issues with static content,
       // while throttling idle micro-updates (e.g. a small sidebar spinner) when user input is idle.
@@ -2457,18 +2514,26 @@ namespace video {
         if (!requested_idr_frame && !waiting_for_first_real_frame) {
           session->wait_before_capture_pop(requested_idr_frame);
         }
-        if (auto img = images->pop(wait_timeout)) {
+        if (auto img = images->pop(pop_timeout)) {
           const auto pop_now = std::chrono::steady_clock::now();
           input_active = is_user_input_active(pop_now);
           sync_pframe_feedback(pop_now, input_active);
 
-          if (!requested_idr_frame && !waiting_for_first_real_frame &&
-              pacer.should_throttle_real_frame(pop_now, img->dirty_area_ratio, input_active)) {
+          const bool throttled_by_cap = !requested_idr_frame && !waiting_for_first_real_frame &&
+                                        pacer.should_throttle_by_fps_cap(pop_now);
+          const bool throttled_by_micro = !requested_idr_frame && !waiting_for_first_real_frame &&
+                                          !throttled_by_cap &&
+                                          pacer.should_throttle_real_frame(pop_now, img->dirty_area_ratio, input_active);
+          if (throttled_by_cap || throttled_by_micro) {
+            if (throttled_by_cap && !pacer.is_micro_update_frame(img->dirty_area_ratio, input_active)) {
+              deferred_by_fps_cap = true;
+            }
             deferred_micro_img = std::move(img);
             continue;
           }
 
           deferred_micro_img.reset();
+          deferred_by_fps_cap = false;
           got_real_frame = true;
           current_dirty_was_micro = (!input_active && img->dirty_area_ratio >= 0.0f &&
                                      img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
@@ -2490,14 +2555,21 @@ namespace video {
           }
         } else if (!images->running()) {
           deferred_micro_img.reset();
+          deferred_by_fps_cap = false;
           break;
+        } else if (chunked_cap_wait &&
+                   pacer.next_wait_timeout(std::chrono::steady_clock::now(), deferred_micro_img != nullptr, deferred_by_fps_cap) >
+                     std::chrono::duration<double, std::milli> {0.0}) {
+          continue;
         } else if (waiting_for_first_real_frame) {
           dummy_frame_sent = true;
         } else if (deferred_micro_img) {
           auto flush_img = std::move(deferred_micro_img);
+          const bool was_cap_deferred = deferred_by_fps_cap;
+          deferred_by_fps_cap = false;
           got_real_frame = true;
-          counts_as_active_motion = false;
-          current_dirty_was_micro = (flush_img->dirty_area_ratio >= 0.0f &&
+          counts_as_active_motion = was_cap_deferred;
+          current_dirty_was_micro = (!was_cap_deferred && flush_img->dirty_area_ratio >= 0.0f &&
                                      flush_img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
           frame_timestamp = flush_img->frame_timestamp;
           if (session->convert(*flush_img)) {
@@ -2507,9 +2579,11 @@ namespace video {
         }
       } else if (deferred_micro_img) {
         auto flush_img = std::move(deferred_micro_img);
+        const bool was_cap_deferred = deferred_by_fps_cap;
+        deferred_by_fps_cap = false;
         got_real_frame = true;
-        counts_as_active_motion = false;
-        current_dirty_was_micro = (flush_img->dirty_area_ratio >= 0.0f &&
+        counts_as_active_motion = was_cap_deferred;
+        current_dirty_was_micro = (!was_cap_deferred && flush_img->dirty_area_ratio >= 0.0f &&
                                    flush_img->dirty_area_ratio <= pacing.micro_dirty_area_threshold);
         frame_timestamp = flush_img->frame_timestamp;
         if (session->convert(*flush_img)) {

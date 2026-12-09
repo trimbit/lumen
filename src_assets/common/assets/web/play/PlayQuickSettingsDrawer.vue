@@ -197,6 +197,49 @@
         </div>
       </div>
 
+      <!-- Background FPS Limit -->
+      <div class="play-drawer-section">
+        <div class="play-drawer-label">{{ $t('play.background_fps_mode') }}</div>
+        <div class="play-drawer-chips">
+          <button
+            type="button"
+            class="play-chip"
+            :class="{ active: form.backgroundFpsMode === 'off' }"
+            @click="form.backgroundFpsMode = 'off'"
+          >
+            {{ $t('play.background_fps_off') }}
+          </button>
+          <button
+            type="button"
+            class="play-chip"
+            :class="{ active: form.backgroundFpsMode === 'hidden' }"
+            @click="form.backgroundFpsMode = 'hidden'"
+          >
+            {{ $t('play.background_fps_hidden_short') }}
+          </button>
+          <button
+            type="button"
+            class="play-chip"
+            :class="{ active: form.backgroundFpsMode === 'blur' }"
+            @click="form.backgroundFpsMode = 'blur'"
+          >
+            {{ $t('play.background_fps_blur_short') }}
+          </button>
+        </div>
+        <div v-if="form.backgroundFpsMode !== 'off'" class="play-drawer-chips mt-2">
+          <button
+            v-for="fpsVal in BACKGROUND_FPS_OPTIONS"
+            :key="fpsVal"
+            type="button"
+            class="play-chip"
+            :class="{ active: Number(form.backgroundFps) === fpsVal }"
+            @click="form.backgroundFps = fpsVal"
+          >
+            {{ fpsVal }} FPS
+          </button>
+        </div>
+      </div>
+
       <!-- Mobile Portrait Split Layout Toggle -->
       <div class="play-drawer-section play-drawer-section-last">
         <div class="play-drawer-row">
@@ -891,6 +934,7 @@ import {
   setHudEdgeMode,
 } from './hud_config.js';
 import {
+  BACKGROUND_FPS_OPTIONS,
   BITRATE_MAX_MBPS,
   BITRATE_MIN_MBPS,
   HIDPI_SCALE_OPTIONS,

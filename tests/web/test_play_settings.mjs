@@ -16,6 +16,7 @@ import {
   clampHudRectPosition,
   clampStreamFps,
   clampViewportPan,
+  computeEffectiveBackgroundFpsCap,
   computeKeyboardLift,
   computeLogicalResolution,
   computeNormalizedHudPosition,
@@ -653,4 +654,58 @@ test('AV1 codec, 500Mbps cap, videoFitMode coordinate math, scene presets, and f
 
   const rFill = getVideoContentRect(mockVideo, 'fill');
   assert.deepEqual(rFill, { left: 0, top: 0, width: 2000, height: 800 });
+});
+
+test('background FPS limit settings normalize cleanly and compute effective caps', () => {
+  const defaults = createDefaultPlayForm();
+  assert.equal(defaults.backgroundFpsMode, 'off');
+  assert.equal(defaults.backgroundFps, 10);
+
+  const valid = normalizePlaySettings({ backgroundFpsMode: 'blur', backgroundFps: 5 }, defaults);
+  assert.equal(valid.backgroundFpsMode, 'blur');
+  assert.equal(valid.backgroundFps, 5);
+
+  const invalid = normalizePlaySettings({ backgroundFpsMode: 'always', backgroundFps: 7 }, defaults);
+  assert.equal(invalid.backgroundFpsMode, 'off');
+  assert.equal(invalid.backgroundFps, 10);
+
+  // Off never caps
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'off', backgroundFps: 5, streamFps: 60, isHidden: true, hasFocus: false }),
+    0
+  );
+
+  // Hidden mode caps only when document is hidden, not on mere window blur
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'hidden', backgroundFps: 10, streamFps: 60, isHidden: false, hasFocus: false }),
+    0
+  );
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'hidden', backgroundFps: 10, streamFps: 60, isHidden: true, hasFocus: false }),
+    10
+  );
+
+  // Blur mode caps on either blur or hidden, and clears when focused & visible
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 15, streamFps: 60, isHidden: false, hasFocus: true }),
+    0
+  );
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 15, streamFps: 60, isHidden: false, hasFocus: false }),
+    15
+  );
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 1, streamFps: 60, isHidden: true, hasFocus: false }),
+    1
+  );
+
+  // Never caps when selected background FPS >= active stream FPS
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 30, streamFps: 30, isHidden: true, hasFocus: false }),
+    0
+  );
+  assert.equal(
+    computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 30, streamFps: 15, isHidden: true, hasFocus: false }),
+    0
+  );
 });

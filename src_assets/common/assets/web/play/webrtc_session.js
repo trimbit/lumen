@@ -1014,6 +1014,11 @@ export class WebRtcStreamSession {
     return this.sendControlJson({ type: 'set_bitrate', bitrateKbps: Math.round(bitrateKbps) });
   }
 
+  setFpsCap(fps) {
+    const parsed = Math.round(Number(fps) || 0);
+    return this.sendControlJson({ type: 'set_fps_cap', fps: Math.max(0, parsed) });
+  }
+
   setAbr(enabled) {
     return this.sendControlJson({ type: 'set_abr', enabled: Boolean(enabled) });
   }
