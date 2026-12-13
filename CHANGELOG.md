@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- **WebRTC Background FPS Cap & Temporary Bitrate Scaling**: Added a background
+  FPS limit option in `/play` with per-session WebRTC FPS capping and automatic
+  temporary encoder bitrate scaling while backgrounded.
+- **Expanded `/play` Virtual Buttons & Zoom Presets**: Expanded the on-screen
+  virtual button key selector to cover the full server keyboard and added quick
+  zoom presets.
+- **Pipeline Stage Telemetry**: Added stage timing and split backpressure/JIT
+  statistics for diagnosing macOS capture-to-encode latency.
+
+### Changed
+- **VideoToolbox Encoding & Rate-Control Tuning**:
+  - Disabled the macOS `RealTime` governor on high-pixel-rate HEVC streams,
+    aligned SDR colorimetry, enabled H.264 low-latency rate control, and tuned
+    JIT lead and 4K micro-idle P-frame thresholds.
+  - Inlined HEVC SEI/UNSPEC62 metadata, improved micro-idle sustain, and scaled
+    HEVC `DataRateLimits` to `1.40x` at high bitrates.
+- **Stream Transport & Dynamic FEC Performance**: Optimized macOS UDP
+  `send_batch`, packet pacing, Reed-Solomon caching, and dynamic FEC bitrate
+  re-budgeting; avoided LAN pacing jitter on zero-loss paths and deduplicated
+  active FEC logging.
+- **Documentation**: Rewrote `README.md` / `README.zh-CN.md` structure to
+  clarify prebuilt Release installation, TCC permission setup, client options,
+  and security boundaries.
+
+### Fixed
+- **H.264 & VideoToolbox Rate-Control Stability**: Omitted H.264
+  `DataRateLimits` to avoid the Apple Silicon scene-cut latch bug, fixed
+  VideoToolbox rate-control frame drops, and prevented spurious HDR10+
+  activation.
+- **Session Teardown & HTTPS Responsiveness**: Prevented port `47984` HTTPS
+  hangs on session teardown and TLS close, made microphone redirect
+  initialization lazy and bounded, and moved RTSP session cleanup to an async
+  reaper.
+- **macOS Tray Thread Safety**: Dispatched `tray_update` AppKit UI mutations
+  onto the main queue.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
