@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-14
+
+### Added
+- **WebRTC macOS Link-Layer QoS**: Set `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_VI`
+  for video, `NET_SERVICE_TYPE_VO` for audio) alongside RFC 8837 DSCP tagging in
+  `libjuice`, matching the Moonlight transport path on macOS Wi-Fi.
+- **Release Signing & Provenance Attestation**: Added pinned macOS signing and
+  GitHub build provenance attestation support to the release workflow.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
