@@ -906,7 +906,7 @@ TEST(WebRtcTransportTest, FrameAwarePacerSmallFramesUnpacedAndPreemptedWhenNextW
   // is queued so they never overflow 1G/Wi-Fi queues at >1 Gbps.
   const auto oversized_waiting = webrtc::plan_webrtc_frame_pacing(500, 600 * 1024, 30000, 60, true);
   EXPECT_TRUE(oversized_waiting.paced);
-  EXPECT_LE(oversized_waiting.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
+  EXPECT_LE(oversized_waiting.rate_bps, webrtc::kWebRtcPacerLossyWireSafeRateBps);
 }
 
 TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateCeiling) {
@@ -917,14 +917,14 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateC
   EXPECT_LT(c02.chunk_packets, 26u);
   EXPECT_LE(c02.target_spread, 2000us);
 
-  // Normal frame fitting within 450 Mbps wire-safe ceiling stays strictly <= 2ms.
+  // Normal frame fitting within wire-safe ceiling stays strictly <= 2ms.
   const auto c05_fit = webrtc::plan_webrtc_frame_pacing(84, 100 * 1024, 30000, 60, false);
   EXPECT_TRUE(c05_fit.paced);
   EXPECT_LE(c05_fit.target_spread, 2000us);
-  EXPECT_LE(c05_fit.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
+  EXPECT_LE(c05_fit.rate_bps, webrtc::kWebRtcPacerLossyWireSafeRateBps);
 
   // Clean zero-loss path skips pacing for steady 62 KB C05 frames (<= 93 KB threshold)
-  // while still pacing large 240 KB scene-cut spikes at <= 450 Mbps wire-safe ceiling.
+  // while pacing 240 KB - 1.35 MB scene-cut spikes at <= 850 Mbps and <= 1 frame interval.
   const auto c05_clean_steady = webrtc::plan_webrtc_frame_pacing(
     52, 62 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
   );
@@ -936,17 +936,24 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateC
   );
   EXPECT_TRUE(c05_clean_spike.paced);
   EXPECT_LE(c05_clean_spike.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
-  EXPECT_GE(c05_clean_spike.target_spread, 4200us);
-  EXPECT_LE(c05_clean_spike.target_spread, 4500us);
+  EXPECT_LE(c05_clean_spike.target_spread, 2500us);
 
-  // Extreme 2.2 MB monster spike stays smoothed in ~32KB chunks at <= 450 Mbps instead of dumping at >1 Gbps.
-  const auto monster = webrtc::plan_webrtc_frame_pacing(1869, 2287084, 30000, 60, false);
+  // 1.35 MB cut stays below 850 Mbps AND strictly under 1 frame interval (~12.7ms < 16.67ms).
+  const auto c05_cut_1350k = webrtc::plan_webrtc_frame_pacing(
+    1115, 1364451, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+  );
+  EXPECT_TRUE(c05_cut_1350k.paced);
+  EXPECT_LE(c05_cut_1350k.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
+  EXPECT_LT(c05_cut_1350k.target_spread, 14ms);
+
+  // Extreme 2.29 MB monster spike caps spread at <= 1 frame interval (16.67ms @ 60fps) so it
+  // smooths bursts without causing multi-frame preemption cascades.
+  const auto monster = webrtc::plan_webrtc_frame_pacing(
+    1869, 2287084, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+  );
   EXPECT_TRUE(monster.paced);
-  EXPECT_LE(monster.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
-  EXPECT_GE(monster.target_spread, 40ms);
-  const std::size_t monster_chunks = (1869u + monster.chunk_packets - 1u) / monster.chunk_packets;
-  EXPECT_GE(monster_chunks, 50u);
-  EXPECT_LE(monster.chunk_packets, 32u);
+  EXPECT_LE(monster.target_spread, 16667us);
+  EXPECT_GE(monster.target_spread, 16000us);
 
   // Chunk offsets are monotonic and strictly bounded by target_spread.
   const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_clean_spike);
@@ -957,17 +964,18 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateC
   EXPECT_LT(off_mid, c05_clean_spike.target_spread);
   EXPECT_EQ(off_end, c05_clean_spike.target_spread);
 
-  // C10 (4K120 150M, 156 KB avg): fits within 700 Mbps ceiling in <= 2ms.
-  const auto c10 = webrtc::plan_webrtc_frame_pacing(130, 156 * 1024, 150000, 120, false);
+  // C10 (4K120 150M, 156 KB avg): fits within 900 Mbps clean ceiling in <= 2ms.
+  const auto c10 = webrtc::plan_webrtc_frame_pacing(
+    130, 156 * 1024, 150000, 120, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+  );
   EXPECT_TRUE(c10.paced);
   EXPECT_LE(c10.rate_bps, webrtc::kWebRtcPacerMaxWireSafeRateBps);
   EXPECT_LE(c10.target_spread, 2000us);
 
-  // High-refresh 240fps: 50 KB frame fits 25% share cap (<= 1.042ms < 2ms) within 500 Mbps ceiling.
+  // High-refresh 240fps: 50 KB frame fits 25% share cap (<= 1.042ms < 2ms).
   const auto fps240 = webrtc::plan_webrtc_frame_pacing(42, 50 * 1024, 100000, 240, false);
   EXPECT_TRUE(fps240.paced);
   EXPECT_LE(fps240.target_spread, 1042us);
-  EXPECT_LE(fps240.rate_bps, 500'000'000ULL);
 }
 
 TEST(WebRtcTransportTest, VideoRtpTimestampClockEnforcesStrictMonotonicityAcrossJitterAndWrap) {

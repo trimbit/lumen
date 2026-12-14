@@ -186,9 +186,11 @@ namespace webrtc {
   constexpr std::chrono::microseconds kWebRtcPacerMaxFrameSpread {2000};
   /// Maximum fraction of a frame interval that a normal paced frame may span (aligned with src/video_pacing.h).
   constexpr int kWebRtcPacerFrameSharePercent = 25;
-  /// Wire-safe burst pacing rate floor/ceiling so oversized scene-cut frames never overflow 1G/Wi-Fi queues.
-  constexpr std::uint64_t kWebRtcPacerMinWireSafeRateBps = 450'000'000ULL;
-  constexpr std::uint64_t kWebRtcPacerMaxWireSafeRateBps = 700'000'000ULL;
+  /// Wire-safe burst pacing rate bounds on clean Gigabit LAN paths (right below ~940 Mbps 1GbE payload limit).
+  constexpr std::uint64_t kWebRtcPacerMinWireSafeRateBps = 850'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerMaxWireSafeRateBps = 900'000'000ULL;
+  /// Conservative burst pacing ceiling when recent NACK/loss indicates a tighter Wi-Fi/WAN bottleneck.
+  constexpr std::uint64_t kWebRtcPacerLossyWireSafeRateBps = 450'000'000ULL;
   /// Maximum remaining bytes safe to flush unpaced when preempted by a queued next frame.
   constexpr std::size_t kWebRtcPacerPreemptFlushBytes = 128 * 1024;
   /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter.

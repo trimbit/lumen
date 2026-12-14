@@ -2307,11 +2307,17 @@ namespace webrtc {
     const auto preferred_max_spread_ns = std::min(cap_ns, share_ns);
     const auto min_interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerMinChunkInterval);
 
-    const std::uint64_t wire_safe_max_bps = std::clamp<std::uint64_t>(
-      target_bps * 5ULL,
-      kWebRtcPacerMinWireSafeRateBps,
-      kWebRtcPacerMaxWireSafeRateBps
-    );
+    const std::uint64_t wire_safe_max_bps = loss_free_path ?
+      std::clamp<std::uint64_t>(
+        target_bps * 8ULL,
+        kWebRtcPacerMinWireSafeRateBps,
+        kWebRtcPacerMaxWireSafeRateBps
+      ) :
+      std::clamp<std::uint64_t>(
+        target_bps * 5ULL,
+        kWebRtcPacerLossyWireSafeRateBps,
+        kWebRtcPacerMinWireSafeRateBps
+      );
     const std::uint64_t base_rate_bps = std::min(
       wire_safe_max_bps,
       std::max<std::uint64_t>(240'000'000ULL, target_bps * 6ULL)
@@ -2321,11 +2327,14 @@ namespace webrtc {
         (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / base_rate_bps
       )
     };
-    const auto wire_safe_min_spread_ns = std::chrono::nanoseconds {
-      static_cast<std::int64_t>(
-        (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / wire_safe_max_bps
-      )
-    };
+    const auto wire_safe_min_spread_ns = std::min(
+      frame_interval,
+      std::chrono::nanoseconds {
+        static_cast<std::int64_t>(
+          (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL + wire_safe_max_bps - 1ULL) / wire_safe_max_bps
+        )
+      }
+    );
     const auto effective_spread_ns = std::max(
       wire_safe_min_spread_ns,
       std::min(natural_spread_ns, preferred_max_spread_ns)
@@ -2354,14 +2363,11 @@ namespace webrtc {
       return plan;
     }
 
-    const std::uint64_t effective_rate_bps = std::min(
-      wire_safe_max_bps,
-      std::max<std::uint64_t>(
-        base_rate_bps,
-        static_cast<std::uint64_t>(
-          (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) /
-          static_cast<unsigned __int128>(effective_spread_ns.count())
-        )
+    const std::uint64_t effective_rate_bps = std::max<std::uint64_t>(
+      base_rate_bps,
+      static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) /
+        static_cast<unsigned __int128>(effective_spread_ns.count())
       )
     );
 
