@@ -61,7 +61,7 @@
       <div
         class="play-viewport"
         :class="{
-          'play-viewport-smooth': !isPinchingViewport,
+          'play-viewport-smooth': !isPinchingViewport && (isViewportTransformActive || isViewportResetting),
           'play-viewport-active': isViewportTransformActive,
         }"
         :style="viewportStyle"
@@ -82,7 +82,7 @@
       </div>
 
       <!-- Subtle fingertip feedback ripples for iOS native touch mode -->
-      <div class="play-touch-ripples" aria-hidden="true">
+      <div v-if="touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">
         <span
           v-for="r in touchRipples"
           :key="r.id"
@@ -536,6 +536,8 @@ const hudKeysOpen = ref(false);
 const softKeyboardOpen = ref(false);
 const keyboardLiftY = ref(0);
 const isPinchingViewport = ref(false);
+const isViewportResetting = ref(false);
+let viewportResetTimer = null;
 const viewport = reactive({ scale: 1, panX: 0, panY: 0 });
 const liveBitrateMbps = ref(20);
 const liveScale = ref(1.0);
@@ -1189,8 +1191,12 @@ watch(
 function onWindowFocus() {
   isWindowFocused.value = true;
   clipboardController.onFocusSync();
-  if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
-    videoRef.value.muted = Boolean(form.muteAudio);
+  if (isStreaming.value && form.muteOnFocusLoss) {
+    if (session) {
+      session.setAudioMuted(Boolean(form.muteAudio));
+    } else if (videoRef.value) {
+      videoRef.value.muted = Boolean(form.muteAudio);
+    }
   }
   if (isStreaming.value && form.keepAwake && !wakeLockSentinel) {
     acquireWakeLock();
@@ -1201,8 +1207,12 @@ function onWindowFocus() {
 function onWindowBlur() {
   isWindowFocused.value = false;
   clipboardController.cancelPendingPaste();
-  if (isStreaming.value && form.muteOnFocusLoss && videoRef.value) {
-    videoRef.value.muted = true;
+  if (isStreaming.value && form.muteOnFocusLoss) {
+    if (session) {
+      session.setAudioMuted(true);
+    } else if (videoRef.value) {
+      videoRef.value.muted = true;
+    }
   }
   syncBackgroundFpsCap();
 }
@@ -1650,7 +1660,9 @@ function toggleRenderer() {
 
 function toggleAudioMute() {
   form.muteAudio = !form.muteAudio;
-  if (videoRef.value) {
+  if (session) {
+    session.setAudioMuted(form.muteAudio);
+  } else if (videoRef.value) {
     videoRef.value.muted = form.muteAudio;
   }
   showHudToast(form.muteAudio ? 'Audio Muted' : 'Audio Unmuted');
@@ -1661,7 +1673,11 @@ function onVolumeChange() {
     videoRef.value.volume = Math.max(0, Math.min(1, Number(form.volume) / 100));
     if (form.volume > 0 && form.muteAudio) {
       form.muteAudio = false;
-      videoRef.value.muted = false;
+      if (session) {
+        session.setAudioMuted(false);
+      } else {
+        videoRef.value.muted = false;
+      }
     }
   }
 }
@@ -2064,6 +2080,14 @@ function handleViewportGesture(gesture) {
 }
 
 function resetViewportZoom() {
+  if (isViewportTransformActive.value) {
+    isViewportResetting.value = true;
+    clearTimeout(viewportResetTimer);
+    viewportResetTimer = setTimeout(() => {
+      isViewportResetting.value = false;
+      viewportResetTimer = null;
+    }, 240);
+  }
   viewport.scale = 1;
   viewport.panX = 0;
   viewport.panY = 0;
@@ -2327,6 +2351,9 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   softKeyboardRef.value?.blur();
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
+  clearTimeout(viewportResetTimer);
+  viewportResetTimer = null;
+  isViewportResetting.value = false;
   keyboardLiftY.value = 0;
   viewport.scale = 1;
   viewport.panX = 0;
@@ -2603,6 +2630,8 @@ onBeforeUnmount(() => {
   clearTimeout(scaleUpdateTimer);
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
+  clearTimeout(viewportResetTimer);
+  viewportResetTimer = null;
   clearTimeout(abrPulseTimer);
   clearBackgroundFpsTimer();
   activeBackgroundFpsCap = 0;

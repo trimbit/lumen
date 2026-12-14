@@ -1057,7 +1057,7 @@ const hudWrapperStyle = computed(() => {
     ...base,
     left: `${props.hudPos.x}px`,
     top: `${props.hudPos.y}px`,
-    transform: 'none',
+    transform: 'translate3d(0, 0, 0)',
   };
 });
 
@@ -1844,7 +1844,7 @@ watch(
   position: fixed;
   top: max(8px, env(safe-area-inset-top));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   z-index: var(--play-z-hud);
   display: flex;
   flex-direction: column;
@@ -2261,6 +2261,7 @@ watch(
   box-shadow: var(--play-shadow-bar);
   opacity: var(--hud-opacity, 0.95);
   max-width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  contain: layout style;
   transition: opacity 180ms ease, border-color 140ms ease;
 }
 

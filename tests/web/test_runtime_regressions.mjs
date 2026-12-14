@@ -833,3 +833,102 @@ test('Switcher micro-bar forces visible cursor across non-button gaps and isolat
     'Active switcher must capture wheel events for scrolling through windows'
   );
 });
+
+test('WebRtcStreamSession deduplicates jitterBufferTarget writes and isolates muted audio tracks', () => {
+  const session = new WebRtcStreamSession();
+  const writes = [];
+  const receiver = {
+    get jitterBufferTarget() {
+      return this._jb;
+    },
+    set jitterBufferTarget(v) {
+      this._jb = v;
+      writes.push(['jb', v]);
+    },
+    get playoutDelayHint() {
+      return this._pd;
+    },
+    set playoutDelayHint(v) {
+      this._pd = v;
+      writes.push(['pd', v]);
+    },
+  };
+
+  assert.equal(session._applyVideoJitterBufferTarget(receiver, 0), true);
+  // Repeating the same target must be a no-op (prevents 1Hz receiver churn during clean playback)
+  assert.equal(session._applyVideoJitterBufferTarget(receiver, 0), false);
+  assert.deepEqual(writes, [['jb', 0]]);
+
+  // Changing target applies once via jitterBufferTarget without duplicating playoutDelayHint
+  assert.equal(session._applyVideoJitterBufferTarget(receiver, 20), true);
+  assert.deepEqual(writes, [
+    ['jb', 0],
+    ['jb', 20],
+  ]);
+
+  // Legacy receiver without jitterBufferTarget falls back to playoutDelayHint
+  const legacyWrites = [];
+  const legacyReceiver = {
+    set playoutDelayHint(v) {
+      legacyWrites.push(v);
+    },
+  };
+  session.lastAppliedJitterTargetMs = null;
+  assert.equal(session._applyVideoJitterBufferTarget(legacyReceiver, 20), true);
+  assert.equal(session._applyVideoJitterBufferTarget(legacyReceiver, 20), false);
+  assert.deepEqual(legacyWrites, [0.02]);
+
+  // Muted audio track isolation: detach when muted, re-attach on unmute
+  const attachedTracks = [];
+  const audioTrack = { id: 'audio-1', kind: 'audio', readyState: 'live' };
+  session.videoEl = { muted: true };
+  session.remoteStream = {
+    getTracks: () => attachedTracks,
+    addTrack: (t) => attachedTracks.push(t),
+    removeTrack: (t) => {
+      const idx = attachedTracks.indexOf(t);
+      if (idx >= 0) attachedTracks.splice(idx, 1);
+    },
+  };
+  session.remoteAudioTrack = audioTrack;
+
+  session.setAudioMuted(true);
+  assert.equal(session.videoEl.muted, true);
+  assert.equal(attachedTracks.length, 0);
+
+  session.setAudioMuted(false);
+  assert.equal(session.videoEl.muted, false);
+  assert.deepEqual(attachedTracks, [audioTrack]);
+
+  session.setAudioMuted(true);
+  assert.equal(session.videoEl.muted, true);
+  assert.equal(attachedTracks.length, 0);
+});
+
+test('PlayApp and PlayHudBar isolate compositor layers over video during streaming', () => {
+  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  assert.ok(
+    playAppSrc.includes('<div v-if="touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">'),
+    'PlayApp must unmount idle full-viewport .play-touch-ripples overlay when no ripples are active'
+  );
+  assert.ok(
+    playAppSrc.includes("'play-viewport-smooth': !isPinchingViewport && (isViewportTransformActive || isViewportResetting)"),
+    'PlayApp must only attach transform transition to .play-viewport during active zoom/reset'
+  );
+
+  const hudSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
+  assert.ok(
+    hudSrc.includes("transform: 'translate3d(0, 0, 0)'"),
+    'Custom-positioned PlayHudBar must keep GPU compositor layer isolation instead of transform: none'
+  );
+  assert.match(
+    hudSrc,
+    /\.play-hud-wrapper\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*0,\s*0\);/,
+    '.play-hud-wrapper must promote its own compositor layer'
+  );
+  assert.match(
+    hudSrc,
+    /\.play-hud-pill\s*\{[\s\S]*?contain:\s*layout style;/,
+    '.play-hud-pill must isolate layout/style updates during stats refreshes'
+  );
+});

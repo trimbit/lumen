@@ -529,6 +529,8 @@ export class WebRtcStreamSession {
     this.controlChannel = null;
     this.motionChannel = null;
     this.remoteStream = null;
+    this.remoteAudioTrack = null;
+    this.audioMuted = false;
     this.micStream = null;
     this.videoEl = null;
     this.sessionId = null;
@@ -545,6 +547,7 @@ export class WebRtcStreamSession {
     this._cachedVideoRect = { width: 0, height: 0 };
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
+    this.lastAppliedJitterTargetMs = null;
     this.closed = false;
     this._videoPlaybackHandler = null;
   }
@@ -610,7 +613,7 @@ export class WebRtcStreamSession {
       const errName = err?.name || '';
       if (!videoEl.muted && (errName === 'NotAllowedError' || errName === 'AbortError' || errName === '')) {
         try {
-          videoEl.muted = true;
+          this.setAudioMuted(true);
           const retry = videoEl.play();
           if (retry && typeof retry.then === 'function') {
             await retry;
@@ -661,9 +664,12 @@ export class WebRtcStreamSession {
     this.closed = false;
     this.clipboardBlobSupported = Boolean(options?.clipboardBlob);
     this.videoEl = videoEl;
+    this.remoteAudioTrack = null;
+    this.audioMuted = Boolean(options?.muteAudio);
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.baselineRttMs = null;
+    this.lastAppliedJitterTargetMs = null;
     this._sentInitialStats = false;
     this._lastTelemetrySentMs = 0;
     this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
@@ -711,22 +717,23 @@ export class WebRtcStreamSession {
       if (!this.remoteStream) return;
       if (event.track?.kind === 'video' && event.receiver) {
         const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
-        if ('jitterBufferTarget' in event.receiver) {
-          try {
-            event.receiver.jitterBufferTarget = initTarget;
-          } catch (_) {}
+        this._applyVideoJitterBufferTarget(event.receiver, initTarget);
+      }
+      if (event.track?.kind === 'audio') {
+        this.remoteAudioTrack = event.track;
+        if (!this.audioMuted) {
+          const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
+          if (!existing) {
+            this.remoteStream.addTrack(event.track);
+          }
         }
-        if ('playoutDelayHint' in event.receiver) {
-          try {
-            event.receiver.playoutDelayHint = initTarget / 1000;
-          } catch (_) {}
+      } else if (event.track) {
+        const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
+        if (!existing) {
+          this.remoteStream.addTrack(event.track);
         }
       }
-      const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
-      if (!existing) {
-        this.remoteStream.addTrack(event.track);
-      }
-      if (this.videoEl) {
+      if (this.videoEl && (event.track?.kind === 'video' || this.videoEl.paused)) {
         this.ensureVideoPlayback();
       }
     };
@@ -1107,6 +1114,29 @@ export class WebRtcStreamSession {
       mode: normalized,
       syncShape: Boolean(syncShape),
     });
+  }
+
+  setAudioMuted(muted) {
+    this.audioMuted = Boolean(muted);
+    if (this.videoEl) {
+      this.videoEl.muted = this.audioMuted;
+    }
+    const stream = this.remoteStream;
+    const track = this.remoteAudioTrack;
+    if (!stream || !track) return;
+    const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+    const attached = tracks.some((t) => t === track || t.id === track.id);
+    if (this.audioMuted) {
+      if (attached && typeof stream.removeTrack === 'function') {
+        try {
+          stream.removeTrack(track);
+        } catch (_) {}
+      }
+    } else if (!attached && track.readyState !== 'ended' && typeof stream.addTrack === 'function') {
+      try {
+        stream.addTrack(track);
+      } catch (_) {}
+    }
   }
 
   hasMic() {
@@ -1549,6 +1579,37 @@ export class WebRtcStreamSession {
     }
   }
 
+  _applyVideoJitterBufferTarget(receiver, targetMs) {
+    if (!receiver || targetMs === null || targetMs === this.lastAppliedJitterTargetMs) {
+      return false;
+    }
+    const hasJbTarget = 'jitterBufferTarget' in receiver;
+    const hasPlayoutHint = 'playoutDelayHint' in receiver;
+    if (!hasJbTarget && !hasPlayoutHint) return false;
+
+    let applied = false;
+    if (hasJbTarget) {
+      try {
+        receiver.jitterBufferTarget = targetMs;
+        applied = true;
+      } catch (_) {
+        // Fall back to legacy playoutDelayHint if jitterBufferTarget fails
+      }
+    }
+    if (!applied && hasPlayoutHint) {
+      try {
+        receiver.playoutDelayHint = targetMs / 1000;
+        applied = true;
+      } catch (_) {
+        // Ignore browser-specific playoutDelayHint validation errors
+      }
+    }
+    if (applied) {
+      this.lastAppliedJitterTargetMs = targetMs;
+    }
+    return applied;
+  }
+
   _updateJitterBufferTarget(lossPct, rttMs, jitterMs, now) {
     const pc = this.pc;
     if (!pc) return;
@@ -1571,20 +1632,7 @@ export class WebRtcStreamSession {
     this.baselineRttMs = nextBaselineRttMs;
 
     if (targetMs !== null) {
-      if (hasJbTarget) {
-        try {
-          videoReceiver.jitterBufferTarget = targetMs;
-        } catch (_) {
-          // Ignore browser-specific jitterBufferTarget validation errors
-        }
-      }
-      if (hasPlayoutHint) {
-        try {
-          videoReceiver.playoutDelayHint = targetMs / 1000;
-        } catch (_) {
-          // Ignore browser-specific playoutDelayHint validation errors
-        }
-      }
+      this._applyVideoJitterBufferTarget(videoReceiver, targetMs);
     }
   }
 
@@ -1634,6 +1682,8 @@ export class WebRtcStreamSession {
       this.videoEl.srcObject = null;
     }
     this.remoteStream = null;
+    this.remoteAudioTrack = null;
+    this.lastAppliedJitterTargetMs = null;
     this.statsInFlight = false;
 
     if (notifyServer && sid) {
