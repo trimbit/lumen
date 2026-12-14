@@ -172,6 +172,158 @@ namespace webrtc {
     std::size_t max_queued_packets = 2048
   ) noexcept;
 
+  /// Small/medium frames up to this byte size transmit immediately with zero sleeps.
+  constexpr std::size_t kWebRtcPacerUnpacedThresholdBytes = 24 * 1024;
+  /// Target burst chunk size (~24 KB) for paced video frames.
+  constexpr std::size_t kWebRtcPacerTargetChunkBytes = 24 * 1024;
+  /// Target upper burst chunk size (~32 KB, aligned with src/video_pacing.h).
+  constexpr std::size_t kWebRtcPacerMaxChunkBytes = 32 * 1024;
+  /// Hard ceiling on single-frame pacing spread so large spikes never inflate Chrome's jitter buffer.
+  constexpr std::chrono::microseconds kWebRtcPacerMaxFrameSpread {2000};
+  /// Maximum fraction of a frame interval that a single frame may span (aligned with src/video_pacing.h).
+  constexpr int kWebRtcPacerFrameSharePercent = 25;
+  /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter.
+  constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {250};
+  /// RTX retransmit cache capacity (covers ~260ms at 4K120 150 Mbps and >1.3s at 30 Mbps).
+  constexpr std::size_t kWebRtcRtxCacheCapacity = 4096;
+  /// RTX per-sequence cooldown (suppresses duplicate burst NACKs while allowing fast LAN retry).
+  constexpr std::chrono::milliseconds kWebRtcRtxCooldown {15};
+  /// Throttled IDR dispatch cooldown aligned with video::IDR_MIN_INTERVAL.
+  constexpr std::chrono::milliseconds kWebRtcIdrThrottleInterval {150};
+
+  struct webrtc_pacer_plan_t {
+    bool paced = false;
+    std::size_t chunk_packets = 0;
+    std::uint64_t rate_bps = 0;
+    std::chrono::nanoseconds target_spread {};
+  };
+
+  /**
+   * @brief Compute frame-aware WebRTC pacing plan for a single packetized video frame.
+   *
+   * - Small frames (<= unpaced_threshold_bytes), single-packet frames, or frames with another
+   *   frame already waiting behind them are sent immediately with zero sleeps.
+   * - Large frames are smoothed in ~24-32 KB chunks with total spread strictly capped at
+   *   `min(max_frame_spread, frame_interval * 25%)` and chunk spacing >= 250us.
+   */
+  [[nodiscard]] webrtc_pacer_plan_t plan_webrtc_frame_pacing(
+    std::size_t packet_count,
+    std::size_t wire_bytes,
+    int target_video_bitrate_kbps,
+    int target_fps,
+    bool next_frame_waiting,
+    std::size_t unpaced_threshold_bytes = kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::microseconds max_frame_spread = kWebRtcPacerMaxFrameSpread
+  ) noexcept;
+
+  /**
+   * @brief Compute the relative due offset for a paced chunk starting after `bytes_sent` bytes.
+   */
+  [[nodiscard]] std::chrono::nanoseconds webrtc_pacer_chunk_offset(
+    std::size_t bytes_sent,
+    std::size_t total_wire_bytes,
+    const webrtc_pacer_plan_t &plan
+  ) noexcept;
+
+  /**
+   * @brief Maps steady_clock frame timestamps onto a strictly monotonic 90 kHz RTP clock.
+   *
+   * Prevents duplicate or backward RTP timestamps when pre-open cached IDRs or synthetic
+   * duplicate frames interleave with earlier capture timestamps.
+   */
+  class video_rtp_timestamp_clock_t {
+  public:
+    explicit video_rtp_timestamp_clock_t(std::uint32_t start_timestamp = 0) noexcept:
+        start_timestamp_ {start_timestamp} {}
+
+    void set_start_timestamp(std::uint32_t start_timestamp) noexcept {
+      start_timestamp_ = start_timestamp;
+    }
+
+    [[nodiscard]] std::uint32_t next(std::chrono::steady_clock::time_point frame_ts) noexcept;
+
+    [[nodiscard]] bool epoch_set() const noexcept {
+      return epoch_set_;
+    }
+
+    [[nodiscard]] std::chrono::steady_clock::time_point epoch() const noexcept {
+      return epoch_;
+    }
+
+  private:
+    std::uint32_t start_timestamp_ = 0;
+    bool epoch_set_ = false;
+    std::chrono::steady_clock::time_point epoch_ {};
+    std::uint32_t last_rtp_ts_ = 0;
+  };
+
+  /**
+   * @brief Decide whether RTCP REMB and abs-send-time RTP header extension should be negotiated.
+   */
+  [[nodiscard]] bool should_negotiate_remb(bool enable_abr, bool offer_supports_remb) noexcept;
+
+  struct startup_idr_action_t {
+    bool request_idr_now = false;
+    bool cancel_timers = false;
+    std::vector<std::chrono::milliseconds> schedule_delays;
+  };
+
+  /**
+   * @brief Bounded deterministic startup IDR reinforcement state machine.
+   *
+   * Eliminates cold-start zero-decoded-frame hangs from DTLS/SRTP handshake races or encoder
+   * startup latency by scheduling at most a short bounded burst of follow-up IDRs until the
+   * client confirms decoded frames (or the short startup window expires).
+   */
+  class startup_idr_reinforcer_t {
+  public:
+    explicit startup_idr_reinforcer_t(
+      std::chrono::milliseconds pre_idr_nudge_delay = std::chrono::milliseconds(250),
+      std::chrono::milliseconds post_idr_delay_1 = std::chrono::milliseconds(200),
+      std::chrono::milliseconds post_idr_delay_2 = std::chrono::milliseconds(550)
+    ) noexcept:
+        pre_idr_nudge_delay_ {pre_idr_nudge_delay},
+        post_idr_delay_1_ {post_idr_delay_1},
+        post_idr_delay_2_ {post_idr_delay_2} {}
+
+    [[nodiscard]] startup_idr_action_t on_video_open();
+    [[nodiscard]] startup_idr_action_t on_stream_started();
+    [[nodiscard]] startup_idr_action_t on_first_idr_sent();
+    [[nodiscard]] startup_idr_action_t on_timer_fired(std::uint64_t generation);
+    [[nodiscard]] startup_idr_action_t on_client_confirmed();
+    [[nodiscard]] startup_idr_action_t on_close();
+
+    [[nodiscard]] std::uint64_t generation() const noexcept {
+      return generation_;
+    }
+
+    [[nodiscard]] bool confirmed() const noexcept {
+      return confirmed_;
+    }
+
+    [[nodiscard]] bool first_idr_sent() const noexcept {
+      return first_idr_sent_;
+    }
+
+    [[nodiscard]] std::size_t reinforcements_dispatched() const noexcept {
+      return dispatched_;
+    }
+
+  private:
+    std::chrono::milliseconds pre_idr_nudge_delay_;
+    std::chrono::milliseconds post_idr_delay_1_;
+    std::chrono::milliseconds post_idr_delay_2_;
+    bool video_open_ = false;
+    bool stream_started_ = false;
+    bool first_idr_sent_ = false;
+    bool pre_idr_armed_ = false;
+    bool post_idr_armed_ = false;
+    bool confirmed_ = false;
+    bool closed_ = false;
+    std::uint64_t generation_ = 0;
+    std::size_t dispatched_ = 0;
+  };
+
   /**
    * @brief Decision returned by `idr_recovery_gate_t::evaluate`.
    */

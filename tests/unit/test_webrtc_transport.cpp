@@ -882,4 +882,212 @@ TEST(WebRtcTransportTest, AdaptiveResolutionDownscalesOnStarvationAndRecoversWit
   EXPECT_EQ(up.height, 1440);
 }
 
+TEST(WebRtcTransportTest, FrameAwarePacerSmallFramesUnpacedAndPreemptedWhenNextWaiting) {
+  // Small frames <= 24 KB send immediately with zero sleeps.
+  const auto small = webrtc::plan_webrtc_frame_pacing(16, 19 * 1024, 30000, 60, false);
+  EXPECT_FALSE(small.paced);
+  EXPECT_EQ(small.chunk_packets, 16u);
+
+  const auto boundary = webrtc::plan_webrtc_frame_pacing(20, webrtc::kWebRtcPacerUnpacedThresholdBytes, 30000, 60, false);
+  EXPECT_FALSE(boundary.paced);
+  EXPECT_EQ(boundary.chunk_packets, 20u);
+
+  // Single-packet frames never pace.
+  const auto single = webrtc::plan_webrtc_frame_pacing(1, 32 * 1024, 30000, 60, false);
+  EXPECT_FALSE(single.paced);
+  EXPECT_EQ(single.chunk_packets, 1u);
+
+  // Large frames preempt pacing immediately (zero sleeps) when another frame is already queued.
+  const auto preempted = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 30000, 60, true);
+  EXPECT_FALSE(preempted.paced);
+  EXPECT_EQ(preempted.chunk_packets, 200u);
+}
+
+TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAnd25PercentFrameInterval) {
+  // C02 (1080p60 15M, 31 KB avg): 2 balanced chunks, <2ms spread.
+  const auto c02 = webrtc::plan_webrtc_frame_pacing(26, 31 * 1024, 15000, 60, false);
+  EXPECT_TRUE(c02.paced);
+  EXPECT_GT(c02.chunk_packets, 0u);
+  EXPECT_LT(c02.chunk_packets, 26u);
+  EXPECT_LE(c02.target_spread, 2000us);
+
+  // C05 (1080p60 30M, 240 KB scene cut): spread capped at 2ms, <= 9 chunks (>= 250us spacing).
+  const auto c05_spike = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 30000, 60, false);
+  EXPECT_TRUE(c05_spike.paced);
+  EXPECT_EQ(c05_spike.target_spread, 2000us);
+  const std::size_t c05_chunks = (200u + c05_spike.chunk_packets - 1u) / c05_spike.chunk_packets;
+  EXPECT_GE(c05_chunks, 2u);
+  EXPECT_LE(c05_chunks, 9u);
+
+  // Extreme 2 MB monster spike must still stay capped at <= 2ms and <= 9 chunks (no micro-sleep storm).
+  const auto monster = webrtc::plan_webrtc_frame_pacing(1750, 2 * 1024 * 1024, 30000, 60, false);
+  EXPECT_TRUE(monster.paced);
+  EXPECT_EQ(monster.target_spread, 2000us);
+  const std::size_t monster_chunks = (1750u + monster.chunk_packets - 1u) / monster.chunk_packets;
+  EXPECT_GE(monster_chunks, 2u);
+  EXPECT_LE(monster_chunks, 9u);
+
+  // Chunk offsets are monotonic and strictly bounded by target_spread.
+  const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_spike);
+  const auto off_mid = webrtc::webrtc_pacer_chunk_offset(120 * 1024, 240 * 1024, c05_spike);
+  const auto off_end = webrtc::webrtc_pacer_chunk_offset(240 * 1024, 240 * 1024, c05_spike);
+  EXPECT_EQ(off0, 0ns);
+  EXPECT_EQ(off_mid, 1000us);
+  EXPECT_EQ(off_end, c05_spike.target_spread);
+
+  // C10 (4K120 150M, 156 KB avg): spread <= 2ms.
+  const auto c10 = webrtc::plan_webrtc_frame_pacing(130, 156 * 1024, 150000, 120, false);
+  EXPECT_TRUE(c10.paced);
+  EXPECT_LE(c10.target_spread, 2000us);
+
+  // High-refresh 240fps: frame interval is 4.167ms, so 25% share caps spread at <= 1.042ms (< 2ms).
+  const auto fps240 = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 100000, 240, false);
+  EXPECT_TRUE(fps240.paced);
+  EXPECT_LE(fps240.target_spread, 1042us);
+  EXPECT_GE(fps240.target_spread, 1000us);
+}
+
+TEST(WebRtcTransportTest, VideoRtpTimestampClockEnforcesStrictMonotonicityAcrossJitterAndWrap) {
+  const auto t0 = std::chrono::steady_clock::time_point {} + 100s;
+  webrtc::video_rtp_timestamp_clock_t clock(0xFFFFFF00u);
+  EXPECT_FALSE(clock.epoch_set());
+
+  const std::uint32_t ts0 = clock.next(t0);
+  EXPECT_TRUE(clock.epoch_set());
+  EXPECT_EQ(ts0, 0xFFFFFF00u);
+
+  // Normal +10ms = +900 ticks (wraps cleanly across 32-bit boundary).
+  const std::uint32_t ts1 = clock.next(t0 + 10ms);
+  EXPECT_EQ(static_cast<std::int32_t>(ts1 - ts0), 900);
+
+  // Duplicate timestamp (e.g. same capture instant) must strictly advance by +1 tick.
+  const std::uint32_t ts2 = clock.next(t0 + 10ms);
+  EXPECT_EQ(static_cast<std::int32_t>(ts2 - ts1), 1);
+
+  // Backwards timestamp (e.g. capture frame arriving after preopen_idr or synthetic duplicate)
+  // must never move backwards.
+  const std::uint32_t ts3 = clock.next(t0 + 5ms);
+  EXPECT_EQ(static_cast<std::int32_t>(ts3 - ts2), 1);
+
+  // Next real frame at +20ms snaps right back to exact 90kHz clock (+1800 from epoch).
+  const std::uint32_t ts4 = clock.next(t0 + 20ms);
+  EXPECT_EQ(static_cast<std::int32_t>(ts4 - ts0), 1800);
+}
+
+TEST(WebRtcTransportTest, RtxCacheCapacityCoversLargeBurstWindowWithoutEviction) {
+  EXPECT_GE(webrtc::kWebRtcRtxCacheCapacity, 2048u);
+  webrtc::rtx_cache_t cache(webrtc::kWebRtcRtxCacheCapacity, webrtc::kWebRtcRtxCooldown);
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+
+  // Store 3500 packets spanning 16-bit sequence wraparound (2 back-to-back ~2MB spikes).
+  constexpr std::uint16_t kStartSeq = 64000u;
+  constexpr std::size_t kBurstPackets = 3500u;
+  for (std::size_t i = 0; i < kBurstPackets; ++i) {
+    const auto seq = static_cast<std::uint16_t>(kStartSeq + i);
+    cache.store(seq, make_rtp_packet(96, false, seq, 90000u + static_cast<std::uint32_t>(i), 0x11223344u, {0x42}), t0);
+  }
+
+  std::uint16_t rtx_seq = 1u;
+  bool missed = false;
+  // Oldest packet in the 3500-packet burst must still hit cleanly.
+  auto first_hit = cache.build_rtx(kStartSeq, 97, 0x55667788u, rtx_seq, true, missed, t0 + 1ms);
+  ASSERT_TRUE(first_hit.has_value());
+  EXPECT_FALSE(missed);
+  EXPECT_EQ(read_u16_be(*first_hit, 12), kStartSeq);
+
+  // Cooldown suppresses immediate duplicate within kWebRtcRtxCooldown, then allows fast LAN retry.
+  auto suppressed = cache.build_rtx(kStartSeq, 97, 0x55667788u, rtx_seq, true, missed, t0 + 5ms);
+  EXPECT_FALSE(suppressed.has_value());
+  EXPECT_FALSE(missed);
+
+  auto retried = cache.build_rtx(kStartSeq, 97, 0x55667788u, rtx_seq, true, missed, t0 + 1ms + webrtc::kWebRtcRtxCooldown);
+  ASSERT_TRUE(retried.has_value());
+  EXPECT_FALSE(missed);
+
+  // Latest wrapped packet also hits cleanly.
+  const auto last_seq = static_cast<std::uint16_t>(kStartSeq + kBurstPackets - 1u);
+  auto last_hit = cache.build_rtx(last_seq, 97, 0x55667788u, rtx_seq, true, missed, t0 + 2ms);
+  ASSERT_TRUE(last_hit.has_value());
+  EXPECT_FALSE(missed);
+  EXPECT_EQ(read_u16_be(*last_hit, 12), last_seq);
+}
+
+TEST(WebRtcTransportTest, RembNegotiationGatedByAbrSetting) {
+  EXPECT_FALSE(webrtc::should_negotiate_remb(false, false));
+  EXPECT_FALSE(webrtc::should_negotiate_remb(false, true));
+  EXPECT_FALSE(webrtc::should_negotiate_remb(true, false));
+  EXPECT_TRUE(webrtc::should_negotiate_remb(true, true));
+}
+
+TEST(WebRtcTransportTest, StartupIdrReinforcerHandlesColdStartRacesAndBoundsDispatches) {
+  // Ordering A: video track opens BEFORE stream::session::start finishes (observed cold-start race).
+  {
+    webrtc::startup_idr_reinforcer_t r(250ms, 200ms, 550ms);
+    const auto a_open = r.on_video_open();
+    EXPECT_FALSE(a_open.request_idr_now);
+    EXPECT_TRUE(a_open.schedule_delays.empty());
+
+    const auto a_start = r.on_stream_started();
+    EXPECT_TRUE(a_start.request_idr_now);
+    ASSERT_EQ(a_start.schedule_delays.size(), 2u);
+    const auto pre_gen = r.generation();
+
+    // First IDR transmits -> pre-IDR timers cancelled, 2 bounded post-IDR follow-ups armed.
+    const auto a_idr = r.on_first_idr_sent();
+    EXPECT_TRUE(a_idr.cancel_timers);
+    ASSERT_EQ(a_idr.schedule_delays.size(), 2u);
+    EXPECT_EQ(a_idr.schedule_delays[0], 200ms);
+    EXPECT_EQ(a_idr.schedule_delays[1], 550ms);
+    const auto post_gen = r.generation();
+    EXPECT_NE(post_gen, pre_gen);
+
+    // Stale pre-IDR timer firing must be ignored.
+    EXPECT_FALSE(r.on_timer_fired(pre_gen).request_idr_now);
+    EXPECT_EQ(r.reinforcements_dispatched(), 0u);
+
+    // Post-IDR bounded follow-ups dispatch cleanly.
+    EXPECT_TRUE(r.on_timer_fired(post_gen).request_idr_now);
+    EXPECT_TRUE(r.on_timer_fired(post_gen).request_idr_now);
+    EXPECT_EQ(r.reinforcements_dispatched(), 2u);
+
+    // Subsequent IDRs during steady state never re-arm startup reinforcement.
+    const auto a_idr2 = r.on_first_idr_sent();
+    EXPECT_FALSE(a_idr2.request_idr_now);
+    EXPECT_TRUE(a_idr2.schedule_delays.empty());
+  }
+
+  // Ordering B: stream starts before video track opens, client confirms early via stats.
+  {
+    webrtc::startup_idr_reinforcer_t r(250ms, 200ms, 550ms);
+    EXPECT_TRUE(r.on_stream_started().schedule_delays.empty());
+    const auto a_open = r.on_video_open();
+    ASSERT_EQ(a_open.schedule_delays.size(), 2u);
+
+    const auto a_idr = r.on_first_idr_sent();
+    ASSERT_EQ(a_idr.schedule_delays.size(), 2u);
+    const auto post_gen = r.generation();
+
+    const auto a_confirm = r.on_client_confirmed();
+    EXPECT_TRUE(a_confirm.cancel_timers);
+    EXPECT_TRUE(r.confirmed());
+
+    // Any timer firing after client confirmation must be suppressed.
+    EXPECT_FALSE(r.on_timer_fired(post_gen).request_idr_now);
+    EXPECT_EQ(r.reinforcements_dispatched(), 0u);
+  }
+
+  // Close cancels all timers and prevents any further IDR dispatches.
+  {
+    webrtc::startup_idr_reinforcer_t r(250ms, 200ms, 550ms);
+    (void) r.on_stream_started();
+    (void) r.on_video_open();
+    const auto gen = r.generation();
+    const auto a_close = r.on_close();
+    EXPECT_TRUE(a_close.cancel_timers);
+    EXPECT_FALSE(r.on_timer_fired(gen).request_idr_now);
+    EXPECT_TRUE(r.on_first_idr_sent().schedule_delays.empty());
+  }
+}
+
+
 
