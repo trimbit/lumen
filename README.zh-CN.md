@@ -104,7 +104,7 @@ lumen   # 或 ~/.local/bin/lumen
 
 ### 4. 持久化签名与后台运行（可选）
 
-macOS 的隐私权限绑定于代码签名。源码部署时，可在 **钥匙串访问 → 证书助理 → 创建证书** 中创建一个名称为 `Lumen Local Development`、身份类型为 `自签名根证书`、证书类型为 `代码签名` 的本地证书存入 `登录` 钥匙串，随后重跑 `./install.sh --deploy`（或通过 `LUMEN_SIGNING_IDENTITY="证书名"` 指定），之后重编升级无需重新勾选权限。
+macOS 的隐私权限绑定于代码签名。源码部署时，可在 **钥匙串访问 → 证书助理 → 创建证书** 中创建一个名称为 `Lumen Local Development`、身份类型为 `自签名根证书`、证书类型为 `代码签名` 的本地证书存入 `登录` 钥匙串，随后重跑 `./install.sh --deploy`（或通过 `LUMEN_SIGNING_IDENTITY="证书名"` 指定），之后重编升级无需重新勾选权限。GitHub Releases 同时支持通过仓库 Secret（`LUMEN_MACOS_CODESIGN_P12_B64`、`LUMEN_MACOS_CODESIGN_PASS`）使用固定证书签名以跨版本保留 TCC 权限（未配置时自动回退临时签名），并附带可用 `gh attestation verify` 校验的构建溯源证明。
 
 如需开机自启后台常驻，参考模板 [docs/launchagent/com.lumen.stream.plist.example](docs/launchagent/com.lumen.stream.plist.example)：
 

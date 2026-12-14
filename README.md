@@ -104,7 +104,7 @@ For source builds, click `+` in the file picker, press **`⌘ + Shift + G`**, an
 
 ### 4. Persistent Code Signing & LaunchAgent (Optional)
 
-macOS binds TCC permissions to an app's code signature. For source deployments, open **Keychain Access → Certificate Assistant → Create a Certificate…**, create a `Self Signed Root` `Code Signing` certificate named `Lumen Local Development` in the `login` keychain, and re-run `./install.sh --deploy` (or set `LUMEN_SIGNING_IDENTITY="Cert Name"`). Subsequent rebuilds will preserve granted permissions.
+macOS binds TCC permissions to an app's code signature. For source deployments, open **Keychain Access → Certificate Assistant → Create a Certificate…**, create a `Self Signed Root` `Code Signing` certificate named `Lumen Local Development` in the `login` keychain, and re-run `./install.sh --deploy` (or set `LUMEN_SIGNING_IDENTITY="Cert Name"`). Subsequent rebuilds will preserve granted permissions. For GitHub Releases, configuring `LUMEN_MACOS_CODESIGN_P12_B64` and `LUMEN_MACOS_CODESIGN_PASS` repository secrets signs release artifacts with the same pinned certificate across upgrades (falling back to ad-hoc signing when unset), and release builds publish GitHub build provenance attestations verifiable via `gh attestation verify`.
 
 To run Lumen in the background at login, use [docs/launchagent/com.lumen.stream.plist.example](docs/launchagent/com.lumen.stream.plist.example):
 
