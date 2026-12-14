@@ -465,7 +465,12 @@ namespace webrtc {
               if (raw_age > std::chrono::steady_clock::duration::zero()) {
                 head_age = std::chrono::duration_cast<std::chrono::milliseconds>(raw_age);
               }
-              backlog_exceeded = is_pacer_backlog_exceeded(queued_packets, head_age);
+              backlog_exceeded = is_pacer_backlog_exceeded(
+                queued_packets,
+                head_age,
+                std::chrono::milliseconds(120),
+                8192
+              );
             }
           }
 
