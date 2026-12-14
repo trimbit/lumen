@@ -791,7 +791,7 @@
   </div>
 
   <!-- Detailed Moonlight-style Performance Overlay (Ctrl+Alt+Shift+S) -->
-  <div v-if="showPerfOverlay" class="play-perf-overlay">
+  <div v-if="showPerfOverlay" class="play-perf-overlay" :class="{ 'play-perf-overlay-no-blur': !hudConfig.backdropBlur }">
     <div><strong>{{ (negotiated?.codec || '').toUpperCase() }}</strong> {{ stats.videoWidth || negotiated?.width }}×{{ stats.videoHeight || negotiated?.height }} @ {{ Math.round(stats.fps) }} fps</div>
     <div>Render: {{ stats.renderWidth }}×{{ stats.renderHeight }} ({{ windowSize.dpr }}× DPR, {{ webglActive ? 'WebGL2' : 'Native' }})</div>
     <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? '(ABR)' : '' }}</div>
@@ -925,6 +925,7 @@ const emit = defineEmits([
   'hold-mouse',
   'toggle-sticky-mod',
   'tap-key',
+  'hud-edge-hidden-change',
 ]);
 
 const { t } = useI18n();
@@ -1828,6 +1829,14 @@ defineExpose({
   clampPosition,
   closePopover,
 });
+
+watch(
+  isEdgeHidden,
+  (hidden) => {
+    emit('hud-edge-hidden-change', Boolean(hidden));
+  },
+  { immediate: true }
+);
 </script>
 
 <style scoped>
@@ -1842,6 +1851,7 @@ defineExpose({
   align-items: center;
   gap: 6px;
   pointer-events: none;
+  contain: layout style;
 }
 
 .play-hud-wrapper.play-hud-autohide-top:not(.play-hud-wrapper-custom) {
@@ -1882,6 +1892,7 @@ defineExpose({
 
 .play-hud-edge-hidden .play-hud-stage {
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 
@@ -2180,6 +2191,7 @@ defineExpose({
 
 .play-hud-wrapper.play-hud-no-blur .play-hud-pill,
 .play-hud-wrapper.play-hud-no-blur .play-hud-icon-btn,
+.play-hud-wrapper.play-hud-no-blur .play-hud-edge-pill,
 .play-hud-wrapper.play-hud-no-blur .play-hud-vkeys-bar,
 .play-hud-wrapper.play-hud-no-blur .play-hud-popover {
   backdrop-filter: none;
@@ -2755,6 +2767,7 @@ defineExpose({
   left: max(12px, env(safe-area-inset-left));
   z-index: var(--play-z-perf);
   pointer-events: none;
+  contain: layout style;
   padding: 8px 12px;
   border-radius: 10px;
   background: var(--play-surface-bar);
@@ -2767,6 +2780,12 @@ defineExpose({
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
   min-width: min(54ch, calc(100vw - 24px));
+}
+
+.play-perf-overlay.play-perf-overlay-no-blur {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--play-surface-bar-solid);
 }
 
 .play-hud-vkeys-bar {

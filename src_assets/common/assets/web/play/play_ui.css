@@ -30,11 +30,11 @@
   --play-radius-sm: 6px;
   --play-radius-pill: 999px;
 
-  /* Blur & Elevation */
-  --play-blur-drawer: blur(16px) saturate(155%);
-  --play-blur-panel: blur(14px) saturate(155%);
-  --play-blur-bar: blur(12px) saturate(155%);
-  --play-blur-subtle: blur(7px);
+  /* Blur & Elevation (blur disabled by default for zero GPU overlay penalty; enabled dynamically when backdropBlur=true) */
+  --play-blur-drawer: none;
+  --play-blur-panel: none;
+  --play-blur-bar: none;
+  --play-blur-subtle: none;
   --play-shadow-drawer: 0 20px 50px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --play-shadow-panel: 0 16px 40px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --play-shadow-bar: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);

@@ -240,7 +240,7 @@ export function createDefaultHudConfig({ isTouch = false } = {}) {
     accentTheme: 'violet',
     customAccent: '#7c5cff',
     hoverOpaque: true,
-    backdropBlur: true,
+    backdropBlur: false,
     showGrip: true,
     showStatusDot: true,
     showBitrateTarget: !isTouch,

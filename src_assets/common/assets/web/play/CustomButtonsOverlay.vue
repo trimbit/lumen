@@ -2326,8 +2326,8 @@ defineExpose({
   color: #f8fafc;
   font-weight: 600;
   line-height: 1;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: var(--play-blur-bar);
+  -webkit-backdrop-filter: var(--play-blur-bar);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
   cursor: pointer !important;
   transition: transform 110ms ease, opacity 140ms ease, background-color 90ms ease, border-color 90ms ease, box-shadow 90ms ease;
@@ -2357,8 +2357,8 @@ defineExpose({
 .cb-tone-ghost {
   background: rgba(15, 23, 42, 0.16);
   border-color: rgba(255, 255, 255, 0.34);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: var(--play-blur-subtle);
+  -webkit-backdrop-filter: var(--play-blur-subtle);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
 }
 

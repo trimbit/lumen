@@ -52,7 +52,7 @@ test('default config includes all stats, buttons, and theme defaults', () => {
   assert.equal(cfg.accentTheme, 'violet');
   assert.equal(cfg.customAccent, '#7c5cff');
   assert.equal(cfg.hoverOpaque, true);
-  assert.equal(cfg.backdropBlur, true);
+  assert.equal(cfg.backdropBlur, false);
   assert.equal(cfg.showGrip, true);
   assert.equal(cfg.showStatusDot, true);
   assert.equal(cfg.showBitrateTarget, true);
@@ -143,7 +143,7 @@ test('resolveAccentHex and buildPlayThemeVars guard against NaN and invalid CSS 
 
 test('applyHudPreset preserves reactivity references and respects includeTheme for backdropBlur', () => {
   const cfg = createDefaultHudConfig();
-  cfg.backdropBlur = false;
+  cfg.backdropBlur = true;
   cfg.panelOpacity = 0.5;
   cfg.panelBlur = 8;
   cfg.accentTheme = 'rose';
@@ -158,7 +158,7 @@ test('applyHudPreset preserves reactivity references and respects includeTheme f
     assert.equal(cfg.visibleButtons, buttonsRef);
     assert.equal(cfg.buttonOrder.length, HUD_BUTTON_ITEMS.length);
     // includeTheme=false must preserve user's visual theme settings including backdropBlur
-    assert.equal(cfg.backdropBlur, false);
+    assert.equal(cfg.backdropBlur, true);
     assert.equal(cfg.panelOpacity, 0.5);
     assert.equal(cfg.panelBlur, 8);
     assert.equal(cfg.accentTheme, 'rose');
@@ -168,7 +168,7 @@ test('applyHudPreset preserves reactivity references and respects includeTheme f
   assert.equal(hasAnyVisibleStat(cfg), false);
 
   assert.equal(applyHudPreset(cfg, 'full', { includeTheme: true }), true);
-  assert.equal(cfg.backdropBlur, true);
+  assert.equal(cfg.backdropBlur, false);
   assert.equal(cfg.panelOpacity, 0.82);
   assert.equal(cfg.panelBlur, 16);
   assert.equal(cfg.accentTheme, 'violet');

@@ -14,8 +14,21 @@ const ICE_GATHER_MDNS_SETTLE_MS = 100;
 const ICE_GATHER_SRFLX_SETTLE_MS = 150;
 const ICE_GATHER_SRFLX_WITH_TURN_SETTLE_MS = 350;
 const ICE_GATHER_RELAY_SETTLE_MS = 150;
-const STATS_INTERVAL_MS = 500;
+const STATS_INTERVAL_ACTIVE_MS = 1000;
+const STATS_INTERVAL_IDLE_MS = 5000;
+const STATS_TELEMETRY_IDLE_MS = 5000;
 const JITTER_CLEAN_HOLD_MS = 3000;
+
+export function resolveStatsPollingIntervalMs({
+  uiVisible = true,
+  abrActive = false,
+  jitterMode = 'ultra',
+} = {}) {
+  if (uiVisible || abrActive || jitterMode === 'balanced') {
+    return STATS_INTERVAL_ACTIVE_MS;
+  }
+  return STATS_INTERVAL_IDLE_MS;
+}
 const MOTION_BUFFER_HIGH_WATER = 65536;
 const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
 const DEFAULT_MAX_SCTP_MESSAGE_SIZE = 256 * 1024;
@@ -523,6 +536,13 @@ export class WebRtcStreamSession {
     this.clipboardBlobSupported = false;
     this.statsTimer = null;
     this.statsInFlight = false;
+    this.statsIntervalMs = STATS_INTERVAL_ACTIVE_MS;
+    this.statsUiVisible = true;
+    this.statsAbrActive = false;
+    this._sentInitialStats = false;
+    this._lastTelemetrySentMs = 0;
+    this._videoResizeObserver = null;
+    this._cachedVideoRect = { width: 0, height: 0 };
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.closed = false;
@@ -530,6 +550,13 @@ export class WebRtcStreamSession {
   }
 
   _detachVideoPlaybackListeners() {
+    if (this._videoResizeObserver) {
+      try {
+        this._videoResizeObserver.disconnect();
+      } catch (_) {}
+      this._videoResizeObserver = null;
+    }
+    this._cachedVideoRect = { width: 0, height: 0 };
     if (this.videoEl && this._videoPlaybackHandler && typeof this.videoEl.removeEventListener === 'function') {
       try {
         this.videoEl.removeEventListener('loadedmetadata', this._videoPlaybackHandler);
@@ -537,6 +564,34 @@ export class WebRtcStreamSession {
       } catch (_) {}
     }
     this._videoPlaybackHandler = null;
+  }
+
+  _attachVideoResizeObserver(videoEl) {
+    if (!videoEl) return;
+    const syncRect = () => {
+      if (this.closed || this.videoEl !== videoEl) return;
+      if (typeof videoEl.getBoundingClientRect === 'function') {
+        const r = videoEl.getBoundingClientRect();
+        this._cachedVideoRect = { width: r.width || 0, height: r.height || 0 };
+      }
+    };
+    syncRect();
+    if (typeof ResizeObserver === 'function') {
+      try {
+        this._videoResizeObserver = new ResizeObserver((entries) => {
+          const entry = entries[entries.length - 1];
+          const cr = entry?.contentRect;
+          if (cr) {
+            this._cachedVideoRect = { width: cr.width || 0, height: cr.height || 0 };
+          } else {
+            syncRect();
+          }
+        });
+        this._videoResizeObserver.observe(videoEl);
+      } catch (_) {
+        this._videoResizeObserver = null;
+      }
+    }
   }
 
   async ensureVideoPlayback() {
@@ -609,7 +664,10 @@ export class WebRtcStreamSession {
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.baselineRttMs = null;
+    this._sentInitialStats = false;
+    this._lastTelemetrySentMs = 0;
     this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
+    this.statsAbrActive = Boolean(options?.enableAbr || options?.enableAdaptiveResolution);
 
     const iceServers = Array.isArray(options.iceServers) ? options.iceServers : [];
     const hasTurnServer = iceServers.some((srv) => {
@@ -646,6 +704,7 @@ export class WebRtcStreamSession {
         videoEl.addEventListener('loadedmetadata', this._videoPlaybackHandler);
         videoEl.addEventListener('canplay', this._videoPlaybackHandler);
       }
+      this._attachVideoResizeObserver(videoEl);
     }
 
     pc.ontrack = (event) => {
@@ -1257,11 +1316,40 @@ export class WebRtcStreamSession {
     return 'healthy';
   }
 
+  setStatsPollingMode({ uiVisible, abrActive } = {}) {
+    if (typeof uiVisible === 'boolean') {
+      this.statsUiVisible = uiVisible;
+    }
+    if (typeof abrActive === 'boolean') {
+      this.statsAbrActive = abrActive;
+    }
+    const nextMs = resolveStatsPollingIntervalMs({
+      uiVisible: this.statsUiVisible,
+      abrActive: this.statsAbrActive,
+      jitterMode: this.jitterMode,
+    });
+    if (nextMs !== this.statsIntervalMs) {
+      const becameFaster = nextMs < this.statsIntervalMs;
+      this.statsIntervalMs = nextMs;
+      if (this.statsTimer && !this.closed) {
+        this._startStatsLoop();
+        if (becameFaster) {
+          void this._pollStats();
+        }
+      }
+    }
+  }
+
   _startStatsLoop() {
     this._stopStatsLoop();
+    this.statsIntervalMs = resolveStatsPollingIntervalMs({
+      uiVisible: this.statsUiVisible,
+      abrActive: this.statsAbrActive,
+      jitterMode: this.jitterMode,
+    });
     this.statsTimer = setInterval(() => {
       this._pollStats();
-    }, STATS_INTERVAL_MS);
+    }, this.statsIntervalMs);
   }
 
   _stopStatsLoop() {
@@ -1403,9 +1491,14 @@ export class WebRtcStreamSession {
       renderWidth = Math.round(customRender.width);
       renderHeight = Math.round(customRender.height);
     } else if (this.videoEl) {
-      const rect = this.videoEl.getBoundingClientRect();
-      let cw = rect.width;
-      let ch = rect.height;
+      let cw = this._cachedVideoRect.width;
+      let ch = this._cachedVideoRect.height;
+      if ((cw <= 0 || ch <= 0) && typeof this.videoEl.getBoundingClientRect === 'function') {
+        const rect = this.videoEl.getBoundingClientRect();
+        cw = rect.width || 0;
+        ch = rect.height || 0;
+        this._cachedVideoRect = { width: cw, height: ch };
+      }
       if (videoWidth > 0 && videoHeight > 0 && cw > 0 && ch > 0) {
         const va = videoWidth / videoHeight;
         const ea = cw / ch;
@@ -1439,8 +1532,18 @@ export class WebRtcStreamSession {
       iceProtocol,
     };
 
-      this.callbacks.onStats?.(summary);
-      this.sendControlJson({ type: 'stats', ...summary });
+      if (this.statsUiVisible || !this._sentInitialStats) {
+        this._sentInitialStats = true;
+        this.callbacks.onStats?.(summary);
+      }
+      if (
+        this.statsAbrActive ||
+        this._lastTelemetrySentMs === 0 ||
+        now - this._lastTelemetrySentMs >= STATS_TELEMETRY_IDLE_MS
+      ) {
+        this._lastTelemetrySentMs = now;
+        this.sendControlJson({ type: 'stats', ...summary });
+      }
     } finally {
       this.statsInFlight = false;
     }

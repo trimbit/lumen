@@ -60,7 +60,10 @@
     >
       <div
         class="play-viewport"
-        :class="{ 'play-viewport-smooth': !isPinchingViewport }"
+        :class="{
+          'play-viewport-smooth': !isPinchingViewport,
+          'play-viewport-active': isViewportTransformActive,
+        }"
         :style="viewportStyle"
       >
         <video
@@ -72,7 +75,7 @@
           webkit-playsinline
         ></video>
         <canvas
-          v-show="webglActive"
+          v-if="form.rendererMode === 'webgl'"
           ref="canvasRef"
           class="play-canvas"
         ></canvas>
@@ -91,6 +94,7 @@
 
       <!-- Collapsible & freely movable top HUD pill + Performance Overlay -->
       <PlayHudBar
+        v-if="isStreaming"
         ref="hudBarRef"
         :hud-state="hudState"
         :hud-config="hudConfig"
@@ -157,6 +161,7 @@
         @hold-mouse="holdMouse"
         @toggle-sticky-mod="toggleStickyMod"
         @tap-key="tapKey"
+        @hud-edge-hidden-change="hudEdgeHidden = $event"
       />
 
       <!-- Moonlight V+ Style In-Stream Quick Settings Drawer -->
@@ -242,6 +247,7 @@
 
       <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
       <CustomButtonsOverlay
+        v-if="isStreaming && (customButtonsState.enabled || customButtonsEditing)"
         ref="customOverlayRef"
         :session="activeSession"
         :state="customButtonsState"
@@ -336,6 +342,7 @@ import {
 import {
   applyHudPreset,
   buildPlayThemeVars,
+  hasAnyVisibleStat,
   loadHudConfig,
   saveHudConfig,
 } from './hud_config.js';
@@ -428,6 +435,7 @@ const reconnectState = reactive({
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
+const hudEdgeHidden = ref(false);
 const hudConfig = reactive(loadHudConfig(undefined, { isTouch: isCoarsePointer }));
 const hudPos = reactive({
   custom: false,
@@ -725,6 +733,33 @@ const videoStyle = computed(() => {
     maxHeight: '100%',
   };
 });
+
+const isViewportTransformActive = computed(
+  () =>
+    isPinchingViewport.value ||
+    Math.abs(viewport.scale - 1) >= 0.005 ||
+    Math.abs(viewport.panX) >= 0.1 ||
+    Math.abs(viewport.panY + keyboardLiftY.value) >= 0.1
+);
+
+const isStatsUiVisible = computed(
+  () =>
+    isStreaming.value &&
+    (showPerfOverlay.value ||
+      (!hudEdgeHidden.value && hudState.value !== 'icon' && hasAnyVisibleStat(hudConfig)))
+);
+
+const isStatsAbrActive = computed(() => Boolean(form.enableAbr || form.enableAdaptiveResolution));
+
+watch(
+  [isStatsUiVisible, isStatsAbrActive, () => form.jitterMode],
+  ([uiVisible, abrActive]) => {
+    if (session && !session.closed) {
+      session.setStatsPollingMode({ uiVisible, abrActive });
+    }
+  },
+  { immediate: true }
+);
 
 const viewportStyle = computed(() => {
   const tx = Math.round(viewport.panX * 10) / 10;
@@ -1367,6 +1402,10 @@ async function startStream(opts = {}) {
           );
         }
         syncBackgroundFpsCap({ immediate: true });
+        newSession.setStatsPollingMode({
+          uiVisible: isStatsUiVisible.value,
+          abrActive: isStatsAbrActive.value,
+        });
       }
     },
     onHostCursorChanged: (msg) => {
@@ -1599,8 +1638,10 @@ function toggleScaleMode() {
 function toggleRenderer() {
   form.rendererMode = form.rendererMode === 'webgl' ? 'native' : 'webgl';
   if (form.rendererMode === 'webgl') {
-    startRendererIfNeeded();
-    showHudToast(webglActive.value ? 'Renderer: WebGL2 Crisp' : 'WebGL2 unavailable');
+    nextTick(() => {
+      startRendererIfNeeded();
+      showHudToast(webglActive.value ? 'Renderer: WebGL2 Crisp' : 'WebGL2 unavailable');
+    });
   } else {
     stopRenderer();
     showHudToast('Renderer: Native <video>');
@@ -2633,6 +2674,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.play-viewport-active {
   will-change: transform;
 }
 

@@ -10,11 +10,19 @@ import {
   getOrCreateClientId,
   normalizeServerCapabilities,
   resolveJitterBufferTarget,
+  resolveStatsPollingIntervalMs,
   setCsrfHeadersProvider,
   waitForIceGathering,
 } from '../../src_assets/common/assets/web/play/webrtc_session.js';
 import { StreamInputHandler } from '../../src_assets/common/assets/web/play/input_handler.js';
 import { WebGlVideoRenderer } from '../../src_assets/common/assets/web/play/webgl_renderer.js';
+
+test('resolveStatsPollingIntervalMs adapts between 1Hz active and 5s idle', () => {
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: true, abrActive: false, jitterMode: 'ultra' }), 1000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: true, jitterMode: 'ultra' }), 1000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'balanced' }), 1000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra' }), 5000);
+});
 
 test('WebRtcStreamSession enforces SCTP maxMessageSize & bufferedAmount on control JSON', () => {
   const sent = [];

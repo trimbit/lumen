@@ -926,25 +926,30 @@ export function resetStats(stats, { keepIceRoute = true } = {}) {
 
 export function applySessionStats(stats, sample) {
   if (!sample) return;
-  stats.fps = sample.fps;
-  stats.bitrateMbps = sample.bitrateMbps || 0;
-  stats.rttMs = sample.rttMs;
-  stats.decodeMs = sample.decodeMs;
-  stats.lossPct = sample.lossPct;
-  stats.jitterMs = sample.jitterMs;
-  stats.jitterBufferMs = sample.jitterBufferMs || 0;
-  stats.framesDropped = sample.framesDropped || 0;
-  stats.nackCount = sample.nackCount || 0;
-  stats.pliCount = sample.pliCount || 0;
-  stats.freezeCount = sample.freezeCount || 0;
-  stats.videoWidth = sample.videoWidth || 0;
-  stats.videoHeight = sample.videoHeight || 0;
-  stats.renderWidth = sample.renderWidth || 0;
-  stats.renderHeight = sample.renderHeight || 0;
-  stats.iceRoute = sample.iceRoute || '';
-  stats.localCandidateType = sample.localCandidateType || '';
-  stats.remoteCandidateType = sample.remoteCandidateType || '';
-  stats.iceProtocol = sample.iceProtocol || '';
+  const set = (key, value) => {
+    if (stats[key] !== value) {
+      stats[key] = value;
+    }
+  };
+  set('fps', sample.fps);
+  set('bitrateMbps', sample.bitrateMbps || 0);
+  set('rttMs', sample.rttMs);
+  set('decodeMs', sample.decodeMs);
+  set('lossPct', sample.lossPct);
+  set('jitterMs', sample.jitterMs);
+  set('jitterBufferMs', sample.jitterBufferMs || 0);
+  set('framesDropped', sample.framesDropped || 0);
+  set('nackCount', sample.nackCount || 0);
+  set('pliCount', sample.pliCount || 0);
+  set('freezeCount', sample.freezeCount || 0);
+  set('videoWidth', sample.videoWidth || 0);
+  set('videoHeight', sample.videoHeight || 0);
+  set('renderWidth', sample.renderWidth || 0);
+  set('renderHeight', sample.renderHeight || 0);
+  set('iceRoute', sample.iceRoute || '');
+  set('localCandidateType', sample.localCandidateType || '');
+  set('remoteCandidateType', sample.remoteCandidateType || '');
+  set('iceProtocol', sample.iceProtocol || '');
 }
 
 export function clampViewportPan({ scale, panX, panY, viewportWidth, viewportHeight }) {
