@@ -19,6 +19,7 @@
 #include <thread>
 
 // platform includes
+#include <AppKit/AppKit.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <Foundation/Foundation.h>
@@ -268,8 +269,19 @@ namespace platf {
   }
 
   namespace {
+    std::mutex power_assertion_mutex;
     IOPMAssertionID display_sleep_assertion = kIOPMNullAssertionID;
     IOPMAssertionID system_sleep_assertion = kIOPMNullAssertionID;
+    id<NSObject> latency_critical_activity = nil;
+  }
+
+  void configure_accessory_app() {
+    @autoreleasepool {
+      NSApplication *app = [NSApplication sharedApplication];
+      if (app != nil && [app activationPolicy] != NSApplicationActivationPolicyAccessory) {
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+      }
+    }
   }
 
   void wake_display() {
@@ -338,7 +350,26 @@ namespace platf {
     // 1. Explicitly wake up the display if it is sleeping (e.g., at lock screen or idle sleep)
     wake_display();
 
-    // 2. Prevent display idle sleep while streaming is active
+    std::lock_guard lg {power_assertion_mutex};
+
+    // 2. Prevent macOS App Nap and timer/dispatch-queue coalescing during active streaming.
+    // IOPMAssertionTypePreventUserIdleDisplaySleep/SystemSleep alone do NOT disable App Nap.
+    if (latency_critical_activity == nil) {
+      @autoreleasepool {
+        id<NSObject> token = [[NSProcessInfo processInfo]
+          beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                            reason:@"Lumen real-time game streaming"];
+        if (token != nil) {
+  #if !__has_feature(objc_arc)
+          [token retain];
+  #endif
+          latency_critical_activity = token;
+          BOOST_LOG(info) << "Acquired macOS latency-critical activity assertion (App Nap disabled)"sv;
+        }
+      }
+    }
+
+    // 3. Prevent display idle sleep while streaming is active
     if (display_sleep_assertion == kIOPMNullAssertionID) {
       CFStringRef reason = CFSTR("Lumen game streaming active");
       IOReturn res = IOPMAssertionCreateWithName(
@@ -354,7 +385,7 @@ namespace platf {
       }
     }
 
-    // 3. Prevent system idle sleep while streaming is active
+    // 4. Prevent system idle sleep while streaming is active
     if (system_sleep_assertion == kIOPMNullAssertionID) {
       CFStringRef reason = CFSTR("Lumen game streaming active");
       IOReturn res = IOPMAssertionCreateWithName(
@@ -376,6 +407,19 @@ namespace platf {
     // reuse it in 0ms; power assertions are still released immediately below so macOS can sleep.
     constexpr int kVirtualDisplayKeepAliveSeconds = 30 * 60;
     ::virtual_display_schedule_destroy(kVirtualDisplayKeepAliveSeconds);
+
+    std::lock_guard lg {power_assertion_mutex};
+
+    if (latency_critical_activity != nil) {
+      @autoreleasepool {
+        [[NSProcessInfo processInfo] endActivity:latency_critical_activity];
+  #if !__has_feature(objc_arc)
+        [latency_critical_activity release];
+  #endif
+        latency_critical_activity = nil;
+        BOOST_LOG(info) << "Released macOS latency-critical activity assertion"sv;
+      }
+    }
 
     // Release power assertions when streaming ends
     if (display_sleep_assertion != kIOPMNullAssertionID) {

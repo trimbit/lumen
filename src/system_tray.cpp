@@ -47,6 +47,9 @@
   #include "platform/common.h"
   #include "process.h"
   #include "src/entry_handler.h"
+  #ifdef __APPLE__
+    #include "src/platform/macos/misc.h"
+  #endif
 
 using namespace std::literals;
 
@@ -179,6 +182,12 @@ namespace system_tray {
       BOOST_LOG(info) << "Skipping system tray creation because shutdown was already requested"sv;
       return 1;
     }
+
+  #ifdef __APPLE__
+    // Match bundled Lumen.app's LSUIElement=true when running unbundled CLI binaries so AppKit
+    // stays an accessory background agent instead of stealing focus or triggering App Nap quirks.
+    platf::configure_accessory_app();
+  #endif
 
     if (tray_init(&tray) < 0) {
       BOOST_LOG(warning) << "Failed to create system tray"sv;

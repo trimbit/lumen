@@ -538,11 +538,21 @@ namespace platf {
         return capture_e::reinit;
       }
 
+      if (NSString *cfgSummary = [sc_capture lastCaptureConfigSummary]) {
+        if (const char *utf8 = cfgSummary.UTF8String) {
+          BOOST_LOG(info) << "ScreenCaptureKit: active "sv << utf8;
+        }
+      }
+
       bool was_locked = platf::is_screen_locked();
       std::uint64_t reported_idle_skips {};
       auto next_idle_report = std::chrono::steady_clock::now() + idle_report_interval;
       auto perf_window_start = std::chrono::steady_clock::now();
       std::uint64_t prev_perf_idle_skips = 0;
+      std::uint64_t prev_perf_status_idle = 0;
+      std::uint64_t prev_perf_status_other = 0;
+      std::uint64_t prev_perf_null_pb = 0;
+      std::uint64_t prev_perf_paced = 0;
 
       while (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0) {
         // If cursor toggle occurred (even while screen is idle), stop capture cleanly so video loop reinitializes
@@ -564,25 +574,49 @@ namespace platf {
           const int64_t age_sum = perf_stats->age_sum_us.exchange(0, std::memory_order_relaxed);
           const int64_t age_max = perf_stats->age_max_us.exchange(0, std::memory_order_relaxed);
           const auto total_idle_skips = (std::uint64_t) [sc_capture idleSampleBuffersSkipped];
+          NSUInteger cur_status_idle = 0;
+          NSUInteger cur_status_other = 0;
+          NSUInteger cur_null_pb = 0;
+          NSUInteger cur_paced = 0;
+          NSInteger last_other_status = 0;
+          [sc_capture getSkipStatsIdle:&cur_status_idle
+                           otherStatus:&cur_status_other
+                                nullPb:&cur_null_pb
+                                 paced:&cur_paced
+                       lastOtherStatus:&last_other_status];
           const auto window_idle_skips = total_idle_skips - prev_perf_idle_skips;
+          const auto win_status_idle = (std::uint64_t) cur_status_idle - prev_perf_status_idle;
+          const auto win_status_other = (std::uint64_t) cur_status_other - prev_perf_status_other;
+          const auto win_null_pb = (std::uint64_t) cur_null_pb - prev_perf_null_pb;
+          const auto win_paced = (std::uint64_t) cur_paced - prev_perf_paced;
           prev_perf_idle_skips = total_idle_skips;
+          prev_perf_status_idle = (std::uint64_t) cur_status_idle;
+          prev_perf_status_other = (std::uint64_t) cur_status_other;
+          prev_perf_null_pb = (std::uint64_t) cur_null_pb;
+          prev_perf_paced = (std::uint64_t) cur_paced;
           perf_window_start = poll_now;
           if (delivered >= 10) {
             const double sec = static_cast<double>(perf_elapsed_ms) / 1000.0;
             const double fps = static_cast<double>(delivered) / sec;
             const double avg_ms = static_cast<double>(age_sum) / static_cast<double>(delivered) / 1000.0;
             const double max_ms = static_cast<double>(age_max) / 1000.0;
-            char buf[200];
+            char buf[280];
             std::snprintf(
               buf,
               sizeof(buf),
-              "ScreenCaptureKit: stats %.1fs delivered=%llu (%.1f fps) sck_age=%.2f/%.2fms skipped_idle=%llu",
+              "ScreenCaptureKit: stats %.1fs delivered=%llu (%.1f fps) sck_age=%.2f/%.2fms skipped_idle=%llu (idle=%llu other=%llu/%ld null_pb=%llu paced=%llu live_sbuf=%lld)",
               sec,
               static_cast<unsigned long long>(delivered),
               fps,
               avg_ms,
               max_ms,
-              static_cast<unsigned long long>(window_idle_skips)
+              static_cast<unsigned long long>(window_idle_skips),
+              static_cast<unsigned long long>(win_status_idle),
+              static_cast<unsigned long long>(win_status_other),
+              static_cast<long>(last_other_status),
+              static_cast<unsigned long long>(win_null_pb),
+              static_cast<unsigned long long>(win_paced),
+              static_cast<long long>(av_sample_buf_live_count())
             );
             BOOST_LOG(info) << buf;
           }

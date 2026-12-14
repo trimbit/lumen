@@ -1602,6 +1602,14 @@ namespace video {
           }
         }
         if (img_out) {
+          // Immediately release any external capture buffers (e.g. macOS SCK IOSurfaces) held by
+          // idle pool slots so finite OS capture pools are never pinned during trim_timeot.
+          img_out->release_backing();
+          for (auto &slot : imgs) {
+            if (slot && slot != img_out && slot.use_count() == 1) {
+              slot->release_backing();
+            }
+          }
           // trim allocated but unused portion of the pool based on timeouts
           trim_imgs();
           img_out->frame_timestamp.reset();

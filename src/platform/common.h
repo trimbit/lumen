@@ -387,6 +387,10 @@ namespace platf {
     /// or negative (-1.0) when dirty-rect metadata is unavailable.
     float dirty_area_ratio {-1.0f};
 
+    /// Release any platform-owned external frame buffers (e.g., macOS ScreenCaptureKit
+    /// CMSampleBuffer/IOSurface references) while this pool slot is idle.
+    virtual void release_backing() {}
+
     virtual ~img_t() = default;
   };
 

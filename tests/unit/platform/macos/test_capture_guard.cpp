@@ -4,6 +4,7 @@
  */
 #ifdef __APPLE__
   #include "../../../tests_common.h"
+  #include "src/platform/macos/av_img_t.h"
   #include "src/platform/macos/capture_guard.h"
   #include "src/platform/macos/sc_capture_pacing.h"
 
@@ -183,17 +184,54 @@ TEST(MacosSckPacing, NativeAndUnknownRefreshRatesUseZeroMinInterval) {
   }
 }
 
-TEST(MacosSckPacing, IntegerDivisorsUseJitterSafeMinInterval) {
-  // 60 fps on 120 Hz: divisor=2, min_interval = 1.65 / 120 = 13.75 ms (between 1 and 2 jittered vblanks)
-  const auto plan_60_120 = macos_sck_resolve_pacing(60, 120.0);
-  EXPECT_EQ(plan_60_120.mode, MACOS_SCK_PACING_FIXED_DIVISOR);
-  EXPECT_GT(plan_60_120.min_interval_sec, 1.0 / 120.0);
-  EXPECT_LT(plan_60_120.min_interval_sec, 1.8 / 120.0);
+TEST(MacosSckPacing, IntegerDivisorsUseIdleSafeSoftwarePacer) {
+  // 60 fps on 120 Hz and 30 fps on 60 Hz use kCMTimeZero + software pacing after filtering
+  // SCFrameStatusIdle so 60 fps workloads never phase-lock out of sync with SCK's hardware timer.
+  for (auto [target_fps, display_hz] : std::vector<std::pair<int, double>> {
+         {60, 120.0},
+         {30, 60.0},
+       }) {
+    const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
+    ASSERT_EQ(plan.mode, MACOS_SCK_PACING_FRACTIONAL) << "target=" << target_fps << " hz=" << display_hz;
+    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
+    EXPECT_GT(plan.target_interval_ns, 0);
+    EXPECT_GT(plan.tolerance_ns, 0);
 
-  // 30 fps on 60 Hz: divisor=2, min_interval = 1.65 / 60 = 27.5 ms
-  const auto plan_30_60 = macos_sck_resolve_pacing(30, 60.0);
-  EXPECT_EQ(plan_30_60.mode, MACOS_SCK_PACING_FIXED_DIVISOR);
-  EXPECT_NEAR(plan_30_60.min_interval_sec, 1.65 / 60.0, 1e-6);
+    // 1. Full display-rate source (e.g. 120 fps app on 120 Hz) is cleanly decimated to target_fps.
+    macos_sck_fractional_pacer_t pacer;
+    macos_sck_fractional_pacer_reset(&pacer, plan.target_interval_ns, plan.tolerance_ns);
+    const int total_vblanks = static_cast<int>(display_hz * 10.0);
+    int accepted = 0;
+    for (int i = 0; i < total_vblanks; ++i) {
+      const int64_t now_ns = static_cast<int64_t>(std::llround((static_cast<double>(i) * 1e9) / display_hz));
+      if (macos_sck_fractional_pacer_should_accept(&pacer, now_ns)) {
+        ++accepted;
+      }
+    }
+    EXPECT_NEAR(static_cast<double>(accepted) / 10.0, static_cast<double>(target_fps), 0.5);
+  }
+
+  // 2. A 60 fps app on a 120 Hz display that slips between even and odd vblanks (with idle vblanks
+  // already skipped upstream) must accept 100% of completed frames with zero phase-lock drops.
+  const auto plan_60_120 = macos_sck_resolve_pacing(60, 120.0);
+  macos_sck_fractional_pacer_t pacer;
+  macos_sck_fractional_pacer_reset(&pacer, plan_60_120.target_interval_ns, plan_60_120.tolerance_ns);
+  const int64_t vblank_ns = static_cast<int64_t>(std::llround(1e9 / 120.0));
+  int64_t vblank_idx = 0;
+  int accepted_60 = 0;
+  constexpr int kFrames = 120;
+  for (int f = 0; f < kFrames; ++f) {
+    if (f == 20 || f == 60) {
+      // Simulate a 1-vblank late present shifting the app from even->odd or odd->even vblanks.
+      vblank_idx += 3;
+    } else if (f > 0) {
+      vblank_idx += 2;
+    }
+    if (macos_sck_fractional_pacer_should_accept(&pacer, vblank_idx * vblank_ns)) {
+      ++accepted_60;
+    }
+  }
+  EXPECT_EQ(accepted_60, kFrames);
 }
 
 TEST(MacosSckPacing, FractionalPacerHitsExactTargetRateAndReanchorsAfterIdle) {
@@ -251,5 +289,44 @@ TEST(MacosSckPacing, HardwarePtsAgeRemovesCallbackSchedulingJitter) {
   EXPECT_EQ(macos_sck_pts_age_ns(100.0, 0.008, true), 0LL);
   EXPECT_EQ(macos_sck_pts_age_ns(100.0, 100.020, true), 0LL);
   EXPECT_EQ(macos_sck_pts_age_ns(100.0, 99.995, false), 0LL);
+}
+
+TEST(MacosSckPacing, AvImgReleaseBackingDropsRetainedSampleBufferImmediately) {
+  CVPixelBufferRef pb = nullptr;
+  ASSERT_EQ(
+    CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pb),
+    kCVReturnSuccess
+  );
+  ASSERT_NE(pb, nullptr);
+
+  CMVideoFormatDescriptionRef fmt = nullptr;
+  ASSERT_EQ(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmt), noErr);
+  ASSERT_NE(fmt, nullptr);
+
+  CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
+  CMSampleBufferRef sb = nullptr;
+  ASSERT_EQ(
+    CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, nullptr, nullptr, fmt, &timing, &sb),
+    noErr
+  );
+  ASSERT_NE(sb, nullptr);
+  CFRelease(fmt);
+  CFRelease(pb);
+
+  const auto baseline_live = platf::av_sample_buf_live_count();
+  platf::av_img_t img;
+  img.sample_buffer = std::make_shared<platf::av_sample_buf_t>(sb);
+  img.pixel_buffer = std::make_shared<platf::av_pixel_buf_t>(img.sample_buffer->buf);
+  img.data = img.pixel_buffer->data();
+  CFRelease(sb);
+
+  EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live + 1);
+  EXPECT_NE(img.data, nullptr);
+
+  img.release_backing();
+  EXPECT_EQ(img.sample_buffer, nullptr);
+  EXPECT_EQ(img.pixel_buffer, nullptr);
+  EXPECT_EQ(img.data, nullptr);
+  EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live);
 }
 #endif

@@ -73,6 +73,14 @@ typedef void (^AudioSampleCallbackBlock)(CMSampleBufferRef);
 
 /// Number of ScreenCaptureKit deliveries that carried no image and were not forwarded downstream.
 - (NSUInteger)idleSampleBuffersSkipped;
+/// Granular ScreenCaptureKit skip breakdown: status==Idle, other non-Complete status, null pixelBuffer on Complete, and fractional-pacer drops.
+- (void)getSkipStatsIdle:(NSUInteger *)idleCount
+             otherStatus:(NSUInteger *)otherStatusCount
+                  nullPb:(NSUInteger *)nullPbCount
+                   paced:(NSUInteger *)pacedCount
+         lastOtherStatus:(NSInteger *)lastOtherStatus;
+/// Human-readable summary of the active SCStreamConfiguration (for sunshine.log).
+- (NSString *)lastCaptureConfigSummary;
 - (dispatch_semaphore_t)captureVideo:(VideoFrameCallbackBlock)videoCallback
                          audioCallback:(AudioSampleCallbackBlock)audioCallback;
 - (void)stopCapture;

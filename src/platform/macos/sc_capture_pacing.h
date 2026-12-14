@@ -24,16 +24,19 @@ typedef enum macos_sck_pacing_mode {
 
   /**
    * Set SCStreamConfiguration.minimumFrameInterval = kCMTimeZero and pace in software with
-   * a phase-preserving nearest-vblank accumulator. Used for non-divisor target rates
-   * (e.g. 90/100/60 fps on 144 Hz, 90 fps on 120 Hz) where a strict SCK minimumFrameInterval
-   * collapses capture to display_hz / ceil(display_hz / target_fps).
+   * a phase-preserving nearest-vblank accumulator after discarding SCFrameStatusIdle callbacks.
+   * Used for ALL sub-native target rates (both non-divisors like 90/100/60 fps on 144 Hz and
+   * integer divisors like 60 fps on 120 Hz or 30 fps on 60 Hz):
+   * - Non-divisors avoid SCK collapsing to display_hz / ceil(display_hz / target_fps).
+   * - Integer divisors avoid ScreenCaptureKit's hardware minimumFrameInterval timer counting
+   *   SCFrameStatusIdle deliveries on unused vblanks and suppressing the real SCFrameStatusComplete
+   *   frame 1 vblank later whenever a 60 fps app slips out of phase on a 120 Hz display.
    */
   MACOS_SCK_PACING_FRACTIONAL = 1,
 
   /**
-   * Target FPS is a clean integer divisor >= 2 of display_hz (e.g. 60 on 120 Hz, 30 on 60 Hz).
-   * Set SCStreamConfiguration.minimumFrameInterval to (divisor - 0.35) / display_hz so SCK
-   * suppresses redundant vblanks without dropping jittered target vblanks.
+   * Legacy enum value retained for source/ABI compatibility (no longer selected by
+   * macos_sck_resolve_pacing; integer divisors now use MACOS_SCK_PACING_FRACTIONAL).
    */
   MACOS_SCK_PACING_FIXED_DIVISOR = 2,
 } macos_sck_pacing_mode_t;
@@ -63,14 +66,6 @@ static inline macos_sck_pacing_plan_t macos_sck_resolve_pacing(int target_fps, d
   plan.tolerance_ns = 0;
 
   if (target_fps <= 0 || display_hz <= 0.0 || (double) target_fps >= display_hz - 0.5) {
-    return plan;
-  }
-
-  const double ratio = display_hz / (double) target_fps;
-  const double nearest_divisor = round(ratio);
-  if (nearest_divisor >= 2.0 && fabs(ratio - nearest_divisor) <= 0.02 * nearest_divisor) {
-    plan.mode = MACOS_SCK_PACING_FIXED_DIVISOR;
-    plan.min_interval_sec = (nearest_divisor - 0.35) / display_hz;
     return plan;
   }
 

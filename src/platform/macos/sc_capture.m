@@ -19,8 +19,14 @@ API_AVAILABLE(macos(12.3))
 
   /// ScreenCaptureKit deliveries that carried no image content and were not forwarded downstream.
   NSUInteger _idleSampleBuffersSkipped;
+  NSUInteger _statusIdleSkipped;
+  NSUInteger _statusOtherSkipped;
+  NSUInteger _nullPixelBufferSkipped;
+  NSUInteger _pacedSkipped;
+  NSInteger _lastOtherStatus;
+  NSString *_lastCaptureConfigSummary;
 
-  /// Phase-preserving fractional pacer used only when target FPS is a non-divisor of display Hz.
+  /// Phase-preserving fractional pacer used only when target FPS is below display Hz.
   macos_sck_fractional_pacer_t _fractionalPacer;
 }
 
@@ -126,6 +132,7 @@ API_AVAILABLE(macos(12.3))
     [_sdrColorMatrix release];
     [_sdrColorSpaceName release];
     [_hdrColorSpaceName release];
+    [_lastCaptureConfigSummary release];
     [super dealloc];
 }
 
@@ -191,6 +198,27 @@ API_AVAILABLE(macos(12.3))
     NSUInteger skipped = _idleSampleBuffersSkipped;
     os_unfair_lock_unlock(&_stateLock);
     return skipped;
+}
+
+- (void)getSkipStatsIdle:(NSUInteger *)idleCount
+             otherStatus:(NSUInteger *)otherStatusCount
+                  nullPb:(NSUInteger *)nullPbCount
+                   paced:(NSUInteger *)pacedCount
+         lastOtherStatus:(NSInteger *)lastOtherStatus {
+    os_unfair_lock_lock(&_stateLock);
+    if (idleCount) *idleCount = _statusIdleSkipped;
+    if (otherStatusCount) *otherStatusCount = _statusOtherSkipped;
+    if (nullPbCount) *nullPbCount = _nullPixelBufferSkipped;
+    if (pacedCount) *pacedCount = _pacedSkipped;
+    if (lastOtherStatus) *lastOtherStatus = _lastOtherStatus;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (NSString *)lastCaptureConfigSummary {
+    os_unfair_lock_lock(&_stateLock);
+    NSString *copy = [_lastCaptureConfigSummary copy];
+    os_unfair_lock_unlock(&_stateLock);
+    return [copy autorelease];
 }
 
 - (SCDisplay *)findDisplayWithID:(CGDirectDisplayID)displayID {
@@ -332,10 +360,10 @@ API_AVAILABLE(macos(12.3))
             config.minimumFrameInterval = kCMTimeZero;
         }
         config.pixelFormat = capturePixelFormat;
-        // The capture thread keeps a pool of images plus frames in flight through the encoder.
-        // A queue shallower than that lets ScreenCaptureKit recycle buffers that are still
-        // referenced, so the encoder would read recycled pixels.
-        config.queueDepth = 16;
+        // Apple's SCStreamConfiguration.queueDepth header specifies a maximum of 8 frames.
+        // Idle capture-pool slots release their CMSampleBufferRef immediately (via av_img_t::release_backing),
+        // keeping simultaneously retained SCK IOSurfaces <= 4 (well within queueDepth=8).
+        config.queueDepth = 8;
         config.showsCursor = captureShowsCursor;
 
         // An HDR picture needs the dynamic range and an explicit Rec.2100 color space together. Asking
@@ -385,10 +413,18 @@ API_AVAILABLE(macos(12.3))
             (char) (capturePixelFormat & 0xFF),
             '\0',
         };
-        NSLog(@"[SCCapture] source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms, pixfmt=%s, colorSpace=%s, colorMatrix=%s)",
-              captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate,
-              displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0,
-              fourcc, appliedColorSpace, appliedColorMatrix);
+        NSString *summary = [NSString stringWithFormat:
+            @"source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms, qdepth=%ld, pixfmt=%s, colorSpace=%s, colorMatrix=%s)",
+            captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate,
+            displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0, (long) config.queueDepth,
+            fourcc, appliedColorSpace, appliedColorMatrix];
+        NSString *summaryCopy = [summary copy];
+        os_unfair_lock_lock(&_stateLock);
+        NSString *oldSummary = _lastCaptureConfigSummary;
+        _lastCaptureConfigSummary = summaryCopy;
+        os_unfair_lock_unlock(&_stateLock);
+        [oldSummary release];
+        NSLog(@"[SCCapture] %@", summary);
         [captureSdrColorMatrix release];
         [captureSdrColorSpaceName release];
 
@@ -525,40 +561,66 @@ API_AVAILABLE(macos(12.3))
                    ofType:(SCStreamOutputType)type {
 
     if (type == SCStreamOutputTypeScreen) {
-        CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-        if (!pixelBuffer) {
-            // ScreenCaptureKit emits status deliveries with no image content while the display is
-            // idle. video::captureThread() already maintains the minimum frame rate by re-encoding
-            // the previous frame, so forwarding the last valid sample here only pushed the same
-            // IOSurface through the capture pool a second time.
-            os_unfair_lock_lock(&_stateLock);
-            ++_idleSampleBuffersSkipped;
-            os_unfair_lock_unlock(&_stateLock);
-            return;
-        }
-
+        NSInteger frameStatus = SCFrameStatusComplete;
         CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
         if (attachmentsArray && CFArrayGetCount(attachmentsArray) > 0) {
             CFDictionaryRef attachments = (CFDictionaryRef) CFArrayGetValueAtIndex(attachmentsArray, 0);
             if (attachments && CFGetTypeID(attachments) == CFDictionaryGetTypeID()) {
                 NSNumber *statusValue = (NSNumber *) CFDictionaryGetValue(attachments, (__bridge const void *) SCStreamFrameInfoStatus);
-                if (statusValue && [statusValue isKindOfClass:[NSNumber class]] &&
-                    statusValue.integerValue != SCFrameStatusComplete) {
-                    os_unfair_lock_lock(&_stateLock);
-                    ++_idleSampleBuffersSkipped;
-                    os_unfair_lock_unlock(&_stateLock);
-                    return;
+                if (statusValue && [statusValue isKindOfClass:[NSNumber class]]) {
+                    frameStatus = statusValue.integerValue;
                 }
             }
         }
 
-        os_unfair_lock_lock(&_stateLock);
-        const bool shouldForward = macos_sck_fractional_pacer_should_accept(
-            &_fractionalPacer,
-            (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-        os_unfair_lock_unlock(&_stateLock);
-        if (!shouldForward) {
+        if (frameStatus != SCFrameStatusComplete) {
+            os_unfair_lock_lock(&_stateLock);
+            ++_idleSampleBuffersSkipped;
+            if (frameStatus == SCFrameStatusIdle) {
+                ++_statusIdleSkipped;
+            } else {
+                ++_statusOtherSkipped;
+                _lastOtherStatus = frameStatus;
+            }
+            os_unfair_lock_unlock(&_stateLock);
             return;
+        }
+
+        CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+        if (!pixelBuffer) {
+            os_unfair_lock_lock(&_stateLock);
+            ++_idleSampleBuffersSkipped;
+            ++_nullPixelBufferSkipped;
+            os_unfair_lock_unlock(&_stateLock);
+            return;
+        }
+
+        os_unfair_lock_lock(&_stateLock);
+        const bool pacingEnabled = _fractionalPacer.interval_ns > 0;
+        os_unfair_lock_unlock(&_stateLock);
+
+        if (pacingEnabled) {
+            const int64_t uptimeNs = (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const CMTime hostNow = CMClockGetTime(CMClockGetHostTimeClock());
+            const CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+            const bool ptsValid = CMTIME_IS_NUMERIC(hostNow) && CMTIME_IS_NUMERIC(samplePts);
+            const int64_t ptsAgeNs = macos_sck_pts_age_ns(
+                ptsValid ? CMTimeGetSeconds(hostNow) : 0.0,
+                ptsValid ? CMTimeGetSeconds(samplePts) : 0.0,
+                ptsValid);
+            const int64_t frameNs = uptimeNs - ptsAgeNs;
+
+            os_unfair_lock_lock(&_stateLock);
+            const bool shouldForward = macos_sck_fractional_pacer_should_accept(
+                &_fractionalPacer,
+                frameNs);
+            if (!shouldForward) {
+                ++_pacedSkipped;
+            }
+            os_unfair_lock_unlock(&_stateLock);
+            if (!shouldForward) {
+                return;
+            }
         }
 
         // ScreenCaptureKit HLG quirk (macOS 26 Apple Silicon): SCK applies the HLG OETF accurately

@@ -4,6 +4,10 @@
  */
 #pragma once
 
+// standard includes
+#include <atomic>
+#include <cstdint>
+
 // platform includes
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -111,16 +115,29 @@ namespace platf {
     }
   }
 
+  inline std::atomic<std::int64_t> &av_sample_buf_live_counter() noexcept {
+    static std::atomic<std::int64_t> counter {0};
+    return counter;
+  }
+
+  inline std::int64_t av_sample_buf_live_count() noexcept {
+    return av_sample_buf_live_counter().load(std::memory_order_relaxed);
+  }
+
   struct av_sample_buf_t {
     CMSampleBufferRef buf;
 
     explicit av_sample_buf_t(CMSampleBufferRef buf):
-        buf((CMSampleBufferRef) CFRetain(buf)) {
+        buf(buf != nullptr ? (CMSampleBufferRef) CFRetain(buf) : nullptr) {
+      if (this->buf != nullptr) {
+        av_sample_buf_live_counter().fetch_add(1, std::memory_order_relaxed);
+      }
     }
 
     ~av_sample_buf_t() {
       if (buf != nullptr) {
         CFRelease(buf);
+        av_sample_buf_live_counter().fetch_sub(1, std::memory_order_relaxed);
       }
     }
   };
@@ -163,6 +180,12 @@ namespace platf {
   struct av_img_t: img_t {
     std::shared_ptr<av_sample_buf_t> sample_buffer;
     std::shared_ptr<av_pixel_buf_t> pixel_buffer;
+
+    void release_backing() override {
+      pixel_buffer.reset();
+      sample_buffer.reset();
+      data = nullptr;
+    }
   };
 
   struct temp_retain_av_img_t {
