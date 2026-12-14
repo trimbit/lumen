@@ -1471,7 +1471,7 @@ namespace webrtc {
         }
 
         constexpr std::size_t kRtxPacedBatchPackets = 24;
-        constexpr std::uint64_t kRtxPacingRateBps = 400'000'000ULL;
+        constexpr std::uint64_t kRtxPacingRateBps = 250'000'000ULL;
         const bool pace_rtx = to_send.size() > kRtxPacedBatchPackets;
         auto rtx_next_send = std::chrono::steady_clock::now();
         std::size_t rtx_batch_bytes = 0;
@@ -2327,8 +2327,11 @@ namespace webrtc {
         (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / base_rate_bps
       )
     };
+    const auto max_wire_safe_spread_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      kWebRtcPacerMaxWireSafeSpread
+    );
     const auto wire_safe_min_spread_ns = std::min(
-      frame_interval,
+      max_wire_safe_spread_ns,
       std::chrono::nanoseconds {
         static_cast<std::int64_t>(
           (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL + wire_safe_max_bps - 1ULL) / wire_safe_max_bps
