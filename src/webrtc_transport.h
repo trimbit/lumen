@@ -182,11 +182,16 @@ namespace webrtc {
   constexpr std::size_t kWebRtcPacerTargetChunkBytes = 24 * 1024;
   /// Target upper burst chunk size (~32 KB, aligned with src/video_pacing.h).
   constexpr std::size_t kWebRtcPacerMaxChunkBytes = 32 * 1024;
-  /// Hard ceiling on single-frame pacing spread so large spikes never inflate Chrome's jitter buffer.
+  /// Hard ceiling on single-frame pacing spread for frames that fit within the wire-safe burst rate.
   constexpr std::chrono::microseconds kWebRtcPacerMaxFrameSpread {2000};
-  /// Maximum fraction of a frame interval that a single frame may span (aligned with src/video_pacing.h).
+  /// Maximum fraction of a frame interval that a normal paced frame may span (aligned with src/video_pacing.h).
   constexpr int kWebRtcPacerFrameSharePercent = 25;
-  /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter (<= 5 sleeps in 2ms).
+  /// Wire-safe burst pacing rate floor/ceiling so oversized scene-cut frames never overflow 1G/Wi-Fi queues.
+  constexpr std::uint64_t kWebRtcPacerMinWireSafeRateBps = 450'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerMaxWireSafeRateBps = 700'000'000ULL;
+  /// Maximum remaining bytes safe to flush unpaced when preempted by a queued next frame.
+  constexpr std::size_t kWebRtcPacerPreemptFlushBytes = 128 * 1024;
+  /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter.
   constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {400};
   /// Skip wait_until() when remaining wait is below this threshold (~macOS wakeup overhead).
   constexpr std::chrono::microseconds kWebRtcPacerMinSleepDuration {150};

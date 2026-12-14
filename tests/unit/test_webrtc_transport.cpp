@@ -897,30 +897,34 @@ TEST(WebRtcTransportTest, FrameAwarePacerSmallFramesUnpacedAndPreemptedWhenNextW
   EXPECT_FALSE(single.paced);
   EXPECT_EQ(single.chunk_packets, 1u);
 
-  // Large frames preempt pacing immediately (zero sleeps) when another frame is already queued.
-  const auto preempted = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 30000, 60, true);
+  // Medium frames (<= 128 KB) preempt pacing immediately (zero sleeps) when another frame is queued.
+  const auto preempted = webrtc::plan_webrtc_frame_pacing(80, 96 * 1024, 30000, 60, true);
   EXPECT_FALSE(preempted.paced);
-  EXPECT_EQ(preempted.chunk_packets, 200u);
+  EXPECT_EQ(preempted.chunk_packets, 80u);
+
+  // Oversized bursts (> 128 KB) still enforce the wire-safe rate ceiling even when a next frame
+  // is queued so they never overflow 1G/Wi-Fi queues at >1 Gbps.
+  const auto oversized_waiting = webrtc::plan_webrtc_frame_pacing(500, 600 * 1024, 30000, 60, true);
+  EXPECT_TRUE(oversized_waiting.paced);
+  EXPECT_LE(oversized_waiting.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
 }
 
-TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAnd25PercentFrameInterval) {
-  // C02 (1080p60 15M, 31 KB avg): 2 balanced chunks, <2ms spread.
+TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateCeiling) {
+  // C02 (1080p60 15M, 31 KB avg): 2 balanced chunks, <2ms spread when lossy; unpaced on clean path.
   const auto c02 = webrtc::plan_webrtc_frame_pacing(26, 31 * 1024, 15000, 60, false);
   EXPECT_TRUE(c02.paced);
   EXPECT_GT(c02.chunk_packets, 0u);
   EXPECT_LT(c02.chunk_packets, 26u);
   EXPECT_LE(c02.target_spread, 2000us);
 
-  // C05 (1080p60 30M, 240 KB scene cut): spread capped at 2ms, <= 6 chunks (>= 400us spacing).
-  const auto c05_spike = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 30000, 60, false);
-  EXPECT_TRUE(c05_spike.paced);
-  EXPECT_EQ(c05_spike.target_spread, 2000us);
-  const std::size_t c05_chunks = (200u + c05_spike.chunk_packets - 1u) / c05_spike.chunk_packets;
-  EXPECT_GE(c05_chunks, 2u);
-  EXPECT_LE(c05_chunks, 6u);
+  // Normal frame fitting within 450 Mbps wire-safe ceiling stays strictly <= 2ms.
+  const auto c05_fit = webrtc::plan_webrtc_frame_pacing(84, 100 * 1024, 30000, 60, false);
+  EXPECT_TRUE(c05_fit.paced);
+  EXPECT_LE(c05_fit.target_spread, 2000us);
+  EXPECT_LE(c05_fit.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
 
   // Clean zero-loss path skips pacing for steady 62 KB C05 frames (<= 93 KB threshold)
-  // while still pacing large 240 KB scene-cut spikes.
+  // while still pacing large 240 KB scene-cut spikes at <= 450 Mbps wire-safe ceiling.
   const auto c05_clean_steady = webrtc::plan_webrtc_frame_pacing(
     52, 62 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
   );
@@ -931,34 +935,39 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAnd25PercentFrameInterva
     200, 240 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
   );
   EXPECT_TRUE(c05_clean_spike.paced);
-  EXPECT_EQ(c05_clean_spike.target_spread, 2000us);
+  EXPECT_LE(c05_clean_spike.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
+  EXPECT_GE(c05_clean_spike.target_spread, 4200us);
+  EXPECT_LE(c05_clean_spike.target_spread, 4500us);
 
-  // Extreme 2 MB monster spike must still stay capped at <= 2ms and <= 6 chunks (no micro-sleep storm).
-  const auto monster = webrtc::plan_webrtc_frame_pacing(1750, 2 * 1024 * 1024, 30000, 60, false);
+  // Extreme 2.2 MB monster spike stays smoothed in ~32KB chunks at <= 450 Mbps instead of dumping at >1 Gbps.
+  const auto monster = webrtc::plan_webrtc_frame_pacing(1869, 2287084, 30000, 60, false);
   EXPECT_TRUE(monster.paced);
-  EXPECT_EQ(monster.target_spread, 2000us);
-  const std::size_t monster_chunks = (1750u + monster.chunk_packets - 1u) / monster.chunk_packets;
-  EXPECT_GE(monster_chunks, 2u);
-  EXPECT_LE(monster_chunks, 6u);
+  EXPECT_LE(monster.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
+  EXPECT_GE(monster.target_spread, 40ms);
+  const std::size_t monster_chunks = (1869u + monster.chunk_packets - 1u) / monster.chunk_packets;
+  EXPECT_GE(monster_chunks, 50u);
+  EXPECT_LE(monster.chunk_packets, 32u);
 
   // Chunk offsets are monotonic and strictly bounded by target_spread.
-  const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_spike);
-  const auto off_mid = webrtc::webrtc_pacer_chunk_offset(120 * 1024, 240 * 1024, c05_spike);
-  const auto off_end = webrtc::webrtc_pacer_chunk_offset(240 * 1024, 240 * 1024, c05_spike);
+  const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_clean_spike);
+  const auto off_mid = webrtc::webrtc_pacer_chunk_offset(120 * 1024, 240 * 1024, c05_clean_spike);
+  const auto off_end = webrtc::webrtc_pacer_chunk_offset(240 * 1024, 240 * 1024, c05_clean_spike);
   EXPECT_EQ(off0, 0ns);
-  EXPECT_EQ(off_mid, 1000us);
-  EXPECT_EQ(off_end, c05_spike.target_spread);
+  EXPECT_GT(off_mid, 0ns);
+  EXPECT_LT(off_mid, c05_clean_spike.target_spread);
+  EXPECT_EQ(off_end, c05_clean_spike.target_spread);
 
-  // C10 (4K120 150M, 156 KB avg): spread <= 2ms.
+  // C10 (4K120 150M, 156 KB avg): fits within 700 Mbps ceiling in <= 2ms.
   const auto c10 = webrtc::plan_webrtc_frame_pacing(130, 156 * 1024, 150000, 120, false);
   EXPECT_TRUE(c10.paced);
+  EXPECT_LE(c10.rate_bps, webrtc::kWebRtcPacerMaxWireSafeRateBps);
   EXPECT_LE(c10.target_spread, 2000us);
 
-  // High-refresh 240fps: frame interval is 4.167ms, so 25% share caps spread at <= 1.042ms (< 2ms).
-  const auto fps240 = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 100000, 240, false);
+  // High-refresh 240fps: 50 KB frame fits 25% share cap (<= 1.042ms < 2ms) within 500 Mbps ceiling.
+  const auto fps240 = webrtc::plan_webrtc_frame_pacing(42, 50 * 1024, 100000, 240, false);
   EXPECT_TRUE(fps240.paced);
   EXPECT_LE(fps240.target_spread, 1042us);
-  EXPECT_GE(fps240.target_spread, 1000us);
+  EXPECT_LE(fps240.rate_bps, 500'000'000ULL);
 }
 
 TEST(WebRtcTransportTest, VideoRtpTimestampClockEnforcesStrictMonotonicityAcrossJitterAndWrap) {

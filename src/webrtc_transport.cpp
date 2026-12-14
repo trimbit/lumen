@@ -1465,12 +1465,39 @@ namespace webrtc {
           rtx_miss_count_.fetch_add(misses, std::memory_order_relaxed);
         }
 
+        constexpr std::size_t kRtxPacedBatchPackets = 24;
+        constexpr std::uint64_t kRtxPacingRateBps = 400'000'000ULL;
+        const bool pace_rtx = to_send.size() > kRtxPacedBatchPackets;
+        auto rtx_next_send = std::chrono::steady_clock::now();
+        std::size_t rtx_batch_bytes = 0;
+        std::size_t rtx_batch_pkts = 0;
+
         for (auto &pkt : to_send) {
+          if (closed_.load(std::memory_order_acquire)) {
+            break;
+          }
+          if (pace_rtx && rtx_batch_pkts >= kRtxPacedBatchPackets) {
+            const auto slot_ns = static_cast<std::int64_t>(
+              (static_cast<unsigned __int128>(rtx_batch_bytes) * 8'000'000'000ULL) / kRtxPacingRateBps
+            );
+            rtx_next_send += std::chrono::nanoseconds(std::max<std::int64_t>(slot_ns, 0));
+            const auto send_now = std::chrono::steady_clock::now();
+            if (rtx_next_send > send_now) {
+              std::this_thread::sleep_until(rtx_next_send);
+            } else if (send_now - rtx_next_send > 1ms) {
+              rtx_next_send = send_now;
+            }
+            rtx_batch_bytes = 0;
+            rtx_batch_pkts = 0;
+          }
+          const std::size_t pkt_bytes = pkt.size();
           auto msg = rtc::make_message(pkt.begin(), pkt.end(), rtc::Message::Binary);
           try {
             send(std::move(msg));
           } catch (...) {
           }
+          rtx_batch_bytes += pkt_bytes;
+          ++rtx_batch_pkts;
         }
 
         if (any_cache_miss) {
@@ -1642,53 +1669,52 @@ namespace webrtc {
             is_loss_free_path(frame_send_start)
           );
 
-          const auto frame_spread_deadline = frame_send_start + plan.target_spread;
+          auto pace_anchor = frame_send_start;
           std::size_t bytes_sent = 0;
           std::uint32_t last_rtp_ts = frame.rtp_timestamp;
-          bool preempted = false;
+          bool next_frame_preempted = false;
           bool sent_any = false;
           std::uint64_t frame_wait_us = 0;
           std::uint64_t frame_send_us = 0;
 
           std::size_t chunk_start = 0;
           while (chunk_start < packets.size() && pacer_running_.load(std::memory_order_acquire)) {
-            std::size_t chunk_end = (plan.paced && !preempted) ?
+            const std::size_t remaining_bytes = (total_wire_bytes > bytes_sent) ? (total_wire_bytes - bytes_sent) : 0;
+            std::size_t chunk_end = (plan.paced && !next_frame_preempted) ?
                                       std::min(packets.size(), chunk_start + plan.chunk_packets) :
                                       packets.size();
 
-            if (chunk_start > 0 && plan.paced && !preempted) {
-              if (pacer_queued_frames_.load(std::memory_order_acquire) > 0) {
-                preempted = true;
+            if (chunk_start > 0 && plan.paced && !next_frame_preempted) {
+              const bool next_waiting = (pacer_queued_frames_.load(std::memory_order_acquire) > 0);
+              if (next_waiting && remaining_bytes <= kWebRtcPacerPreemptFlushBytes) {
+                next_frame_preempted = true;
                 pacer_preempt_count_.fetch_add(1, std::memory_order_relaxed);
                 chunk_end = packets.size();
               } else {
+                const auto offset = webrtc_pacer_chunk_offset(bytes_sent, total_wire_bytes, plan);
+                const auto due = pace_anchor + offset;
                 const auto now = std::chrono::steady_clock::now();
-                if (now >= frame_spread_deadline) {
-                  preempted = true;
-                  chunk_end = packets.size();
-                } else {
-                  const auto due = std::min(
-                    frame_spread_deadline,
-                    frame_send_start + webrtc_pacer_chunk_offset(bytes_sent, total_wire_bytes, plan)
-                  );
-                  if (due > now && (due - now) >= kWebRtcPacerMinSleepDuration) {
-                    std::unique_lock lk {pacer_mutex_};
-                    pacer_cv_.wait_until(lk, due, [this]() {
-                      return !pacer_running_.load(std::memory_order_acquire) || !pacer_queue_.empty();
-                    });
-                    const auto wait_end = std::chrono::steady_clock::now();
-                    frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
-                      0,
-                      std::chrono::duration_cast<std::chrono::microseconds>(wait_end - now).count()
-                    ));
-                    if (!pacer_running_.load(std::memory_order_acquire)) {
-                      break;
-                    }
-                    if (!pacer_queue_.empty()) {
-                      preempted = true;
-                      pacer_preempt_count_.fetch_add(1, std::memory_order_relaxed);
-                      chunk_end = packets.size();
-                    }
+                if (now > due + 500us) {
+                  // Prevent burst catch-up dumping >1 chunk back-to-back at NIC line rate after a slow send.
+                  pace_anchor += (now - due);
+                } else if (due > now && (due - now) >= kWebRtcPacerMinSleepDuration) {
+                  std::unique_lock lk {pacer_mutex_};
+                  pacer_cv_.wait_until(lk, due, [this, remaining_bytes]() {
+                    return !pacer_running_.load(std::memory_order_acquire) ||
+                           (remaining_bytes <= kWebRtcPacerPreemptFlushBytes && !pacer_queue_.empty());
+                  });
+                  const auto wait_end = std::chrono::steady_clock::now();
+                  frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
+                    0,
+                    std::chrono::duration_cast<std::chrono::microseconds>(wait_end - now).count()
+                  ));
+                  if (!pacer_running_.load(std::memory_order_acquire)) {
+                    break;
+                  }
+                  if (remaining_bytes <= kWebRtcPacerPreemptFlushBytes && !pacer_queue_.empty()) {
+                    next_frame_preempted = true;
+                    pacer_preempt_count_.fetch_add(1, std::memory_order_relaxed);
+                    chunk_end = packets.size();
                   }
                 }
               }
@@ -1768,7 +1794,7 @@ namespace webrtc {
                               << packets.size() << ", bytes="sv << total_wire_bytes
                               << ", idr="sv << (frame.is_idr ? 1 : 0)
                               << ", paced="sv << (plan.paced ? 1 : 0)
-                              << ", preempt="sv << (preempted ? 1 : 0) << ")"sv;
+                              << ", preempt="sv << (next_frame_preempted ? 1 : 0) << ")"sv;
             }
             video_frames_sent_.fetch_add(1, std::memory_order_relaxed);
             if (frame.is_idr) {
@@ -2241,7 +2267,10 @@ namespace webrtc {
     }
     plan.chunk_packets = packet_count;
 
-    if (next_frame_waiting || packet_count <= 1 || target_fps <= 0) {
+    if (packet_count <= 1 || target_fps <= 0) {
+      return plan;
+    }
+    if (next_frame_waiting && wire_bytes <= kWebRtcPacerPreemptFlushBytes) {
       return plan;
     }
 
@@ -2270,24 +2299,40 @@ namespace webrtc {
       (frame_interval.count() * kWebRtcPacerFrameSharePercent) / 100
     };
     const auto cap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(max_frame_spread);
-    const auto max_spread_ns = std::min(cap_ns, share_ns);
-    if (max_spread_ns < std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerMinChunkInterval)) {
-      return plan;
-    }
+    const auto preferred_max_spread_ns = std::min(cap_ns, share_ns);
+    const auto min_interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerMinChunkInterval);
 
-    const std::uint64_t base_rate_bps = std::max<std::uint64_t>(240'000'000ULL, target_bps * 6ULL);
+    const std::uint64_t wire_safe_max_bps = std::clamp<std::uint64_t>(
+      target_bps * 5ULL,
+      kWebRtcPacerMinWireSafeRateBps,
+      kWebRtcPacerMaxWireSafeRateBps
+    );
+    const std::uint64_t base_rate_bps = std::min(
+      wire_safe_max_bps,
+      std::max<std::uint64_t>(240'000'000ULL, target_bps * 6ULL)
+    );
     const auto natural_spread_ns = std::chrono::nanoseconds {
       static_cast<std::int64_t>(
         (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / base_rate_bps
       )
     };
-    const auto effective_spread_ns = std::min(natural_spread_ns, max_spread_ns);
-    const auto min_interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerMinChunkInterval);
+    const auto wire_safe_min_spread_ns = std::chrono::nanoseconds {
+      static_cast<std::int64_t>(
+        (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / wire_safe_max_bps
+      )
+    };
+    const auto effective_spread_ns = std::max(
+      wire_safe_min_spread_ns,
+      std::min(natural_spread_ns, preferred_max_spread_ns)
+    );
     if (effective_spread_ns < min_interval_ns) {
       return plan;
     }
 
-    const std::size_t chunks_by_size = (wire_bytes + kWebRtcPacerTargetChunkBytes - 1) / kWebRtcPacerTargetChunkBytes;
+    const std::size_t target_chunk_bytes = (wire_bytes > 256 * 1024) ?
+                                             kWebRtcPacerMaxChunkBytes :
+                                             kWebRtcPacerTargetChunkBytes;
+    const std::size_t chunks_by_size = (wire_bytes + target_chunk_bytes - 1) / target_chunk_bytes;
     const std::size_t max_sleeps = static_cast<std::size_t>(effective_spread_ns.count() / min_interval_ns.count());
     const std::size_t max_chunks_by_timer = max_sleeps + 1;
     const std::size_t desired_chunks = std::clamp<std::size_t>(
@@ -2304,11 +2349,14 @@ namespace webrtc {
       return plan;
     }
 
-    const std::uint64_t effective_rate_bps = std::max<std::uint64_t>(
-      base_rate_bps,
-      static_cast<std::uint64_t>(
-        (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) /
-        static_cast<unsigned __int128>(effective_spread_ns.count())
+    const std::uint64_t effective_rate_bps = std::min(
+      wire_safe_max_bps,
+      std::max<std::uint64_t>(
+        base_rate_bps,
+        static_cast<std::uint64_t>(
+          (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) /
+          static_cast<unsigned __int128>(effective_spread_ns.count())
+        )
       )
     );
 
