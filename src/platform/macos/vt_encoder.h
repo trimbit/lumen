@@ -45,8 +45,14 @@ namespace video::vt {
     double window_sec;
   };
 
+  /// Dual-tuple VideoToolbox DataRateLimits: 1.0s sustained rate cap + 0.20s short-window peak cap.
+  struct dual_data_rate_limits_t {
+    data_rate_limit_t sustained {0, 0.0};
+    data_rate_limit_t short_burst {0, 0.0};
+  };
+
   /**
-   * @brief Compute VideoToolbox DataRateLimits for a target bitrate in Kbps and codec.
+   * @brief Compute VideoToolbox sustained (1.0s) DataRateLimits for a target bitrate in Kbps and codec.
    *
    * - H.264 (`is_hevc == false`): returns `{0, 0.0}` (omits DataRateLimits, using AverageBitRate
    *   alone). Empirically on Apple Silicon M4 (macOS 26), setting DataRateLimits or ConstantBitRate
@@ -58,6 +64,16 @@ namespace video::vt {
    *   of target while capping scene-cut spikes).
    */
   data_rate_limit_t compute_data_rate_limit(int bitrate_kbps, bool is_hevc = true);
+
+  /**
+   * @brief Compute VideoToolbox dual-tuple DataRateLimits (1.0s sustained + 0.20s short-window peak cap).
+   *
+   * Empirically on Apple Silicon M4 (macOS 26), pairing the proven 1.0s HEVC limit with a matching-rate
+   * 0.20s short-window limit cuts hard scene-cut single-frame peaks by ~28-29% and 100-200ms bursts
+   * by ~27-31% across 1080p60 30M and 4K120 150M with zero frame drops and zero steady-state bitrate
+   * loss (5M-150M). H.264 returns zeroed limits.
+   */
+  dual_data_rate_limits_t compute_data_rate_limits(int bitrate_kbps, bool is_hevc = true);
 
   /**
    * @brief Decide whether kVTCompressionPropertyKey_RealTime should be enabled for a session.

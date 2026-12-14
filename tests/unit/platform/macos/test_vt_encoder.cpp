@@ -218,6 +218,7 @@ namespace {
     int decoded_frames {0};
     int send_errors {0};
     int receive_errors {0};
+    int corrupt_frames {0};
     int width {0};
     int height {0};
     int profile {AV_PROFILE_UNKNOWN};
@@ -267,6 +268,9 @@ namespace {
           break;
         }
         ++summary.decoded_frames;
+        if ((frame->flags & AV_FRAME_FLAG_CORRUPT) != 0) {
+          ++summary.corrupt_frames;
+        }
         summary.width = frame->width;
         summary.height = frame->height;
         summary.profile = ctx->profile;
@@ -1604,6 +1608,36 @@ TEST(VtEncoderUnit, ComputeDataRateLimitAdaptsByCodecAndBitrate) {
 
   const auto rmin = video::vt::compute_data_rate_limit(100, true);  // clamps to 1000 kbps
   EXPECT_EQ(rmin.bytes, 156250);
+
+  // Dual-tuple DataRateLimits (1.0s sustained + 0.20s short-window peak cap)
+  const auto h264_dual = video::vt::compute_data_rate_limits(30000, false);
+  EXPECT_EQ(h264_dual.sustained.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_dual.sustained.window_sec, 0.0);
+  EXPECT_EQ(h264_dual.short_burst.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_dual.short_burst.window_sec, 0.0);
+
+  const auto dual15m = video::vt::compute_data_rate_limits(15000, true);
+  EXPECT_EQ(dual15m.sustained.bytes, 2343750);
+  EXPECT_DOUBLE_EQ(dual15m.sustained.window_sec, 1.0);
+  EXPECT_EQ(dual15m.short_burst.bytes, 468750);  // 15,000,000 / 8 * 1.25 * 0.20
+  EXPECT_DOUBLE_EQ(dual15m.short_burst.window_sec, 0.20);
+
+  const auto dual30m = video::vt::compute_data_rate_limits(30000, true);
+  EXPECT_EQ(dual30m.sustained.bytes, 5250000);
+  EXPECT_DOUBLE_EQ(dual30m.sustained.window_sec, 1.0);
+  EXPECT_EQ(dual30m.short_burst.bytes, 1050000);  // 30,000,000 / 8 * 1.40 * 0.20
+  EXPECT_DOUBLE_EQ(dual30m.short_burst.window_sec, 0.20);
+
+  const auto dual150m = video::vt::compute_data_rate_limits(150000, true);
+  EXPECT_EQ(dual150m.sustained.bytes, 26250000);
+  EXPECT_DOUBLE_EQ(dual150m.sustained.window_sec, 1.0);
+  EXPECT_EQ(dual150m.short_burst.bytes, 5250000);  // 150,000,000 / 8 * 1.40 * 0.20
+  EXPECT_DOUBLE_EQ(dual150m.short_burst.window_sec, 0.20);
+
+  const auto dual_min = video::vt::compute_data_rate_limits(100, true);
+  EXPECT_EQ(dual_min.sustained.bytes, 156250);
+  EXPECT_EQ(dual_min.short_burst.bytes, 31250);  // 1,000,000 / 8 * 1.25 * 0.20
+  EXPECT_DOUBLE_EQ(dual_min.short_burst.window_sec, 0.20);
 }
 
 TEST(VtEncoderUnit, AvccToAnnexbHevcStripsUnspec62AndSplicesPrefixSeiInline) {
@@ -1687,6 +1721,376 @@ TEST(VtEncoderLive, TracksServiceTimeEstimateAndBypassesJitOnIdr) {
   EXPECT_LT(elapsed_us, 1'000);
   ASSERT_NE(queue->pop(std::chrono::seconds(5)), nullptr);
   EXPECT_EQ(session->flush(), 0);
+}
+
+TEST(VtEncoderLive, RequestNormalFramePreservesPendingUnsubmittedIdr) {
+  auto buf = make_iosurface_pixel_buffer(1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  ASSERT_NE(buf.pb, nullptr);
+  fill_nv12_pattern(buf.pb, 1, false);
+
+  auto cfg = make_base_config(1280, 720, 60, 10000, 1, 0);
+  auto device = std::make_unique<platf::vt_encode_device_t>();
+  device->colorspace = {video::colorspace_e::rec709, false, 8};
+
+  auto session = video::make_vt_encode_session(nullptr, video::videotoolbox, cfg, 1280, 720, std::move(device));
+  ASSERT_NE(session, nullptr);
+  auto queue = make_isolated_packet_queue();
+
+  // Frame 1: initial IDR
+  session->request_idr_frame();
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 1, queue), 0);
+  ASSERT_EQ(session->flush(), 0);
+  auto p1 = queue->pop(std::chrono::seconds(5));
+  ASSERT_NE(p1, nullptr);
+  EXPECT_TRUE(p1->is_idr());
+  EXPECT_FALSE(session->is_idr_pending());
+
+  // Frame 2: normal P-frame
+  session->request_normal_frame();
+  fill_nv12_pattern(buf.pb, 2, false);
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 2, queue), 0);
+  ASSERT_EQ(session->flush(), 0);
+  auto p2 = queue->pop(std::chrono::seconds(5));
+  ASSERT_NE(p2, nullptr);
+  EXPECT_FALSE(p2->is_idr());
+
+  // Simulate an unsubmitted IDR request followed by request_normal_frame() (e.g. after backpressure
+  // drop or concurrent PLI arriving before encodeThread's post-encode request_normal_frame()):
+  // the pending IDR MUST NOT be wiped out.
+  session->request_idr_frame();
+  EXPECT_TRUE(session->is_idr_pending());
+  session->request_normal_frame();
+  EXPECT_TRUE(session->is_idr_pending());
+
+  fill_nv12_pattern(buf.pb, 3, false);
+  ASSERT_EQ(session->encode_pixel_buffer(buf.pb, 3, queue), 0);
+  ASSERT_EQ(session->flush(), 0);
+  auto p3 = queue->pop(std::chrono::seconds(5));
+  ASSERT_NE(p3, nullptr);
+  EXPECT_TRUE(p3->is_idr()) << "request_normal_frame() wiped an unsubmitted pending IDR";
+  EXPECT_FALSE(session->is_idr_pending());
+}
+
+TEST(VtEncoderLive, HevcMotion005HardSceneCutsPeakAndBitstreamAudit) {
+  // Simulates StreamBench MOTION-005 5-phase hard scene cuts every 0.33s-0.50s (alternating
+  // low-entropy quiet phases that charge VBV credit with abrupt full-frame high-detail textured
+  // scene cuts + mid-stream forced IDR) at both 1080p60 30M (C05) and 4K120 150M (C10).
+  // Audits EVERY output Access Unit for strictly 4-byte Annex-B start codes, parameter sets,
+  // clean HEVC NALU types (no unsolicited CRA/BLA/IDR), zero drops, and clean FFmpeg decode.
+  auto fill_scene_nv12 = [](CVPixelBufferRef pb, int kind, std::uint32_t seed) {
+    ASSERT_EQ(CVPixelBufferLockBaseAddress(pb, 0), kCVReturnSuccess);
+    auto *y = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+    const std::size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    const std::size_t yh = CVPixelBufferGetHeightOfPlane(pb, 0);
+    const std::size_t yw = CVPixelBufferGetWidthOfPlane(pb, 0);
+    auto *uv = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+    const std::size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    const std::size_t uvh = CVPixelBufferGetHeightOfPlane(pb, 1);
+    const std::size_t uvw = CVPixelBufferGetWidthOfPlane(pb, 1);
+
+    if (kind == 0) {
+      for (std::size_t r = 0; r < yh; ++r) {
+        std::memset(y + r * ys, static_cast<std::uint8_t>(22u + ((r / 16u + seed) % 16u)), yw);
+      }
+      std::memset(uv, 128, uvs * uvh);
+    } else {
+      const std::uint32_t base_seed = (kind == 1) ? 0x12345678u : 0xCAFEBABEu;
+      for (std::size_t r = 0; r < yh; ++r) {
+        std::uint8_t *dst = y + r * ys;
+        const std::size_t br = (r + seed * (kind == 1 ? 13u : 19u)) / 4u;
+        for (std::size_t c = 0; c < yw; c += 4u) {
+          const std::size_t bc = (c + seed * (kind == 1 ? 17u : 23u)) / 4u;
+          std::uint32_t h = base_seed ^ static_cast<std::uint32_t>(br * 73856093u) ^ static_cast<std::uint32_t>(bc * 19349663u);
+          h ^= h >> 13;
+          h *= 0x5bd1e995u;
+          h ^= h >> 15;
+          const std::uint8_t v0 = static_cast<std::uint8_t>(20u + (h % 210u));
+          const std::uint8_t v1 = static_cast<std::uint8_t>(20u + ((h >> 8) % 210u));
+          dst[c] = v0;
+          if (c + 1 < yw) dst[c + 1] = v0;
+          if (c + 2 < yw) dst[c + 2] = v1;
+          if (c + 3 < yw) dst[c + 3] = v1;
+        }
+      }
+      for (std::size_t r = 0; r < uvh; ++r) {
+        std::uint8_t *dst = uv + r * uvs;
+        const std::size_t br = (r + seed * 7u) / 4u;
+        for (std::size_t c = 0; c < uvw; ++c) {
+          const std::size_t bc = (c + seed * 11u) / 4u;
+          std::uint32_t h = base_seed ^ static_cast<std::uint32_t>(br * 83492791u) ^ static_cast<std::uint32_t>(bc * 2971215073u);
+          dst[c * 2] = static_cast<std::uint8_t>(50u + (h & 0x9Fu));
+          dst[c * 2 + 1] = static_cast<std::uint8_t>(50u + ((h >> 8) & 0x9Fu));
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+  };
+
+  struct annexb_audit_t {
+    int start_codes_4b {0};
+    int start_codes_3b {0};
+    std::vector<int> nal_types;
+  };
+
+  auto audit_annexb_hevc = [](const std::uint8_t *data, std::size_t size) -> annexb_audit_t {
+    annexb_audit_t res {};
+    std::size_t i = 0;
+    while (i + 3 <= size) {
+      if (i + 4 <= size && data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+        ++res.start_codes_4b;
+        const std::size_t nal_pos = i + 4;
+        if (nal_pos < size) {
+          res.nal_types.push_back((data[nal_pos] >> 1) & 0x3F);
+        }
+        i += 4;
+      } else if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
+        ++res.start_codes_3b;
+        const std::size_t nal_pos = i + 3;
+        if (nal_pos < size) {
+          res.nal_types.push_back((data[nal_pos] >> 1) & 0x3F);
+        }
+        i += 3;
+      } else {
+        ++i;
+      }
+    }
+    return res;
+  };
+
+  struct profile_case_t {
+    const char *label;
+    int width;
+    int height;
+    int fps;
+    int bitrate_kbps;
+  };
+
+  const std::vector<profile_case_t> cases {
+    {"1080p60_30M_C05", 1920, 1080, 60, 30000},
+    {"4K120_150M_C10", 3840, 2160, 120, 150000},
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    constexpr int kPoolSize = 4;
+    std::vector<pixel_buffer_guard_t> low_pool, scA_pool, scB_pool;
+    for (int i = 0; i < kPoolSize; ++i) {
+      low_pool.push_back(make_iosurface_pixel_buffer(tc.width, tc.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
+      scA_pool.push_back(make_iosurface_pixel_buffer(tc.width, tc.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
+      scB_pool.push_back(make_iosurface_pixel_buffer(tc.width, tc.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
+      ASSERT_NE(low_pool.back().pb, nullptr);
+      ASSERT_NE(scA_pool.back().pb, nullptr);
+      ASSERT_NE(scB_pool.back().pb, nullptr);
+      fill_scene_nv12(low_pool.back().pb, 0, static_cast<std::uint32_t>(i));
+      fill_scene_nv12(scA_pool.back().pb, 1, static_cast<std::uint32_t>(i));
+      fill_scene_nv12(scB_pool.back().pb, 2, static_cast<std::uint32_t>(i));
+    }
+
+    auto cfg = make_base_config(tc.width, tc.height, tc.fps, tc.bitrate_kbps, 1, 0);
+    auto device = std::make_unique<platf::vt_encode_device_t>();
+    device->colorspace = {video::colorspace_e::rec709, false, 8};
+
+    auto session = video::make_vt_encode_session(nullptr, video::videotoolbox, cfg, tc.width, tc.height, std::move(device));
+    ASSERT_NE(session, nullptr);
+
+    struct seg_t {
+      double dur_sec;
+      int kind;
+    };
+    const std::vector<seg_t> segs {
+      {0.50, 0},
+      {0.333, 1},
+      {0.333, 2},
+      {0.50, 0},
+      {0.333, 1},
+      {0.333, 2},
+    };
+    struct frame_plan_t {
+      CVPixelBufferRef pb;
+      bool is_cut;
+      bool force_idr;
+    };
+    std::vector<frame_plan_t> plan;
+    const int forced_idr_idx = static_cast<int>(std::round(1.83 * tc.fps));
+    int phase = 0;
+    int idx = 0;
+    for (const auto &seg : segs) {
+      const int n = std::max(1, static_cast<int>(std::round(seg.dur_sec * tc.fps)));
+      const auto &pool = (seg.kind == 0) ? low_pool : (seg.kind == 1 ? scA_pool : scB_pool);
+      for (int j = 0; j < n; ++j) {
+        const bool is_cut = (phase > 0 && j == 0 && seg.kind != 0);
+        const bool force_idr = (idx == 0 || idx == forced_idr_idx);
+        plan.push_back({pool[static_cast<std::size_t>(j) % pool.size()].pb, is_cut, force_idr});
+        ++idx;
+      }
+      ++phase;
+    }
+
+    auto queue = make_isolated_packet_queue();
+    std::vector<video::packet_t> packets;
+    std::vector<double> enc_ms;
+    std::vector<int64_t> emit_us;
+    packets.reserve(plan.size());
+    enc_ms.reserve(plan.size());
+    emit_us.reserve(plan.size());
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    std::thread consumer([&]() {
+      while (packets.size() < plan.size()) {
+        auto pkt = queue->pop(std::chrono::seconds(5));
+        if (!pkt) {
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (pkt->frame_timestamp) {
+          enc_ms.push_back(std::chrono::duration<double, std::milli>(now - *pkt->frame_timestamp).count());
+        }
+        emit_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(now - start_tp).count());
+        packets.push_back(std::move(pkt));
+      }
+    });
+
+    const auto frame_period = std::chrono::microseconds(1'000'000 / tc.fps);
+    auto next_tick = start_tp;
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+      if (i > 0) {
+        next_tick += frame_period;
+        if (std::chrono::steady_clock::now() < next_tick) {
+          std::this_thread::sleep_until(next_tick);
+        }
+      }
+      if (plan[i].force_idr) {
+        session->request_idr_frame();
+      } else {
+        session->request_normal_frame();
+      }
+      const auto submit_tp = std::chrono::steady_clock::now();
+      ASSERT_EQ(session->encode_pixel_buffer(plan[i].pb, static_cast<int64_t>(i + 1), queue, nullptr, submit_tp), 0);
+    }
+    ASSERT_EQ(session->flush(), 0);
+    consumer.join();
+
+    // Zero frame drops
+    ASSERT_EQ(packets.size(), plan.size()) << tc.label << " dropped frame(s) under MOTION-005 scene cuts";
+
+    // Audit EVERY single Access Unit (NALU types, parameter sets, 4-byte Annex-B start codes)
+    int idr_count = 0;
+    int unsolicited_kf = 0;
+    std::size_t idr0_bytes = 0;
+    std::size_t mid_idr_bytes = 0;
+    std::size_t cut_p_max_bytes = 0;
+    std::size_t max_p_bytes = 0;
+    std::vector<std::size_t> all_bytes;
+    all_bytes.reserve(packets.size());
+
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+      const auto &pkt = packets[i];
+      ASSERT_NE(pkt, nullptr);
+      ASSERT_GT(pkt->data_size(), 4u);
+      // Must begin with a 4-byte Annex-B start code
+      EXPECT_EQ(pkt->data()[0], 0x00);
+      EXPECT_EQ(pkt->data()[1], 0x00);
+      EXPECT_EQ(pkt->data()[2], 0x00);
+      EXPECT_EQ(pkt->data()[3], 0x01);
+
+      const auto audit = audit_annexb_hevc(pkt->data(), pkt->data_size());
+      EXPECT_EQ(audit.start_codes_3b, 0) << tc.label << " frame " << (i + 1) << " emitted 3-byte start code";
+      EXPECT_GT(audit.start_codes_4b, 0) << tc.label << " frame " << (i + 1) << " missing 4-byte start code";
+
+      if (pkt->is_idr()) {
+        ++idr_count;
+        if (!plan[i].force_idr) {
+          ++unsolicited_kf;
+        }
+        EXPECT_TRUE(has_nal_type(audit.nal_types, 32)) << tc.label << " missing VPS on IDR frame " << (i + 1);
+        EXPECT_TRUE(has_nal_type(audit.nal_types, 33)) << tc.label << " missing SPS on IDR frame " << (i + 1);
+        EXPECT_TRUE(has_nal_type(audit.nal_types, 34)) << tc.label << " missing PPS on IDR frame " << (i + 1);
+        const bool has_clean_idr = has_nal_type(audit.nal_types, 19) || has_nal_type(audit.nal_types, 20);
+        EXPECT_TRUE(has_clean_idr) << tc.label << " keyframe " << (i + 1) << " missing IDR_W_RADL(19)/IDR_N_LP(20)";
+        // AllowOpenGOP=false: must never emit CRA(21) or BLA(16-18)
+        EXPECT_FALSE(has_nal_type(audit.nal_types, 21)) << tc.label << " unexpected CRA(21) on frame " << (i + 1);
+        EXPECT_FALSE(has_nal_type(audit.nal_types, 16) || has_nal_type(audit.nal_types, 17) || has_nal_type(audit.nal_types, 18))
+          << tc.label << " unexpected BLA on frame " << (i + 1);
+        if (i == 0) {
+          idr0_bytes = pkt->data_size();
+        } else {
+          mid_idr_bytes = std::max(mid_idr_bytes, pkt->data_size());
+        }
+      } else {
+        EXPECT_FALSE(plan[i].force_idr) << tc.label << " forced IDR frame " << (i + 1) << " was not marked keyframe";
+        // Non-keyframe Access Units must never smuggle IRAP (16..21) without parameter sets
+        for (int nt : audit.nal_types) {
+          EXPECT_FALSE(nt >= 16 && nt <= 21) << tc.label << " unexpected IRAP NALU type=" << nt << " on non-IDR frame " << (i + 1);
+        }
+        if (plan[i].is_cut) {
+          cut_p_max_bytes = std::max(cut_p_max_bytes, pkt->data_size());
+        }
+        max_p_bytes = std::max(max_p_bytes, pkt->data_size());
+      }
+      all_bytes.push_back(pkt->data_size());
+    }
+
+    EXPECT_EQ(idr_count, 2) << tc.label << " expected strictly 2 IDRs (initial + mid-stream forced)";
+    EXPECT_EQ(unsolicited_kf, 0) << tc.label << " emitted unsolicited keyframe(s) on scene cut";
+
+    // Sliding window bursts (100ms & 200ms) and percentiles
+    auto max_window_bytes = [&](int64_t win_us) -> std::size_t {
+      std::size_t best = 0;
+      for (std::size_t i = 1; i < packets.size(); ++i) {
+        std::size_t sum = 0;
+        for (std::size_t j = i; j < packets.size(); ++j) {
+          if (emit_us[j] - emit_us[i] >= win_us) {
+            break;
+          }
+          sum += packets[j]->data_size();
+        }
+        best = std::max(best, sum);
+      }
+      return best;
+    };
+
+    std::vector<std::size_t> sorted_bytes = all_bytes;
+    std::sort(sorted_bytes.begin(), sorted_bytes.end());
+    auto pct_bytes = [&](double p) -> std::size_t {
+      const std::size_t k = std::min(sorted_bytes.size() - 1, static_cast<std::size_t>(std::ceil(sorted_bytes.size() * p)) - 1);
+      return sorted_bytes[k];
+    };
+    const std::size_t total_bytes = std::accumulate(all_bytes.begin() + 1, all_bytes.end(), std::size_t {0});
+    const double total_dur_sec = std::max(0.001, static_cast<double>(emit_us.back() - emit_us[1] + frame_period.count()) / 1e6);
+    const double avg_mbps = (static_cast<double>(total_bytes) * 8.0 / 1e6) / total_dur_sec;
+    const auto enc_stats = compute_latency_stats(enc_ms);
+    const std::size_t w100 = max_window_bytes(100'000);
+    const std::size_t w200 = max_window_bytes(200'000);
+
+    std::cout << "\n[VT MOTION-005 " << tc.label << "] frames=" << packets.size()
+              << " drops=0 idr=" << idr_count << " unsol_kf=" << unsolicited_kf
+              << std::fixed << std::setprecision(1)
+              << " | idr0=" << (idr0_bytes / 1024.0) << "KB midI=" << (mid_idr_bytes / 1024.0) << "KB"
+              << " cutP=" << (cut_p_max_bytes / 1024.0) << "KB maxP=" << (max_p_bytes / 1024.0) << "KB"
+              << " p95=" << (pct_bytes(0.95) / 1024.0) << "KB p99=" << (pct_bytes(0.99) / 1024.0) << "KB"
+              << " | w100ms=" << (w100 / 1024.0) << "KB w200ms=" << (w200 / 1024.0) << "KB"
+              << " | avg=" << avg_mbps << "Mbps"
+              << " enc=" << enc_stats.avg_ms << "/" << enc_stats.max_ms << "ms\n";
+
+    RecordProperty(std::string(tc.label) + "_max_p_bytes", std::to_string(max_p_bytes));
+    RecordProperty(std::string(tc.label) + "_w100ms_bytes", std::to_string(w100));
+    RecordProperty(std::string(tc.label) + "_w200ms_bytes", std::to_string(w200));
+
+    // Full-stream and mid-stream (starting at forced IDR) FFmpeg HEVC decode cleanliness
+    const auto full_decode = decode_packets_with_ffmpeg(AV_CODEC_ID_HEVC, packets, 0);
+    EXPECT_EQ(full_decode.send_errors, 0) << tc.label;
+    EXPECT_EQ(full_decode.receive_errors, 0) << tc.label;
+    EXPECT_EQ(full_decode.corrupt_frames, 0) << tc.label;
+    EXPECT_EQ(full_decode.decoded_frames, static_cast<int>(packets.size())) << tc.label;
+    EXPECT_EQ(full_decode.width, tc.width) << tc.label;
+    EXPECT_EQ(full_decode.height, tc.height) << tc.label;
+
+    const auto mid_decode = decode_packets_with_ffmpeg(AV_CODEC_ID_HEVC, packets, static_cast<std::size_t>(forced_idr_idx));
+    EXPECT_EQ(mid_decode.send_errors, 0) << tc.label;
+    EXPECT_EQ(mid_decode.receive_errors, 0) << tc.label;
+    EXPECT_EQ(mid_decode.corrupt_frames, 0) << tc.label;
+    EXPECT_EQ(mid_decode.decoded_frames, static_cast<int>(packets.size()) - forced_idr_idx) << tc.label;
+  }
 }
 
 #endif  // __APPLE__
