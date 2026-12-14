@@ -911,21 +911,35 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAnd25PercentFrameInterva
   EXPECT_LT(c02.chunk_packets, 26u);
   EXPECT_LE(c02.target_spread, 2000us);
 
-  // C05 (1080p60 30M, 240 KB scene cut): spread capped at 2ms, <= 9 chunks (>= 250us spacing).
+  // C05 (1080p60 30M, 240 KB scene cut): spread capped at 2ms, <= 6 chunks (>= 400us spacing).
   const auto c05_spike = webrtc::plan_webrtc_frame_pacing(200, 240 * 1024, 30000, 60, false);
   EXPECT_TRUE(c05_spike.paced);
   EXPECT_EQ(c05_spike.target_spread, 2000us);
   const std::size_t c05_chunks = (200u + c05_spike.chunk_packets - 1u) / c05_spike.chunk_packets;
   EXPECT_GE(c05_chunks, 2u);
-  EXPECT_LE(c05_chunks, 9u);
+  EXPECT_LE(c05_chunks, 6u);
 
-  // Extreme 2 MB monster spike must still stay capped at <= 2ms and <= 9 chunks (no micro-sleep storm).
+  // Clean zero-loss path skips pacing for steady 62 KB C05 frames (<= 93 KB threshold)
+  // while still pacing large 240 KB scene-cut spikes.
+  const auto c05_clean_steady = webrtc::plan_webrtc_frame_pacing(
+    52, 62 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+  );
+  EXPECT_FALSE(c05_clean_steady.paced);
+  EXPECT_EQ(c05_clean_steady.chunk_packets, 52u);
+
+  const auto c05_clean_spike = webrtc::plan_webrtc_frame_pacing(
+    200, 240 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+  );
+  EXPECT_TRUE(c05_clean_spike.paced);
+  EXPECT_EQ(c05_clean_spike.target_spread, 2000us);
+
+  // Extreme 2 MB monster spike must still stay capped at <= 2ms and <= 6 chunks (no micro-sleep storm).
   const auto monster = webrtc::plan_webrtc_frame_pacing(1750, 2 * 1024 * 1024, 30000, 60, false);
   EXPECT_TRUE(monster.paced);
   EXPECT_EQ(monster.target_spread, 2000us);
   const std::size_t monster_chunks = (1750u + monster.chunk_packets - 1u) / monster.chunk_packets;
   EXPECT_GE(monster_chunks, 2u);
-  EXPECT_LE(monster_chunks, 9u);
+  EXPECT_LE(monster_chunks, 6u);
 
   // Chunk offsets are monotonic and strictly bounded by target_spread.
   const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_spike);

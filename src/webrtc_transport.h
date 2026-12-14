@@ -174,6 +174,10 @@ namespace webrtc {
 
   /// Small/medium frames up to this byte size transmit immediately with zero sleeps.
   constexpr std::size_t kWebRtcPacerUnpacedThresholdBytes = 24 * 1024;
+  /// Clean zero-loss path unpaced floor/ceiling (aligned with src/video_pacing.h so steady LAN
+  /// frames transmit without artificial sleep jitter while true scene-cut spikes stay smoothed).
+  constexpr std::size_t kWebRtcPacerCleanPathMinThresholdBytes = 64 * 1024;
+  constexpr std::size_t kWebRtcPacerCleanPathMaxThresholdBytes = 128 * 1024;
   /// Target burst chunk size (~24 KB) for paced video frames.
   constexpr std::size_t kWebRtcPacerTargetChunkBytes = 24 * 1024;
   /// Target upper burst chunk size (~32 KB, aligned with src/video_pacing.h).
@@ -182,8 +186,10 @@ namespace webrtc {
   constexpr std::chrono::microseconds kWebRtcPacerMaxFrameSpread {2000};
   /// Maximum fraction of a frame interval that a single frame may span (aligned with src/video_pacing.h).
   constexpr int kWebRtcPacerFrameSharePercent = 25;
-  /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter.
-  constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {250};
+  /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter (<= 5 sleeps in 2ms).
+  constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {400};
+  /// Skip wait_until() when remaining wait is below this threshold (~macOS wakeup overhead).
+  constexpr std::chrono::microseconds kWebRtcPacerMinSleepDuration {150};
   /// RTX retransmit cache capacity (covers ~260ms at 4K120 150 Mbps and >1.3s at 30 Mbps).
   constexpr std::size_t kWebRtcRtxCacheCapacity = 4096;
   /// RTX per-sequence cooldown (suppresses duplicate burst NACKs while allowing fast LAN retry).
@@ -201,10 +207,13 @@ namespace webrtc {
   /**
    * @brief Compute frame-aware WebRTC pacing plan for a single packetized video frame.
    *
-   * - Small frames (<= unpaced_threshold_bytes), single-packet frames, or frames with another
+   * - Small frames (<= effective unpaced threshold), single-packet frames, or frames with another
    *   frame already waiting behind them are sent immediately with zero sleeps.
-   * - Large frames are smoothed in ~24-32 KB chunks with total spread strictly capped at
-   *   `min(max_frame_spread, frame_interval * 25%)` and chunk spacing >= 250us.
+   * - On confirmed zero-loss paths (`loss_free_path == true`), raises the unpaced threshold to
+   *   `clamp(1.5 * avg_frame_bytes, 64KB, 128KB)` so steady LAN frames avoid wakeup jitter while
+   *   scene-cut spikes remain paced; any NACK/loss drops back to 24 KB immediately.
+   * - Large frames are smoothed in clean chunks with total spread strictly capped at
+   *   `min(max_frame_spread, frame_interval * 25%)` and chunk spacing >= 400us.
    */
   [[nodiscard]] webrtc_pacer_plan_t plan_webrtc_frame_pacing(
     std::size_t packet_count,
@@ -213,7 +222,8 @@ namespace webrtc {
     int target_fps,
     bool next_frame_waiting,
     std::size_t unpaced_threshold_bytes = kWebRtcPacerUnpacedThresholdBytes,
-    std::chrono::microseconds max_frame_spread = kWebRtcPacerMaxFrameSpread
+    std::chrono::microseconds max_frame_spread = kWebRtcPacerMaxFrameSpread,
+    bool loss_free_path = false
   ) noexcept;
 
   /**
