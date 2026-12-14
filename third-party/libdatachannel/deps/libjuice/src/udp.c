@@ -254,6 +254,21 @@ int udp_sendto_self(socket_t sock, const char *data, size_t size) {
 #endif
 }
 
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+static void udp_set_apple_service_type(socket_t sock, int ds) {
+	int dscp = (ds >> 2) & 0x3F;
+	int service_type = NET_SERVICE_TYPE_BE;
+	if (dscp >= 44) {
+		service_type = NET_SERVICE_TYPE_VO;
+	} else if (dscp >= 32) {
+		service_type = NET_SERVICE_TYPE_VI;
+	}
+	if (setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type, sizeof(service_type)) < 0) {
+		JLOG_WARN("Setting SO_NET_SERVICE_TYPE failed, errno=%d", sockerrno);
+	}
+}
+#endif
+
 int udp_set_diffserv(socket_t sock, int ds) {
 #ifdef _WIN32
 	// IP_TOS has been intentionally broken on Windows in favor of a convoluted proprietary
@@ -274,6 +289,9 @@ int udp_set_diffserv(socket_t sock, int ds) {
 
 	switch (name.addr.ss_family) {
 	case AF_INET:
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+		udp_set_apple_service_type(sock, ds);
+#endif
 #ifdef IP_TOS
 		if (setsockopt(sock, IPPROTO_IP, IP_TOS, &ds, sizeof(ds)) < 0) {
 			JLOG_WARN("Setting IP ToS failed, errno=%d", sockerrno);
@@ -286,6 +304,9 @@ int udp_set_diffserv(socket_t sock, int ds) {
 #endif
 
 	case AF_INET6:
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+		udp_set_apple_service_type(sock, ds);
+#endif
 #ifdef IPV6_TCLASS
 		if (setsockopt(sock, IPPROTO_IPV6, IPV6_TCLASS, &ds, sizeof(ds)) < 0) {
 			JLOG_WARN("Setting IPv6 traffic class failed, errno=%d", sockerrno);
