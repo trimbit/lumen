@@ -19,19 +19,23 @@ const STATS_INTERVAL_IDLE_MS = 5000;
 const STATS_TELEMETRY_IDLE_MS = 5000;
 const STATS_TELEMETRY_JITTER_TOLERANCE_MS = 250;
 const JITTER_CLEAN_HOLD_MS = 3000;
+const ULTRA_JITTER_LOSS_THRESHOLD_PCT = 0.5;
+const ULTRA_JITTER_MIN_ELEVATED_MS = 4;
 const DECODER_WATCHDOG_INTERVAL_MS = 700;
 const DECODER_WATCHDOG_MIN_WINDOW_MS = 600;
 const DECODER_WATCHDOG_MAX_WINDOW_MS = 2500;
 const DECODER_WATCHDOG_MIN_PACKETS = 30;
 const DECODER_WATCHDOG_IDR_COOLDOWN_MS = 2000;
 const DECODER_WATCHDOG_RVFC_RECENT_MS = 600;
+const DECODER_WATCHDOG_RVFC_STALL_STREAK_FOR_IDR = 2;
 
 export function resolveStatsPollingIntervalMs({
   uiVisible = true,
   abrActive = false,
   jitterMode = 'ultra',
+  jitterElevated = false,
 } = {}) {
-  if (uiVisible || abrActive || jitterMode === 'balanced') {
+  if (uiVisible || abrActive || jitterMode === 'balanced' || jitterElevated) {
     return STATS_INTERVAL_ACTIVE_MS;
   }
   return STATS_INTERVAL_IDLE_MS;
@@ -87,9 +91,9 @@ export function resolveJitterBufferTarget({
         targetMs = 20;
       }
     }
-  } else if (lossPct > 0) {
+  } else if (lossPct >= ULTRA_JITTER_LOSS_THRESHOLD_PCT) {
     nextCleanSinceMs = null;
-    targetMs = Math.round(clamp(1.5 * rttMs, 12, 40));
+    targetMs = Math.round(clamp(1.5 * rttMs, ULTRA_JITTER_MIN_ELEVATED_MS, 40));
   } else {
     if (nextCleanSinceMs === null) {
       nextCleanSinceMs = now;
@@ -413,6 +417,7 @@ function createInitialDecoderWatchdogState(lastWatchdogIdrMs = null) {
     windowStartMs: null,
     prevPacketsReceived: null,
     prevFramesDecoded: null,
+    rvfcStallStreak: 0,
     lastWatchdogIdrMs,
   };
 }
@@ -487,6 +492,7 @@ export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
         windowStartMs: now,
         prevPacketsReceived: packetsReceived,
         prevFramesDecoded: framesDecoded,
+        rvfcStallStreak: 0,
         lastWatchdogIdrMs,
       },
     };
@@ -504,6 +510,7 @@ export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
         windowStartMs: now,
         prevPacketsReceived: packetsReceived,
         prevFramesDecoded: framesDecoded,
+        rvfcStallStreak: 0,
         lastWatchdogIdrMs,
       },
     };
@@ -517,6 +524,7 @@ export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
         windowStartMs: prev.windowStartMs,
         prevPacketsReceived: prev.prevPacketsReceived,
         prevFramesDecoded: prev.prevFramesDecoded,
+        rvfcStallStreak: Number.isInteger(prev.rvfcStallStreak) ? prev.rvfcStallStreak : 0,
         lastWatchdogIdrMs,
       },
     };
@@ -529,6 +537,7 @@ export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
     windowStartMs: now,
     prevPacketsReceived: packetsReceived,
     prevFramesDecoded: framesDecoded,
+    rvfcStallStreak: 0,
     lastWatchdogIdrMs,
   };
 
@@ -554,6 +563,25 @@ export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
       rvfcStalled,
       nextState: advancedBaseline,
     };
+  }
+
+  if (dFrames !== 0 && rvfcStalled) {
+    const prevStreak = Number.isInteger(prev.rvfcStallStreak) && prev.rvfcStallStreak > 0 ? prev.rvfcStallStreak : 0;
+    const nextStreak = prevStreak + 1;
+    if (nextStreak < DECODER_WATCHDOG_RVFC_STALL_STREAK_FOR_IDR) {
+      return {
+        triggerIdr: false,
+        reason: 'rvfc_stall_pending',
+        dPackets,
+        dFrames,
+        elapsedMs,
+        rvfcStalled,
+        nextState: {
+          ...advancedBaseline,
+          rvfcStallStreak: nextStreak,
+        },
+      };
+    }
   }
 
   if (lastWatchdogIdrMs !== null && now - lastWatchdogIdrMs < DECODER_WATCHDOG_IDR_COOLDOWN_MS) {
@@ -766,11 +794,14 @@ export class WebRtcStreamSession {
     this.prevVideoStats = null;
     this.cleanSinceMs = null;
     this.lastAppliedJitterTargetMs = null;
+    this.lastAppliedAudioJitterTargetMs = null;
     this.closed = false;
     this._videoPlaybackHandler = null;
     this._firstFrameReady = false;
     this._cancelFirstFrame = null;
     this._lastRvfcMs = null;
+    this._rvfcFiredSincePoll = false;
+    this._lastWatchdogTotalVideoFrames = null;
     this._rvfcId = null;
     this._rvfcVideoEl = null;
     this._rvfcCallback = null;
@@ -899,6 +930,7 @@ export class WebRtcStreamSession {
     this.cleanSinceMs = null;
     this.baselineRttMs = null;
     this.lastAppliedJitterTargetMs = null;
+    this.lastAppliedAudioJitterTargetMs = null;
     this._sentInitialStats = false;
     this._lastTelemetrySentMs = 0;
     this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
@@ -928,6 +960,10 @@ export class WebRtcStreamSession {
         videoEl.setAttribute('playsinline', '');
         videoEl.setAttribute('webkit-playsinline', '');
       }
+      try {
+        if ('disablePictureInPicture' in videoEl) videoEl.disablePictureInPicture = true;
+        if ('disableRemotePlayback' in videoEl) videoEl.disableRemotePlayback = true;
+      } catch (_) {}
       videoEl.muted = Boolean(options.muteAudio);
       if (typeof videoEl.addEventListener === 'function') {
         this._videoPlaybackHandler = () => {
@@ -945,12 +981,20 @@ export class WebRtcStreamSession {
     pc.ontrack = (event) => {
       if (!this.remoteStream) return;
       const track = event.track;
+      const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
       if (track?.kind === 'video' && event.receiver) {
-        const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
         this._applyVideoJitterBufferTarget(event.receiver, initTarget);
       }
       if (track?.kind === 'audio') {
         this.remoteAudioTrack = track;
+        if (event.receiver) {
+          this._applyAudioJitterBufferTarget(event.receiver, initTarget);
+        }
+        if (typeof track.enabled === 'boolean') {
+          try {
+            track.enabled = !this.audioMuted;
+          } catch (_) {}
+        }
       }
       const shouldAttachTrack = Boolean(track) && (track.kind !== 'audio' || !this.audioMuted);
       if (shouldAttachTrack && !this.remoteStream.getTracks().some((t) => t.id === track.id)) {
@@ -1357,6 +1401,11 @@ export class WebRtcStreamSession {
     if (!stream || !track) return;
     const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
     const attached = tracks.some((t) => t === track || t.id === track.id);
+    if (typeof track.enabled === 'boolean') {
+      try {
+        track.enabled = !this.audioMuted;
+      } catch (_) {}
+    }
     if (this.audioMuted) {
       if (attached && typeof stream.removeTrack === 'function') {
         try {
@@ -1582,27 +1631,16 @@ export class WebRtcStreamSession {
     this.setStatsPollingMode({ jitterMode: normalized });
   }
 
-  setStatsPollingMode({ uiVisible, abrActive, jitterMode } = {}) {
-    if (typeof uiVisible === 'boolean') {
-      this.statsUiVisible = uiVisible;
-    }
-    if (typeof abrActive === 'boolean') {
-      this.statsAbrActive = abrActive;
-    }
-    if (jitterMode === 'ultra' || jitterMode === 'balanced') {
-      if (this.jitterMode !== jitterMode) {
-        this.jitterMode = jitterMode;
-        this.cleanSinceMs = null;
-        const videoReceiver = this.pc?.getReceivers?.().find((r) => r.track?.kind === 'video');
-        if (videoReceiver) {
-          this._applyVideoJitterBufferTarget(videoReceiver, jitterMode === 'balanced' ? 20 : 0);
-        }
-      }
-    }
+  _isUltraJitterElevated() {
+    return this.jitterMode === 'ultra' && (this.lastAppliedJitterTargetMs ?? 0) > 0;
+  }
+
+  _syncStatsPollingInterval() {
     const nextMs = resolveStatsPollingIntervalMs({
       uiVisible: this.statsUiVisible,
       abrActive: this.statsAbrActive,
       jitterMode: this.jitterMode,
+      jitterElevated: this._isUltraJitterElevated(),
     });
     if (nextMs !== this.statsIntervalMs) {
       const becameFaster = nextMs < this.statsIntervalMs;
@@ -1614,6 +1652,32 @@ export class WebRtcStreamSession {
         }
       }
     }
+  }
+
+  setStatsPollingMode({ uiVisible, abrActive, jitterMode } = {}) {
+    if (typeof uiVisible === 'boolean') {
+      this.statsUiVisible = uiVisible;
+    }
+    if (typeof abrActive === 'boolean') {
+      this.statsAbrActive = abrActive;
+    }
+    if (jitterMode === 'ultra' || jitterMode === 'balanced') {
+      if (this.jitterMode !== jitterMode) {
+        this.jitterMode = jitterMode;
+        this.cleanSinceMs = null;
+        const nextTarget = jitterMode === 'balanced' ? 20 : 0;
+        const receivers = this.pc?.getReceivers?.() || [];
+        const videoReceiver = receivers.find((r) => r.track?.kind === 'video');
+        if (videoReceiver) {
+          this._applyVideoJitterBufferTarget(videoReceiver, nextTarget);
+        }
+        const audioReceiver = receivers.find((r) => r.track?.kind === 'audio');
+        if (audioReceiver) {
+          this._applyAudioJitterBufferTarget(audioReceiver, nextTarget);
+        }
+      }
+    }
+    this._syncStatsPollingInterval();
   }
 
   // Cancel startup IDR retries without waiting for the 1s/5s stats poll. Either
@@ -1683,6 +1747,19 @@ export class WebRtcStreamSession {
     this._rvfcId = video.requestVideoFrameCallback(this._rvfcCallback);
   }
 
+  _readTotalVideoFrames(videoEl) {
+    if (!videoEl || typeof videoEl.getVideoPlaybackQuality !== 'function') {
+      return null;
+    }
+    try {
+      const q = videoEl.getVideoPlaybackQuality();
+      const total = q?.totalVideoFrames;
+      return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   _startDecoderWatchdog() {
     if (this.closed || !this._firstFrameReady) return;
     const preservedRvfcMs = this._lastRvfcMs;
@@ -1692,7 +1769,11 @@ export class WebRtcStreamSession {
     const token = this._watchdogToken;
     const video = this.videoEl;
     const stream = this.remoteStream;
+    this._lastWatchdogTotalVideoFrames = this._readTotalVideoFrames(video);
+    this._rvfcFiredSincePoll = false;
 
+    // One-shot rVFC callback: never re-arms per frame (avoids 60-120Hz main-thread +
+    // compositor metadata IPC overhead). Re-armed at most once per 700ms poll when needed.
     this._rvfcCallback = () => {
       this._rvfcId = null;
       this._rvfcVideoEl = null;
@@ -1706,11 +1787,12 @@ export class WebRtcStreamSession {
       }
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
         this._lastRvfcMs = null;
+        this._rvfcFiredSincePoll = false;
         this._resetDecoderWatchdogBaseline();
         return;
       }
       this._lastRvfcMs = performance.now();
-      this._scheduleRvfc();
+      this._rvfcFiredSincePoll = true;
     };
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -1719,9 +1801,15 @@ export class WebRtcStreamSession {
         if (document.visibilityState !== 'visible') {
           this._cancelRvfc();
           this._lastRvfcMs = null;
+          this._rvfcFiredSincePoll = false;
+          this._lastWatchdogTotalVideoFrames = null;
           this._resetDecoderWatchdogBaseline();
         } else if (this._firstFrameReady) {
-          this._scheduleRvfc();
+          this._lastWatchdogTotalVideoFrames = this._readTotalVideoFrames(this.videoEl);
+          this._rvfcFiredSincePoll = false;
+          if (this._lastWatchdogTotalVideoFrames === null) {
+            this._scheduleRvfc();
+          }
         }
       };
       document.addEventListener('visibilitychange', this._visibilityChangeHandler);
@@ -1731,12 +1819,17 @@ export class WebRtcStreamSession {
       this._watchdogVideoEl = video;
       this._videoPauseHandler = () => {
         if (this.closed || this._watchdogToken !== token) return;
+        this._rvfcFiredSincePoll = false;
         this._resetDecoderWatchdogBaseline();
       };
       video.addEventListener('pause', this._videoPauseHandler);
     }
 
-    this._scheduleRvfc();
+    // Prefer zero-hook getVideoPlaybackQuality().totalVideoFrames when available;
+    // only register a single-shot rVFC probe when playback quality API is absent.
+    if (this._lastWatchdogTotalVideoFrames === null) {
+      this._scheduleRvfc();
+    }
     this._watchdogTimer = setInterval(() => {
       void this._pollDecoderWatchdog();
     }, DECODER_WATCHDOG_INTERVAL_MS);
@@ -1752,6 +1845,8 @@ export class WebRtcStreamSession {
     this._cancelRvfc();
     this._rvfcCallback = null;
     this._lastRvfcMs = null;
+    this._rvfcFiredSincePoll = false;
+    this._lastWatchdogTotalVideoFrames = null;
     if (
       this._visibilityChangeHandler &&
       typeof document !== 'undefined' &&
@@ -1794,6 +1889,8 @@ export class WebRtcStreamSession {
   _handleWatchdogPreconditionFailure(pre) {
     if (!pre.visible || pre.paused || !pre.healthy) {
       this._lastRvfcMs = null;
+      this._rvfcFiredSincePoll = false;
+      this._lastWatchdogTotalVideoFrames = null;
     }
     this._resetDecoderWatchdogBaseline();
   }
@@ -1809,14 +1906,36 @@ export class WebRtcStreamSession {
     const videoEl = this.videoEl;
     const hasRvfc = typeof videoEl?.requestVideoFrameCallback === 'function';
     const now = performance.now();
-    if (
-      hasRvfc &&
-      isFiniteNumber(this._lastRvfcMs) &&
-      now - this._lastRvfcMs < DECODER_WATCHDOG_RVFC_RECENT_MS
-    ) {
-      // Steady-state playback: rVFC ticked within the last 600ms, skip getStats()
-      this._resetDecoderWatchdogBaseline();
-      return;
+
+    // Fast path 1 (zero compositor hooks, zero getStats): synchronous totalVideoFrames check.
+    const totalVideoFrames = this._readTotalVideoFrames(videoEl);
+    if (totalVideoFrames !== null) {
+      const prevTotal = this._lastWatchdogTotalVideoFrames;
+      this._lastWatchdogTotalVideoFrames = totalVideoFrames;
+      if (prevTotal !== null && totalVideoFrames > prevTotal) {
+        this._lastRvfcMs = now;
+        this._rvfcFiredSincePoll = false;
+        this._cancelRvfc();
+        this._resetDecoderWatchdogBaseline();
+        return;
+      }
+      // No playback quality progress yet: arm one-shot rVFC probe if available so any
+      // presented frame updates _lastRvfcMs, then fall through to getStats() stall check.
+      if (hasRvfc) {
+        this._scheduleRvfc();
+      }
+    } else if (hasRvfc) {
+      // Fast path 2 (at most 1.4Hz one-shot rVFC probe when playback quality API is absent).
+      if (
+        this._rvfcFiredSincePoll ||
+        (isFiniteNumber(this._lastRvfcMs) && now - this._lastRvfcMs < DECODER_WATCHDOG_RVFC_RECENT_MS)
+      ) {
+        this._rvfcFiredSincePoll = false;
+        this._resetDecoderWatchdogBaseline();
+        this._scheduleRvfc();
+        return;
+      }
+      this._scheduleRvfc();
     }
 
     const pc = this.pc;
@@ -1879,6 +1998,7 @@ export class WebRtcStreamSession {
       uiVisible: this.statsUiVisible,
       abrActive: this.statsAbrActive,
       jitterMode: this.jitterMode,
+      jitterElevated: this._isUltraJitterElevated(),
     });
     this.statsTimer = setInterval(() => {
       this._pollStats();
@@ -2083,8 +2203,8 @@ export class WebRtcStreamSession {
     }
   }
 
-  _applyVideoJitterBufferTarget(receiver, targetMs) {
-    if (!receiver || targetMs === null || targetMs === this.lastAppliedJitterTargetMs) {
+  _applyReceiverJitterBufferTarget(receiver, targetMs, lastTargetKey) {
+    if (!receiver || targetMs === null || targetMs === this[lastTargetKey]) {
       return false;
     }
     const hasJbTarget = 'jitterBufferTarget' in receiver;
@@ -2109,15 +2229,24 @@ export class WebRtcStreamSession {
       }
     }
     if (applied) {
-      this.lastAppliedJitterTargetMs = targetMs;
+      this[lastTargetKey] = targetMs;
     }
     return applied;
+  }
+
+  _applyVideoJitterBufferTarget(receiver, targetMs) {
+    return this._applyReceiverJitterBufferTarget(receiver, targetMs, 'lastAppliedJitterTargetMs');
+  }
+
+  _applyAudioJitterBufferTarget(receiver, targetMs) {
+    return this._applyReceiverJitterBufferTarget(receiver, targetMs, 'lastAppliedAudioJitterTargetMs');
   }
 
   _updateJitterBufferTarget(lossPct, rttMs, jitterMs, now) {
     const pc = this.pc;
     if (!pc) return;
-    const videoReceiver = pc.getReceivers().find((r) => r.track?.kind === 'video');
+    const receivers = pc.getReceivers();
+    const videoReceiver = receivers.find((r) => r.track?.kind === 'video');
     if (!videoReceiver) return;
 
     const { targetMs, nextCleanSinceMs, nextBaselineRttMs } = resolveJitterBufferTarget({
@@ -2133,7 +2262,14 @@ export class WebRtcStreamSession {
     this.baselineRttMs = nextBaselineRttMs;
 
     if (targetMs !== null) {
-      this._applyVideoJitterBufferTarget(videoReceiver, targetMs);
+      const changed = this._applyVideoJitterBufferTarget(videoReceiver, targetMs);
+      const audioReceiver = receivers.find((r) => r.track?.kind === 'audio');
+      if (audioReceiver) {
+        this._applyAudioJitterBufferTarget(audioReceiver, targetMs);
+      }
+      if (changed) {
+        this._syncStatsPollingInterval();
+      }
     }
   }
 
@@ -2189,6 +2325,7 @@ export class WebRtcStreamSession {
     this.remoteStream = null;
     this.remoteAudioTrack = null;
     this.lastAppliedJitterTargetMs = null;
+    this.lastAppliedAudioJitterTargetMs = null;
     this.statsInFlight = false;
 
     if (notifyServer && sid) {

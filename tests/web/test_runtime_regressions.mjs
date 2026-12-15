@@ -1033,12 +1033,42 @@ test('WebRtcStreamSession ResizeObserver updates _cachedVideoRect from getBoundi
 
 test('Play overlay architecture uses a single stacking root, pointer-events pass-through, and gated custom button listeners', () => {
   const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
-  assert.match(playAppSrc, /\.play-viewport\s*\{[\s\S]*?z-index:\s*0;[\s\S]*?isolation:\s*isolate;/);
+  const viewportBaseMatch = playAppSrc.match(/\.play-viewport\s*\{([^}]*)\}/);
+  assert.ok(viewportBaseMatch, '.play-viewport rule must exist');
+  assert.match(viewportBaseMatch[1], /z-index:\s*0;/);
+  assert.equal(
+    /isolation:\s*isolate/.test(viewportBaseMatch[1]),
+    false,
+    '.play-viewport base rule must not apply isolation: isolate on desktop Chromium'
+  );
+  assert.match(playAppSrc, /\.play-viewport\.play-viewport-safari\s*\{[^}]*isolation:\s*isolate;/);
   assert.match(
     playAppSrc,
-    /\.play-overlay-root\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?inset:\s*0;[\s\S]*?z-index:\s*1;[\s\S]*?pointer-events:\s*none;[\s\S]*?transform:\s*translateZ\(0\);/
+    /@supports\s*\(-webkit-touch-callout:\s*none\)\s*\{\s*\.play-viewport\s*\{[^}]*isolation:\s*isolate;/
+  );
+  const overlayBaseMatch = playAppSrc.match(/\.play-overlay-root\s*\{([^}]*)\}/);
+  assert.ok(overlayBaseMatch, '.play-overlay-root rule must exist');
+  assert.match(overlayBaseMatch[1], /position:\s*fixed;/);
+  assert.match(overlayBaseMatch[1], /inset:\s*0;/);
+  assert.match(overlayBaseMatch[1], /z-index:\s*1;/);
+  assert.match(overlayBaseMatch[1], /pointer-events:\s*none;/);
+  assert.equal(
+    /translateZ\(0\)/.test(overlayBaseMatch[1]),
+    false,
+    '.play-overlay-root base rule must not unconditionally promote a full-screen 3D layer on desktop Chromium'
+  );
+  assert.match(
+    playAppSrc,
+    /\.play-overlay-root\.play-overlay-root-safari\s*\{[^}]*transform:\s*translateZ\(0\);/
+  );
+  assert.match(
+    playAppSrc,
+    /@supports\s*\(-webkit-touch-callout:\s*none\)\s*\{\s*\.play-overlay-root\s*\{[^}]*transform:\s*translateZ\(0\);/
   );
   assert.ok(playAppSrc.includes('class="play-overlay-root"'));
+  assert.ok(playAppSrc.includes('play-overlay-root-safari'));
+  assert.ok(playAppSrc.includes('disablepictureinpicture'));
+  assert.ok(playAppSrc.includes('disableremoteplayback'));
   assert.ok(playAppSrc.includes('hudEdgeHidden.value = false;'));
 
   const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayDrawer.vue'), 'utf8');
@@ -1314,8 +1344,9 @@ test('evaluateRuntimeDecoderStall enforces preconditions, static desktop safety,
   assert.equal(cool2.triggerIdr, false);
   assert.equal(cool2.reason, 'cooldown');
 
-  // At t=12_700 (2000ms after 10_700), cooldown elapsed -> triggers again; also catches stalled rVFC even if dFrames > 0
-  const secondTrigger = evaluateRuntimeDecoderStall(cool2.nextState, {
+  // At t=12_800 (2100ms after 10_700), single-window rvfcStalled while dFrames > 0 is held pending
+  // to avoid false IDR storms on transient presentation jitter; a 2nd consecutive stalled window triggers IDR.
+  const firstRvfcPending = evaluateRuntimeDecoderStall(cool2.nextState, {
     ...baseSample,
     hasRvfc: true,
     lastRvfcMs: 12_100, // <= windowStartMs (12_100) => rvfcStalled
@@ -1323,9 +1354,24 @@ test('evaluateRuntimeDecoderStall enforces preconditions, static desktop safety,
     packetsReceived: 675,
     framesDecoded: 110,
   });
+  assert.equal(firstRvfcPending.triggerIdr, false);
+  assert.equal(firstRvfcPending.reason, 'rvfc_stall_pending');
+  assert.equal(firstRvfcPending.rvfcStalled, true);
+  assert.equal(firstRvfcPending.nextState.rvfcStallStreak, 1);
+
+  const secondTrigger = evaluateRuntimeDecoderStall(firstRvfcPending.nextState, {
+    ...baseSample,
+    hasRvfc: true,
+    lastRvfcMs: 12_100, // still <= windowStartMs (12_800) => 2nd consecutive rvfcStalled window
+    now: 13_500,
+    packetsReceived: 720,
+    framesDecoded: 120,
+  });
   assert.equal(secondTrigger.triggerIdr, true);
+  assert.equal(secondTrigger.reason, 'rvfc_stalled');
   assert.equal(secondTrigger.rvfcStalled, true);
-  assert.equal(secondTrigger.nextState.lastWatchdogIdrMs, 12_800);
+  assert.equal(secondTrigger.nextState.rvfcStallStreak, 0);
+  assert.equal(secondTrigger.nextState.lastWatchdogIdrMs, 13_500);
 });
 
 test('WebRtcStreamSession decoder watchdog skips getStats on healthy rVFC, respects preconditions, triggers IDR with cooldown, and cleans up on disconnect', async () => {
@@ -1425,14 +1471,16 @@ test('WebRtcStreamSession decoder watchdog skips getStats on healthy rVFC, respe
     assert.equal(pendingRvfc.size, 1);
     assert.deepEqual(sentControl.map((m) => m.type), ['first_frame']);
 
-    // Healthy rVFC playback within 600ms skips getStats() completely (zero overhead)
+    // Healthy rVFC playback is one-shot (does NOT re-arm per frame!) and skips getStats() on poll
     fakeNow += 400;
     const frameCb = [...pendingRvfc.values()][0];
     pendingRvfc.clear();
     frameCb();
+    assert.equal(pendingRvfc.size, 0, 'one-shot rVFC must not re-arm on every rendered frame');
     fakeNow += 300;
     await session._pollDecoderWatchdog();
     assert.equal(getStatsCalls, 0);
+    assert.equal(pendingRvfc.size, 1, 'watchdog poll re-arms a single one-shot rVFC probe for next window');
 
     // Preconditions: hidden page cancels rVFC & resets baseline; paused/unhealthy skips getStats
     mockDoc.visibilityState = 'hidden';
@@ -1596,14 +1644,21 @@ test('WebRtcStreamSession watchdog handles loadeddata fallback, rvfcStalled with
     await session._pollDecoderWatchdog();
     assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
 
-    // When rVFC exists and stopped before windowStartMs, even advancing framesDecoded triggers IDR
+    // When rVFC exists and stopped before windowStartMs while framesDecoded still advances,
+    // require 2 consecutive stalled windows before triggering IDR (prevents false IDR on transient hiccups).
     session.videoEl.requestVideoFrameCallback = () => 1;
     session._lastRvfcMs = fakeNow - 1000;
     fakeNow += 2000;
     await session._pollDecoderWatchdog(); // >2500ms gap re-anchors baseline at fakeNow
     fakeNow += 700;
     packets += 40;
-    frames += 15; // framesDecoded advances, yet rVFC stayed stalled
+    frames += 15; // 1st stalled presentation window -> pending, no IDR yet
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+
+    fakeNow += 700;
+    packets += 40;
+    frames += 15; // 2nd consecutive stalled presentation window -> triggers IDR
     await session._pollDecoderWatchdog();
     assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
 
@@ -1625,6 +1680,159 @@ test('WebRtcStreamSession watchdog handles loadeddata fallback, rvfcStalled with
     await session.disconnect({ notifyServer: false });
     performance.now = origPerfNow;
   }
+});
+
+test('WebRtcStreamSession watchdog uses zero-hook getVideoPlaybackQuality fast path before falling back to getStats', async () => {
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 2000;
+  performance.now = () => fakeNow;
+
+  const session = new WebRtcStreamSession();
+  const sentControl = [];
+  let totalVideoFrames = 10;
+  let rvfcRegisters = 0;
+  let getStatsCalls = 0;
+  let packets = 100;
+  let frames = 10;
+
+  try {
+    session.closed = false;
+    session.remoteStream = {};
+    session.videoEl = {
+      paused: false,
+      getVideoPlaybackQuality() {
+        return { totalVideoFrames, droppedVideoFrames: 0 };
+      },
+      requestVideoFrameCallback(cb) {
+        rvfcRegisters += 1;
+        // Fire only the initial first-frame callback synchronously on manual invocation below
+        session._testFirstCb = cb;
+        return rvfcRegisters;
+      },
+      cancelVideoFrameCallback() {},
+    };
+    session.pc = {
+      connectionState: 'connected',
+      iceConnectionState: 'connected',
+      async getStats() {
+        getStatsCalls += 1;
+        return new Map([
+          ['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: packets, framesDecoded: frames }],
+        ]);
+      },
+    };
+    session.controlChannel = {
+      readyState: 'open',
+      close() {},
+      send(raw) {
+        sentControl.push(JSON.parse(raw));
+      },
+    };
+
+    session._watchFirstFrame();
+    assert.equal(rvfcRegisters, 1);
+    session._testFirstCb(); // triggers _startDecoderWatchdog()
+    // Watchdog sees getVideoPlaybackQuality() -> does NOT register any rVFC during steady playback
+    assert.equal(rvfcRegisters, 1);
+
+    for (let i = 0; i < 4; i += 1) {
+      fakeNow += 700;
+      totalVideoFrames += 42;
+      await session._pollDecoderWatchdog();
+    }
+    assert.equal(rvfcRegisters, 1, 'steady playback must register 0 additional rVFC callbacks');
+    assert.equal(getStatsCalls, 0, 'steady playback must skip getStats() completely');
+
+    // Playback freezes (totalVideoFrames stops advancing) while packets continue -> anchors then triggers IDR
+    fakeNow += 700;
+    packets += 60;
+    await session._pollDecoderWatchdog(); // anchors baseline
+    assert.equal(getStatsCalls, 1);
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
+
+    fakeNow += 700;
+    packets += 60;
+    await session._pollDecoderWatchdog(); // dPackets=60, dFrames=0 -> triggers IDR
+    assert.equal(getStatsCalls, 2);
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+  } finally {
+    await session.disconnect({ notifyServer: false });
+    performance.now = origPerfNow;
+  }
+});
+
+test('Ultra jitter mode tolerates transient <0.5% loss, uses 4ms LAN floor, syncs audio receiver, and drains promptly from 5s idle polling', () => {
+  assert.equal(
+    resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra', jitterElevated: true }),
+    1000
+  );
+  assert.equal(
+    resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra', jitterElevated: false }),
+    5000
+  );
+
+  // Tiny transient loss (<0.5%) in ultra mode keeps 0ms target (no unnecessary 12ms LAN floor)
+  const tinyLoss = resolveJitterBufferTarget({
+    jitterMode: 'ultra',
+    lossPct: 0.2,
+    rttMs: 3,
+    jitterMs: 1,
+    baselineRttMs: 3,
+    now: 5000,
+    cleanSinceMs: 1000,
+  });
+  assert.equal(tinyLoss.targetMs, 0);
+
+  // Meaningful loss (>=0.5%) on a 3ms LAN elevates to 5ms (1.5*3 rounded, floor 4ms) instead of 12ms
+  const realLoss = resolveJitterBufferTarget({
+    jitterMode: 'ultra',
+    lossPct: 1.0,
+    rttMs: 3,
+    jitterMs: 1,
+    baselineRttMs: 3,
+    now: 6000,
+    cleanSinceMs: 1000,
+  });
+  assert.equal(realLoss.targetMs, 5);
+  assert.equal(realLoss.nextCleanSinceMs, null);
+
+  // Verify session syncs both video & audio receivers and switches idle 5s polling to 1s while elevated
+  const session = new WebRtcStreamSession();
+  const videoWrites = [];
+  const audioWrites = [];
+  const videoReceiver = {
+    track: { kind: 'video' },
+    set jitterBufferTarget(v) {
+      videoWrites.push(v);
+    },
+    get jitterBufferTarget() {
+      return videoWrites[videoWrites.length - 1];
+    },
+  };
+  const audioReceiver = {
+    track: { kind: 'audio' },
+    set jitterBufferTarget(v) {
+      audioWrites.push(v);
+    },
+    get jitterBufferTarget() {
+      return audioWrites[audioWrites.length - 1];
+    },
+  };
+  session.pc = { getReceivers: () => [videoReceiver, audioReceiver] };
+  session.setStatsPollingMode({ uiVisible: false, abrActive: false, jitterMode: 'ultra' });
+  assert.equal(session.statsIntervalMs, 5000);
+
+  session._updateJitterBufferTarget(1.0, 3, 1, 1000);
+  assert.deepEqual(videoWrites, [5]);
+  assert.deepEqual(audioWrites, [5]);
+  assert.equal(session.statsIntervalMs, 1000, 'elevated ultra jitter target must switch idle polling to 1s for timely drain');
+
+  // After clean hold window, both receivers return to 0ms and idle polling returns to 5s
+  session._updateJitterBufferTarget(0, 3, 1, 2000);
+  session._updateJitterBufferTarget(0, 3, 1, 5100);
+  assert.deepEqual(videoWrites, [5, 0]);
+  assert.deepEqual(audioWrites, [5, 0]);
+  assert.equal(session.statsIntervalMs, 5000);
 });
 
 test('normalizeHostDisplays and WebRtcStreamSession live display list control channel', () => {

@@ -62,6 +62,7 @@
         ref="viewportRef"
         class="play-viewport"
         :class="{
+          'play-viewport-safari': isSafariBrowser,
           'play-viewport-smooth': !isPinchingViewport && (isViewportTransformActive || isViewportResetting),
           'play-viewport-active': isViewportTransformActive,
         }"
@@ -75,6 +76,8 @@
           autoplay
           playsinline
           webkit-playsinline
+          disablepictureinpicture
+          disableremoteplayback
         ></video>
         <canvas
           v-if="form.rendererMode === 'webgl'"
@@ -105,7 +108,7 @@
     </div>
 
     <!-- Single top-level overlay stacking root above hardware <video> (.play-viewport z-index: 0) -->
-    <div class="play-overlay-root">
+    <div class="play-overlay-root" :class="{ 'play-overlay-root-safari': isSafariBrowser }">
       <!-- Subtle fingertip feedback ripples for iOS native touch mode -->
       <div v-if="isStreaming && touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">
         <span
@@ -409,6 +412,10 @@ import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+const isSafariBrowser =
+  typeof navigator !== 'undefined' &&
+  /Safari/i.test(navigator.userAgent || '') &&
+  !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/i.test(navigator.userAgent || '');
 
 const serverConfig = reactive({
   hostName: '',
@@ -2920,7 +2927,19 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 1;
   pointer-events: none;
+}
+
+/* Safari/WebKit requires a 3D-promoted overlay root so UI stays above hardware <video>;
+   avoid promoting a full-viewport 4K compositor layer on Chromium/Desktop where it can
+   demote DirectComposition/MPO or CoreAnimation video overlays. */
+.play-overlay-root.play-overlay-root-safari {
   transform: translateZ(0);
+}
+
+@supports (-webkit-touch-callout: none) {
+  .play-overlay-root {
+    transform: translateZ(0);
+  }
 }
 
 .play-stage.play-hide-cursor,
@@ -2938,12 +2957,21 @@ onBeforeUnmount(() => {
 .play-viewport {
   position: relative;
   z-index: 0;
-  isolation: isolate;
   width: 100%;
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.play-viewport.play-viewport-safari {
+  isolation: isolate;
+}
+
+@supports (-webkit-touch-callout: none) {
+  .play-viewport {
+    isolation: isolate;
+  }
 }
 
 .play-viewport-active {
