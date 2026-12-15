@@ -179,7 +179,6 @@ TEST(MacosSckPacing, NativeAndUnknownRefreshRatesUseZeroMinInterval) {
        }) {
     const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
     EXPECT_EQ(plan.mode, MACOS_SCK_PACING_NATIVE_ZERO) << "target=" << target_fps << " hz=" << display_hz;
-    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
     EXPECT_EQ(plan.target_interval_ns, 0);
   }
 }
@@ -193,7 +192,6 @@ TEST(MacosSckPacing, IntegerDivisorsUseIdleSafeSoftwarePacer) {
        }) {
     const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
     ASSERT_EQ(plan.mode, MACOS_SCK_PACING_FRACTIONAL) << "target=" << target_fps << " hz=" << display_hz;
-    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
     EXPECT_GT(plan.target_interval_ns, 0);
     EXPECT_GT(plan.tolerance_ns, 0);
 
@@ -243,7 +241,6 @@ TEST(MacosSckPacing, FractionalPacerHitsExactTargetRateAndReanchorsAfterIdle) {
        }) {
     const auto plan = macos_sck_resolve_pacing(target_fps, display_hz);
     ASSERT_EQ(plan.mode, MACOS_SCK_PACING_FRACTIONAL) << "target=" << target_fps << " hz=" << display_hz;
-    EXPECT_DOUBLE_EQ(plan.min_interval_sec, 0.0);
 
     macos_sck_fractional_pacer_t pacer;
     macos_sck_fractional_pacer_reset(&pacer, plan.target_interval_ns, plan.tolerance_ns);
@@ -328,5 +325,69 @@ TEST(MacosSckPacing, AvImgReleaseBackingDropsRetainedSampleBufferImmediately) {
   EXPECT_EQ(img.pixel_buffer, nullptr);
   EXPECT_EQ(img.data, nullptr);
   EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live);
+}
+
+TEST(MacosAvImgBacking, PoolLeaseReleasesSampleBufferImmediatelyWhenLastConsumerDrops) {
+  CVPixelBufferRef pb = nullptr;
+  ASSERT_EQ(
+    CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pb),
+    kCVReturnSuccess
+  );
+  ASSERT_NE(pb, nullptr);
+
+  CMVideoFormatDescriptionRef fmt = nullptr;
+  ASSERT_EQ(CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmt), noErr);
+  ASSERT_NE(fmt, nullptr);
+
+  CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
+  CMSampleBufferRef sb = nullptr;
+  ASSERT_EQ(
+    CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, nullptr, nullptr, fmt, &timing, &sb),
+    noErr
+  );
+  ASSERT_NE(sb, nullptr);
+  CFRelease(fmt);
+  CFRelease(pb);
+
+  const auto baseline_live = platf::av_sample_buf_live_count();
+
+  struct slot_t {
+    std::shared_ptr<platf::av_img_t> img = std::make_shared<platf::av_img_t>();
+    std::atomic<bool> leased {false};
+  };
+  auto slot = std::make_shared<slot_t>();
+  slot->leased.store(true, std::memory_order_release);
+
+  std::shared_ptr<platf::img_t> consumer_a(
+    slot->img.get(),
+    [slot](platf::img_t *raw) noexcept {
+      if (raw) {
+        raw->release_backing();
+      }
+      slot->leased.store(false, std::memory_order_release);
+    }
+  );
+  auto consumer_b = consumer_a;
+
+  slot->img->sample_buffer = std::make_shared<platf::av_sample_buf_t>(sb);
+  slot->img->pixel_buffer = std::make_shared<platf::av_pixel_buf_t>(slot->img->sample_buffer->buf);
+  slot->img->data = slot->img->pixel_buffer->data();
+  CFRelease(sb);
+
+  EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live + 1);
+  EXPECT_TRUE(slot->leased.load(std::memory_order_acquire));
+
+  // Dropping one consumer keeps backing alive for the remaining consumer.
+  consumer_a.reset();
+  EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live + 1);
+  EXPECT_TRUE(slot->leased.load(std::memory_order_acquire));
+
+  // Dropping the last consumer immediately releases CMSampleBuffer backing even while the pool slot stays allocated.
+  consumer_b.reset();
+  EXPECT_EQ(platf::av_sample_buf_live_count(), baseline_live);
+  EXPECT_FALSE(slot->leased.load(std::memory_order_acquire));
+  EXPECT_EQ(slot->img->sample_buffer, nullptr);
+  EXPECT_EQ(slot->img->pixel_buffer, nullptr);
+  EXPECT_EQ(slot->img->data, nullptr);
 }
 #endif

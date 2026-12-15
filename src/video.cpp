@@ -1511,8 +1511,28 @@ namespace video {
     }
     display_wp = disp;
 
+    struct pool_slot_t {
+      std::shared_ptr<platf::img_t> img;
+      std::atomic<bool> leased {false};
+    };
+
+    auto lease_pool_slot = [](const std::shared_ptr<pool_slot_t> &slot) -> std::shared_ptr<platf::img_t> {
+      slot->leased.store(true, std::memory_order_release);
+      return std::shared_ptr<platf::img_t>(
+        slot->img.get(),
+        [slot](platf::img_t *raw) noexcept {
+          // Immediately release any external capture buffers (e.g. macOS SCK CMSampleBuffer /
+          // IOSurface) when the last consumer reference drops, before returning the slot to the pool.
+          if (raw) {
+            raw->release_backing();
+          }
+          slot->leased.store(false, std::memory_order_release);
+        }
+      );
+    };
+
     constexpr auto capture_buffer_size = 12;
-    std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
+    std::list<std::shared_ptr<pool_slot_t>> imgs(capture_buffer_size);
 
     std::vector<std::optional<std::chrono::steady_clock::time_point>> imgs_used_timestamps;
     const std::chrono::seconds trim_timeot = 3s;
@@ -1520,10 +1540,10 @@ namespace video {
       // count allocated and used within current pool
       size_t allocated_count = 0;
       size_t used_count = 0;
-      for (const auto &img : imgs) {
-        if (img) {
+      for (const auto &slot : imgs) {
+        if (slot && slot->img) {
           allocated_count += 1;
-          if (img.use_count() > 1) {
+          if (slot->leased.load(std::memory_order_acquire)) {
             used_count += 1;
           }
         }
@@ -1550,9 +1570,9 @@ namespace video {
         size_t to_trim = allocated_count - trim_target;
         // prioritize trimming least recently used
         for (auto it = imgs.rbegin(); it != imgs.rend(); it++) {
-          auto &img = *it;
-          if (img && img.use_count() == 1) {
-            img.reset();
+          auto &slot = *it;
+          if (slot && !slot->leased.load(std::memory_order_acquire)) {
+            slot.reset();
             to_trim -= 1;
             if (to_trim == 0) {
               break;
@@ -1573,43 +1593,41 @@ namespace video {
         return false;
       }
       while (capture_ctx_queue->running()) {
+        std::shared_ptr<pool_slot_t> chosen;
         // pick first allocated but unused
         for (auto it = imgs.begin(); it != imgs.end(); it++) {
-          if (*it && it->use_count() == 1) {
-            img_out = *it;
+          if (*it && !(*it)->leased.load(std::memory_order_acquire)) {
+            chosen = *it;
             if (it != imgs.begin()) {
               // move image to the front of the list to prioritize its reusal
               imgs.erase(it);
-              imgs.push_front(img_out);
+              imgs.push_front(chosen);
             }
             break;
           }
         }
         // otherwise pick first unallocated
-        if (!img_out) {
+        if (!chosen) {
           for (auto it = imgs.begin(); it != imgs.end(); it++) {
             if (!*it) {
-              // allocate image
-              *it = disp->alloc_img();
-              img_out = *it;
+              auto allocated = disp->alloc_img();
+              if (!allocated) {
+                break;
+              }
+              chosen = std::make_shared<pool_slot_t>();
+              chosen->img = std::move(allocated);
+              *it = chosen;
               if (it != imgs.begin()) {
                 // move image to the front of the list to prioritize its reusal
                 imgs.erase(it);
-                imgs.push_front(img_out);
+                imgs.push_front(chosen);
               }
               break;
             }
           }
         }
-        if (img_out) {
-          // Immediately release any external capture buffers (e.g. macOS SCK IOSurfaces) held by
-          // idle pool slots so finite OS capture pools are never pinned during trim_timeot.
-          img_out->release_backing();
-          for (auto &slot : imgs) {
-            if (slot && slot != img_out && slot.use_count() == 1) {
-              slot->release_backing();
-            }
-          }
+        if (chosen) {
+          img_out = lease_pool_slot(chosen);
           // trim allocated but unused portion of the pool based on timeouts
           trim_imgs();
           img_out->frame_timestamp.reset();

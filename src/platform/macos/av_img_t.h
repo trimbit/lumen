@@ -181,6 +181,16 @@ namespace platf {
     std::shared_ptr<av_sample_buf_t> sample_buffer;
     std::shared_ptr<av_pixel_buf_t> pixel_buffer;
 
+    ~av_img_t() override {
+      release_backing();
+    }
+
+    /**
+     * @brief Release CoreVideo/CoreMedia backing immediately (invoked on pool lease return).
+     *
+     * Unlocks pixel_buffer before releasing sample_buffer so the underlying CMSampleBuffer /
+     * ScreenCaptureKit IOSurface is returned to the OS pool without waiting for a future capture tick.
+     */
     void release_backing() override {
       pixel_buffer.reset();
       sample_buffer.reset();

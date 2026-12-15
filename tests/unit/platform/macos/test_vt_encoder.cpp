@@ -1572,50 +1572,50 @@ TEST(VtEncoderUnit, ShouldUseVtRealtimeDisablesGovernorForHardwareSessions) {
 
 TEST(VtEncoderUnit, ComputeDataRateLimitAdaptsByCodecAndBitrate) {
   // H.264 omits DataRateLimits to prevent Apple Silicon's scene-cut leaky-bucket latch bug.
-  const auto h264_low = video::vt::compute_data_rate_limit(8000, false);
-  EXPECT_EQ(h264_low.bytes, 0);
-  EXPECT_DOUBLE_EQ(h264_low.window_sec, 0.0);
+  const auto h264_low = video::vt::compute_data_rate_limits(8000, false);
+  EXPECT_EQ(h264_low.sustained.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_low.sustained.window_sec, 0.0);
+  EXPECT_EQ(h264_low.short_burst.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_low.short_burst.window_sec, 0.0);
 
-  const auto h264_high = video::vt::compute_data_rate_limit(60000, false);
-  EXPECT_EQ(h264_high.bytes, 0);
-  EXPECT_DOUBLE_EQ(h264_high.window_sec, 0.0);
+  const auto h264_high = video::vt::compute_data_rate_limits(60000, false);
+  EXPECT_EQ(h264_high.sustained.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_high.sustained.window_sec, 0.0);
+  EXPECT_EQ(h264_high.short_burst.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_high.short_burst.window_sec, 0.0);
 
-  // HEVC low bitrates (<=15 Mbps) keep tight 1.25x / 1.0s burst control.
-  const auto r3m = video::vt::compute_data_rate_limit(3000, true);
-  EXPECT_DOUBLE_EQ(r3m.window_sec, 1.0);
-  EXPECT_EQ(r3m.bytes, 468750);  // 3,000,000 / 8 * 1.25 * 1.0
+  const auto h264_sub = video::vt::compute_data_rate_limits(500, false, true);
+  EXPECT_EQ(h264_sub.sustained.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_sub.sustained.window_sec, 0.0);
+  EXPECT_EQ(h264_sub.short_burst.bytes, 0);
+  EXPECT_DOUBLE_EQ(h264_sub.short_burst.window_sec, 0.0);
 
-  const auto r8m = video::vt::compute_data_rate_limit(8000, true);
-  EXPECT_DOUBLE_EQ(r8m.window_sec, 1.0);
-  EXPECT_EQ(r8m.bytes, 1250000);
+  // HEVC low bitrates (<=15 Mbps) keep tight 1.25x / 1.0s + 0.20s burst control.
+  const auto r3m = video::vt::compute_data_rate_limits(3000, true);
+  EXPECT_DOUBLE_EQ(r3m.sustained.window_sec, 1.0);
+  EXPECT_EQ(r3m.sustained.bytes, 468750);  // 3,000,000 / 8 * 1.25 * 1.0
+  EXPECT_DOUBLE_EQ(r3m.short_burst.window_sec, 0.20);
+  EXPECT_EQ(r3m.short_burst.bytes, 93750);
 
-  const auto r15m = video::vt::compute_data_rate_limit(15000, true);
-  EXPECT_EQ(r15m.bytes, 2343750);
+  const auto r8m = video::vt::compute_data_rate_limits(8000, true);
+  EXPECT_DOUBLE_EQ(r8m.sustained.window_sec, 1.0);
+  EXPECT_EQ(r8m.sustained.bytes, 1250000);
 
   // Mid-band (22.5 Mbps) interpolates smoothly to 1.325x.
-  const auto r22_5m = video::vt::compute_data_rate_limit(22500, true);
-  EXPECT_DOUBLE_EQ(r22_5m.window_sec, 1.0);
-  EXPECT_EQ(r22_5m.bytes, 3726562);  // 22,500,000 / 8 * 1.325 * 1.0
+  const auto r22_5m = video::vt::compute_data_rate_limits(22500, true);
+  EXPECT_DOUBLE_EQ(r22_5m.sustained.window_sec, 1.0);
+  EXPECT_EQ(r22_5m.sustained.bytes, 3726562);  // 22,500,000 / 8 * 1.325 * 1.0
 
   // HEVC high bitrates (>=30 Mbps) use 1.40x / 1.0s so ~98% of target bitrate is reachable.
-  const auto r80m = video::vt::compute_data_rate_limit(80000, true);
-  EXPECT_DOUBLE_EQ(r80m.window_sec, 1.0);
-  EXPECT_EQ(r80m.bytes, 14000000);  // 80,000,000 / 8 * 1.40 * 1.0
+  const auto r80m = video::vt::compute_data_rate_limits(80000, true);
+  EXPECT_DOUBLE_EQ(r80m.sustained.window_sec, 1.0);
+  EXPECT_EQ(r80m.sustained.bytes, 14000000);  // 80,000,000 / 8 * 1.40 * 1.0
 
-  const auto r120m = video::vt::compute_data_rate_limit(120000, true);
-  EXPECT_DOUBLE_EQ(r120m.window_sec, 1.0);
-  EXPECT_EQ(r120m.bytes, 21000000);  // 120,000,000 / 8 * 1.40 * 1.0
-
-  const auto rmin = video::vt::compute_data_rate_limit(100, true);  // clamps to 1000 kbps
-  EXPECT_EQ(rmin.bytes, 156250);
+  const auto r120m = video::vt::compute_data_rate_limits(120000, true);
+  EXPECT_DOUBLE_EQ(r120m.sustained.window_sec, 1.0);
+  EXPECT_EQ(r120m.sustained.bytes, 21000000);  // 120,000,000 / 8 * 1.40 * 1.0
 
   // Dual-tuple DataRateLimits (1.0s sustained + 0.20s short-window peak cap)
-  const auto h264_dual = video::vt::compute_data_rate_limits(30000, false);
-  EXPECT_EQ(h264_dual.sustained.bytes, 0);
-  EXPECT_DOUBLE_EQ(h264_dual.sustained.window_sec, 0.0);
-  EXPECT_EQ(h264_dual.short_burst.bytes, 0);
-  EXPECT_DOUBLE_EQ(h264_dual.short_burst.window_sec, 0.0);
-
   const auto dual15m = video::vt::compute_data_rate_limits(15000, true);
   EXPECT_EQ(dual15m.sustained.bytes, 2343750);
   EXPECT_DOUBLE_EQ(dual15m.sustained.window_sec, 1.0);
@@ -1634,10 +1634,30 @@ TEST(VtEncoderUnit, ComputeDataRateLimitAdaptsByCodecAndBitrate) {
   EXPECT_EQ(dual150m.short_burst.bytes, 5250000);  // 150,000,000 / 8 * 1.40 * 0.20
   EXPECT_DOUBLE_EQ(dual150m.short_burst.window_sec, 0.20);
 
-  const auto dual_min = video::vt::compute_data_rate_limits(100, true);
+  // Without allow_sub_mbps, sub-1Mbps clamps to 1000 kbps with dual-tuple limits.
+  const auto dual_min = video::vt::compute_data_rate_limits(100, true, false);
   EXPECT_EQ(dual_min.sustained.bytes, 156250);
   EXPECT_EQ(dual_min.short_burst.bytes, 31250);  // 1,000,000 / 8 * 1.25 * 0.20
   EXPECT_DOUBLE_EQ(dual_min.short_burst.window_sec, 0.20);
+
+  // With allow_sub_mbps=true, sub-1Mbps HEVC uses 1.0s sustained limit only (no short burst)
+  // and clamps down to 50 kbps with a 4 KB byte floor.
+  const auto sub_500k = video::vt::compute_data_rate_limits(500, true, true);
+  EXPECT_EQ(sub_500k.sustained.bytes, 78125);  // 500,000 / 8 * 1.25 * 1.0
+  EXPECT_DOUBLE_EQ(sub_500k.sustained.window_sec, 1.0);
+  EXPECT_EQ(sub_500k.short_burst.bytes, 0);
+  EXPECT_DOUBLE_EQ(sub_500k.short_burst.window_sec, 0.0);
+
+  const auto sub_floor = video::vt::compute_data_rate_limits(10, true, true);  // clamps to 50 kbps
+  EXPECT_EQ(sub_floor.sustained.bytes, 7812);  // 50,000 / 8 * 1.25 * 1.0
+  EXPECT_DOUBLE_EQ(sub_floor.sustained.window_sec, 1.0);
+  EXPECT_EQ(sub_floor.short_burst.bytes, 0);
+
+  // >= 1000 kbps with allow_sub_mbps=true still receives dual-tuple limits.
+  const auto sub_above = video::vt::compute_data_rate_limits(15000, true, true);
+  EXPECT_EQ(sub_above.sustained.bytes, 2343750);
+  EXPECT_EQ(sub_above.short_burst.bytes, 468750);
+  EXPECT_DOUBLE_EQ(sub_above.short_burst.window_sec, 0.20);
 }
 
 TEST(VtEncoderUnit, AvccToAnnexbHevcStripsUnspec62AndSplicesPrefixSeiInline) {

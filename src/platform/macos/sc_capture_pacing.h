@@ -33,17 +33,10 @@ typedef enum macos_sck_pacing_mode {
    *   frame 1 vblank later whenever a 60 fps app slips out of phase on a 120 Hz display.
    */
   MACOS_SCK_PACING_FRACTIONAL = 1,
-
-  /**
-   * Legacy enum value retained for source/ABI compatibility (no longer selected by
-   * macos_sck_resolve_pacing; integer divisors now use MACOS_SCK_PACING_FRACTIONAL).
-   */
-  MACOS_SCK_PACING_FIXED_DIVISOR = 2,
 } macos_sck_pacing_mode_t;
 
 typedef struct macos_sck_pacing_plan {
   macos_sck_pacing_mode_t mode;
-  double min_interval_sec;
   int64_t target_interval_ns;
   int64_t tolerance_ns;
 } macos_sck_pacing_plan_t;
@@ -61,7 +54,6 @@ typedef struct macos_sck_fractional_pacer {
 static inline macos_sck_pacing_plan_t macos_sck_resolve_pacing(int target_fps, double display_hz) {
   macos_sck_pacing_plan_t plan;
   plan.mode = MACOS_SCK_PACING_NATIVE_ZERO;
-  plan.min_interval_sec = 0.0;
   plan.target_interval_ns = 0;
   plan.tolerance_ns = 0;
 

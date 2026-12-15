@@ -352,13 +352,10 @@ API_AVAILABLE(macos(12.3))
 
         config.width = captureWidth;
         config.height = captureHeight;
-        if (pacingPlan.mode == MACOS_SCK_PACING_FIXED_DIVISOR && pacingPlan.min_interval_sec > 0.0) {
-            config.minimumFrameInterval = CMTimeMakeWithSeconds(pacingPlan.min_interval_sec, 1000000);
-        } else {
-            // Use kCMTimeZero for native-rate capture (prevents vblank jitter drops on
-            // CGVirtualDisplay/CVDisplayLink) and for software-paced fractional rates.
-            config.minimumFrameInterval = kCMTimeZero;
-        }
+        // Always use kCMTimeZero: prevents vblank jitter drops on native-rate displays and
+        // avoids SCK's hardware timer counting SCFrameStatusIdle callbacks on sub-native rates
+        // (which are paced in software after filtering idle frames).
+        config.minimumFrameInterval = kCMTimeZero;
         config.pixelFormat = capturePixelFormat;
         // Apple's SCStreamConfiguration.queueDepth header specifies a maximum of 8 frames.
         // Idle capture-pool slots release their CMSampleBufferRef immediately (via av_img_t::release_backing),
@@ -404,8 +401,7 @@ API_AVAILABLE(macos(12.3))
                 appliedColorSpace = captureSdrColorSpaceName.UTF8String ?: "<display>";
             }
         }
-        const char *pacingLabel = (pacingPlan.mode == MACOS_SCK_PACING_NATIVE_ZERO) ? "zero" :
-                                  (pacingPlan.mode == MACOS_SCK_PACING_FRACTIONAL) ? "fractional" : "divisor";
+        const char *pacingLabel = (pacingPlan.mode == MACOS_SCK_PACING_NATIVE_ZERO) ? "zero" : "fractional";
         const char fourcc[5] = {
             (char) ((capturePixelFormat >> 24) & 0xFF),
             (char) ((capturePixelFormat >> 16) & 0xFF),
@@ -414,9 +410,9 @@ API_AVAILABLE(macos(12.3))
             '\0',
         };
         NSString *summary = [NSString stringWithFormat:
-            @"source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, minInterval=%s/%.3fms, qdepth=%ld, pixfmt=%s, colorSpace=%s, colorMatrix=%s)",
+            @"source=%dx%d -> target=%dx%d at %dHz (display=%.2fHz, pacing=%s, qdepth=%ld, pixfmt=%s, colorSpace=%s, colorMatrix=%s)",
             captureSourceWidth, captureSourceHeight, captureWidth, captureHeight, captureFrameRate,
-            displayHz, pacingLabel, pacingPlan.min_interval_sec * 1000.0, (long) config.queueDepth,
+            displayHz, pacingLabel, (long) config.queueDepth,
             fourcc, appliedColorSpace, appliedColorMatrix];
         NSString *summaryCopy = [summary copy];
         os_unfair_lock_lock(&_stateLock);
@@ -596,10 +592,7 @@ API_AVAILABLE(macos(12.3))
         }
 
         os_unfair_lock_lock(&_stateLock);
-        const bool pacingEnabled = _fractionalPacer.interval_ns > 0;
-        os_unfair_lock_unlock(&_stateLock);
-
-        if (pacingEnabled) {
+        if (_fractionalPacer.interval_ns > 0) {
             const int64_t uptimeNs = (int64_t) clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             const CMTime hostNow = CMClockGetTime(CMClockGetHostTimeClock());
             const CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
@@ -609,19 +602,16 @@ API_AVAILABLE(macos(12.3))
                 ptsValid ? CMTimeGetSeconds(samplePts) : 0.0,
                 ptsValid);
             const int64_t frameNs = uptimeNs - ptsAgeNs;
-
-            os_unfair_lock_lock(&_stateLock);
             const bool shouldForward = macos_sck_fractional_pacer_should_accept(
                 &_fractionalPacer,
                 frameNs);
             if (!shouldForward) {
                 ++_pacedSkipped;
-            }
-            os_unfair_lock_unlock(&_stateLock);
-            if (!shouldForward) {
+                os_unfair_lock_unlock(&_stateLock);
                 return;
             }
         }
+        os_unfair_lock_unlock(&_stateLock);
 
         // ScreenCaptureKit HLG quirk (macOS 26 Apple Silicon): SCK applies the HLG OETF accurately
         // but leaves ColorPrimaries and TransferFunction unset while tagging YCbCrMatrix as ITU_R_709_2

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
 #include <thread>
 
 // local includes
@@ -600,25 +601,15 @@ namespace platf {
             const double fps = static_cast<double>(delivered) / sec;
             const double avg_ms = static_cast<double>(age_sum) / static_cast<double>(delivered) / 1000.0;
             const double max_ms = static_cast<double>(age_max) / 1000.0;
-            char buf[280];
-            std::snprintf(
-              buf,
-              sizeof(buf),
-              "ScreenCaptureKit: stats %.1fs delivered=%llu (%.1f fps) sck_age=%.2f/%.2fms skipped_idle=%llu (idle=%llu other=%llu/%ld null_pb=%llu paced=%llu live_sbuf=%lld)",
-              sec,
-              static_cast<unsigned long long>(delivered),
-              fps,
-              avg_ms,
-              max_ms,
-              static_cast<unsigned long long>(window_idle_skips),
-              static_cast<unsigned long long>(win_status_idle),
-              static_cast<unsigned long long>(win_status_other),
-              static_cast<long>(last_other_status),
-              static_cast<unsigned long long>(win_null_pb),
-              static_cast<unsigned long long>(win_paced),
-              static_cast<long long>(av_sample_buf_live_count())
-            );
-            BOOST_LOG(info) << buf;
+            BOOST_LOG(info) << "ScreenCaptureKit: stats "sv
+                            << std::fixed << std::setprecision(1) << sec << "s delivered="sv << delivered
+                            << " ("sv << fps << " fps) sck_age="sv
+                            << std::setprecision(2) << avg_ms << '/' << max_ms << "ms skipped_idle="sv << window_idle_skips
+                            << " (idle="sv << win_status_idle
+                            << " other="sv << win_status_other << '/' << static_cast<long>(last_other_status)
+                            << " null_pb="sv << win_null_pb
+                            << " paced="sv << win_paced
+                            << " live_sbuf="sv << av_sample_buf_live_count() << ')';
           }
         }
 

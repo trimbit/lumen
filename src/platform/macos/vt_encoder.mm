@@ -288,11 +288,11 @@ namespace video::vt {
     return num_ref_frames > 0 ? num_ref_frames : 1;
   }
 
-  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps, bool is_hevc) {
-    return compute_data_rate_limits(bitrate_kbps, is_hevc).sustained;
-  }
-
-  dual_data_rate_limits_t compute_data_rate_limits(int bitrate_kbps, bool is_hevc) {
+  dual_data_rate_limits_t compute_data_rate_limits(
+    int bitrate_kbps,
+    bool is_hevc,
+    bool allow_sub_mbps
+  ) {
     if (!is_hevc) {
       // Omit DataRateLimits on Apple Silicon H.264: setting DRL (or CBR) triggers a hardware
       // rate-controller latch bug on scene cuts that permanently explodes bitrate 4-14x.
@@ -306,7 +306,9 @@ namespace video::vt {
     constexpr double kLowMultiplier = 1.25;
     constexpr double kHighMultiplier = 1.40;
 
-    const int clamped_kbps = clamp_bitrate_kbps(bitrate_kbps);
+    const int clamped_kbps = allow_sub_mbps ?
+                               std::clamp(bitrate_kbps, 50, 800000) :
+                               clamp_bitrate_kbps(bitrate_kbps);
     double multiplier = kLowMultiplier;
     if (clamped_kbps >= kHighBitrateKbps) {
       multiplier = kHighMultiplier;
@@ -318,6 +320,14 @@ namespace video::vt {
 
     const std::int64_t bps64 = static_cast<std::int64_t>(clamped_kbps) * 1000LL;
     const double bytes_per_sec = (static_cast<double>(bps64) / 8.0) * multiplier;
+    if (allow_sub_mbps && clamped_kbps < 1000) {
+      const std::int64_t sustained_bytes = std::max<std::int64_t>(
+        4096,
+        static_cast<std::int64_t>(bytes_per_sec * kSustainedWindowSec)
+      );
+      return {{sustained_bytes, kSustainedWindowSec}, {0, 0.0}};
+    }
+
     const std::int64_t sustained_bytes = std::max<std::int64_t>(
       65536,
       static_cast<std::int64_t>(bytes_per_sec * kSustainedWindowSec)
@@ -712,18 +722,7 @@ namespace video {
       const OSStatus avg_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate_num);
       CFRelease(bitrate_num);
 
-      vt::dual_data_rate_limits_t drl {};
-      if (allow_sub_mbps && clamped_kbps < 1000) {
-        if (is_hevc) {
-          const std::int64_t limit_bytes = std::max<std::int64_t>(
-            4096,
-            static_cast<std::int64_t>((static_cast<double>(bps64) / 8.0) * 1.25)
-          );
-          drl.sustained = {limit_bytes, 1.0};
-        }
-      } else {
-        drl = vt::compute_data_rate_limits(clamped_kbps, is_hevc);
-      }
+      const vt::dual_data_rate_limits_t drl = vt::compute_data_rate_limits(clamped_kbps, is_hevc, allow_sub_mbps);
 
       auto set_drl_array = [session](const vt::data_rate_limit_t &primary, const vt::data_rate_limit_t *secondary) -> OSStatus {
         const bool use_dual = secondary && secondary->bytes > 0 && secondary->window_sec > 0.0;

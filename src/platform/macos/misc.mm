@@ -275,12 +275,21 @@ namespace platf {
     id<NSObject> latency_critical_activity = nil;
   }
 
+  // AppKit requires [NSApplication sharedApplication] and setActivationPolicy: on the main thread.
   void configure_accessory_app() {
-    @autoreleasepool {
-      NSApplication *app = [NSApplication sharedApplication];
-      if (app != nil && [app activationPolicy] != NSApplicationActivationPolicyAccessory) {
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    auto apply_policy = ^{
+      @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        if (app != nil && [app activationPolicy] != NSApplicationActivationPolicyAccessory) {
+          [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
       }
+    };
+    if ([NSThread isMainThread]) {
+      apply_policy();
+    } else {
+      BOOST_LOG(warning) << "configure_accessory_app() called off main thread; dispatching to main queue"sv;
+      dispatch_async(dispatch_get_main_queue(), apply_policy);
     }
   }
 

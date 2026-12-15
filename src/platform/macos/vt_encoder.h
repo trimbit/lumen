@@ -52,28 +52,22 @@ namespace video::vt {
   };
 
   /**
-   * @brief Compute VideoToolbox sustained (1.0s) DataRateLimits for a target bitrate in Kbps and codec.
+   * @brief Compute VideoToolbox DataRateLimits (1.0s sustained + optional 0.20s short-window peak cap).
    *
-   * - H.264 (`is_hevc == false`): returns `{0, 0.0}` (omits DataRateLimits, using AverageBitRate
+   * - H.264 (`is_hevc == false`): returns zeroed limits (omits DataRateLimits, using AverageBitRate
    *   alone). Empirically on Apple Silicon M4 (macOS 26), setting DataRateLimits or ConstantBitRate
    *   on H.264 triggers a firmware leaky-bucket latch bug on the first scene cut that permanently
    *   explodes bitrate 4-14x.
-   * - HEVC (`is_hevc == true`): uses a 1.0s window with an adaptive multiplier — 1.25x at <=15 Mbps
-   *   (tight low-bitrate burst control) smoothly interpolated to 1.40x at >=30 Mbps (overcoming
-   *   Apple Silicon HEVC's ~0.70x DRL safety margin so 50-120 Mbps + FEC 0% re-budget reach ~98%
-   *   of target while capping scene-cut spikes).
+   * - HEVC (`is_hevc == true`): uses a 1.0s window with an adaptive multiplier (1.25x at <=15 Mbps,
+   *   smoothly interpolated to 1.40x at >=30 Mbps) paired with a 0.20s short-window peak cap.
+   * - When `allow_sub_mbps == true` and `bitrate_kbps < 1000`, clamps down to 50 Kbps and returns
+   *   only the 1.0s sustained limit (with a 4 KB floor) for ultra-low-bitrate streams.
    */
-  data_rate_limit_t compute_data_rate_limit(int bitrate_kbps, bool is_hevc = true);
-
-  /**
-   * @brief Compute VideoToolbox dual-tuple DataRateLimits (1.0s sustained + 0.20s short-window peak cap).
-   *
-   * Empirically on Apple Silicon M4 (macOS 26), pairing the proven 1.0s HEVC limit with a matching-rate
-   * 0.20s short-window limit cuts hard scene-cut single-frame peaks by ~28-29% and 100-200ms bursts
-   * by ~27-31% across 1080p60 30M and 4K120 150M with zero frame drops and zero steady-state bitrate
-   * loss (5M-150M). H.264 returns zeroed limits.
-   */
-  dual_data_rate_limits_t compute_data_rate_limits(int bitrate_kbps, bool is_hevc = true);
+  dual_data_rate_limits_t compute_data_rate_limits(
+    int bitrate_kbps,
+    bool is_hevc = true,
+    bool allow_sub_mbps = false
+  );
 
   /**
    * @brief Decide whether kVTCompressionPropertyKey_RealTime should be enabled for a session.
