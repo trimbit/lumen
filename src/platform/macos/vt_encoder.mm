@@ -18,6 +18,7 @@
 // platform includes
 #include <CoreFoundation/CoreFoundation.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <mach/mach_time.h>
 
 // local includes
 #include "src/cbs.h"
@@ -172,15 +173,41 @@ namespace video::vt {
     return (prev_est_us * 4 + svc_us) / 5;
   }
 
+  namespace {
+    uint64_t ns_to_mach_ticks(int64_t ns) {
+      if (ns <= 0) {
+        return 0;
+      }
+      static const mach_timebase_info_data_t tb = []() {
+        mach_timebase_info_data_t info {};
+        mach_timebase_info(&info);
+        if (info.numer == 0) {
+          info.numer = 1;
+          info.denom = 1;
+        }
+        return info;
+      }();
+      return static_cast<uint64_t>(
+        (static_cast<unsigned __int128>(ns) * static_cast<unsigned __int128>(tb.denom)) /
+        static_cast<unsigned __int128>(tb.numer)
+      );
+    }
+  }  // namespace
+
   int64_t compute_jit_wait_us(
     int in_flight,
     int64_t now_us,
     int64_t last_submit_us,
     int64_t last_done_us,
     int64_t svc_est_us,
-    int64_t jit_lead_us
+    int64_t jit_lead_us,
+    int64_t expected_frame_interval_us
   ) {
     if (in_flight != 1 || svc_est_us <= jit_lead_us) {
+      return 0;
+    }
+    if (expected_frame_interval_us > 0 &&
+        svc_est_us * 100 < expected_frame_interval_us * kJitSaturationThresholdPct) {
       return 0;
     }
     const int64_t active_start_us = std::max(last_submit_us, last_done_us);
@@ -919,6 +946,7 @@ namespace video {
     int max_in_flight_observed_ {0};
     int consecutive_timeouts_ {0};
     int64_t svc_est_us_ {0};
+    int64_t expected_frame_interval_us_ {0};
     int64_t last_submit_us_ {-1};
     int64_t last_done_us_ {-1};
     bool force_idr_ {false};
@@ -1646,19 +1674,41 @@ namespace video {
         now_us,
         impl_->last_submit_us_,
         impl_->last_done_us_,
-        impl_->svc_est_us_
+        impl_->svc_est_us_,
+        vt::kJitLeadUs,
+        impl_->expected_frame_interval_us_
       );
       if (wait_us > 0) {
         const auto jit_start_tp = std::chrono::steady_clock::now();
-        impl_->in_flight_cv_.wait_for(
-          lk,
-          std::chrono::microseconds(wait_us),
-          [&]() {
-            return impl_->in_flight_ == 0 ||
-                   impl_->force_idr_ ||
-                   impl_->shutting_down_.load(std::memory_order_acquire);
+        const auto deadline_tp = jit_start_tp + std::chrono::microseconds(wait_us);
+        auto should_stop_wait = [&]() {
+          return impl_->in_flight_ == 0 ||
+                 impl_->force_idr_ ||
+                 impl_->shutting_down_.load(std::memory_order_acquire);
+        };
+        // macOS pthread_cond_timedwait coalesces wakeups by +1.2..2.3ms. Use cv.wait_for for the
+        // coarse prefix (preserving immediate wakeup on IDR/shutdown/completion), then finish the
+        // final <=2.2ms tail with mach_wait_until() for ~30us hardware timer precision.
+        constexpr int64_t kCoarseMarginUs = 2'200;
+        if (wait_us > kCoarseMarginUs) {
+          impl_->in_flight_cv_.wait_for(
+            lk,
+            std::chrono::microseconds(wait_us - kCoarseMarginUs),
+            should_stop_wait
+          );
+        }
+        if (!should_stop_wait()) {
+          const int64_t rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline_tp - std::chrono::steady_clock::now()
+          ).count();
+          if (rem_ns > 50'000) {
+            // Bound uninterruptible tail sleep so shutdown/IDR can never block beyond 3ms.
+            const int64_t bounded_ns = std::min<int64_t>(rem_ns, 3'000'000);
+            lk.unlock();
+            mach_wait_until(mach_absolute_time() + vt::ns_to_mach_ticks(bounded_ns));
+            lk.lock();
           }
-        );
+        }
         const int64_t actual_wait_us = std::max<int64_t>(
           0,
           std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1930,6 +1980,7 @@ namespace video {
     set_vt_double(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 0.0);
 
     if (expected_fps > 0.0) {
+      impl->expected_frame_interval_us_ = static_cast<int64_t>(std::llround(1'000'000.0 / expected_fps));
       set_vt_double(session, kVTCompressionPropertyKey_ExpectedFrameRate, expected_fps);
     }
 

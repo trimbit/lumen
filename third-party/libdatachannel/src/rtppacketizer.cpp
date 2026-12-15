@@ -82,7 +82,13 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark) {
 	// according to RFC 3550, sec. 5.3.1.
 	rtpExtHeaderSize = (rtpExtHeaderSize + 3) & ~3;
 
-	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size());
+	// Reserve SRTP trailer headroom so DtlsSrtpTransport::sendMedia can protect uniquely-owned
+	// packets in-place without an extra per-packet heap allocation and memcpy.
+	constexpr size_t kSrtpTrailerHeadroom = 192;
+	const size_t packetSize = RtpHeaderSize + rtpExtHeaderSize + payload.size();
+	auto message = make_message(0);
+	message->reserve(packetSize + kSrtpTrailerHeadroom);
+	message->resize(packetSize);
 	auto *rtp = (RtpHeader *)message->data();
 	rtp->setPayloadType(rtpConfig->payloadType);
 	rtp->setSeqNumber(rtpConfig->sequenceNumber++); // increase sequence number

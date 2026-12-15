@@ -28,9 +28,14 @@ namespace video::vt {
   inline constexpr int kMaxInFlight = 2;
 
   /// Just-in-time lead window (microseconds) before estimated hardware completion to submit the 2nd frame.
-  /// 4ms hides macOS ScreenCaptureKit virtual-display GPU fence lead (~4ms) at 2K@144 and 4K@90-120
-  /// so the Apple Silicon Media Engine stays continuously fed without stalling between frames.
-  inline constexpr int64_t kJitLeadUs = 4'000;
+  /// Paired with hybrid cv.wait_for + mach_wait_until() sub-millisecond wakeup precision (eliminating
+  /// macOS pthread_cond_timedwait +1.3..2.3ms timer coalescing overshoot), 2ms keeps the Apple Silicon
+  /// Media Engine continuously fed at saturated 4K@120 while trimming ~1ms of in-flight VT queue wait.
+  inline constexpr int64_t kJitLeadUs = 2'000;
+
+  /// Percentage of expected_frame_interval_us below which VT is considered unsaturated and skips JIT
+  /// pre-pop sleeping (e.g. 1080p60, 4K60, 1440p120 finish well before the next capture arrives).
+  inline constexpr int64_t kJitSaturationThresholdPct = 85;
 
   /// Pixel-rate reference threshold (retained for API compatibility).
   /// Empirically on Apple Silicon M4 (macOS 26), RealTime=true provides no latency advantage over
@@ -137,7 +142,8 @@ namespace video::vt {
   /**
    * @brief Compute the just-in-time wait duration (microseconds) before popping & submitting the 2nd frame.
    *
-   * Returns 0 unless exactly one frame is in-flight and estimated hardware service time exceeds jit_lead_us.
+   * Returns 0 unless exactly one frame is in-flight, estimated hardware service time exceeds jit_lead_us,
+   * and (when expected_frame_interval_us > 0) service time is near/above saturation (>= 85% of frame interval).
    */
   int64_t compute_jit_wait_us(
     int in_flight,
@@ -145,7 +151,8 @@ namespace video::vt {
     int64_t last_submit_us,
     int64_t last_done_us,
     int64_t svc_est_us,
-    int64_t jit_lead_us = kJitLeadUs
+    int64_t jit_lead_us = kJitLeadUs,
+    int64_t expected_frame_interval_us = 0
   );
 
   /**

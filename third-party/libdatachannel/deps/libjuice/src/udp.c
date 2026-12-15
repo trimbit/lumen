@@ -78,10 +78,18 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 #endif
 #endif
 
-	// Set buffer size up to 1 MiB for performance
-	const sockopt_t buffer_size = 1 * 1024 * 1024;
-	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
-	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
+	// Set socket buffer sizes up to 4 MiB (with graceful fallback) to absorb 4K120 IDR bursts.
+	const sockopt_t buf_candidates[] = {4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024};
+	for (size_t i = 0; i < sizeof(buf_candidates) / sizeof(buf_candidates[0]); ++i) {
+		if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_candidates[i],
+		               sizeof(buf_candidates[i])) == 0)
+			break;
+	}
+	for (size_t i = 0; i < sizeof(buf_candidates) / sizeof(buf_candidates[0]); ++i) {
+		if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_candidates[i],
+		               sizeof(buf_candidates[i])) == 0)
+			break;
+	}
 
 	ctl_t nbio = 1;
 	if (ioctlsocket(sock, FIONBIO, &nbio)) {
@@ -216,11 +224,13 @@ int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t s
 	if (sock_family == AF_UNSPEC)
 		sock_family = udp_get_family(sock);
 
-	addr_record_t tmp = *dst;
-	if (sock_family == AF_INET6)
+	if (sock_family == AF_INET6 && dst->addr.ss_family == AF_INET) {
+		addr_record_t tmp = *dst;
 		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
+		return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+	}
 
-	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&tmp.addr, tmp.len);
+	return sendto(sock, data, (socklen_t)size, 0, (const struct sockaddr *)&dst->addr, dst->len);
 #else
 	(void)sock_family;
 	return sendto(sock, data, size, 0, (const struct sockaddr *)&dst->addr, dst->len);

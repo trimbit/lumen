@@ -17,6 +17,16 @@ namespace webrtc {
     return head_age > max_head_age || queued_packets > max_queued_packets;
   }
 
+  std::uint64_t webrtc_lossy_wire_rate_ceiling_bps(int target_video_bitrate_kbps) noexcept {
+    const std::uint64_t target_bps = static_cast<std::uint64_t>(std::max(target_video_bitrate_kbps, 1000)) * 1000ULL;
+    const std::uint64_t scaled = target_bps * kWebRtcPacerLossyBurstMultiplier;
+    return std::clamp<std::uint64_t>(
+      scaled,
+      kWebRtcPacerLossyMaxWireRateBps,
+      kWebRtcPacerLossyHighBitrateMaxWireRateBps
+    );
+  }
+
   webrtc_pacer_plan_t plan_webrtc_frame_pacing(
     std::size_t packet_count,
     std::size_t wire_bytes,
@@ -25,7 +35,8 @@ namespace webrtc {
     bool next_frame_waiting,
     std::size_t unpaced_threshold_bytes,
     std::chrono::microseconds max_frame_spread,
-    bool loss_free_path
+    bool loss_free_path,
+    bool is_idr
   ) noexcept {
     webrtc_pacer_plan_t plan {};
     if (packet_count == 0) {
@@ -58,16 +69,17 @@ namespace webrtc {
       return plan;
     }
 
-    std::size_t effective_unpaced_threshold = unpaced_threshold_bytes;
-    if (loss_free_path) {
-      const std::size_t clean_upper = std::max(kWebRtcPacerCleanPathMaxUnpacedBytes, unpaced_threshold_bytes);
-      const auto scaled = static_cast<std::size_t>(std::clamp(
-        avg_frame_bytes * 1.5L + 0.5L,
-        static_cast<long double>(unpaced_threshold_bytes),
-        static_cast<long double>(clean_upper)
-      ));
-      effective_unpaced_threshold = std::max(unpaced_threshold_bytes, scaled);
-    }
+    const std::size_t unpaced_upper = std::max(
+      loss_free_path ? kWebRtcPacerCleanPathMaxUnpacedBytes : kWebRtcPacerLossyPathMaxUnpacedBytes,
+      unpaced_threshold_bytes
+    );
+    const long double unpaced_mult = loss_free_path ? 2.0L : 1.25L;
+    const auto scaled_unpaced = static_cast<std::size_t>(std::clamp(
+      avg_frame_bytes * unpaced_mult + 0.5L,
+      static_cast<long double>(unpaced_threshold_bytes),
+      static_cast<long double>(unpaced_upper)
+    ));
+    const std::size_t effective_unpaced_threshold = std::max(unpaced_threshold_bytes, scaled_unpaced);
     if (wire_bytes <= effective_unpaced_threshold) {
       return plan;
     }
@@ -83,20 +95,28 @@ namespace webrtc {
                                              kWebRtcPacerLossyBurstMultiplier;
     const std::uint64_t max_wire_rate_bps = loss_free_path ?
                                               kWebRtcPacerCleanMaxWireRateBps :
-                                              kWebRtcPacerLossyMaxWireRateBps;
+                                              webrtc_lossy_wire_rate_ceiling_bps(target_video_bitrate_kbps);
     const std::uint64_t pacing_rate_bps = std::min<std::uint64_t>(
       target_bps * burst_multiplier,
       max_wire_rate_bps
     );
 
+    const bool cap_to_half_interval = loss_free_path ||
+                                      (!is_idr && target_video_bitrate_kbps >= kWebRtcPacerLossyNonIdrHalfIntervalMinKbps);
+    const auto frame_spread_limit_ns = cap_to_half_interval ?
+                                         std::min(cap_ns, frame_interval / 2) :
+                                         cap_ns;
     const auto ideal_spread_ns = webrtc_wire_budget_duration(wire_bytes, pacing_rate_bps);
-    const auto effective_spread_ns = std::max(std::min(ideal_spread_ns, cap_ns),
+    const auto effective_spread_ns = std::max(std::min(ideal_spread_ns, frame_spread_limit_ns),
                                               webrtc_wire_budget_duration(wire_bytes, max_wire_rate_bps));
     if (effective_spread_ns < min_interval_ns) {
       return plan;
     }
 
-    const std::size_t chunks_by_size = (wire_bytes + kWebRtcPacerTargetChunkBytes - 1) / kWebRtcPacerTargetChunkBytes;
+    const std::size_t target_chunk_bytes = loss_free_path ?
+                                             kWebRtcPacerTargetChunkBytes :
+                                             std::min(kWebRtcPacerTargetChunkBytes, kWebRtcPacerUnpacedThresholdBytes);
+    const std::size_t chunks_by_size = (wire_bytes + target_chunk_bytes - 1) / target_chunk_bytes;
     const std::size_t max_sleeps = static_cast<std::size_t>(effective_spread_ns.count() / min_interval_ns.count());
     const std::size_t max_chunks_by_timer = max_sleeps + 1;
     const std::size_t desired_chunks = std::clamp<std::size_t>(
@@ -129,9 +149,10 @@ namespace webrtc {
   }
 
   std::uint64_t webrtc_rtx_pacing_rate_bps(int target_video_bitrate_kbps) noexcept {
+    constexpr std::uint64_t kRtxBurstMultiplier = 4;
     const std::uint64_t target_bps = static_cast<std::uint64_t>(std::max(target_video_bitrate_kbps, 1000)) * 1000ULL;
     return std::min<std::uint64_t>(
-      target_bps * kWebRtcPacerLossyBurstMultiplier,
+      target_bps * kRtxBurstMultiplier,
       kWebRtcPacerLossyMaxWireRateBps
     );
   }
@@ -148,6 +169,93 @@ namespace webrtc {
     );
     return std::chrono::nanoseconds {std::max<std::int64_t>(ns, 0)};
   }
+
+  std::chrono::steady_clock::time_point compute_webrtc_burst_wire_deadline(
+    std::chrono::steady_clock::time_point send_start,
+    std::chrono::steady_clock::time_point send_end,
+    std::size_t wire_bytes,
+    bool loss_free_path,
+    int target_video_bitrate_kbps
+  ) noexcept {
+    if (wire_bytes <= kWebRtcPacerBurstSpacingThresholdBytes) {
+      return {};
+    }
+    const std::uint64_t ceiling_bps = loss_free_path ?
+                                        kWebRtcPacerCleanMaxWireRateBps :
+                                        webrtc_lossy_wire_rate_ceiling_bps(target_video_bitrate_kbps);
+    const auto deadline = send_start + webrtc_wire_budget_duration(wire_bytes, ceiling_bps);
+    if (deadline <= send_end) {
+      return {};
+    }
+    const auto cap = loss_free_path ?
+                       kWebRtcPacerCleanBurstCarryoverCap :
+                       kWebRtcPacerLossyBurstCarryoverCap;
+    const auto max_deadline = send_end + cap;
+    return (deadline > max_deadline) ? max_deadline : deadline;
+  }
+
+  void pacer_path_state_t::on_nack(std::size_t seq_count, time_point now) noexcept {
+    if (seq_count == 0) {
+      return;
+    }
+    const bool recent_prev = (last_nack_time_ != time_point {}) &&
+                             (now >= last_nack_time_) &&
+                             ((now - last_nack_time_) <= kWebRtcPacerNackWindow);
+    last_nack_time_ = now;
+    if (seq_count >= kWebRtcPacerLossySingleNackSeqThreshold || recent_prev) {
+      const auto until = now + kWebRtcPacerCleanHoldDuration;
+      if (until > lossy_until_) {
+        lossy_until_ = until;
+      }
+    }
+  }
+
+  void pacer_path_state_t::on_rr(std::uint8_t fraction_lost, time_point now) noexcept {
+    if (fraction_lost >= kWebRtcPacerLossyRrFractionThreshold) {
+      const auto until = now + kWebRtcPacerCleanHoldDuration;
+      if (until > lossy_until_) {
+        lossy_until_ = until;
+      }
+    }
+  }
+
+  void pacer_path_state_t::on_client_loss_pct(double loss_pct, time_point now) noexcept {
+    if (loss_pct >= kWebRtcPacerLossyClientLossPctThreshold) {
+      const auto until = now + kWebRtcPacerCleanHoldDuration;
+      if (until > lossy_until_) {
+        lossy_until_ = until;
+      }
+    }
+  }
+
+  bool pacer_path_state_t::is_loss_free(time_point now) const noexcept {
+    return lossy_until_ == time_point {} || now >= lossy_until_;
+  }
+
+  std::chrono::steady_clock::time_point clamp_webrtc_pacer_carryover(
+    std::chrono::steady_clock::time_point wire_next_send,
+    std::chrono::steady_clock::time_point now,
+    int target_fps,
+    bool frame_paced,
+    bool frame_preempted,
+    bool loss_free_path
+  ) noexcept {
+    if (wire_next_send == std::chrono::steady_clock::time_point {} || wire_next_send <= now) {
+      return {};
+    }
+    if (!frame_paced || frame_preempted) {
+      const auto burst_cap = loss_free_path ?
+                               kWebRtcPacerCleanBurstCarryoverCap :
+                               kWebRtcPacerLossyBurstCarryoverCap;
+      const auto cap_tp = now + burst_cap;
+      return (wire_next_send > cap_tp) ? cap_tp : wire_next_send;
+    }
+    const auto frame_interval = streaming::video_frame_interval(static_cast<double>(std::max(target_fps, 1)));
+    const auto max_carryover = (frame_interval.count() > 0) ? (frame_interval / 2) : std::chrono::nanoseconds {4'000'000};
+    const auto cap_tp = now + max_carryover;
+    return (wire_next_send > cap_tp) ? cap_tp : wire_next_send;
+  }
+
   std::size_t rtx_queue_t::chunk_budget(std::uint64_t rate_bps) {
     // One 2ms turn, rounded up to a whole packet by the sender.
     return std::min<std::size_t>(kWebRtcPacerTargetChunkBytes, rate_bps * 2 / 8000);

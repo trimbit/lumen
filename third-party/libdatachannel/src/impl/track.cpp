@@ -188,7 +188,7 @@ bool Track::outgoing(message_ptr message) {
 		message_vector messages{std::move(message)};
 		handler->outgoingChain(messages, [weak_this = weak_from_this()](message_ptr m) {
 			if (auto locked = weak_this.lock()) {
-				locked->transportSend(m);
+				locked->transportSend(std::move(m));
 			}
 		});
 
@@ -220,7 +220,7 @@ bool Track::transportSend([[maybe_unused]] message_ptr message) {
 			message->dscp = 36; // AF42: Assured Forwarding class 4, medium drop probability
 	}
 
-	return transport->sendMedia(message);
+	return transport->sendMedia(std::move(message));
 #else
 	throw std::runtime_error("Track is disabled (not compiled with media support)");
 #endif

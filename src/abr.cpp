@@ -165,6 +165,7 @@ namespace abr {
     constexpr double kProbeLossPct = 0.5;
     constexpr double kProbeUpFactor = 1.05;
     constexpr int kFallbackIntervalSeconds = 3;
+    constexpr std::chrono::milliseconds kEmergencyCooldown {1000};
     constexpr int kProbeStableTicks = 5;
 
     struct session_state_t {
@@ -176,6 +177,7 @@ namespace abr {
       int current_bitrate_kbps = 0;
       int stable_ticks = 0;
       std::optional<std::chrono::steady_clock::time_point> last_adjust_time;
+      std::optional<std::chrono::steady_clock::time_point> last_emergency_drop_time;
     };
 
     std::mutex g_mutex;
@@ -417,9 +419,14 @@ namespace abr {
     const bool cooldown_elapsed = !state.last_adjust_time ||
                                   (now - *state.last_adjust_time) >= std::chrono::seconds(kFallbackIntervalSeconds);
 
-    // Emergency: high packet loss (>5%) — immediate, no cooldown (matches Foundation abr.cpp).
+    // Emergency: high packet loss (>5%) bypasses the 3s moderate/probe cooldown immediately,
+    // while enforcing a 1s emergency-drop cooldown so 200ms fast RTCP/RTX feedback cannot
+    // cascade multiple 30% cuts on the same transient burst before the encoder reacts.
     if (loss > kEmergencyLossPct) {
       state.stable_ticks = 0;
+      if (state.last_emergency_drop_time && (now - *state.last_emergency_drop_time) < kEmergencyCooldown) {
+        return {0, "cooldown"};
+      }
       const int target = std::clamp(
         static_cast<int>(current * kEmergencyDropFactor),
         cfg.min_bitrate_kbps,
@@ -430,6 +437,7 @@ namespace abr {
       }
       state.current_bitrate_kbps = target;
       state.last_adjust_time = now;
+      state.last_emergency_drop_time = now;
       return {target, "fallback: emergency_drop"};
     }
 

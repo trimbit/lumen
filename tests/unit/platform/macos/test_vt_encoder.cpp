@@ -1360,13 +1360,21 @@ TEST(VtEncoderUnit, ComputeJitWaitSchedulesJustBeforeHardwareCompletion) {
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 5'000, video::vt::kJitLeadUs), 0);
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, -1, -1, 10'000), 0);
 
-  // Transition 0->1: submitted at 10ms, svc_est=10ms, default lead=4ms -> due at 16ms.
-  // At now=11ms -> wait 5ms; at now=16ms -> wait 0ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 5'000);
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 16'000, 10'000, 5'000, 10'000), 0);
+  // Transition 0->1: submitted at 10ms, svc_est=10ms, default lead=2ms -> due at 18ms.
+  // At now=11ms -> wait 7ms; at now=18ms -> wait 0ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 10'000), 7'000);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 18'000, 10'000, 5'000, 10'000), 0);
 
-  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 26ms.
-  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 5'500);
+  // Transition 2->1: Frame B was submitted at 18ms, Frame A finished at 20ms, svc_est=10ms -> due at 28ms.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 20'500, 18'000, 20'000, 10'000), 7'500);
+
+  // Unsaturated modes (svc_est < 85% of expected_frame_interval_us) skip JIT wait completely:
+  // 4K60 (16.67ms interval, 11.3ms svc -> 68% < 85%) and 1440p120 (8.33ms interval, 5.1ms svc -> 61%).
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 11'300, video::vt::kJitLeadUs, 16'667), 0);
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 5'100, video::vt::kJitLeadUs, 8'333), 0);
+
+  // Saturated mode (4K120: 8.33ms interval, 9.3ms svc >= 85%) keeps JIT wait active with 2ms lead.
+  EXPECT_EQ(video::vt::compute_jit_wait_us(1, 11'000, 10'000, 5'000, 9'300, video::vt::kJitLeadUs, 8'333), 6'300);
 
   // Bounded by kMaxJitWaitUs (50ms).
   EXPECT_EQ(video::vt::compute_jit_wait_us(1, 10'000, 10'000, 0, 90'000), video::vt::kMaxJitWaitUs);

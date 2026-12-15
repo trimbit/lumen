@@ -127,10 +127,16 @@ TEST(AbrEngine, HandlesEmergencyDropCooldownProbeUpAndCleanup) {
   EXPECT_EQ(a2.new_bitrate_kbps, 0);
   EXPECT_EQ(a2.reason, "cooldown");
 
-  // Emergency loss (>5%) bypasses cooldown immediately: 36000 * 0.70 = 25200.
+  // Emergency loss (>5%) bypasses 3s moderate cooldown immediately: 36000 * 0.70 = 25200.
   auto a3 = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 2s);
   EXPECT_EQ(a3.new_bitrate_kbps, 25200);
   EXPECT_EQ(a3.reason, "fallback: emergency_drop");
+
+  // Consecutive emergency losses within 1s (e.g. 200ms fast RTCP/RTX feedback on the same burst)
+  // are rate-limited so bitrate cannot cascade multiple 30% cuts before the encoder reacts.
+  auto a3_burst = abr::process_feedback(client, {.packet_loss = 8.0}, t0 + 2200ms);
+  EXPECT_EQ(a3_burst.new_bitrate_kbps, 0);
+  EXPECT_EQ(a3_burst.reason, "cooldown");
 
   // Clean feedback starts probing up after cooldown (3s) and 5 stable ticks (aligned with Foundation).
   for (int i = 0; i < 4; ++i) {
