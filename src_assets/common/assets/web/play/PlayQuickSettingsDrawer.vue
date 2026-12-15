@@ -90,6 +90,67 @@
         />
       </div>
 
+      <!-- Live Resolution -->
+      <div class="play-drawer-section">
+        <div class="play-drawer-row">
+          <span>{{ $t('play.resolution') }}</span>
+          <strong v-if="currentResolutionLabel">{{ currentResolutionLabel }}</strong>
+        </div>
+        <div class="play-drawer-chips mb-2">
+          <button
+            v-for="preset in RESOLUTION_QUICK_PRESETS"
+            :key="preset.label"
+            type="button"
+            class="play-chip play-chip-compact"
+            :class="{
+              active:
+                currentResolution?.width === preset.width &&
+                currentResolution?.height === preset.height,
+            }"
+            @click="applyQuickResolution(preset.width, preset.height)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+        <form class="play-qs-res-form" @submit.prevent="submitCustomResolution">
+          <input
+            type="number"
+            inputmode="numeric"
+            class="play-qs-res-input"
+            :min="RESOLUTION_MIN_WIDTH"
+            :max="RESOLUTION_MAX_WIDTH"
+            step="2"
+            :aria-label="$t('play.custom_width')"
+            :placeholder="$t('play.custom_width')"
+            v-model.number="customResWidth"
+          />
+          <span class="play-qs-res-sep">×</span>
+          <input
+            type="number"
+            inputmode="numeric"
+            class="play-qs-res-input"
+            :min="RESOLUTION_MIN_HEIGHT"
+            :max="RESOLUTION_MAX_HEIGHT"
+            step="2"
+            :aria-label="$t('play.custom_height')"
+            :placeholder="$t('play.custom_height')"
+            v-model.number="customResHeight"
+          />
+          <button
+            type="button"
+            class="play-chip play-chip-compact"
+            :title="$t('play.swap_resolution')"
+            :aria-label="$t('play.swap_resolution')"
+            @click="swapCustomResolution"
+          >
+            <ArrowLeftRight :size="12" />
+          </button>
+          <button type="submit" class="play-chip play-chip-compact active">
+            {{ $t('play.custom_apply_btn') }}
+          </button>
+        </form>
+      </div>
+
       <!-- Display & Render -->
       <div class="play-drawer-section">
         <div class="play-drawer-chips">
@@ -901,6 +962,7 @@ import { useI18n } from 'vue-i18n';
 import {
   Activity,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   Check,
   ClipboardCopy,
@@ -959,10 +1021,21 @@ import {
   BITRATE_MAX_MBPS,
   BITRATE_MIN_MBPS,
   HIDPI_SCALE_OPTIONS,
+  RESOLUTION_MAX_HEIGHT,
+  RESOLUTION_MAX_WIDTH,
+  RESOLUTION_MIN_HEIGHT,
+  RESOLUTION_MIN_WIDTH,
   formatScaleLabel,
+  sanitizeStreamResolution,
 } from './play_settings.js';
 
 const BITRATE_QUICK_PRESETS = [5, 10, 20, 40, 80, 150, 300];
+const RESOLUTION_QUICK_PRESETS = [
+  { label: '720p', width: 1280, height: 720 },
+  { label: '1080p', width: 1920, height: 1080 },
+  { label: '1440p', width: 2560, height: 1440 },
+  { label: '4K', width: 3840, height: 2160 },
+];
 const { t } = useI18n();
 const SCALE_SHORTCUTS = [0.85, 1.0, 1.15];
 const OPACITY_SHORTCUTS = [0.45, 0.75, 0.95];
@@ -983,6 +1056,7 @@ const BUTTON_ICONS = {
   pointerLock: MousePointer2,
   clipboard: ClipboardCopy,
   fileTransfer: FolderUp,
+  resolution: Monitor,
   renderer: Sparkles,
   muteAudio: Volume2,
   touchMode: Smartphone,
@@ -1009,6 +1083,8 @@ const props = defineProps({
   liveBitrateMbps: { type: Number, default: 20 },
   liveScale: { type: Number, default: 1.0 },
   liveLogicalPreview: { type: Object, default: null },
+  currentResolution: { type: Object, default: null },
+  windowResolution: { type: Object, default: null },
   scaleUpdating: { type: Boolean, default: false },
   hasActiveMic: { type: Boolean, default: false },
   micMuted: { type: Boolean, default: false },
@@ -1032,6 +1108,7 @@ const emit = defineEmits([
   'commit-live-bitrate',
   'toggle-live-abr',
   'toggle-live-adaptive-resolution',
+  'apply-live-resolution',
   'fit-window-now',
   'toggle-scale-mode',
   'toggle-renderer',
@@ -1065,6 +1142,61 @@ const btnListRef = ref(null);
 const activeTab = ref(TABS.some((t) => t.id === props.initialTab) ? props.initialTab : 'media');
 const draggingBtnId = ref(null);
 let btnDragPointerId = null;
+const customResWidth = ref(1920);
+const customResHeight = ref(1080);
+
+const currentResolutionLabel = computed(() => {
+  const w = props.currentResolution?.width || 0;
+  const h = props.currentResolution?.height || 0;
+  return w > 0 && h > 0 ? `${w}×${h}` : '';
+});
+
+function syncCustomResDraft() {
+  const w = props.currentResolution?.width || props.form?.customWidth || 1920;
+  const h = props.currentResolution?.height || props.form?.customHeight || 1080;
+  customResWidth.value = w;
+  customResHeight.value = h;
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      syncCustomResDraft();
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => [props.currentResolution?.width, props.currentResolution?.height],
+  ([w, h]) => {
+    if (w > 0 && h > 0 && !props.open) {
+      customResWidth.value = w;
+      customResHeight.value = h;
+    }
+  }
+);
+
+function applyQuickResolution(width, height) {
+  customResWidth.value = width;
+  customResHeight.value = height;
+  emit('apply-live-resolution', { width, height });
+}
+
+function swapCustomResolution() {
+  const prevW = customResWidth.value;
+  customResWidth.value = customResHeight.value;
+  customResHeight.value = prevW;
+}
+
+function submitCustomResolution() {
+  const safe = sanitizeStreamResolution(customResWidth.value, customResHeight.value);
+  if (!safe) return;
+  customResWidth.value = safe.width;
+  customResHeight.value = safe.height;
+  emit('apply-live-resolution', safe);
+}
 
 watch(
   () => props.initialTab,
@@ -1713,6 +1845,40 @@ defineExpose({
 .play-qs-order-btn:disabled {
   opacity: 0.28;
   cursor: default !important;
+}
+
+.play-qs-res-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.play-qs-res-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 0;
+  height: 30px;
+  padding: 0 7px;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-control);
+  color: var(--play-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.play-qs-res-input:focus {
+  border-color: var(--play-accent-border);
+}
+
+.play-qs-res-sep {
+  font-size: 12px;
+  color: var(--play-text-muted);
+  flex-shrink: 0;
 }
 
 /* ---------- Mobile Landscape & Coarse Pointer ---------- */

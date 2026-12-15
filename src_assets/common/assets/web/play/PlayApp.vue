@@ -59,6 +59,7 @@
       @drop.prevent="onStageDrop"
     >
       <div
+        ref="viewportRef"
         class="play-viewport"
         :class="{
           'play-viewport-smooth': !isPinchingViewport && (isViewportTransformActive || isViewportResetting),
@@ -153,6 +154,7 @@
         :hud-customizer-open="hudCustomizerOpen"
         :sticky-mods="stickyMods"
         :window-size="windowSize"
+        :window-resolution="windowResolution"
         :is-coarse-pointer="isCoarsePointer"
         @set-hud-state="setHudState"
         @reset-hud-position="resetHudPosition"
@@ -172,6 +174,8 @@
         @commit-live-bitrate="commitLiveBitrate"
         @toggle-live-abr="toggleLiveAbr"
         @toggle-live-adaptive-resolution="toggleLiveAdaptiveResolution"
+        @apply-live-resolution="applyLiveResolution"
+        @fit-window-now="fitWindowNow"
         @toggle-touch-mode="toggleTouchMode"
         @select-touch-mode="selectTouchMode"
         @toggle-hud-keys="hudKeysOpen = !hudKeysOpen"
@@ -204,6 +208,8 @@
         v-model:live-bitrate-mbps="liveBitrateMbps"
         :live-scale="liveScale"
         :live-logical-preview="liveLogicalPreview"
+        :current-resolution="currentStreamResolution"
+        :window-resolution="windowResolution"
         :scale-updating="scaleUpdating"
         :has-active-mic="hasActiveMic"
         :mic-muted="micMuted"
@@ -223,6 +229,7 @@
         @commit-live-bitrate="commitLiveBitrate"
         @toggle-live-abr="toggleLiveAbr"
         @toggle-live-adaptive-resolution="toggleLiveAdaptiveResolution"
+        @apply-live-resolution="applyLiveResolution"
         @fit-window-now="fitWindowNow"
         @toggle-scale-mode="toggleScaleMode"
         @toggle-renderer="toggleRenderer"
@@ -357,6 +364,8 @@ import { PlayClipboardController, isEditableElement } from './play_clipboard.js'
 import {
   BITRATE_MAX_MBPS,
   BITRATE_MIN_MBPS,
+  PORTRAIT_SPLIT_TOP_OFFSET_PX,
+  RESOLUTION_PRESETS,
   STICKY_MOD_VKS,
   applyScenePresetToForm,
   applyServerCapabilitiesToForm,
@@ -381,6 +390,7 @@ import {
   parseFullPlayBackup,
   resetStats,
   resolveStreamDimensions,
+  sanitizeStreamResolution,
   saveCustomScenePresets,
   saveHudPosition,
   savePlaySettings,
@@ -597,7 +607,9 @@ const stats = reactive(createInitialStats());
 
 const playRootRef = ref(null);
 const stageRef = ref(null);
+const viewportRef = ref(null);
 const videoRef = ref(null);
+const portraitSplitTopInsetPx = ref(PORTRAIT_SPLIT_TOP_OFFSET_PX);
 const canvasRef = ref(null);
 const hudBarRef = ref(null);
 const quickDrawerRef = ref(null);
@@ -655,13 +667,41 @@ const clipboardController = new PlayClipboardController({
 const apps = computed(() => serverConfig.apps || []);
 const availableCodecs = computed(() => serverConfig.codecs || ['h264']);
 
-const windowResolution = computed(() => computeWindowResolution(windowSize.width, windowSize.height, windowSize.dpr));
+const isPortraitSplitViewport = computed(
+  () => Boolean(form.portraitSplitLayout) && windowSize.width < windowSize.height
+);
+
+const isPortraitSplitActive = computed(() => isStreaming.value && isPortraitSplitViewport.value);
+
+const windowResolution = computed(() =>
+  computeWindowResolution(windowSize.width, windowSize.height, windowSize.dpr, {
+    portraitSplit: isPortraitSplitViewport.value,
+    topInsetPx: portraitSplitTopInsetPx.value,
+  })
+);
+
+const currentStreamResolution = computed(() => {
+  const w = stats.videoWidth || negotiated.value?.width || 0;
+  const h = stats.videoHeight || negotiated.value?.height || 0;
+  return w > 0 && h > 0 ? { width: w, height: h } : null;
+});
+
+function measurePortraitSplitTopInset() {
+  if (typeof window === 'undefined' || !viewportRef.value || !isPortraitSplitActive.value) {
+    portraitSplitTopInsetPx.value = PORTRAIT_SPLIT_TOP_OFFSET_PX;
+    return;
+  }
+  const padTop = Number.parseFloat(window.getComputedStyle(viewportRef.value).paddingTop);
+  portraitSplitTopInsetPx.value =
+    Number.isFinite(padTop) && padTop > 0 ? Math.round(padTop) : PORTRAIT_SPLIT_TOP_OFFSET_PX;
+}
 
 function syncWindowMetrics() {
   if (typeof window === 'undefined') return;
   windowSize.width = window.innerWidth || 1920;
   windowSize.height = window.innerHeight || 1080;
   windowSize.dpr = window.devicePixelRatio || 1;
+  measurePortraitSplitTopInset();
 }
 
 function buildStreamingViewportContent(baseContent) {
@@ -708,18 +748,58 @@ watch(isStreaming, (streaming) => {
   applyStreamingDocumentChrome(streaming);
 });
 
-const isPortraitSplitActive = computed(
-  () => isStreaming.value && Boolean(form.portraitSplitLayout) && windowSize.width < windowSize.height
-);
+function maybeResizeForCurrentWindow({ force = false } = {}) {
+  if (!isStreaming.value || !session || softKeyboardOpen.value || multiSessionResizeLocked.value) {
+    return;
+  }
+  syncWindowMetrics();
+  const target = windowResolution.value;
+  const curW = negotiated.value?.width || stats.videoWidth || 0;
+  const curH = negotiated.value?.height || stats.videoHeight || 0;
+  if (Math.abs(target.width - curW) < 4 && Math.abs(target.height - curH) < 4) {
+    return;
+  }
+  if (!force && !form.dynamicResize) {
+    return;
+  }
+  session.requestResize(target.width, target.height);
+}
 
-watch(isPortraitSplitActive, () => {
-  nextTick(() => {
-    if (webglRenderer) {
-      webglRenderer.syncSize(true);
-      webglRenderer.renderOnce();
-    }
-  });
-});
+watch(
+  [isPortraitSplitActive, isStreaming],
+  ([active, streaming], [wasActive, wasStreaming]) => {
+    updateKeyboardLift(false);
+    nextTick(() => {
+      measurePortraitSplitTopInset();
+      if (webglRenderer) {
+        webglRenderer.syncSize(true);
+        webglRenderer.renderOnce();
+      }
+      if (!streaming || !session || multiSessionResizeLocked.value || softKeyboardOpen.value) {
+        return;
+      }
+      if (!wasStreaming) {
+        if (active) {
+          const target = windowResolution.value;
+          const curW = negotiated.value?.width || stats.videoWidth || 0;
+          const curH = negotiated.value?.height || stats.videoHeight || 0;
+          const isFullPortraitStream =
+            curW > 0 && curH > curW && curH / curW > (target.height / Math.max(1, target.width)) * 1.15;
+          if (form.resolution === 'window' || isFullPortraitStream) {
+            maybeResizeForCurrentWindow({ force: true });
+          }
+        }
+        return;
+      }
+      if (active === wasActive) return;
+      const shouldForceAdapt = active || form.resolution === 'window';
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        maybeResizeForCurrentWindow({ force: shouldForceAdapt });
+      }, 180);
+    });
+  }
+);
 
 const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
@@ -1396,6 +1476,8 @@ async function startStream(opts = {}) {
           }
         } else if (wasScaleUpdating) {
           showHudToast('HiDPI switch failed (virtual display off or multi-session)');
+        } else if (manualResizePending) {
+          showHudToast(t('play.resize_failed_toast'));
         }
         manualResizePending = false;
       }
@@ -1876,13 +1958,38 @@ let manualResizePending = false;
 
 function fitWindowNow() {
   if (!session) return;
+  syncWindowMetrics();
   const target = windowResolution.value;
+  clearTimeout(resizeTimer);
+  resizeTimer = null;
   manualResizePending = true;
   if (session.requestResize(target.width, target.height)) {
-    showHudToast(`Resizing to ${target.width}×${target.height}...`);
+    showHudToast(t('play.resizing_to_toast', { res: `${target.width}×${target.height}` }));
   } else {
     manualResizePending = false;
   }
+}
+
+function applyLiveResolution(payload) {
+  if (!session || !payload) return false;
+  const safe = sanitizeStreamResolution(payload.width, payload.height);
+  if (!safe) return false;
+  form.customWidth = safe.width;
+  form.customHeight = safe.height;
+  const presetKey = `${safe.width}x${safe.height}`;
+  form.resolution = RESOLUTION_PRESETS.some((p) => p.value === presetKey) ? presetKey : 'custom';
+  if (form.dynamicResize) {
+    form.dynamicResize = false;
+  }
+  clearTimeout(resizeTimer);
+  resizeTimer = null;
+  manualResizePending = true;
+  if (session.requestResize(safe.width, safe.height)) {
+    showHudToast(t('play.resizing_to_toast', { res: `${safe.width}×${safe.height}` }));
+    return true;
+  }
+  manualResizePending = false;
+  return false;
 }
 
 function selectLiveScale(nextScale) {
@@ -2221,6 +2328,7 @@ function updateKeyboardLift(allowFallback = false) {
     softKeyboardOpen: softKeyboardOpen.value,
     isStreaming: isStreaming.value,
     keyboardLiftEnabled: form.keyboardLift,
+    portraitSplitActive: isPortraitSplitActive.value,
     layoutHeight: window.innerHeight,
     visualViewportHeight: vv?.height,
     visualViewportTop: vv?.offsetTop || 0,

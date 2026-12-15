@@ -82,6 +82,7 @@ export const HUD_BUTTON_ITEMS = [
   { id: 'pointerLock', i18nKey: 'play.pointer_lock', defaultVisible: true },
   { id: 'clipboard', i18nKey: 'play.sync_clipboard', defaultVisible: true },
   { id: 'fileTransfer', i18nKey: 'play.file_transfer', defaultVisible: true },
+  { id: 'resolution', i18nKey: 'play.resolution', defaultVisible: true },
   { id: 'scaleMode', i18nKey: 'play.hud_btn_scale_mode', defaultVisible: true },
   { id: 'renderer', i18nKey: 'play.hud_btn_renderer', defaultVisible: true },
   { id: 'muteAudio', i18nKey: 'play.mute_audio', defaultVisible: true },
@@ -214,6 +215,7 @@ const MOBILE_DEFAULT_VISIBLE_STATS = new Set(['fps', 'bitrate', 'rtt']);
 const MOBILE_DEFAULT_VISIBLE_BUTTONS = new Set([
   'fullscreen',
   'fileTransfer',
+  'resolution',
   'muteAudio',
   'touchMode',
   'softKeyboard',
@@ -289,6 +291,7 @@ export const HUD_PRESETS = [
           fullscreen: true,
           clipboard: true,
           fileTransfer: true,
+          resolution: true,
           scaleMode: true,
           muteAudio: true,
           disconnect: true,

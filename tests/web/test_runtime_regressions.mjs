@@ -1702,3 +1702,32 @@ test('normalizeHostDisplays and WebRtcStreamSession live display list control ch
   assert.match(playAppSrc, /onDisplaysChanged:/);
   assert.match(drawerSrc, /emit\('refresh-host-displays'\)/);
 });
+
+test('HUD live custom resolution and portrait split adaptation/no-lift wiring', () => {
+  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  const hudBarSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
+  const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayQuickSettingsDrawer.vue'), 'utf8');
+  const customizerSrc = fs.readFileSync(path.join(PLAY_DIR, 'HudCustomizerDrawer.vue'), 'utf8');
+
+  // 1. HUD free resolution setting button, popover, and live resize wiring
+  assert.ok(hudBarSrc.includes("btnId === 'resolution'"));
+  assert.ok(hudBarSrc.includes("activePopover === 'resolution'"));
+  assert.ok(hudBarSrc.includes('submitCustomResolution'));
+  assert.ok(hudBarSrc.includes('swapCustomResolution'));
+  assert.ok(hudBarSrc.includes("emit('apply-live-resolution'"));
+  assert.ok(drawerSrc.includes("emit('apply-live-resolution'"));
+  assert.match(drawerSrc, /resolution:\s*Monitor/);
+  assert.match(customizerSrc, /resolution:\s*Monitor/);
+  assert.ok(playAppSrc.includes('@apply-live-resolution="applyLiveResolution"'));
+  assert.ok(playAppSrc.includes('@fit-window-now="fitWindowNow"'));
+  assert.ok(playAppSrc.includes(':window-resolution="windowResolution"'));
+  assert.match(playAppSrc, /function applyLiveResolution\(/);
+
+  // 2. Portrait split suppresses keyboard lift
+  assert.match(playAppSrc, /portraitSplitActive:\s*isPortraitSplitActive\.value/);
+
+  // 3. Portrait split adapts windowResolution to top pane instead of reusing full portrait resolution
+  assert.match(playAppSrc, /portraitSplit:\s*isPortraitSplitViewport\.value/);
+  assert.match(playAppSrc, /measurePortraitSplitTopInset\(/);
+  assert.match(playAppSrc, /maybeResizeForCurrentWindow\(/);
+});

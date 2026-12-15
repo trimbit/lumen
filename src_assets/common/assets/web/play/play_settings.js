@@ -61,6 +61,13 @@ export const HIDPI_SCALE_OPTIONS = [
   { value: 2.0, label: '2.0×', preLabel: '2.0× (2× Retina)' },
 ];
 
+export const RESOLUTION_MIN_WIDTH = 640;
+export const RESOLUTION_MAX_WIDTH = 7680;
+export const RESOLUTION_MIN_HEIGHT = 360;
+export const RESOLUTION_MAX_HEIGHT = 4320;
+export const PORTRAIT_SPLIT_TOP_OFFSET_PX = 52;
+export const PORTRAIT_SPLIT_HEIGHT_RATIO = 0.58;
+
 export const RESOLUTION_PRESETS = [
   { value: '1280x720', label: '1280×720 (720p)' },
   { value: '1920x1080', label: '1920×1080 (1080p)' },
@@ -793,10 +800,59 @@ export function applyServerCapabilitiesToForm(form, serverConfig) {
   return form;
 }
 
-export function computeWindowResolution(width, height, dpr = 1.0) {
+export function sanitizeStreamResolution(width, height) {
+  const rawW = Number(width);
+  const rawH = Number(height);
+  if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+    return null;
+  }
+  const w = Math.max(RESOLUTION_MIN_WIDTH, Math.min(RESOLUTION_MAX_WIDTH, Math.round(rawW))) & ~1;
+  const h = Math.max(RESOLUTION_MIN_HEIGHT, Math.min(RESOLUTION_MAX_HEIGHT, Math.round(rawH))) & ~1;
+  return { width: w, height: h };
+}
+
+export function computeWindowResolution(
+  width,
+  height,
+  dpr = 1.0,
+  {
+    portraitSplit = false,
+    topInsetPx = PORTRAIT_SPLIT_TOP_OFFSET_PX,
+    splitHeightRatio = PORTRAIT_SPLIT_HEIGHT_RATIO,
+  } = {}
+) {
   const ratio = Number(dpr) || 1.0;
-  const w = Math.max(640, Math.round((Number(width) || 1920) * ratio)) & ~1;
-  const h = Math.max(360, Math.round((Number(height) || 1080) * ratio)) & ~1;
+  const cssW = Number(width) || 1920;
+  const rawCssH = Number(height) || 1080;
+  let cssH = rawCssH;
+  const isSplitPortrait = Boolean(portraitSplit) && cssW < rawCssH;
+  if (isSplitPortrait) {
+    const safeTopInset = Number.isFinite(Number(topInsetPx))
+      ? Math.max(0, Number(topInsetPx))
+      : PORTRAIT_SPLIT_TOP_OFFSET_PX;
+    const heightRatio =
+      Number.isFinite(Number(splitHeightRatio)) && Number(splitHeightRatio) > 0
+        ? Math.min(1, Number(splitHeightRatio))
+        : PORTRAIT_SPLIT_HEIGHT_RATIO;
+    const usableH = Math.max(180, rawCssH - safeTopInset);
+    cssH = Math.max(180, usableH * heightRatio);
+  }
+  let physW = cssW * ratio;
+  let physH = cssH * ratio;
+  if (isSplitPortrait && physW > 0 && physH > 0) {
+    const minScale = Math.max(RESOLUTION_MIN_WIDTH / physW, RESOLUTION_MIN_HEIGHT / physH);
+    if (minScale > 1) {
+      physW *= minScale;
+      physH *= minScale;
+    }
+    const maxScale = Math.min(RESOLUTION_MAX_WIDTH / physW, RESOLUTION_MAX_HEIGHT / physH);
+    if (maxScale < 1) {
+      physW *= maxScale;
+      physH *= maxScale;
+    }
+  }
+  const w = Math.max(RESOLUTION_MIN_WIDTH, Math.min(RESOLUTION_MAX_WIDTH, Math.round(physW))) & ~1;
+  const h = Math.max(RESOLUTION_MIN_HEIGHT, Math.min(RESOLUTION_MAX_HEIGHT, Math.round(physH))) & ~1;
   return { width: w, height: h };
 }
 
@@ -817,9 +873,7 @@ export function resolveStreamDimensions(form, windowResolution, activeResolution
     };
   }
   if (form.resolution === 'custom') {
-    const cw = Math.max(640, Math.min(7680, Math.round(Number(form.customWidth) || 1920))) & ~1;
-    const ch = Math.max(360, Math.min(4320, Math.round(Number(form.customHeight) || 1080))) & ~1;
-    return { width: cw, height: ch };
+    return sanitizeStreamResolution(form.customWidth || 1920, form.customHeight || 1080) || { width: 1920, height: 1080 };
   }
   const [w, h] = String(form.resolution || '').split('x').map((n) => parseInt(n, 10));
   return { width: w || 1920, height: h || 1080 };
@@ -990,6 +1044,7 @@ export function computeKeyboardLift({
   softKeyboardOpen,
   isStreaming,
   keyboardLiftEnabled,
+  portraitSplitActive = false,
   layoutHeight,
   visualViewportHeight,
   visualViewportTop = 0,
@@ -997,7 +1052,7 @@ export function computeKeyboardLift({
   anchorY,
   allowFallback = false,
 }) {
-  if (!softKeyboardOpen || !isStreaming) {
+  if (!softKeyboardOpen || !isStreaming || portraitSplitActive) {
     return { liftY: 0, needsFallbackTimer: false };
   }
   const hasVv = Number.isFinite(visualViewportHeight) && visualViewportHeight > 0;

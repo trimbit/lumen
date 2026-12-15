@@ -39,6 +39,7 @@ import {
   resolveHudAutoHideEdge,
   resolveHudPixelPosition,
   resolveStreamDimensions,
+  sanitizeStreamResolution,
   saveCustomScenePresets,
   saveHudPosition,
   savePlaySettings,
@@ -377,6 +378,82 @@ test('stats helpers, HUD clamping, viewport gesture, and keyboard lift math beha
   });
   assert.equal(lifted.needsFallbackTimer, false);
   assert.equal(lifted.liftY, -130);
+
+  // Portrait split mode must never lift the video when soft keyboard opens
+  assert.deepEqual(
+    computeKeyboardLift({
+      softKeyboardOpen: true,
+      isStreaming: true,
+      keyboardLiftEnabled: true,
+      portraitSplitActive: true,
+      layoutHeight: 844,
+      visualViewportHeight: 500,
+      visualViewportTop: 0,
+      baselineHeight: 844,
+      anchorY: 700,
+      allowFallback: false,
+    }),
+    { liftY: 0, needsFallbackTimer: false }
+  );
+  assert.deepEqual(
+    computeKeyboardLift({
+      softKeyboardOpen: true,
+      isStreaming: true,
+      keyboardLiftEnabled: true,
+      portraitSplitActive: true,
+      layoutHeight: 844,
+      visualViewportHeight: 844,
+      baselineHeight: 844,
+      anchorY: 700,
+      allowFallback: true,
+    }),
+    { liftY: 0, needsFallbackTimer: false }
+  );
+});
+
+test('sanitizeStreamResolution validates, clamps, and enforces even dimensions', () => {
+  assert.equal(sanitizeStreamResolution(0, 1080), null);
+  assert.equal(sanitizeStreamResolution('abc', 1080), null);
+  assert.equal(sanitizeStreamResolution(1920, -100), null);
+  assert.deepEqual(sanitizeStreamResolution(1921, 1081), { width: 1920, height: 1080 });
+  assert.deepEqual(sanitizeStreamResolution(300, 200), { width: 640, height: 360 });
+  assert.deepEqual(sanitizeStreamResolution(9999, 5000), { width: 7680, height: 4320 });
+});
+
+test('computeWindowResolution adapts to top pane in portrait split mode instead of full portrait height', () => {
+  // Full portrait baseline: 390x844 @3x -> 1170x2532
+  assert.deepEqual(computeWindowResolution(390, 844, 3, { portraitSplit: false }), {
+    width: 1170,
+    height: 2532,
+  });
+
+  // Portrait split default top inset (52px) & 58% top pane height -> (844 - 52) * 0.58 * 3 = 1378
+  const splitPhone = computeWindowResolution(390, 844, 3, { portraitSplit: true });
+  assert.deepEqual(splitPhone, { width: 1170, height: 1378 });
+  assert.ok(splitPhone.height < 2532, 'portrait split height must be smaller than full portrait height');
+
+  // Portrait split with notch/Dynamic Island safe-area top inset (e.g. 99px total paddingTop)
+  assert.deepEqual(computeWindowResolution(390, 844, 3, { portraitSplit: true, topInsetPx: 99 }), {
+    width: 1170,
+    height: 1296,
+  });
+
+  // Low-DPR portrait split preserves top-pane aspect ratio when scaling up to min width (640)
+  const lowDpr = computeWindowResolution(390, 844, 1, { portraitSplit: true });
+  assert.equal(lowDpr.width, 640);
+  assert.equal(lowDpr.height, 754);
+
+  // Portrait tablet adapts to landscape-like top pane
+  assert.deepEqual(computeWindowResolution(768, 1024, 2, { portraitSplit: true }), {
+    width: 1536,
+    height: 1128,
+  });
+
+  // Landscape viewport ignores portraitSplit flag and uses full window dimensions
+  assert.deepEqual(computeWindowResolution(844, 390, 3, { portraitSplit: true }), {
+    width: 2532,
+    height: 1170,
+  });
 });
 
 test('portraitSplitLayout defaults to false and normalizes strictly as boolean', () => {

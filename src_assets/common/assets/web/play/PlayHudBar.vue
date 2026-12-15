@@ -309,6 +309,19 @@
         </button>
 
         <button
+          v-else-if="btnId === 'resolution'"
+          type="button"
+          class="play-hud-btn play-hud-btn-caret"
+          :class="{ active: activePopover === 'resolution' }"
+          :aria-expanded="activePopover === 'resolution'"
+          @click.stop="togglePopover('resolution', $event.currentTarget)"
+          :title="hudResolutionLabel ? `${$t('play.resolution')}: ${hudResolutionLabel}` : $t('play.resolution')"
+        >
+          <Monitor :size="14" />
+          <ChevronDown :size="10" class="play-hud-inline-caret" />
+        </button>
+
+        <button
           v-else-if="btnId === 'scaleMode'"
           type="button"
           class="play-hud-btn play-hud-btn-text"
@@ -632,6 +645,14 @@
             <button
               type="button"
               class="play-pop-chip"
+              @click="activePopover = 'resolution'"
+            >
+              <Monitor :size="12" />
+              <span>{{ hudResolutionLabel || $t('play.resolution') }}</span>
+            </button>
+            <button
+              type="button"
+              class="play-pop-chip"
               :class="{ active: showPerfOverlay }"
               @click="emit('toggle-perf-overlay')"
             >
@@ -748,6 +769,84 @@
             </button>
           </div>
         </template>
+
+        <!-- 5. Resolution Picker & Custom WxH Mini-Popover -->
+        <template v-else-if="activePopover === 'resolution'">
+          <div class="play-pop-head">
+            <span class="play-pop-title">{{ $t('play.resolution') }}</span>
+            <span v-if="hudResolutionLabel" class="play-pop-val"><strong>{{ hudResolutionLabel }}</strong></span>
+          </div>
+          <div class="play-pop-chips play-pop-presets">
+            <button
+              v-for="preset in RESOLUTION_QUICK_PRESETS"
+              :key="preset.label"
+              type="button"
+              class="play-pop-chip play-pop-chip-compact"
+              :class="{
+                active:
+                  currentStreamResolution.width === preset.width &&
+                  currentStreamResolution.height === preset.height,
+              }"
+              @click="applyPresetResolution(preset.width, preset.height)"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+          <form class="play-pop-res-form" @submit.prevent="submitCustomResolution">
+            <input
+              type="number"
+              inputmode="numeric"
+              class="play-pop-res-input"
+              :min="RESOLUTION_MIN_WIDTH"
+              :max="RESOLUTION_MAX_WIDTH"
+              step="2"
+              :aria-label="$t('play.custom_width')"
+              :placeholder="$t('play.custom_width')"
+              v-model.number="customResWidth"
+            />
+            <span class="play-pop-res-sep">×</span>
+            <input
+              type="number"
+              inputmode="numeric"
+              class="play-pop-res-input"
+              :min="RESOLUTION_MIN_HEIGHT"
+              :max="RESOLUTION_MAX_HEIGHT"
+              step="2"
+              :aria-label="$t('play.custom_height')"
+              :placeholder="$t('play.custom_height')"
+              v-model.number="customResHeight"
+            />
+            <button
+              type="button"
+              class="play-pop-chip play-pop-chip-compact play-pop-res-swap"
+              :title="$t('play.swap_resolution')"
+              :aria-label="$t('play.swap_resolution')"
+              @click="swapCustomResolution"
+            >
+              <ArrowLeftRight :size="12" />
+            </button>
+            <button type="submit" class="play-pop-chip play-pop-chip-compact active play-pop-res-apply">
+              {{ $t('play.custom_apply_btn') }}
+            </button>
+          </form>
+          <div class="play-pop-chips play-pop-footer">
+            <button
+              type="button"
+              class="play-pop-chip play-pop-chip-compact"
+              @click="triggerFitWindowNow"
+            >
+              {{ $t('play.fit_window_now') }}<template v-if="windowResolution"> ({{ windowResolution.width }}×{{ windowResolution.height }})</template>
+            </button>
+            <button
+              type="button"
+              class="play-pop-chip play-pop-chip-compact"
+              :class="{ active: form.dynamicResize }"
+              @click="form.dynamicResize = !form.dynamicResize"
+            >
+              {{ $t('play.dynamic_resize') }}
+            </button>
+          </div>
+        </template>
       </div>
     </Transition>
 
@@ -805,6 +904,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n';
 import {
   Activity,
+  ArrowLeftRight,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -821,6 +921,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Monitor,
   MonitorPlay,
   Mouse,
   MousePointer2,
@@ -841,15 +942,26 @@ import {
   updateHudStatWidthState,
 } from './hud_config.js';
 import {
+  RESOLUTION_MAX_HEIGHT,
+  RESOLUTION_MAX_WIDTH,
+  RESOLUTION_MIN_HEIGHT,
+  RESOLUTION_MIN_WIDTH,
   clampHudRectPosition,
   computeNormalizedHudPosition,
   getViewportOrientation,
   resolveHudAutoHideEdge,
   resolveHudPixelPosition,
+  sanitizeStreamResolution,
   snapHudPositionToNearestEdge,
 } from './play_settings.js';
 
 const BITRATE_QUICK_PRESETS = [8, 15, 25, 40, 80];
+const RESOLUTION_QUICK_PRESETS = [
+  { label: '720p', width: 1280, height: 720 },
+  { label: '1080p', width: 1920, height: 1080 },
+  { label: '1440p', width: 2560, height: 1440 },
+  { label: '4K', width: 3840, height: 2160 },
+];
 const EDGE_HIDE_LEAVE_DELAY_MS = 550;
 const EDGE_HIDE_INITIAL_DELAY_MS = 1100;
 
@@ -887,6 +999,7 @@ const props = defineProps({
   hudCustomizerOpen: { type: Boolean, default: false },
   stickyMods: { type: Object, required: true },
   windowSize: { type: Object, required: true },
+  windowResolution: { type: Object, default: null },
   isCoarsePointer: { type: Boolean, default: undefined },
   safeArea: { type: Object, default: null },
 });
@@ -911,6 +1024,8 @@ const emit = defineEmits([
   'commit-live-bitrate',
   'toggle-live-abr',
   'toggle-live-adaptive-resolution',
+  'apply-live-resolution',
+  'fit-window-now',
   'toggle-touch-mode',
   'select-touch-mode',
   'toggle-hud-keys',
@@ -936,8 +1051,10 @@ const hudDragging = ref(false);
 const hudHovering = ref(false);
 const hudIdle = ref(false);
 const edgeRevealed = ref(false);
-const activePopover = ref(null); // null | 'audio' | 'stream' | 'touchMode' | 'customButtons'
+const activePopover = ref(null); // null | 'audio' | 'stream' | 'touchMode' | 'customButtons' | 'resolution'
 const popoverOffsetX = ref(0);
+const customResWidth = ref(1920);
+const customResHeight = ref(1080);
 const disconnectArmed = ref(false);
 const localToast = ref('');
 const pillScrollFade = reactive({ left: false, right: false });
@@ -988,6 +1105,55 @@ const hudStatReserves = computed(() =>
     liveBitrateMbps: props.liveBitrateMbps,
   })
 );
+
+const currentStreamResolution = computed(() => {
+  const w = props.stats?.videoWidth || props.negotiated?.width || props.form?.customWidth || 1920;
+  const h = props.stats?.videoHeight || props.negotiated?.height || props.form?.customHeight || 1080;
+  return { width: w, height: h };
+});
+
+function syncCustomResDraft() {
+  const cur = currentStreamResolution.value;
+  customResWidth.value = cur.width;
+  customResHeight.value = cur.height;
+}
+
+watch(activePopover, (kind) => {
+  if (kind === 'resolution') {
+    syncCustomResDraft();
+  }
+});
+
+function applyPresetResolution(width, height) {
+  wakeHudActivity();
+  customResWidth.value = width;
+  customResHeight.value = height;
+  emit('apply-live-resolution', { width, height });
+  closePopover();
+}
+
+function swapCustomResolution() {
+  wakeHudActivity();
+  const prevW = customResWidth.value;
+  customResWidth.value = customResHeight.value;
+  customResHeight.value = prevW;
+}
+
+function submitCustomResolution() {
+  wakeHudActivity();
+  const safe = sanitizeStreamResolution(customResWidth.value, customResHeight.value);
+  if (!safe) return;
+  customResWidth.value = safe.width;
+  customResHeight.value = safe.height;
+  emit('apply-live-resolution', safe);
+  closePopover();
+}
+
+function triggerFitWindowNow() {
+  wakeHudActivity();
+  emit('fit-window-now');
+  closePopover();
+}
 
 const hudResolutionLabel = computed(() => {
   const w = props.stats.videoWidth || props.negotiated?.width || 0;
@@ -2727,6 +2893,49 @@ watch(
 .play-pop-footer {
   padding-top: 4px;
   border-top: 1px solid var(--play-border-subtle);
+}
+
+.play-pop-res-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.play-pop-res-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-control);
+  color: var(--play-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.play-pop-res-input:focus {
+  border-color: var(--play-accent-border);
+}
+
+.play-pop-res-sep {
+  font-size: 11px;
+  color: var(--play-text-muted);
+  flex-shrink: 0;
+}
+
+.play-pop-res-swap {
+  padding: 3px 6px;
+  flex-shrink: 0;
+}
+
+.play-pop-res-apply {
+  flex-shrink: 0;
 }
 
 /* ---------- Toast, Warn, Perf Overlay, VKeys ---------- */
