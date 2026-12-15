@@ -29,7 +29,6 @@
           class="hc-preview-pill"
           :class="{
             'hc-preview-hover-opaque': config.hoverOpaque,
-            'hc-preview-no-blur': !config.backdropBlur,
           }"
           :style="previewStyle"
         >
@@ -775,12 +774,6 @@ defineExpose({
 
 .hc-preview-pill.hc-preview-hover-opaque:hover {
   opacity: 1;
-}
-
-.hc-preview-pill.hc-preview-no-blur {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: var(--play-surface-bar-solid);
 }
 
 .hc-preview-grip {

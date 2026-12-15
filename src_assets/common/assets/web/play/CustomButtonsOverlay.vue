@@ -319,7 +319,7 @@
 </template>
 
 <script setup>
-import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { Check, ChevronLeft, ChevronRight, EyeOff, Layers, Lock, Move, X } from 'lucide-vue-next';
 import './custom_buttons_ui.css';
 import CustomButtonsToolbar from './CustomButtonsToolbar.vue';
@@ -818,36 +818,6 @@ function initEditModeSession() {
     }
   }
 }
-
-watch(
-  () => props.editing,
-  (isEdit) => {
-    if (isEdit) {
-      initEditModeSession();
-    } else {
-      editOrientationOverride.value = null;
-      restoreInspectorFallbackIfUnused();
-      pendingInspectBtnId = null;
-      pendingOpenAction = null;
-      editSessionBaseline = null;
-      clearInspectorSession();
-      pendingControlUndoSnapshot = null;
-      openedViaQuickRightHold.value = false;
-      clearRightHold();
-      finishPanelDrag();
-      clearSelection();
-      profileManagerOpen.value = false;
-      paletteOpen.value = false;
-      inspectorOpen.value = false;
-      multiSelectMode.value = false;
-      transferModal.open = false;
-      dragState.value = null;
-      resizeState = null;
-      guideX.value = null;
-      guideY.value = null;
-    }
-  }
-);
 
 watch(
   () => props.isStreaming,
@@ -2199,11 +2169,13 @@ function onWindowPointerUp(e) {
   }
 }
 
-onMounted(() => {
+const isOverlayActive = computed(() => Boolean(props.visible || props.editing || activeSwitcher.value));
+let globalListenersAttached = false;
+
+function attachGlobalListeners() {
+  if (globalListenersAttached || typeof window === 'undefined') return;
+  globalListenersAttached = true;
   updateMeasuredViewport();
-  if (props.editing) {
-    initEditModeSession();
-  }
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
   window.addEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
@@ -2216,14 +2188,11 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', updateMeasuredViewport);
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
-});
+}
 
-onBeforeUnmount(() => {
-  clearFabLongPress();
-  clearRightHold();
-  clearSwitcherAutoCommit();
-  finishPanelDrag();
-  clearTimeout(suppressClickTimer);
+function detachGlobalListeners() {
+  if (!globalListenersAttached || typeof window === 'undefined') return;
+  globalListenersAttached = false;
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
   window.removeEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
@@ -2236,6 +2205,58 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', updateMeasuredViewport);
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
+}
+
+watch(
+  isOverlayActive,
+  (active) => {
+    if (active) {
+      attachGlobalListeners();
+    } else {
+      detachGlobalListeners();
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.editing,
+  (isEdit, wasEdit) => {
+    if (isEdit) {
+      initEditModeSession();
+    } else if (wasEdit) {
+      editOrientationOverride.value = null;
+      restoreInspectorFallbackIfUnused();
+      pendingInspectBtnId = null;
+      pendingOpenAction = null;
+      editSessionBaseline = null;
+      clearInspectorSession();
+      pendingControlUndoSnapshot = null;
+      openedViaQuickRightHold.value = false;
+      clearRightHold();
+      finishPanelDrag();
+      clearSelection();
+      profileManagerOpen.value = false;
+      paletteOpen.value = false;
+      inspectorOpen.value = false;
+      multiSelectMode.value = false;
+      transferModal.open = false;
+      dragState.value = null;
+      resizeState = null;
+      guideX.value = null;
+      guideY.value = null;
+    }
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  clearFabLongPress();
+  clearRightHold();
+  clearSwitcherAutoCommit();
+  finishPanelDrag();
+  clearTimeout(suppressClickTimer);
+  detachGlobalListeners();
   releaseAllVirtualInputs();
 });
 
@@ -2286,7 +2307,6 @@ defineExpose({
   position: fixed;
   inset: 0;
   z-index: var(--play-z-perf);
-  transform: translateZ(0);
   pointer-events: auto;
   touch-action: none;
   background-color: rgba(2, 6, 23, 0.22);
@@ -2321,7 +2341,7 @@ defineExpose({
 /* Individual Virtual Buttons */
 .cb-btn {
   position: fixed;
-  transform: translate3d(-50%, -50%, 0);
+  transform: translate(-50%, -50%);
   pointer-events: auto;
   touch-action: none;
   display: inline-flex;
@@ -2392,7 +2412,7 @@ defineExpose({
 
 /* Pressed / Toggled / Auto-Tap runtime feedback */
 .cb-btn-pressed {
-  transform: translate3d(-50%, -50%, 0) scale(0.93);
+  transform: translate(-50%, -50%) scale(0.93);
   background: rgba(59, 130, 246, 0.85) !important;
   border-color: rgba(191, 219, 254, 0.9) !important;
   color: #ffffff;
@@ -2522,7 +2542,7 @@ defineExpose({
 /* VoidLink-style Floating Collapse/Edit Ball */
 .cb-fab {
   position: fixed;
-  transform: translate3d(-50%, -50%, 0);
+  transform: translate(-50%, -50%);
   pointer-events: auto;
   touch-action: none;
   z-index: var(--play-z-fab);
@@ -2566,7 +2586,6 @@ defineExpose({
 /* Active Hold-Modifier Switcher Micro-Bar (Alt+Tab / ⌘Tab) */
 .cb-switcher-bar {
   position: fixed;
-  transform: translateZ(0);
   pointer-events: auto;
   touch-action: none;
   z-index: var(--play-z-floating);

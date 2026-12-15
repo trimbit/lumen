@@ -10,6 +10,11 @@ on:
         description: "Release tag (e.g. v0.1.0); defaults to git tag or v0.0.0-<sha>"
         required: false
         type: string
+      allow_adhoc:
+        description: "Allow ad-hoc signing fallback if LUMEN_MACOS_CODESIGN_P12_B64 is unset (workflow_dispatch only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -88,8 +93,8 @@ jobs:
             -d "${APP}/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
 
-          # Verify zero remaining /opt/homebrew/ dynamic library references
-          for bin in "${APP}/Contents/MacOS/sunshine" "${APP}/Contents/MacOS/vd_helper" "${APP}/Contents/Frameworks/"*.dylib; do
+          # Verify zero remaining /opt/homebrew/ dynamic library references across all bundled executables and dylibs
+          for bin in "${APP}/Contents/MacOS/"* "${APP}/Contents/Frameworks/"*.dylib; do
             [[ -f "$bin" ]] || continue
             if otool -L "$bin" | grep -q "/opt/homebrew/"; then
               echo "ERROR: Unbundled Homebrew dependency found in $bin:" >&2
@@ -98,26 +103,63 @@ jobs:
             fi
           done
 
-      - name: Sign Lumen.app (pinned certificate or ad-hoc fallback)
+      - name: Sign Lumen.app (pinned certificate or explicit ad-hoc fallback)
         id: sign
         env:
           LUMEN_MACOS_CODESIGN_P12_B64: ${{ secrets.LUMEN_MACOS_CODESIGN_P12_B64 }}
           LUMEN_MACOS_CODESIGN_PASS: ${{ secrets.LUMEN_MACOS_CODESIGN_PASS }}
           LUMEN_MACOS_CODESIGN_IDENTITY: ${{ secrets.LUMEN_MACOS_CODESIGN_IDENTITY }}
+          ALLOW_ADHOC: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_adhoc == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           APP="dist/stage/Lumen.app"
+          BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "${APP}/Contents/Info.plist")"
+          MAIN_EXEC="$(plutil -extract CFBundleExecutable raw "${APP}/Contents/Info.plist")"
           SIGN_IDENTITY="-"
           SIGNING_MODE="adhoc"
           SIGN_EXTRA_ARGS=()
           KEYCHAIN_PATH="${RUNNER_TEMP}/lumen-codesign.keychain-db"
           P12_PATH="${RUNNER_TEMP}/lumen-codesign.p12"
 
+          select_identity_line() {
+            local lines="$1"
+            local wanted="$2"
+            [[ -n "${lines}" ]] || return 0
+            local exact=""
+            local partial=""
+            local partial_count=0
+            local wanted_lc
+            wanted_lc="$(printf '%s' "${wanted}" | tr '[:upper:]' '[:lower:]')"
+            while IFS= read -r line; do
+              [[ -n "${line}" ]] || continue
+              local sha sha_lc subject
+              sha="$(printf '%s\n' "${line}" | awk '{ print $2 }')"
+              sha_lc="$(printf '%s' "${sha}" | tr '[:upper:]' '[:lower:]')"
+              subject="$(printf '%s\n' "${line}" | sed -E 's/^[^"]*"([^"]+)".*/\1/')"
+              if [[ "${sha_lc}" == "${wanted_lc}" || "${subject}" == "${wanted}" ]]; then
+                exact="${line}"
+                break
+              fi
+              if [[ "${line}" == *"${wanted}"* ]]; then
+                partial="${line}"
+                partial_count=$((partial_count + 1))
+              fi
+            done <<< "${lines}"
+            if [[ -n "${exact}" ]]; then
+              printf '%s\n' "${exact}"
+            elif [[ "${partial_count}" -eq 1 ]]; then
+              printf '%s\n' "${partial}"
+            elif [[ "${partial_count}" -gt 1 ]]; then
+              echo "ERROR: LUMEN_MACOS_CODESIGN_IDENTITY (${wanted}) matched ${partial_count} certificates; specify the exact SHA-1 fingerprint or full subject name." >&2
+              return 2
+            fi
+          }
+
           if [[ -n "${LUMEN_MACOS_CODESIGN_P12_B64}" ]]; then
             KEYCHAIN_PASS="$(openssl rand -hex 24)"
             printf '%s' "${LUMEN_MACOS_CODESIGN_P12_B64}" | base64 --decode > "${P12_PATH}"
             security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
-            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 3600 "${KEYCHAIN_PATH}"
             security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
             security import "${P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${LUMEN_MACOS_CODESIGN_PASS}" \
               -T /usr/bin/codesign -T /usr/bin/security
@@ -132,51 +174,82 @@ jobs:
             done < <(security list-keychains -d user)
             security list-keychains -d user -s "${KEYCHAIN_PATH}" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
 
-            # Prefer a valid trusted identity first, then fall back to a pinned self-signed code-signing cert.
-            VALID_LINE="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk '/1\)/ { print; exit }')"
-            ANY_LINE="$(security find-identity -p codesigning "${KEYCHAIN_PATH}" | awk '/1\)/ { print; exit }')"
-            ID_LINE="${VALID_LINE:-${ANY_LINE}}"
+            # Query all valid and untrusted/self-signed code-signing identities without assuming index "1)".
+            VALID_IDENTITIES="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep -E '^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"' || true)"
+            ALL_IDENTITIES="$(security find-identity -p codesigning "${KEYCHAIN_PATH}" | grep -E '^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"' || true)"
+            SELECTED_LINE=""
 
             if [[ -n "${LUMEN_MACOS_CODESIGN_IDENTITY}" ]]; then
-              SIGN_IDENTITY="${LUMEN_MACOS_CODESIGN_IDENTITY}"
+              SELECTED_LINE="$(select_identity_line "${VALID_IDENTITIES}" "${LUMEN_MACOS_CODESIGN_IDENTITY}")"
+              if [[ -z "${SELECTED_LINE}" ]]; then
+                SELECTED_LINE="$(select_identity_line "${ALL_IDENTITIES}" "${LUMEN_MACOS_CODESIGN_IDENTITY}")"
+              fi
+              if [[ -z "${SELECTED_LINE}" ]]; then
+                echo "ERROR: LUMEN_MACOS_CODESIGN_IDENTITY (${LUMEN_MACOS_CODESIGN_IDENTITY}) was not found in the imported certificate." >&2
+                exit 1
+              fi
             else
-              SIGN_IDENTITY="$(printf '%s\n' "${ID_LINE}" | awk '{ print $2 }')"
+              CANDIDATES="${VALID_IDENTITIES:-${ALL_IDENTITIES}}"
+              if [[ -z "${CANDIDATES}" ]]; then
+                echo "ERROR: LUMEN_MACOS_CODESIGN_P12_B64 was provided, but no code-signing identity was found in the imported certificate." >&2
+                exit 1
+              fi
+              CANDIDATE_COUNT="$(printf '%s\n' "${CANDIDATES}" | wc -l | tr -d ' ')"
+              if [[ "${CANDIDATE_COUNT}" -eq 1 ]]; then
+                SELECTED_LINE="${CANDIDATES}"
+              else
+                DEV_ID_LINES="$(printf '%s\n' "${CANDIDATES}" | grep -F '"Developer ID Application:' || true)"
+                DEV_ID_COUNT="$([[ -n "${DEV_ID_LINES}" ]] && printf '%s\n' "${DEV_ID_LINES}" | wc -l | tr -d ' ' || echo 0)"
+                if [[ "${DEV_ID_COUNT}" -eq 1 ]]; then
+                  SELECTED_LINE="${DEV_ID_LINES}"
+                else
+                  echo "ERROR: Multiple code-signing identities (${CANDIDATE_COUNT}) found in imported certificate; set LUMEN_MACOS_CODESIGN_IDENTITY explicitly." >&2
+                  exit 1
+                fi
+              fi
             fi
 
-            if [[ -z "${SIGN_IDENTITY}" ]]; then
-              echo "ERROR: LUMEN_MACOS_CODESIGN_P12_B64 was provided, but no code-signing identity was found in the imported certificate." >&2
+            SIGN_IDENTITY="$(printf '%s\n' "${SELECTED_LINE}" | awk '{ print $2 }')"
+            CERT_SUBJECT="$(printf '%s\n' "${SELECTED_LINE}" | sed -E 's/^[^"]*"([^"]+)".*/\1/')"
+
+            if [[ -z "${SIGN_IDENTITY}" || -z "${CERT_SUBJECT}" ]]; then
+              echo "ERROR: Failed to resolve signing identity and subject from imported certificate." >&2
               exit 1
             fi
 
-            if [[ "${ID_LINE}" == *"Developer ID Application:"* || "${SIGN_IDENTITY}" == *"Developer ID Application:"* ]]; then
+            if [[ "${CERT_SUBJECT}" == "Developer ID Application:"* ]]; then
               SIGN_EXTRA_ARGS=(--options runtime --timestamp)
-              echo "Signing Lumen.app with Developer ID certificate (${SIGN_IDENTITY})."
+              echo "Signing Lumen.app with Developer ID certificate (${CERT_SUBJECT})."
             else
               SIGN_EXTRA_ARGS=(--timestamp=none)
-              echo "Signing Lumen.app with pinned self-signed certificate (${SIGN_IDENTITY})."
+              echo "Signing Lumen.app with pinned self-signed certificate (${CERT_SUBJECT})."
             fi
             SIGNING_MODE="pinned"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${ALLOW_ADHOC}" == "true" ]]; then
+            echo "LUMEN_MACOS_CODESIGN_P12_B64 not configured; falling back to ad-hoc code signing (workflow_dispatch allow_adhoc=true)."
           else
-            echo "LUMEN_MACOS_CODESIGN_P12_B64 not configured; falling back to ad-hoc code signing."
+            echo "ERROR: LUMEN_MACOS_CODESIGN_P12_B64 is required for release builds. Configure the signing secret or trigger workflow_dispatch with allow_adhoc=true." >&2
+            exit 1
           fi
 
-          # Sign inside-out: Frameworks dylibs -> helper binaries -> main app bundle
+          # Sign inside-out: Frameworks dylibs -> helper executables -> main executable -> app bundle
           for dylib in "${APP}/Contents/Frameworks/"*.dylib; do
             [[ -f "$dylib" ]] || continue
             codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "$dylib"
           done
-          for helper in "${APP}/Contents/MacOS/vd_helper" "${APP}/Contents/MacOS/get_display_origin"; do
-            [[ -f "$helper" ]] || continue
-            codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "$helper"
+          for bin in "${APP}/Contents/MacOS/"*; do
+            [[ -f "$bin" ]] || continue
+            [[ "$(basename "$bin")" == "${MAIN_EXEC}" ]] && continue
+            codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "$bin"
           done
-          codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "${APP}/Contents/MacOS/sunshine"
+          codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "${APP}/Contents/MacOS/${MAIN_EXEC}"
           codesign --force --sign "${SIGN_IDENTITY}" ${SIGN_EXTRA_ARGS[@]+"${SIGN_EXTRA_ARGS[@]}"} "${APP}"
           codesign --verify --deep --strict --verbose=2 "${APP}"
 
           if [[ "${SIGNING_MODE}" == "pinned" ]]; then
             DR_OUT="$(codesign -d -r - "${APP}" 2>&1)"
             echo "${DR_OUT}"
-            if ! printf '%s\n' "${DR_OUT}" | grep -Fq 'identifier "io.github.trimbit.lumen"' || \
+            if ! printf '%s\n' "${DR_OUT}" | grep -Fq "identifier \"${BUNDLE_ID}\"" || \
                ! printf '%s\n' "${DR_OUT}" | grep -Eq 'certificate (root|leaf)|anchor apple generic' || \
                printf '%s\n' "${DR_OUT}" | grep -Fq 'cdhash '; then
               echo "ERROR: Pinned signing produced an unexpected Designated Requirement (TCC permissions would not persist across upgrades)." >&2
@@ -250,7 +323,7 @@ jobs:
           3. Launch \`/Applications/Lumen.app\` and open the Web UI at \`https://localhost:47990\`.
           4. Grant macOS permissions in **System Settings → Privacy & Security**: Screen Recording, Accessibility, System Audio Recording, and Microphone.
 
-          > **Tip:** To preserve macOS TCC permissions across future upgrades (or to build from source with a persistent self-signed certificate), see the [README](https://github.com/trimbit/lumen#4-persistent-code-signing--launchagent-optional).
+          > **Tip:** To preserve macOS TCC permissions across future upgrades (or to build from source with a persistent self-signed certificate), see the [README](https://github.com/${GITHUB_REPOSITORY}#4-persistent-code-signing--launchagent-optional).
 
           ### Verification
           Verify download integrity with \`SHA256SUMS.txt\`:

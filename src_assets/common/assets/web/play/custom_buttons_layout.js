@@ -654,11 +654,11 @@ export function computeButtonStyle(
     suppressBuriedButtons,
   });
   if (kbMode === 'lift') {
-    style.transform = `translate3d(-50%, calc(-50% + ${keyboardLiftY}px), 0)`;
+    style.transform = `translate(-50%, calc(-50% + ${keyboardLiftY}px))`;
   } else if (kbMode === 'suppress') {
     style.opacity = 0;
     style.pointerEvents = 'none';
-    style.transform = 'translate3d(-50%, -50%, 0) scale(0.92)';
+    style.transform = 'translate(-50%, -50%) scale(0.92)';
   }
   return style;
 }
@@ -852,7 +852,7 @@ export function computePanelInlineStyle(pos) {
     top: `${pos.y}px`,
     right: 'auto',
     bottom: 'auto',
-    transform: 'translate3d(0, 0, 0)',
+    transform: 'none',
   };
 }
 

@@ -133,9 +133,25 @@ test('resolveAccentHex and buildPlayThemeVars guard against NaN and invalid CSS 
   assert.equal(dirtyVars['--play-surface-drawer'], 'rgba(18, 18, 22, 0.82)');
   assert.equal(dirtyVars['--play-blur-drawer'], 'blur(16px) saturate(155%)');
 
-  const noBlurVars = buildPlayThemeVars({ backdropBlur: false, panelBlur: 20 });
+  const noBlurVars = buildPlayThemeVars({ backdropBlur: false, panelBlur: 20, panelOpacity: 0.82 });
+  const blurVars = buildPlayThemeVars({ backdropBlur: true, panelBlur: 20, panelOpacity: 0.82 });
   assert.equal(noBlurVars['--play-blur-drawer'], 'none');
+  assert.equal(noBlurVars['--play-blur-panel'], 'none');
+  assert.equal(noBlurVars['--play-blur-bar'], 'none');
   assert.equal(noBlurVars['--play-blur-subtle'], 'none');
+  const parseAlpha = (rgba) => Number(rgba.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/)?.[1]);
+  assert.ok(
+    parseAlpha(noBlurVars['--play-surface-drawer']) > parseAlpha(blurVars['--play-surface-drawer']),
+    'backdropBlur=false must boost --play-surface-drawer alpha'
+  );
+  assert.ok(
+    parseAlpha(noBlurVars['--play-surface-panel']) > parseAlpha(blurVars['--play-surface-panel']),
+    'backdropBlur=false must boost --play-surface-panel alpha'
+  );
+  assert.ok(
+    parseAlpha(noBlurVars['--play-surface-bar']) > parseAlpha(blurVars['--play-surface-bar']),
+    'backdropBlur=false must boost --play-surface-bar alpha'
+  );
 
   const lightAccentVars = buildPlayThemeVars({ accentTheme: 'mono' });
   assert.equal(lightAccentVars['--play-accent-fg'], '#111216');

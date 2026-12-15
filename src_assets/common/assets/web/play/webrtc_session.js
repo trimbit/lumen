@@ -17,6 +17,7 @@ const ICE_GATHER_RELAY_SETTLE_MS = 150;
 const STATS_INTERVAL_ACTIVE_MS = 1000;
 const STATS_INTERVAL_IDLE_MS = 5000;
 const STATS_TELEMETRY_IDLE_MS = 5000;
+const STATS_TELEMETRY_JITTER_TOLERANCE_MS = 250;
 const JITTER_CLEAN_HOLD_MS = 3000;
 
 export function resolveStatsPollingIntervalMs({
@@ -541,6 +542,7 @@ export class WebRtcStreamSession {
     this.statsIntervalMs = STATS_INTERVAL_ACTIVE_MS;
     this.statsUiVisible = true;
     this.statsAbrActive = false;
+    this.jitterMode = 'ultra';
     this._sentInitialStats = false;
     this._lastTelemetrySentMs = 0;
     this._videoResizeObserver = null;
@@ -581,14 +583,8 @@ export class WebRtcStreamSession {
     syncRect();
     if (typeof ResizeObserver === 'function') {
       try {
-        this._videoResizeObserver = new ResizeObserver((entries) => {
-          const entry = entries[entries.length - 1];
-          const cr = entry?.contentRect;
-          if (cr) {
-            this._cachedVideoRect = { width: cr.width || 0, height: cr.height || 0 };
-          } else {
-            syncRect();
-          }
+        this._videoResizeObserver = new ResizeObserver(() => {
+          syncRect();
         });
         this._videoResizeObserver.observe(videoEl);
       } catch (_) {
@@ -715,25 +711,19 @@ export class WebRtcStreamSession {
 
     pc.ontrack = (event) => {
       if (!this.remoteStream) return;
-      if (event.track?.kind === 'video' && event.receiver) {
+      const track = event.track;
+      if (track?.kind === 'video' && event.receiver) {
         const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
         this._applyVideoJitterBufferTarget(event.receiver, initTarget);
       }
-      if (event.track?.kind === 'audio') {
-        this.remoteAudioTrack = event.track;
-        if (!this.audioMuted) {
-          const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
-          if (!existing) {
-            this.remoteStream.addTrack(event.track);
-          }
-        }
-      } else if (event.track) {
-        const existing = this.remoteStream.getTracks().some((t) => t.id === event.track.id);
-        if (!existing) {
-          this.remoteStream.addTrack(event.track);
-        }
+      if (track?.kind === 'audio') {
+        this.remoteAudioTrack = track;
       }
-      if (this.videoEl && (event.track?.kind === 'video' || this.videoEl.paused)) {
+      const shouldAttachTrack = Boolean(track) && (track.kind !== 'audio' || !this.audioMuted);
+      if (shouldAttachTrack && !this.remoteStream.getTracks().some((t) => t.id === track.id)) {
+        this.remoteStream.addTrack(track);
+      }
+      if (this.videoEl && (track?.kind === 'video' || this.videoEl.paused)) {
         this.ensureVideoPlayback();
       }
     };
@@ -1346,12 +1336,27 @@ export class WebRtcStreamSession {
     return 'healthy';
   }
 
-  setStatsPollingMode({ uiVisible, abrActive } = {}) {
+  setJitterMode(mode) {
+    const normalized = mode === 'balanced' ? 'balanced' : 'ultra';
+    this.setStatsPollingMode({ jitterMode: normalized });
+  }
+
+  setStatsPollingMode({ uiVisible, abrActive, jitterMode } = {}) {
     if (typeof uiVisible === 'boolean') {
       this.statsUiVisible = uiVisible;
     }
     if (typeof abrActive === 'boolean') {
       this.statsAbrActive = abrActive;
+    }
+    if (jitterMode === 'ultra' || jitterMode === 'balanced') {
+      if (this.jitterMode !== jitterMode) {
+        this.jitterMode = jitterMode;
+        this.cleanSinceMs = null;
+        const videoReceiver = this.pc?.getReceivers?.().find((r) => r.track?.kind === 'video');
+        if (videoReceiver) {
+          this._applyVideoJitterBufferTarget(videoReceiver, jitterMode === 'balanced' ? 20 : 0);
+        }
+      }
     }
     const nextMs = resolveStatsPollingIntervalMs({
       uiVisible: this.statsUiVisible,
@@ -1569,7 +1574,8 @@ export class WebRtcStreamSession {
       if (
         this.statsAbrActive ||
         this._lastTelemetrySentMs === 0 ||
-        now - this._lastTelemetrySentMs >= STATS_TELEMETRY_IDLE_MS
+        this.statsIntervalMs >= STATS_TELEMETRY_IDLE_MS ||
+        now - this._lastTelemetrySentMs >= STATS_TELEMETRY_IDLE_MS - STATS_TELEMETRY_JITTER_TOLERANCE_MS
       ) {
         this._lastTelemetrySentMs = now;
         this.sendControlJson({ type: 'stats', ...summary });
@@ -1615,9 +1621,6 @@ export class WebRtcStreamSession {
     if (!pc) return;
     const videoReceiver = pc.getReceivers().find((r) => r.track?.kind === 'video');
     if (!videoReceiver) return;
-    const hasJbTarget = 'jitterBufferTarget' in videoReceiver;
-    const hasPlayoutHint = 'playoutDelayHint' in videoReceiver;
-    if (!hasJbTarget && !hasPlayoutHint) return;
 
     const { targetMs, nextCleanSinceMs, nextBaselineRttMs } = resolveJitterBufferTarget({
       jitterMode: this.jitterMode,

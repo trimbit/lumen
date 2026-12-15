@@ -243,7 +243,7 @@ watch(
   position: fixed;
   top: 50%;
   left: 50%;
-  transform: translate3d(-50%, -50%, 0);
+  transform: translate(-50%, -50%);
   width: min(440px, calc(100vw - 20px));
   max-height: min(520px, calc(100vh - 120px));
   display: flex;

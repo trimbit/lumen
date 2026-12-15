@@ -35,6 +35,9 @@ jobs:
       - name: Run Python script unit tests
         run: python3 -B -m unittest tests/scripts/test_sync_lumen_shared.py
 
+      - name: Verify shared module lockfile (Mac-only)
+        run: python3 -B scripts/sync_lumen_shared.py --check-mac-only
+
       - name: Build Lumen (C++, Web UI, and tests)
         run: ./scripts/build.sh
 

@@ -65,6 +65,7 @@
           'play-viewport-active': isViewportTransformActive,
         }"
         :style="viewportStyle"
+        @transitionend="onViewportTransitionEnd"
       >
         <video
           ref="videoRef"
@@ -81,8 +82,31 @@
         ></canvas>
       </div>
 
+      <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
+      <input
+        ref="softKeyboardRef"
+        type="text"
+        class="play-soft-kb-proxy"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        inputmode="text"
+        aria-hidden="true"
+        tabindex="-1"
+        @focus="onSoftKbFocus"
+        @blur="onSoftKbBlur"
+        @compositionstart="onSoftKbCompositionStart"
+        @compositionend="onSoftKbCompositionEnd"
+        @input="onSoftKbInput"
+        @keydown="onSoftKbKeyDown"
+      />
+    </div>
+
+    <!-- Single top-level overlay stacking root above hardware <video> (.play-viewport z-index: 0) -->
+    <div class="play-overlay-root">
       <!-- Subtle fingertip feedback ripples for iOS native touch mode -->
-      <div v-if="touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">
+      <div v-if="isStreaming && touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">
         <span
           v-for="r in touchRipples"
           :key="r.id"
@@ -225,26 +249,6 @@
         @disconnect-all="disconnectAllSessions"
       />
 
-      <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
-      <input
-        ref="softKeyboardRef"
-        type="text"
-        class="play-soft-kb-proxy"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
-        inputmode="text"
-        aria-hidden="true"
-        tabindex="-1"
-        @focus="onSoftKbFocus"
-        @blur="onSoftKbBlur"
-        @compositionstart="onSoftKbCompositionStart"
-        @compositionend="onSoftKbCompositionEnd"
-        @input="onSoftKbInput"
-        @keydown="onSoftKbKeyDown"
-      />
-
       <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
       <CustomButtonsOverlay
         v-if="isStreaming"
@@ -265,6 +269,7 @@
 
       <!-- Reconnect & Drag-and-Drop Overlays -->
       <PlayStatusOverlays
+        v-if="isStreaming"
         ref="statusOverlaysRef"
         :connection-lost="connectionLost"
         :reconnecting="reconnecting"
@@ -279,36 +284,36 @@
         @dismiss-file-offer="dismissClipboardFileOffer"
         @mute-file-offers="muteClipboardFileOffers"
       />
-    </div>
 
-    <!-- Shared File Transfer Drawer (available before and during streaming) -->
-    <FileTransferDrawer
-      ref="fileDrawerRef"
-      :open="fileDrawerOpen"
-      :streaming="isStreaming"
-      @close="closeFileDrawer"
-      @toast="showHudToast"
-      @queue-change="activeFileUploads = $event"
-      @default-dir-change="fileDefaultDirLabel = $event"
-    />
+      <!-- Shared File Transfer Drawer (available before and during streaming) -->
+      <FileTransferDrawer
+        ref="fileDrawerRef"
+        :open="fileDrawerOpen"
+        :streaming="isStreaming"
+        @close="closeFileDrawer"
+        @toast="showHudToast"
+        @queue-change="activeFileUploads = $event"
+        @default-dir-change="fileDefaultDirLabel = $event"
+      />
 
-    <!-- Shared HUD Toolbar Customizer Drawer (available before and during streaming) -->
-    <HudCustomizerDrawer
-      ref="hudCustomizerRef"
-      :open="hudCustomizerOpen"
-      :streaming="isStreaming"
-      :config="hudConfig"
-      :hud-state="hudState"
-      :has-custom-pos="hudPos.custom"
-      @close="closeHudCustomizer"
-      @set-hud-state="setHudState"
-      @reset-position="resetHudPosition"
-      @reset-defaults="resetHudConfig"
-    />
+      <!-- Shared HUD Toolbar Customizer Drawer (available before and during streaming) -->
+      <HudCustomizerDrawer
+        ref="hudCustomizerRef"
+        :open="hudCustomizerOpen"
+        :streaming="isStreaming"
+        :config="hudConfig"
+        :hud-state="hudState"
+        :has-custom-pos="hudPos.custom"
+        @close="closeHudCustomizer"
+        @set-hud-state="setHudState"
+        @reset-position="resetHudPosition"
+        @reset-defaults="resetHudConfig"
+      />
 
-    <!-- Pre-connect shared toast (in-stream toasts render anchored to the movable HUD) -->
-    <div v-if="!isStreaming && hudToast" class="play-global-toast" role="status" aria-live="polite">
-      {{ hudToast }}
+      <!-- Pre-connect shared toast (in-stream toasts render anchored to the movable HUD) -->
+      <div v-if="!isStreaming && hudToast" class="play-global-toast" role="status" aria-live="polite">
+        {{ hudToast }}
+      </div>
     </div>
   </div>
 </template>
@@ -736,12 +741,43 @@ const videoStyle = computed(() => {
   };
 });
 
+const VIEWPORT_RESET_FALLBACK_MS = 280;
+
+const viewportTransform = computed(() => {
+  const tx = Math.round(viewport.panX * 10) / 10;
+  const ty = Math.round((viewport.panY + keyboardLiftY.value) * 10) / 10;
+  const sc = Math.round(viewport.scale * 1000) / 1000;
+  const hasOffset = tx !== 0 || ty !== 0 || Math.abs(sc - 1) >= 0.005;
+  return { tx, ty, sc, hasOffset };
+});
+
 const isViewportTransformActive = computed(
-  () =>
-    isPinchingViewport.value ||
-    Math.abs(viewport.scale - 1) >= 0.005 ||
-    Math.abs(viewport.panX) >= 0.1 ||
-    Math.abs(viewport.panY + keyboardLiftY.value) >= 0.1
+  () => isPinchingViewport.value || viewportTransform.value.hasOffset
+);
+
+function finishViewportReset() {
+  clearTimeout(viewportResetTimer);
+  viewportResetTimer = null;
+  isViewportResetting.value = false;
+}
+
+function onViewportTransitionEnd(e) {
+  if (e.target === e.currentTarget && e.propertyName === 'transform' && isViewportResetting.value) {
+    finishViewportReset();
+  }
+}
+
+watch(
+  () => viewportTransform.value.hasOffset,
+  (active, wasActive) => {
+    if (wasActive && !active && !isPinchingViewport.value && isStreaming.value && !connectionLost.value) {
+      isViewportResetting.value = true;
+      clearTimeout(viewportResetTimer);
+      viewportResetTimer = setTimeout(finishViewportReset, VIEWPORT_RESET_FALLBACK_MS);
+    } else if (active && isViewportResetting.value) {
+      finishViewportReset();
+    }
+  }
 );
 
 const isStatsUiVisible = computed(
@@ -755,19 +791,17 @@ const isStatsAbrActive = computed(() => Boolean(form.enableAbr || form.enableAda
 
 watch(
   [isStatsUiVisible, isStatsAbrActive, () => form.jitterMode],
-  ([uiVisible, abrActive]) => {
+  ([uiVisible, abrActive, jitterMode]) => {
     if (session && !session.closed) {
-      session.setStatsPollingMode({ uiVisible, abrActive });
+      session.setStatsPollingMode({ uiVisible, abrActive, jitterMode });
     }
   },
   { immediate: true }
 );
 
 const viewportStyle = computed(() => {
-  const tx = Math.round(viewport.panX * 10) / 10;
-  const ty = Math.round((viewport.panY + keyboardLiftY.value) * 10) / 10;
-  const sc = Math.round(viewport.scale * 1000) / 1000;
-  if (tx === 0 && ty === 0 && Math.abs(sc - 1) < 0.005) {
+  const { tx, ty, sc, hasOffset } = viewportTransform.value;
+  if (!hasOffset) {
     return {};
   }
   return {
@@ -1188,15 +1222,20 @@ watch(
   }
 );
 
+function applyAudioMute(muted) {
+  const nextMuted = Boolean(muted);
+  if (session) {
+    session.setAudioMuted(nextMuted);
+  } else if (videoRef.value) {
+    videoRef.value.muted = nextMuted;
+  }
+}
+
 function onWindowFocus() {
   isWindowFocused.value = true;
   clipboardController.onFocusSync();
   if (isStreaming.value && form.muteOnFocusLoss) {
-    if (session) {
-      session.setAudioMuted(Boolean(form.muteAudio));
-    } else if (videoRef.value) {
-      videoRef.value.muted = Boolean(form.muteAudio);
-    }
+    applyAudioMute(form.muteAudio);
   }
   if (isStreaming.value && form.keepAwake && !wakeLockSentinel) {
     acquireWakeLock();
@@ -1208,11 +1247,7 @@ function onWindowBlur() {
   isWindowFocused.value = false;
   clipboardController.cancelPendingPaste();
   if (isStreaming.value && form.muteOnFocusLoss) {
-    if (session) {
-      session.setAudioMuted(true);
-    } else if (videoRef.value) {
-      videoRef.value.muted = true;
-    }
+    applyAudioMute(true);
   }
   syncBackgroundFpsCap();
 }
@@ -1415,6 +1450,7 @@ async function startStream(opts = {}) {
         newSession.setStatsPollingMode({
           uiVisible: isStatsUiVisible.value,
           abrActive: isStatsAbrActive.value,
+          jitterMode: form.jitterMode,
         });
       }
     },
@@ -1660,11 +1696,7 @@ function toggleRenderer() {
 
 function toggleAudioMute() {
   form.muteAudio = !form.muteAudio;
-  if (session) {
-    session.setAudioMuted(form.muteAudio);
-  } else if (videoRef.value) {
-    videoRef.value.muted = form.muteAudio;
-  }
+  applyAudioMute(form.muteAudio);
   showHudToast(form.muteAudio ? 'Audio Muted' : 'Audio Unmuted');
 }
 
@@ -1673,11 +1705,7 @@ function onVolumeChange() {
     videoRef.value.volume = Math.max(0, Math.min(1, Number(form.volume) / 100));
     if (form.volume > 0 && form.muteAudio) {
       form.muteAudio = false;
-      if (session) {
-        session.setAudioMuted(false);
-      } else {
-        videoRef.value.muted = false;
-      }
+      applyAudioMute(false);
     }
   }
 }
@@ -2080,14 +2108,6 @@ function handleViewportGesture(gesture) {
 }
 
 function resetViewportZoom() {
-  if (isViewportTransformActive.value) {
-    isViewportResetting.value = true;
-    clearTimeout(viewportResetTimer);
-    viewportResetTimer = setTimeout(() => {
-      isViewportResetting.value = false;
-      viewportResetTimer = null;
-    }, 240);
-  }
   viewport.scale = 1;
   viewport.panX = 0;
   viewport.panY = 0;
@@ -2347,13 +2367,12 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
     connectionLost.value = true;
   }
   hudKeysOpen.value = false;
+  hudEdgeHidden.value = false;
   softKeyboardOpen.value = false;
   softKeyboardRef.value?.blur();
   clearTimeout(kbFallbackTimer);
   clearTimeout(pinchResetTimer);
-  clearTimeout(viewportResetTimer);
-  viewportResetTimer = null;
-  isViewportResetting.value = false;
+  finishViewportReset();
   keyboardLiftY.value = 0;
   viewport.scale = 1;
   viewport.panX = 0;
@@ -2673,6 +2692,7 @@ onBeforeUnmount(() => {
 .play-stage {
   position: fixed;
   inset: 0;
+  z-index: 0;
   background: #000;
   display: flex;
   align-items: center;
@@ -2682,6 +2702,14 @@ onBeforeUnmount(() => {
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
+}
+
+.play-overlay-root {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  transform: translateZ(0);
 }
 
 .play-stage.play-hide-cursor,

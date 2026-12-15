@@ -905,68 +905,138 @@ test('WebRtcStreamSession deduplicates jitterBufferTarget writes and isolates mu
   assert.equal(attachedTracks.length, 0);
 });
 
-test('PlayApp and PlayHudBar isolate compositor layers over video during streaming', () => {
-  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
-  assert.ok(
-    playAppSrc.includes('<div v-if="touchRipples.length > 0" class="play-touch-ripples" aria-hidden="true">'),
-    'PlayApp must unmount idle full-viewport .play-touch-ripples overlay when no ripples are active'
-  );
-  assert.ok(
-    playAppSrc.includes("'play-viewport-smooth': !isPinchingViewport && (isViewportTransformActive || isViewportResetting)"),
-    'PlayApp must only attach transform transition to .play-viewport during active zoom/reset'
-  );
+test('WebRtcStreamSession syncs runtime jitterMode and avoids idle telemetry interval doubling', async () => {
+  const session = new WebRtcStreamSession();
+  const jitterWrites = [];
+  const videoReceiver = {
+    track: { kind: 'video' },
+    set jitterBufferTarget(v) {
+      this._jb = v;
+      jitterWrites.push(v);
+    },
+    get jitterBufferTarget() {
+      return this._jb;
+    },
+  };
+  const sentControl = [];
+  session.pc = {
+    getReceivers: () => [videoReceiver],
+    getStats: async () => new Map(),
+  };
+  session.sendControlJson = (msg) => {
+    sentControl.push(msg);
+    return true;
+  };
 
-  const hudSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
-  assert.ok(
-    hudSrc.includes("transform: 'translate3d(0, 0, 0)'"),
-    'Custom-positioned PlayHudBar must keep GPU compositor layer isolation instead of transform: none'
-  );
-  assert.match(
-    hudSrc,
-    /\.play-hud-wrapper\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*0,\s*0\);/,
-    '.play-hud-wrapper must promote its own compositor layer'
-  );
-  assert.match(
-    hudSrc,
-    /\.play-hud-pill\s*\{[\s\S]*?contain:\s*layout style;/,
-    '.play-hud-pill must isolate layout/style updates during stats refreshes'
-  );
+  // Switching to idle ultra mode sets 5s polling interval.
+  session.setStatsPollingMode({ uiVisible: false, abrActive: false, jitterMode: 'ultra' });
+  assert.equal(session.jitterMode, 'ultra');
+  assert.equal(session.statsIntervalMs, 5000);
+
+  // Runtime switch to balanced updates session.jitterMode, applies 20ms target immediately, and switches to 1s polling.
+  session.setJitterMode('balanced');
+  assert.equal(session.jitterMode, 'balanced');
+  assert.equal(session.statsIntervalMs, 1000);
+  assert.deepEqual(jitterWrites, [20]);
+
+  // Switching back to ultra via setStatsPollingMode applies 0ms target and returns to 5s idle polling.
+  session.setStatsPollingMode({ uiVisible: false, abrActive: false, jitterMode: 'ultra' });
+  assert.equal(session.jitterMode, 'ultra');
+  assert.equal(session.statsIntervalMs, 5000);
+  assert.deepEqual(jitterWrites, [20, 0]);
+
+  // Idle 5s polling must send telemetry on every tick even with negative timer jitter (e.g. 4990ms elapsed).
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 10_000;
+  performance.now = () => fakeNow;
+  try {
+    await session._pollStats();
+    assert.equal(sentControl.length, 1);
+
+    fakeNow += 4990;
+    await session._pollStats();
+    assert.equal(sentControl.length, 2, 'idle 5s poll with slight negative jitter must not skip to 10s');
+
+    // Active 1s polling without ABR throttles telemetry to ~5s with jitter tolerance.
+    session.setStatsPollingMode({ uiVisible: true, abrActive: false, jitterMode: 'ultra' });
+    assert.equal(session.statsIntervalMs, 1000);
+    fakeNow += 2000;
+    await session._pollStats();
+    assert.equal(sentControl.length, 2, 'active non-ABR telemetry should stay throttled before ~5s');
+
+    fakeNow += 2800; // total 4800ms since last telemetry (within 250ms jitter tolerance)
+    await session._pollStats();
+    assert.equal(sentControl.length, 3, 'active non-ABR telemetry should fire within 250ms jitter tolerance of 5s');
+  } finally {
+    performance.now = origPerfNow;
+  }
+});
+
+test('WebRtcStreamSession ResizeObserver updates _cachedVideoRect from getBoundingClientRect coordinate space', () => {
+  const prevResizeObserver = globalThis.ResizeObserver;
+  let observerCb = null;
+  let rect = { width: 1280, height: 720 };
+
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+
+  try {
+    const session = new WebRtcStreamSession();
+    const videoEl = {
+      getBoundingClientRect: () => rect,
+    };
+    session.videoEl = videoEl;
+    session._attachVideoResizeObserver(videoEl);
+    assert.deepEqual(session._cachedVideoRect, { width: 1280, height: 720 });
+
+    // Even if ResizeObserver reports an untransformed contentRect, _cachedVideoRect must track getBoundingClientRect().
+    rect = { width: 1920, height: 1080 };
+    observerCb([{ contentRect: { width: 640, height: 360 } }]);
+    assert.deepEqual(session._cachedVideoRect, { width: 1920, height: 1080 });
+    session._detachVideoPlaybackListeners();
+  } finally {
+    if (prevResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevResizeObserver;
+  }
+});
+
+test('Play overlay architecture uses a single stacking root, pointer-events pass-through, and gated custom button listeners', () => {
+  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  assert.match(playAppSrc, /\.play-viewport\s*\{[\s\S]*?z-index:\s*0;[\s\S]*?isolation:\s*isolate;/);
   assert.match(
     playAppSrc,
-    /\.play-viewport\s*\{[\s\S]*?z-index:\s*0;[\s\S]*?isolation:\s*isolate;/,
-    '.play-viewport must isolate hardware <video> in a bottom stacking context so WebKit cannot paint it over fixed overlays'
+    /\.play-overlay-root\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?inset:\s*0;[\s\S]*?z-index:\s*1;[\s\S]*?pointer-events:\s*none;[\s\S]*?transform:\s*translateZ\(0\);/
   );
-  assert.match(
-    playAppSrc,
-    /<CustomButtonsOverlay\s+v-if="isStreaming"/,
-    'CustomButtonsOverlay must stay mounted while streaming so quick switcher and initial edit transitions never miss'
-  );
+  assert.ok(playAppSrc.includes('class="play-overlay-root"'));
+  assert.ok(playAppSrc.includes('hudEdgeHidden.value = false;'));
+
+  const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayDrawer.vue'), 'utf8');
+  assert.match(drawerSrc, /\.play-shell-drawer\s*\{[\s\S]*?pointer-events:\s*auto;/);
+
+  const statusSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayStatusOverlays.vue'), 'utf8');
+  assert.match(statusSrc, /\.play-reconnect-backdrop\s*\{[\s\S]*?pointer-events:\s*auto;/);
 
   const cbSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsOverlay.vue'), 'utf8');
-  assert.match(
-    cbSrc,
-    /\.cb-btn\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*-50%,\s*0\);/,
-    '.cb-btn must promote its own 3D compositor layer over hardware <video> on iOS Safari'
-  );
-  assert.match(
-    cbSrc,
-    /\.cb-fab\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*-50%,\s*0\);/,
-    '.cb-fab must promote its own 3D compositor layer over hardware <video> on iOS Safari'
-  );
-  assert.match(
-    cbSrc,
-    /\.cb-edit-backdrop\s*\{[\s\S]*?transform:\s*translateZ\(0\);/,
-    '.cb-edit-backdrop must promote its own compositor layer over hardware <video> on iOS Safari'
-  );
-  assert.ok(
-    cbSrc.includes('if (props.editing) {\n    initEditModeSession();'),
-    'CustomButtonsOverlay must initialize edit session when mounted already in editing mode'
-  );
+  assert.ok(cbSrc.includes('attachGlobalListeners'), 'CustomButtonsOverlay must dynamically attach global listeners');
+  assert.ok(cbSrc.includes('detachGlobalListeners'), 'CustomButtonsOverlay must dynamically detach global listeners');
+  assert.ok(!cbSrc.includes('onMounted('), 'CustomButtonsOverlay should gate listeners & edit init via immediate watchers');
 
-  const cbToolbarSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsToolbar.vue'), 'utf8');
-  assert.match(
-    cbToolbarSrc,
-    /\.cb-edit-bar\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*0,\s*0\);/,
-    '.cb-edit-bar must promote its own 3D compositor layer over hardware <video> on iOS Safari'
-  );
+  // Verify scattered translate3d/translateZ(0) band-aids have been removed from overlay subcomponents.
+  for (const file of [
+    'PlayHudBar.vue',
+    'CustomButtonsOverlay.vue',
+    'CustomButtonsToolbar.vue',
+    'CustomButtonsInspector.vue',
+    'CustomButtonsPaletteDrawer.vue',
+    'CustomButtonsProfilePanel.vue',
+    'custom_buttons_layout.js',
+  ]) {
+    const src = fs.readFileSync(path.join(PLAY_DIR, file), 'utf8');
+    assert.equal(/translate3d\(|translateZ\(0\)/.test(src), false, `${file} should not contain scattered 3D layer band-aids`);
+  }
 });

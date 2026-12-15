@@ -268,6 +268,7 @@ defineExpose({
   bottom: max(12px, env(safe-area-inset-bottom));
   width: var(--play-drawer-width-md);
   z-index: var(--play-z-drawer);
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   border-radius: var(--play-radius-drawer);

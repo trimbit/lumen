@@ -165,10 +165,11 @@ export function buildPlayThemeVars(config) {
     PANEL_OPACITY_MIN,
     PANEL_OPACITY_MAX
   );
-  const drawerAlpha = Number(baseAlpha.toFixed(2));
-  const panelAlpha = Number(clamp(baseAlpha * 0.92, 0.2, 0.98).toFixed(2));
-  const barAlpha = Number(clamp(baseAlpha * 0.86, 0.18, 0.96).toFixed(2));
-  const modalAlpha = Number(clamp(Math.max(baseAlpha, baseAlpha + 0.06), 0.3, 0.98).toFixed(2));
+  const noBlurBoost = config?.backdropBlur === false ? 0.12 : 0;
+  const drawerAlpha = Number(clamp(baseAlpha + noBlurBoost, 0.25, 0.98).toFixed(2));
+  const panelAlpha = Number(clamp(baseAlpha * 0.92 + noBlurBoost, 0.2, 0.98).toFixed(2));
+  const barAlpha = Number(clamp(baseAlpha * 0.86 + noBlurBoost, 0.18, 0.96).toFixed(2));
+  const modalAlpha = Number(clamp(Math.max(baseAlpha, baseAlpha + 0.06) + noBlurBoost * 0.5, 0.3, 0.98).toFixed(2));
 
   const rawPanelBlur = Number(config?.panelBlur);
   const blurPx = config?.backdropBlur === false

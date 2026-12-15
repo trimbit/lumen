@@ -10,7 +10,6 @@
         'play-hud-wrapper-dragging': hudDragging,
         'play-hud-wrapper-idle': hudIdle && !hudHovering && !activePopover && !isEdgeHidden,
         'play-hud-hover-opaque': hudConfig.hoverOpaque,
-        'play-hud-no-blur': !hudConfig.backdropBlur,
         'play-hud-autohide': effectiveAutoHideEdge !== 'none',
         'play-hud-edge-hidden': isEdgeHidden,
       },
@@ -791,7 +790,7 @@
   </div>
 
   <!-- Detailed Moonlight-style Performance Overlay (Ctrl+Alt+Shift+S) -->
-  <div v-if="showPerfOverlay" class="play-perf-overlay" :class="{ 'play-perf-overlay-no-blur': !hudConfig.backdropBlur }">
+  <div v-if="showPerfOverlay" class="play-perf-overlay">
     <div><strong>{{ (negotiated?.codec || '').toUpperCase() }}</strong> {{ stats.videoWidth || negotiated?.width }}×{{ stats.videoHeight || negotiated?.height }} @ {{ Math.round(stats.fps) }} fps</div>
     <div>Render: {{ stats.renderWidth }}×{{ stats.renderHeight }} ({{ windowSize.dpr }}× DPR, {{ webglActive ? 'WebGL2' : 'Native' }})</div>
     <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? '(ABR)' : '' }}</div>
@@ -1057,7 +1056,7 @@ const hudWrapperStyle = computed(() => {
     ...base,
     left: `${props.hudPos.x}px`,
     top: `${props.hudPos.y}px`,
-    transform: 'translate3d(0, 0, 0)',
+    transform: 'none',
   };
 });
 
@@ -1844,7 +1843,7 @@ watch(
   position: fixed;
   top: max(8px, env(safe-area-inset-top));
   left: 50%;
-  transform: translate3d(-50%, 0, 0);
+  transform: translateX(-50%);
   z-index: var(--play-z-hud);
   display: flex;
   flex-direction: column;
@@ -2187,16 +2186,6 @@ watch(
 .play-hud-wrapper.play-hud-hover-opaque .play-hud-icon-btn:hover,
 .play-hud-wrapper.play-hud-hover-opaque .play-hud-pill:hover {
   opacity: 1;
-}
-
-.play-hud-wrapper.play-hud-no-blur .play-hud-pill,
-.play-hud-wrapper.play-hud-no-blur .play-hud-icon-btn,
-.play-hud-wrapper.play-hud-no-blur .play-hud-edge-pill,
-.play-hud-wrapper.play-hud-no-blur .play-hud-vkeys-bar,
-.play-hud-wrapper.play-hud-no-blur .play-hud-popover {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: var(--play-surface-bar-solid);
 }
 
 .play-hud-icon-btn.play-hud-dragging {
@@ -2781,12 +2770,6 @@ watch(
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
   min-width: min(54ch, calc(100vw - 24px));
-}
-
-.play-perf-overlay.play-perf-overlay-no-blur {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: var(--play-surface-bar-solid);
 }
 
 .play-hud-vkeys-bar {

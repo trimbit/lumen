@@ -153,6 +153,7 @@ defineExpose({
   position: fixed;
   inset: 0;
   z-index: var(--play-z-reconnect);
+  pointer-events: auto;
   background: var(--play-surface-backdrop);
   backdrop-filter: var(--play-blur-subtle);
   -webkit-backdrop-filter: var(--play-blur-subtle);
