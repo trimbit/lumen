@@ -722,6 +722,7 @@ export class WebRtcStreamSession {
       const shouldAttachTrack = Boolean(track) && (track.kind !== 'audio' || !this.audioMuted);
       if (shouldAttachTrack && !this.remoteStream.getTracks().some((t) => t.id === track.id)) {
         this.remoteStream.addTrack(track);
+        if (track.kind === 'video') this._watchFirstFrame();
       }
       if (this.videoEl && (track?.kind === 'video' || this.videoEl.paused)) {
         this.ensureVideoPlayback();
@@ -794,6 +795,7 @@ export class WebRtcStreamSession {
     controlChannel.binaryType = 'arraybuffer';
     controlChannel.onopen = () => {
       if (this.closed || this.controlChannel !== controlChannel) return;
+      this._confirmFirstFrame();
       this.callbacks.onChannelReady?.('control');
     };
     controlChannel.onmessage = (event) => {
@@ -1375,6 +1377,33 @@ export class WebRtcStreamSession {
     }
   }
 
+  // Cancel startup IDR retries without waiting for the 1s/5s stats poll. Either
+  // the first rendered frame or the control channel may become ready first.
+  _watchFirstFrame() {
+    const video = this.videoEl;
+    const stream = this.remoteStream;
+    if (!video || this._cancelFirstFrame || this._firstFrameReady) return;
+    const ready = () => {
+      if (this.closed || stream !== this.remoteStream) return;
+      this._cancelFirstFrame = null;
+      this._firstFrameReady = true;
+      this._confirmFirstFrame();
+    };
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const id = video.requestVideoFrameCallback(ready);
+      this._cancelFirstFrame = () => video.cancelVideoFrameCallback?.(id);
+    } else {
+      video.addEventListener?.('loadeddata', ready, { once: true });
+      this._cancelFirstFrame = () => video.removeEventListener?.('loadeddata', ready);
+    }
+  }
+
+  _confirmFirstFrame() {
+    if (this._firstFrameReady && !this.closed && this.controlChannel?.readyState === 'open') {
+      this.sendControlJson({ type: 'first_frame' });
+    }
+  }
+
   _startStatsLoop() {
     this._stopStatsLoop();
     this.statsIntervalMs = resolveStatsPollingIntervalMs({
@@ -1641,6 +1670,9 @@ export class WebRtcStreamSession {
 
   async disconnect({ beacon = false, notifyServer = true } = {}) {
     this.closed = true;
+    this._cancelFirstFrame?.();
+    this._cancelFirstFrame = null;
+    this._firstFrameReady = false;
     this._stopStatsLoop();
 
     const sid = this.sessionId;

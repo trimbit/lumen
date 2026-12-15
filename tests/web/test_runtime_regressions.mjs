@@ -905,6 +905,29 @@ test('WebRtcStreamSession deduplicates jitterBufferTarget writes and isolates mu
   assert.equal(attachedTracks.length, 0);
 });
 
+test('First displayed frame confirms startup even if control opens later; disconnect cancels it', async () => {
+  for (const frameFirst of [true, false]) {
+    const session = new WebRtcStreamSession();
+    let render;
+    const sent = [];
+    session.closed = false;
+    session.remoteStream = {};
+    session.videoEl = { requestVideoFrameCallback(cb) { render = cb; return 3; } };
+    session.controlChannel = { readyState: 'connecting', close() {} };
+    session.sendControlJson = (msg) => sent.push(msg.type);
+    session._watchFirstFrame();
+    if (frameFirst) render();
+    assert.deepEqual(sent, []);
+    session.controlChannel.readyState = 'open';
+    session._confirmFirstFrame();
+    if (!frameFirst) render();
+    assert.deepEqual(sent, ['first_frame']);
+    await session.disconnect({ notifyServer: false });
+    render();
+    assert.deepEqual(sent, ['first_frame']);
+  }
+});
+
 test('WebRtcStreamSession syncs runtime jitterMode and avoids idle telemetry interval doubling', async () => {
   const session = new WebRtcStreamSession();
   const jitterWrites = [];
