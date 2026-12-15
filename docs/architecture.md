@@ -193,7 +193,7 @@ framework (which ignores `IOHIDEventDummyService`).
 
 - **WebRTC Core (`src/webrtc/`):** Uses `libdatachannel` (`libjuice` ICE,
   `libsrtp`, `usrsctp`) for AV1/H.265/H.264 video up to 500 Mbps, configurable
-  Opus audio, RTX retransmission cache, RTCP NACK/PLI/FIR/RR/REMB handling,
+  Opus audio, RTX retransmission cache, RTCP NACK/PLI/FIR/RR handling,
   input/clipboard data channels, and remote/local synced cursor shapes. See
   [docs/webrtc-public-direct.md](webrtc-public-direct.md) for STUN/TURN and
   remote deployment details.

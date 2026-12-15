@@ -54,7 +54,7 @@ namespace webrtc {
     int fps = 0;
     double scale = 1.0;
     int packetsize = 0;
-    bool remb = false;
+    bool remb = false;  // Always false; REMB path removed, retained for JSON API compatibility.
     bool force_relay = false;
     int audio_bitrate_kbps = 64;
     int audio_packet_duration_ms = 20;
@@ -158,6 +158,11 @@ namespace webrtc {
     std::chrono::steady_clock::time_point last_change_ {};
   };
 
+  /// Maximum head-of-line queue age before dropping queued frames and requesting an IDR.
+  constexpr std::chrono::milliseconds kWebRtcPacerMaxHeadAge {120};
+  /// OOM-guard upper bound on approximate queued video packets in the pacer queue.
+  constexpr std::size_t kWebRtcPacerMaxQueuedPackets = 8192;
+
   /**
    * @brief Determine whether the WebRTC video pacer queue has accumulated sustained backlog.
    *
@@ -168,62 +173,69 @@ namespace webrtc {
   [[nodiscard]] bool is_pacer_backlog_exceeded(
     std::size_t queued_packets,
     std::chrono::milliseconds head_age,
-    std::chrono::milliseconds max_head_age = std::chrono::milliseconds(120),
-    std::size_t max_queued_packets = 2048
+    std::chrono::milliseconds max_head_age = kWebRtcPacerMaxHeadAge,
+    std::size_t max_queued_packets = kWebRtcPacerMaxQueuedPackets
   ) noexcept;
 
-  /// Small/medium frames up to this byte size transmit immediately with zero sleeps.
+  /// Small frames up to this byte size transmit immediately with zero sleeps.
   constexpr std::size_t kWebRtcPacerUnpacedThresholdBytes = 24 * 1024;
-  /// Clean zero-loss path unpaced floor/ceiling (aligned with src/video_pacing.h so steady LAN
-  /// frames transmit without artificial sleep jitter while true scene-cut spikes stay smoothed).
-  constexpr std::size_t kWebRtcPacerCleanPathMinThresholdBytes = 64 * 1024;
-  constexpr std::size_t kWebRtcPacerCleanPathMaxThresholdBytes = 128 * 1024;
-  /// Target burst chunk size (~24 KB) for paced video frames.
+  /// Upper cap on the proportional unpaced threshold (1.5 * avg_frame_bytes) on loss-free paths.
+  constexpr std::size_t kWebRtcPacerCleanPathMaxUnpacedBytes = 128 * 1024;
+  /// Target burst chunk size (~24 KB) for paced video frames and large RTX bursts.
   constexpr std::size_t kWebRtcPacerTargetChunkBytes = 24 * 1024;
-  /// Target upper burst chunk size (~32 KB, aligned with src/video_pacing.h).
-  constexpr std::size_t kWebRtcPacerMaxChunkBytes = 32 * 1024;
-  /// Hard ceiling on single-frame pacing spread for frames that fit within the wire-safe burst rate.
-  constexpr std::chrono::microseconds kWebRtcPacerMaxFrameSpread {2000};
-  /// Upper bound on wire-safe spread for extreme multi-megabyte scene-cut bursts (keeps 2.4MB frames
-  /// within <=450 Mbps over Wi-Fi while staying well below the 120ms backlog drop and 167ms freeze thresholds).
-  constexpr std::chrono::milliseconds kWebRtcPacerMaxWireSafeSpread {50};
-  /// Maximum fraction of a frame interval that a normal paced frame may span (aligned with src/video_pacing.h).
-  constexpr int kWebRtcPacerFrameSharePercent = 25;
-  /// Wire-safe burst pacing rate bounds on clean LAN/Wi-Fi paths (prevents >1 Gbps single-frame UDP blasts).
-  constexpr std::uint64_t kWebRtcPacerMinWireSafeRateBps = 450'000'000ULL;
-  constexpr std::uint64_t kWebRtcPacerMaxWireSafeRateBps = 700'000'000ULL;
-  /// Conservative burst pacing ceiling when recent NACK/loss indicates a tighter Wi-Fi/WAN bottleneck.
-  constexpr std::uint64_t kWebRtcPacerLossyWireSafeRateBps = 350'000'000ULL;
-  /// Maximum remaining bytes safe to flush unpaced when preempted by a queued next frame.
+  /// Hard ceiling on single-frame pacing spread (stays well below kWebRtcPacerMaxHeadAge).
+  constexpr std::chrono::milliseconds kWebRtcPacerMaxFrameSpread {50};
+  /// Proportional burst multipliers relative to target video bitrate (no hardcoded WAN floor).
+  constexpr std::uint64_t kWebRtcPacerCleanBurstMultiplier = 8;
+  constexpr std::uint64_t kWebRtcPacerLossyBurstMultiplier = 4;
+  /// Wire-rate ceilings for Wi-Fi/1GbE safety; low-bitrate links scale below these proportionally.
+  constexpr std::uint64_t kWebRtcPacerCleanMaxWireRateBps = 700'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerLossyMaxWireRateBps = 350'000'000ULL;
+  /// Upper cap on remaining bytes safe to flush unpaced when preempted by a queued next frame.
   constexpr std::size_t kWebRtcPacerPreemptFlushBytes = 128 * 1024;
   /// Minimum interval between paced chunks to avoid macOS timer coalescing jitter.
   constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {400};
   /// Skip wait_until() when remaining wait is below this threshold (~macOS wakeup overhead).
   constexpr std::chrono::microseconds kWebRtcPacerMinSleepDuration {150};
+  /// Lag threshold above which the pacer shifts its anchor rather than bursting back-to-back.
+  constexpr std::chrono::microseconds kWebRtcPacerCatchupLagThreshold {500};
+  /// Warmup duration and post-loss hold window before classifying the path as loss-free.
+  constexpr std::chrono::seconds kWebRtcPacerCleanWarmupDuration {1};
+  constexpr std::chrono::seconds kWebRtcPacerCleanHoldDuration {10};
+  /// Slow-frame diagnostic log threshold and rate-limit interval.
+  constexpr std::chrono::microseconds kWebRtcPacerSlowFrameLogThreshold {4000};
+  constexpr std::chrono::seconds kWebRtcPacerSlowFrameLogInterval {2};
   /// RTX retransmit cache capacity (covers ~260ms at 4K120 150 Mbps and >1.3s at 30 Mbps).
   constexpr std::size_t kWebRtcRtxCacheCapacity = 4096;
+  /// Maximum queued RTX packets waiting in pacer_thread_'s high-priority RTX queue.
+  constexpr std::size_t kWebRtcRtxMaxQueuedPackets = kWebRtcRtxCacheCapacity;
   /// RTX per-sequence cooldown (suppresses duplicate burst NACKs while allowing fast LAN retry).
   constexpr std::chrono::milliseconds kWebRtcRtxCooldown {15};
   /// Throttled IDR dispatch cooldown aligned with video::IDR_MIN_INTERVAL.
   constexpr std::chrono::milliseconds kWebRtcIdrThrottleInterval {150};
+  /// Multiplier for the second pre-IDR startup reinforcement nudge timer.
+  constexpr int kWebRtcStartupPreIdrSecondNudgeMultiplier = 4;
 
   struct webrtc_pacer_plan_t {
     bool paced = false;
     std::size_t chunk_packets = 0;
     std::uint64_t rate_bps = 0;
     std::chrono::nanoseconds target_spread {};
+    std::size_t preempt_flush_bytes = 0;
   };
 
   /**
-   * @brief Compute frame-aware WebRTC pacing plan for a single packetized video frame.
+   * @brief Compute proportional frame-aware WebRTC pacing plan for a single packetized video frame.
    *
-   * - Small frames (<= effective unpaced threshold), single-packet frames, or frames with another
-   *   frame already waiting behind them are sent immediately with zero sleeps.
+   * - Single-packet frames, small frames (<= effective unpaced threshold), or frames within the
+   *   proportional preemption budget when a next frame is already queued send immediately.
    * - On confirmed zero-loss paths (`loss_free_path == true`), raises the unpaced threshold to
-   *   `clamp(1.5 * avg_frame_bytes, 64KB, 128KB)` so steady LAN frames avoid wakeup jitter while
-   *   scene-cut spikes remain paced; any NACK/loss drops back to 24 KB immediately.
-   * - Large frames are smoothed in clean chunks with total spread strictly capped at
-   *   `min(max_frame_spread, frame_interval * 25%)` and chunk spacing >= 400us.
+   *   `clamp(1.5 * avg_frame_bytes, unpaced_threshold_bytes, kWebRtcPacerCleanPathMaxUnpacedBytes)`
+   *   so steady LAN frames avoid wakeup jitter while low-bitrate WAN streams stay bounded at 24 KB.
+   * - Pacing rate scales proportionally with target bitrate (`8x` clean / `4x` lossy) capped by
+   *   the Wi-Fi/1GbE wire-rate ceilings (`700 Mbps` clean / `350 Mbps` lossy), with no hardcoded
+   *   high-bitrate floor that would blast low-bitrate WAN/cellular links.
+   * - Total spread is bounded by `max_frame_spread` (default 50ms) and chunk spacing >= 400us.
    */
   [[nodiscard]] webrtc_pacer_plan_t plan_webrtc_frame_pacing(
     std::size_t packet_count,
@@ -232,7 +244,7 @@ namespace webrtc {
     int target_fps,
     bool next_frame_waiting,
     std::size_t unpaced_threshold_bytes = kWebRtcPacerUnpacedThresholdBytes,
-    std::chrono::microseconds max_frame_spread = kWebRtcPacerMaxFrameSpread,
+    std::chrono::microseconds max_frame_spread = std::chrono::duration_cast<std::chrono::microseconds>(kWebRtcPacerMaxFrameSpread),
     bool loss_free_path = false
   ) noexcept;
 
@@ -243,6 +255,19 @@ namespace webrtc {
     std::size_t bytes_sent,
     std::size_t total_wire_bytes,
     const webrtc_pacer_plan_t &plan
+  ) noexcept;
+
+  /**
+   * @brief Compute the wire pacing rate (bps) for RTX bursts sharing pacer_thread_'s wire budget.
+   */
+  [[nodiscard]] std::uint64_t webrtc_rtx_pacing_rate_bps(int target_video_bitrate_kbps) noexcept;
+
+  /**
+   * @brief Compute wire serialization duration for `wire_bytes` at `rate_bps`.
+   */
+  [[nodiscard]] std::chrono::nanoseconds webrtc_wire_budget_duration(
+    std::size_t wire_bytes,
+    std::uint64_t rate_bps
   ) noexcept;
 
   /**
@@ -276,11 +301,6 @@ namespace webrtc {
     std::chrono::steady_clock::time_point epoch_ {};
     std::uint32_t last_rtp_ts_ = 0;
   };
-
-  /**
-   * @brief Decide whether RTCP REMB and abs-send-time RTP header extension should be negotiated.
-   */
-  [[nodiscard]] bool should_negotiate_remb(bool enable_abr, bool offer_supports_remb) noexcept;
 
   struct startup_idr_action_t {
     bool request_idr_now = false;

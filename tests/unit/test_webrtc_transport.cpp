@@ -16,6 +16,19 @@
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+  #include <sys/socket.h>
+#endif
+
+extern "C" {
+  void juice_set_dscp_tagging_enabled(int enabled);
+  int juice_get_dscp_tagging_enabled(void);
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+  int udp_diffserv_to_apple_service_type(int ds);
+  int udp_select_multiplexed_apple_service_type(int current_service_type, int ds);
+#endif
+}
+
 using namespace std::chrono_literals;
 
 namespace {
@@ -154,9 +167,11 @@ TEST(WebRtcTransportTest, PacerBacklogUsesHeadOfLineAgeInsteadOfTightPacketCap) 
   EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(40, 121ms));
   EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(550, 121ms));
 
-  // Extreme OOM-guard cap still bounds memory even if packets arrived in a single instant.
-  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(2048, 1ms));
-  EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(2049, 1ms));
+  // Extreme OOM-guard cap uses unified kWebRtcPacerMaxQueuedPackets (8192) default.
+  EXPECT_EQ(webrtc::kWebRtcPacerMaxHeadAge, 120ms);
+  EXPECT_EQ(webrtc::kWebRtcPacerMaxQueuedPackets, 8192u);
+  EXPECT_FALSE(webrtc::is_pacer_backlog_exceeded(webrtc::kWebRtcPacerMaxQueuedPackets, 1ms));
+  EXPECT_TRUE(webrtc::is_pacer_backlog_exceeded(webrtc::kWebRtcPacerMaxQueuedPackets + 1u, 1ms));
 }
 
 TEST(WebRtcTransportTest, IdrRecoveryGateRetriesThrottledAndStalledRequestsWithoutDeadlock) {
@@ -897,64 +912,111 @@ TEST(WebRtcTransportTest, FrameAwarePacerSmallFramesUnpacedAndPreemptedWhenNextW
   EXPECT_FALSE(single.paced);
   EXPECT_EQ(single.chunk_packets, 1u);
 
-  // Medium frames (<= 128 KB) preempt pacing immediately (zero sleeps) when another frame is queued.
+  // Medium frames within 2x avg_frame_bytes (30 Mbps @ 60fps -> ~125 KB) preempt immediately when next frame is queued.
   const auto preempted = webrtc::plan_webrtc_frame_pacing(80, 96 * 1024, 30000, 60, true);
   EXPECT_FALSE(preempted.paced);
   EXPECT_EQ(preempted.chunk_packets, 80u);
 
-  // Oversized bursts (> 128 KB) still enforce the wire-safe rate ceiling even when a next frame
-  // is queued so they never overflow 1G/Wi-Fi queues at >1 Gbps.
+  // Low-bitrate WAN (5 Mbps @ 60fps, avg ~10.4 KB): preemption budget stays bounded at 24 KB so
+  // a 96 KB IDR is NOT flushed unpaced at line rate just because the next P-frame arrived.
+  const auto wan_waiting = webrtc::plan_webrtc_frame_pacing(80, 96 * 1024, 5000, 60, true);
+  EXPECT_TRUE(wan_waiting.paced);
+  EXPECT_EQ(wan_waiting.preempt_flush_bytes, webrtc::kWebRtcPacerUnpacedThresholdBytes);
+  EXPECT_LE(wan_waiting.rate_bps, 20'000'000ULL);
+
+  // Oversized bursts (> 128 KB) still enforce pacing even on high-bitrate links when a next frame is queued.
   const auto oversized_waiting = webrtc::plan_webrtc_frame_pacing(500, 600 * 1024, 30000, 60, true);
   EXPECT_TRUE(oversized_waiting.paced);
-  EXPECT_LE(oversized_waiting.rate_bps, webrtc::kWebRtcPacerLossyWireSafeRateBps);
+  EXPECT_LE(oversized_waiting.rate_bps, webrtc::kWebRtcPacerLossyMaxWireRateBps);
+
+  // Defensive bounds: unpaced_threshold_bytes > 128 KB must not invert std::clamp bounds, and
+  // bitrate_kbps == 0 safely clamps to the 1 Mbps floor.
+  const auto large_thresh = webrtc::plan_webrtc_frame_pacing(
+    180, 200 * 1024, 30000, 60, false, 256 * 1024,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
+  );
+  EXPECT_FALSE(large_thresh.paced);
+  EXPECT_EQ(large_thresh.preempt_flush_bytes, 256u * 1024u);
+
+  const auto zero_bitrate = webrtc::plan_webrtc_frame_pacing(40, 48 * 1024, 0, 60, false);
+  EXPECT_TRUE(zero_bitrate.paced);
+  EXPECT_LE(zero_bitrate.target_spread, webrtc::kWebRtcPacerMaxFrameSpread);
 }
 
-TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateCeiling) {
-  // C02 (1080p60 15M, 31 KB avg): 2 balanced chunks, <2ms spread when lossy; unpaced on clean path.
+TEST(WebRtcTransportTest, FrameAwarePacerScalesProportionallyAcrossWanAndHighBitrateLan) {
+  // Low-bitrate WAN (5 Mbps @ 60fps): NO 240/350 Mbps hard floor!
+  // Lossy path paces at 4x = 20 Mbps; 40 KB frame spreads ~16.4ms (no line-rate blast).
+  const auto wan_lossy = webrtc::plan_webrtc_frame_pacing(34, 40 * 1024, 5000, 60, false);
+  EXPECT_TRUE(wan_lossy.paced);
+  EXPECT_EQ(wan_lossy.rate_bps, 20'000'000ULL);
+  EXPECT_GE(wan_lossy.target_spread, 15ms);
+  EXPECT_LE(wan_lossy.target_spread, 18ms);
+
+  // Clean low-bitrate WAN (5 Mbps @ 60fps, avg ~10.4 KB): clean unpaced threshold stays 24 KB
+  // (does not inflate to 64 KB), and 40 KB burst paces proportionally at 8x = 40 Mbps (~8.2ms).
+  const auto wan_clean = webrtc::plan_webrtc_frame_pacing(
+    34, 40 * 1024, 5000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
+  );
+  EXPECT_TRUE(wan_clean.paced);
+  EXPECT_EQ(wan_clean.rate_bps, 40'000'000ULL);
+  EXPECT_GE(wan_clean.target_spread, 7ms);
+  EXPECT_LE(wan_clean.target_spread, 10ms);
+
+  // Ultra-low-bitrate cellular (2 Mbps @ 30fps): 60 KB IDR clamps cleanly at 50ms max spread (~9.8 Mbps).
+  const auto cellular_idr = webrtc::plan_webrtc_frame_pacing(50, 60 * 1024, 2000, 30, false);
+  EXPECT_TRUE(cellular_idr.paced);
+  EXPECT_EQ(cellular_idr.target_spread, webrtc::kWebRtcPacerMaxFrameSpread);
+  EXPECT_LT(cellular_idr.rate_bps, 12'000'000ULL);
+
+  // C02 (1080p60 15M, 31 KB avg): lossy path paces at 4x = 60 Mbps (~4.2ms, 2 balanced chunks).
   const auto c02 = webrtc::plan_webrtc_frame_pacing(26, 31 * 1024, 15000, 60, false);
   EXPECT_TRUE(c02.paced);
   EXPECT_GT(c02.chunk_packets, 0u);
   EXPECT_LT(c02.chunk_packets, 26u);
-  EXPECT_LE(c02.target_spread, 2000us);
+  EXPECT_EQ(c02.rate_bps, 60'000'000ULL);
+  EXPECT_LE(c02.target_spread, 5ms);
 
-  // Normal frame fitting within wire-safe ceiling stays strictly <= 2ms (lossy ceiling = 350 Mbps).
-  const auto c05_fit = webrtc::plan_webrtc_frame_pacing(70, 84 * 1024, 30000, 60, false);
-  EXPECT_TRUE(c05_fit.paced);
-  EXPECT_LE(c05_fit.target_spread, 2000us);
-  EXPECT_LE(c05_fit.rate_bps, webrtc::kWebRtcPacerLossyWireSafeRateBps);
+  // C05 (1080p60 30M): lossy 84 KB frame paces at 4x = 120 Mbps (~5.7ms <= 350 Mbps ceiling).
+  const auto c05_lossy = webrtc::plan_webrtc_frame_pacing(70, 84 * 1024, 30000, 60, false);
+  EXPECT_TRUE(c05_lossy.paced);
+  EXPECT_EQ(c05_lossy.rate_bps, 120'000'000ULL);
+  EXPECT_LE(c05_lossy.rate_bps, webrtc::kWebRtcPacerLossyMaxWireRateBps);
 
-  // Clean zero-loss path skips pacing for steady 62 KB C05 frames (<= 93 KB threshold)
-  // while pacing 240 KB - 2.44 MB scene-cut spikes strictly within the 450 Mbps Wi-Fi-safe ceiling.
+  // Clean zero-loss path skips pacing for steady 62 KB C05 frames (<= 93.75 KB threshold)
+  // while pacing 240 KB - 2.44 MB scene-cut spikes smoothly within 50ms and well below Wi-Fi limits.
   const auto c05_clean_steady = webrtc::plan_webrtc_frame_pacing(
-    52, 62 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+    52, 62 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
   );
   EXPECT_FALSE(c05_clean_steady.paced);
   EXPECT_EQ(c05_clean_steady.chunk_packets, 52u);
 
   const auto c05_clean_spike = webrtc::plan_webrtc_frame_pacing(
-    200, 240 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+    200, 240 * 1024, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
   );
   EXPECT_TRUE(c05_clean_spike.paced);
-  EXPECT_LE(c05_clean_spike.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
-  EXPECT_LE(c05_clean_spike.target_spread, 4500us);
+  EXPECT_EQ(c05_clean_spike.rate_bps, 240'000'000ULL);
+  EXPECT_LE(c05_clean_spike.target_spread, 9ms);
 
-  // 1.35 MB cut stays strictly <= 450 Mbps (~24.3ms).
+  // 1.35 MB scene cut at 30M clean stays at 240 Mbps (~45.5ms <= 50ms cap).
   const auto c05_cut_1350k = webrtc::plan_webrtc_frame_pacing(
-    1115, 1364451, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+    1115, 1364451, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
   );
   EXPECT_TRUE(c05_cut_1350k.paced);
-  EXPECT_LE(c05_cut_1350k.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
-  EXPECT_LE(c05_cut_1350k.target_spread, 26ms);
+  EXPECT_EQ(c05_cut_1350k.rate_bps, 240'000'000ULL);
+  EXPECT_LE(c05_cut_1350k.target_spread, webrtc::kWebRtcPacerMaxFrameSpread);
 
-  // Extreme 2.44 MB monster scene-cut spike stays strictly <= 450 Mbps (~43.4ms <= 50ms cap)
-  // instead of blasting >1.1 Gbps into Wi-Fi queues and triggering massive NACK/PLI cascades.
+  // Extreme 2.44 MB monster scene-cut spike clamps to 50ms (~390 Mbps <= 700 Mbps clean cap).
   const auto monster = webrtc::plan_webrtc_frame_pacing(
-    1996, 2440000, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+    1996, 2440000, 30000, 60, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
   );
   EXPECT_TRUE(monster.paced);
-  EXPECT_LE(monster.rate_bps, webrtc::kWebRtcPacerMinWireSafeRateBps);
-  EXPECT_LE(monster.target_spread, webrtc::kWebRtcPacerMaxWireSafeSpread);
-  EXPECT_GE(monster.target_spread, 42ms);
+  EXPECT_EQ(monster.target_spread, webrtc::kWebRtcPacerMaxFrameSpread);
+  EXPECT_LE(monster.rate_bps, 450'000'000ULL);
 
   // Chunk offsets are monotonic and strictly bounded by target_spread.
   const auto off0 = webrtc::webrtc_pacer_chunk_offset(0, 240 * 1024, c05_clean_spike);
@@ -965,18 +1027,35 @@ TEST(WebRtcTransportTest, FrameAwarePacerCapsSpreadAt2MsAndEnforcesWireSafeRateC
   EXPECT_LT(off_mid, c05_clean_spike.target_spread);
   EXPECT_EQ(off_end, c05_clean_spike.target_spread);
 
-  // C10 (4K120 150M, 156 KB avg): fits within 700 Mbps clean ceiling in <= 2ms.
+  // C10 (4K120 150M, 156 KB avg): clean burst rate caps at 700 Mbps (~1.83ms <= 2ms).
   const auto c10 = webrtc::plan_webrtc_frame_pacing(
-    130, 156 * 1024, 150000, 120, false, webrtc::kWebRtcPacerUnpacedThresholdBytes, webrtc::kWebRtcPacerMaxFrameSpread, true
+    130, 156 * 1024, 150000, 120, false, webrtc::kWebRtcPacerUnpacedThresholdBytes,
+    std::chrono::duration_cast<std::chrono::microseconds>(webrtc::kWebRtcPacerMaxFrameSpread), true
   );
   EXPECT_TRUE(c10.paced);
-  EXPECT_LE(c10.rate_bps, webrtc::kWebRtcPacerMaxWireSafeRateBps);
+  EXPECT_EQ(c10.rate_bps, webrtc::kWebRtcPacerCleanMaxWireRateBps);
   EXPECT_LE(c10.target_spread, 2000us);
 
-  // High-refresh 240fps: 50 KB frame fits 25% share cap (<= 1.042ms < 2ms).
+  // High-refresh 240fps 100M lossy: caps at 350 Mbps (~1.17ms).
   const auto fps240 = webrtc::plan_webrtc_frame_pacing(42, 50 * 1024, 100000, 240, false);
   EXPECT_TRUE(fps240.paced);
-  EXPECT_LE(fps240.target_spread, 1042us);
+  EXPECT_EQ(fps240.rate_bps, webrtc::kWebRtcPacerLossyMaxWireRateBps);
+  EXPECT_LE(fps240.target_spread, 1500us);
+}
+
+TEST(WebRtcTransportTest, RtxPacingBudgetScalesWithBitrateAndCapsAtLossyCeiling) {
+  // Low-bitrate WAN (5 Mbps): RTX paces at 4x = 20 Mbps (no hardcoded 250 Mbps blast).
+  EXPECT_EQ(webrtc::webrtc_rtx_pacing_rate_bps(5000), 20'000'000ULL);
+  // 30 Mbps LAN: RTX paces at 4x = 120 Mbps.
+  EXPECT_EQ(webrtc::webrtc_rtx_pacing_rate_bps(30000), 120'000'000ULL);
+  // High-bitrate 150 Mbps: RTX caps at kWebRtcPacerLossyMaxWireRateBps (350 Mbps).
+  EXPECT_EQ(webrtc::webrtc_rtx_pacing_rate_bps(150000), webrtc::kWebRtcPacerLossyMaxWireRateBps);
+
+  // Wire serialization duration helper
+  EXPECT_EQ(webrtc::webrtc_wire_budget_duration(0, 20'000'000ULL), 0ns);
+  EXPECT_EQ(webrtc::webrtc_wire_budget_duration(24 * 1024, 0), 0ns);
+  // 24 KB at 20 Mbps = 24576 * 8 / 20e6 = 9.8304ms
+  EXPECT_EQ(webrtc::webrtc_wire_budget_duration(24 * 1024, 20'000'000ULL), 9'830'400ns);
 }
 
 TEST(WebRtcTransportTest, VideoRtpTimestampClockEnforcesStrictMonotonicityAcrossJitterAndWrap) {
@@ -1044,11 +1123,43 @@ TEST(WebRtcTransportTest, RtxCacheCapacityCoversLargeBurstWindowWithoutEviction)
   EXPECT_EQ(read_u16_be(*last_hit, 12), last_seq);
 }
 
-TEST(WebRtcTransportTest, RembNegotiationGatedByAbrSetting) {
-  EXPECT_FALSE(webrtc::should_negotiate_remb(false, false));
-  EXPECT_FALSE(webrtc::should_negotiate_remb(false, true));
-  EXPECT_FALSE(webrtc::should_negotiate_remb(true, false));
-  EXPECT_TRUE(webrtc::should_negotiate_remb(true, true));
+TEST(WebRtcTransportTest, RembPathRemovedNegotiatedDefaultsFalse) {
+  webrtc::negotiated_params_t params {};
+  EXPECT_FALSE(params.remb);
+}
+
+TEST(WebRtcTransportTest, LibjuiceDscpToggleAndAppleServiceTypeAntiThrashing) {
+  const int initial = juice_get_dscp_tagging_enabled();
+  juice_set_dscp_tagging_enabled(0);
+  EXPECT_EQ(juice_get_dscp_tagging_enabled(), 0);
+  juice_set_dscp_tagging_enabled(1);
+  EXPECT_EQ(juice_get_dscp_tagging_enabled(), 1);
+  juice_set_dscp_tagging_enabled(initial);
+
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+  // Consistent DSCP -> SO_NET_SERVICE_TYPE mapping across RFC 8837 WebRTC and macOS misc.mm values.
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(0 << 2), NET_SERVICE_TYPE_BE);   // STUN
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(10 << 2), NET_SERVICE_TYPE_BE);  // SCTP AF11
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(36 << 2), NET_SERVICE_TYPE_VI);  // WebRTC Video AF42
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(40 << 2), NET_SERVICE_TYPE_VI);  // misc.mm Video CS5
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(46 << 2), NET_SERVICE_TYPE_VO);  // WebRTC Audio EF
+  EXPECT_EQ(udp_diffserv_to_apple_service_type(48 << 2), NET_SERVICE_TYPE_VO);  // misc.mm Audio CS6
+
+  // Multiplexed socket anti-thrashing state transitions:
+  // STUN <-> SCTP stays BE (zero setsockopt churn).
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_BE, 0 << 2), NET_SERVICE_TYPE_BE);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_BE, 10 << 2), NET_SERVICE_TYPE_BE);
+  // Video promotes BE -> VI and stays pinned at VI across Audio, SCTP, and STUN packets.
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_BE, 36 << 2), NET_SERVICE_TYPE_VI);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VI, 46 << 2), NET_SERVICE_TYPE_VI);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VI, 10 << 2), NET_SERVICE_TYPE_VI);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VI, 0 << 2), NET_SERVICE_TYPE_VI);
+  // Audio-only socket promotes BE -> VO, ignores BE control packets, and switches to VI if video begins.
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_BE, 46 << 2), NET_SERVICE_TYPE_VO);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VO, 0 << 2), NET_SERVICE_TYPE_VO);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VO, 10 << 2), NET_SERVICE_TYPE_VO);
+  EXPECT_EQ(udp_select_multiplexed_apple_service_type(NET_SERVICE_TYPE_VO, 36 << 2), NET_SERVICE_TYPE_VI);
+#endif
 }
 
 TEST(WebRtcTransportTest, StartupIdrReinforcerHandlesColdStartRacesAndBoundsDispatches) {

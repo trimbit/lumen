@@ -48,6 +48,8 @@
 
 using namespace std::literals;
 
+extern "C" void juice_set_dscp_tagging_enabled(int enabled);
+
 namespace webrtc {
   namespace {
     std::atomic<std::uint32_t> g_next_launch_session_id {0x80000001u};
@@ -107,11 +109,9 @@ namespace webrtc {
         std::uint8_t video_pt = 96;
         std::uint8_t video_rtx_pt = 0;
         bool rtx_negotiated = false;
-        bool remb_negotiated = false;
         std::uint32_t video_ssrc = 0;
         std::uint32_t video_rtx_ssrc = 0;
         std::uint8_t playout_delay_ext_id = 0;
-        std::uint8_t abs_send_time_ext_id = 0;
         std::uint8_t mid_ext_id = 0;
         std::string video_mid;
         std::uint8_t audio_pt = 111;
@@ -197,9 +197,9 @@ namespace webrtc {
         if (video_track_) {
           auto rtcp_handler = std::make_shared<video_rtcp_handler_t>(
             cfg_.video_ssrc,
-            [self_weak](const std::vector<std::uint16_t> &seqs, const rtc::message_callback &send) {
+            [self_weak](const std::vector<std::uint16_t> &seqs, const rtc::message_callback &) {
               if (auto self = self_weak.lock()) {
-                self->handle_nack(seqs, send);
+                self->handle_nack(seqs);
               }
             },
             [self_weak]() {
@@ -210,14 +210,7 @@ namespace webrtc {
                                 << "]: RTCP PLI/FIR received (total="sv << total
                                 << ", idr_dispatched="sv << (dispatched ? "yes"sv : "throttled"sv) << ")"sv;
               }
-            },
-            cfg_.remb_negotiated ?
-              video_rtcp_handler_t::remb_callback_t([self_weak](std::uint64_t remb_bps) {
-                if (auto self = self_weak.lock()) {
-                  self->handle_remb(remb_bps);
-                }
-              }) :
-              video_rtcp_handler_t::remb_callback_t {}
+            }
           );
           video_track_->setMediaHandler(rtcp_handler);
           video_track_->onOpen([self_weak]() {
@@ -465,12 +458,7 @@ namespace webrtc {
               if (raw_age > std::chrono::steady_clock::duration::zero()) {
                 head_age = std::chrono::duration_cast<std::chrono::milliseconds>(raw_age);
               }
-              backlog_exceeded = is_pacer_backlog_exceeded(
-                queued_packets,
-                head_age,
-                std::chrono::milliseconds(120),
-                8192
-              );
+              backlog_exceeded = is_pacer_backlog_exceeded(queued_packets, head_age);
             }
           }
 
@@ -661,10 +649,21 @@ namespace webrtc {
         }
         audio_open_.store(false, std::memory_order_release);
 
-        pacer_running_.store(false, std::memory_order_release);
+        {
+          std::lock_guard qlock {pacer_mutex_};
+          pacer_running_.store(false, std::memory_order_release);
+        }
         pacer_cv_.notify_all();
         if (pacer_thread_.joinable() && pacer_thread_.get_id() != std::this_thread::get_id()) {
           pacer_thread_.join();
+        }
+        {
+          std::lock_guard qlock {pacer_mutex_};
+          rtx_pacer_queue_.clear();
+          pacer_queue_.clear();
+          pacer_queued_approx_packets_ = 0;
+          pacer_queued_frames_.store(0, std::memory_order_release);
+          pacer_queued_rtx_.store(0, std::memory_order_release);
         }
 
         BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: transport summary"
@@ -1250,7 +1249,6 @@ namespace webrtc {
             if (stats.loss_pct > 0.0) {
               mark_loss_event(now);
             }
-            const int last_remb_kbps = last_remb_kbps_.load(std::memory_order_relaxed);
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
               last_stats_log_ = now;
               const auto max_span_us = pacer_window_max_span_us_.exchange(0, std::memory_order_relaxed);
@@ -1259,7 +1257,7 @@ namespace webrtc {
               const auto max_pkts = pacer_window_max_pkts_.exchange(0, std::memory_order_relaxed);
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << stats.fps
                               << " rx="sv << stats.rx_mbps << "Mbps target="sv << stream::session::current_total_bitrate_kbps(*ss)
-                              << "Kbps remb="sv << last_remb_kbps << "Kbps rtt="sv << stats.rtt_ms << "ms dec="sv << stats.decode_ms
+                              << "Kbps rtt="sv << stats.rtt_ms << "ms dec="sv << stats.decode_ms
                               << "ms jb="sv << stats.jitter_buffer_ms << "ms jitter="sv << stats.jitter_ms << "ms loss="sv << stats.loss_pct << '%'
                               << " drop="sv << stats.frames_dropped << " frz="sv << stats.freeze_count
                               << " pli="sv << pli_received_count_.load(std::memory_order_relaxed)
@@ -1422,8 +1420,8 @@ namespace webrtc {
         );
       }
 
-      void handle_nack(const std::vector<std::uint16_t> &seqs, const rtc::message_callback &send) {
-        if (closed_.load(std::memory_order_acquire) || !send) {
+      void handle_nack(const std::vector<std::uint16_t> &seqs) {
+        if (closed_.load(std::memory_order_acquire)) {
           return;
         }
         nack_packets_received_.fetch_add(1, std::memory_order_relaxed);
@@ -1456,9 +1454,6 @@ namespace webrtc {
             }
             if (pkt) {
               ++hits;
-              if (cfg_.abs_send_time_ext_id > 0) {
-                stamp_abs_send_time_extension(*pkt, cfg_.abs_send_time_ext_id, current_abs_send_time_24bit());
-              }
               to_send.push_back(std::move(*pkt));
             }
           }
@@ -1470,39 +1465,26 @@ namespace webrtc {
           rtx_miss_count_.fetch_add(misses, std::memory_order_relaxed);
         }
 
-        constexpr std::size_t kRtxPacedBatchPackets = 24;
-        constexpr std::uint64_t kRtxPacingRateBps = 250'000'000ULL;
-        const bool pace_rtx = to_send.size() > kRtxPacedBatchPackets;
-        auto rtx_next_send = std::chrono::steady_clock::now();
-        std::size_t rtx_batch_bytes = 0;
-        std::size_t rtx_batch_pkts = 0;
-
-        for (auto &pkt : to_send) {
-          if (closed_.load(std::memory_order_acquire)) {
-            break;
-          }
-          if (pace_rtx && rtx_batch_pkts >= kRtxPacedBatchPackets) {
-            const auto slot_ns = static_cast<std::int64_t>(
-              (static_cast<unsigned __int128>(rtx_batch_bytes) * 8'000'000'000ULL) / kRtxPacingRateBps
-            );
-            rtx_next_send += std::chrono::nanoseconds(std::max<std::int64_t>(slot_ns, 0));
-            const auto send_now = std::chrono::steady_clock::now();
-            if (rtx_next_send > send_now) {
-              std::this_thread::sleep_until(rtx_next_send);
-            } else if (send_now - rtx_next_send > 1ms) {
-              rtx_next_send = send_now;
+        // Never block libdatachannel's ICE/UDP receive thread: route RTX packets to pacer_thread_'s
+        // high-priority RTX queue so retransmits share the single wire pacing budget with video.
+        if (!to_send.empty()) {
+          bool enqueued = false;
+          {
+            std::lock_guard qlock {pacer_mutex_};
+            if (pacer_running_.load(std::memory_order_acquire)) {
+              for (auto &pkt : to_send) {
+                while (rtx_pacer_queue_.size() >= kWebRtcRtxMaxQueuedPackets) {
+                  rtx_pacer_queue_.pop_front();
+                }
+                rtx_pacer_queue_.push_back(std::move(pkt));
+              }
+              pacer_queued_rtx_.store(rtx_pacer_queue_.size(), std::memory_order_release);
+              enqueued = true;
             }
-            rtx_batch_bytes = 0;
-            rtx_batch_pkts = 0;
           }
-          const std::size_t pkt_bytes = pkt.size();
-          auto msg = rtc::make_message(pkt.begin(), pkt.end(), rtc::Message::Binary);
-          try {
-            send(std::move(msg));
-          } catch (...) {
+          if (enqueued) {
+            pacer_cv_.notify_one();
           }
-          rtx_batch_bytes += pkt_bytes;
-          ++rtx_batch_pkts;
         }
 
         if (any_cache_miss) {
@@ -1588,16 +1570,21 @@ namespace webrtc {
       }
 
       [[nodiscard]] bool is_loss_free_path(std::chrono::steady_clock::time_point now) const noexcept {
-        if (video_frames_sent_.load(std::memory_order_relaxed) < 60) {
+        const auto first_ns = first_video_frame_sent_ns_.load(std::memory_order_relaxed);
+        if (first_ns == 0) {
+          return false;
+        }
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        const auto warmup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerCleanWarmupDuration).count();
+        if ((now_ns - first_ns) < warmup_ns) {
           return false;
         }
         const auto last_ns = last_loss_event_ns_.load(std::memory_order_relaxed);
         if (last_ns == 0) {
           return true;
         }
-        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-        constexpr std::int64_t kCleanHoldNs = 10'000'000'000LL;
-        return (now_ns - last_ns) >= kCleanHoldNs;
+        const auto hold_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerCleanHoldDuration).count();
+        return (now_ns - last_ns) >= hold_ns;
       }
 
       static void update_atomic_max(std::atomic<std::uint64_t> &target, std::uint64_t value) noexcept {
@@ -1612,25 +1599,97 @@ namespace webrtc {
 
         constexpr std::size_t kRtxStoreBatchSize = 32;
         std::chrono::steady_clock::time_point last_slow_frame_log {};
+        std::chrono::steady_clock::time_point wire_next_send {};
+
+        // Drains one bounded high-priority RTX chunk while respecting and advancing the single shared wire budget.
+        auto drain_rtx_chunk = [this, &wire_next_send]() -> bool {
+          std::vector<std::vector<std::byte>> batch;
+          std::size_t batch_bytes = 0;
+          {
+            std::lock_guard qlock {pacer_mutex_};
+            if (rtx_pacer_queue_.empty()) {
+              return false;
+            }
+            while (!rtx_pacer_queue_.empty()) {
+              const std::size_t next_size = rtx_pacer_queue_.front().size();
+              if (!batch.empty() && (batch_bytes + next_size) > kWebRtcPacerTargetChunkBytes) {
+                break;
+              }
+              batch_bytes += next_size;
+              batch.push_back(std::move(rtx_pacer_queue_.front()));
+              rtx_pacer_queue_.pop_front();
+            }
+            pacer_queued_rtx_.store(rtx_pacer_queue_.size(), std::memory_order_release);
+          }
+
+          if (wire_next_send != std::chrono::steady_clock::time_point {}) {
+            const auto now = std::chrono::steady_clock::now();
+            if (wire_next_send > now && (wire_next_send - now) >= kWebRtcPacerMinSleepDuration) {
+              std::unique_lock lk {pacer_mutex_};
+              pacer_cv_.wait_until(lk, wire_next_send, [this]() {
+                return !pacer_running_.load(std::memory_order_acquire);
+              });
+              if (!pacer_running_.load(std::memory_order_acquire)) {
+                return true;
+              }
+            } else if (now > wire_next_send + kWebRtcPacerCatchupLagThreshold) {
+              wire_next_send = now;
+            }
+          }
+
+          const auto send_start = std::chrono::steady_clock::now();
+          for (const auto &pkt : batch) {
+            if (!pacer_running_.load(std::memory_order_acquire)) {
+              break;
+            }
+            try {
+              if (video_track_ && video_track_->isOpen()) {
+                video_track_->send(pkt);
+              }
+            } catch (const std::exception &e) {
+              BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: RTX send error: "sv << e.what();
+            }
+          }
+
+          const auto rtx_rate_bps = webrtc_rtx_pacing_rate_bps(
+            target_video_bitrate_kbps_.load(std::memory_order_relaxed)
+          );
+          const auto slot_ns = webrtc_wire_budget_duration(batch_bytes, rtx_rate_bps);
+          const auto base = (wire_next_send > send_start) ? wire_next_send : send_start;
+          wire_next_send = base + slot_ns;
+          return true;
+        };
 
         while (pacer_running_.load(std::memory_order_acquire)) {
           queued_video_frame_t frame {};
           bool next_frame_waiting = false;
+          bool has_rtx = false;
           {
             std::unique_lock lk {pacer_mutex_};
             pacer_cv_.wait(lk, [this]() {
-              return !pacer_running_.load(std::memory_order_acquire) || !pacer_queue_.empty();
+              return !pacer_running_.load(std::memory_order_acquire) ||
+                     !rtx_pacer_queue_.empty() ||
+                     !pacer_queue_.empty();
             });
             if (!pacer_running_.load(std::memory_order_acquire)) {
               break;
             }
-            frame = std::move(pacer_queue_.front());
-            pacer_queue_.pop_front();
-            pacer_queued_approx_packets_ = (pacer_queued_approx_packets_ > frame.approx_packets) ?
-                                             (pacer_queued_approx_packets_ - frame.approx_packets) :
-                                             0;
-            next_frame_waiting = !pacer_queue_.empty();
-            pacer_queued_frames_.store(pacer_queue_.size(), std::memory_order_release);
+            if (!rtx_pacer_queue_.empty()) {
+              has_rtx = true;
+            } else {
+              frame = std::move(pacer_queue_.front());
+              pacer_queue_.pop_front();
+              pacer_queued_approx_packets_ = (pacer_queued_approx_packets_ > frame.approx_packets) ?
+                                               (pacer_queued_approx_packets_ - frame.approx_packets) :
+                                               0;
+              next_frame_waiting = !pacer_queue_.empty();
+              pacer_queued_frames_.store(pacer_queue_.size(), std::memory_order_release);
+            }
+          }
+
+          if (has_rtx) {
+            drain_rtx_chunk();
+            continue;
           }
 
           if (frame.data.empty() || !packetizer_) {
@@ -1670,11 +1729,11 @@ namespace webrtc {
             cfg_.target_fps,
             waiting_now,
             kWebRtcPacerUnpacedThresholdBytes,
-            kWebRtcPacerMaxFrameSpread,
+            std::chrono::duration_cast<std::chrono::microseconds>(kWebRtcPacerMaxFrameSpread),
             is_loss_free_path(frame_send_start)
           );
 
-          auto pace_anchor = frame_send_start;
+          auto pace_anchor = (wire_next_send > frame_send_start) ? wire_next_send : frame_send_start;
           std::size_t bytes_sent = 0;
           std::uint32_t last_rtp_ts = frame.rtp_timestamp;
           bool next_frame_preempted = false;
@@ -1684,29 +1743,73 @@ namespace webrtc {
 
           std::size_t chunk_start = 0;
           while (chunk_start < packets.size() && pacer_running_.load(std::memory_order_acquire)) {
+            bool drained_rtx = false;
+            while (pacer_queued_rtx_.load(std::memory_order_acquire) > 0 &&
+                   pacer_running_.load(std::memory_order_acquire)) {
+              if (!drain_rtx_chunk()) {
+                break;
+              }
+              drained_rtx = true;
+            }
+            if (!pacer_running_.load(std::memory_order_acquire)) {
+              break;
+            }
+            if (drained_rtx && wire_next_send != std::chrono::steady_clock::time_point {}) {
+              // Align pace_anchor to the shared wire_next_send slot after paced RTX transmission
+              // so the remaining video chunks respect the last RTX chunk's wire budget without
+              // double-sleeping for time already spent pacing RTX.
+              const auto cur_offset = (chunk_start > 0 && plan.paced) ?
+                                        webrtc_pacer_chunk_offset(bytes_sent, total_wire_bytes, plan) :
+                                        std::chrono::nanoseconds {};
+              if (wire_next_send > pace_anchor + cur_offset) {
+                pace_anchor = wire_next_send - cur_offset;
+              }
+            }
+
             const std::size_t remaining_bytes = (total_wire_bytes > bytes_sent) ? (total_wire_bytes - bytes_sent) : 0;
             std::size_t chunk_end = (plan.paced && !next_frame_preempted) ?
                                       std::min(packets.size(), chunk_start + plan.chunk_packets) :
                                       packets.size();
 
-            if (chunk_start > 0 && plan.paced && !next_frame_preempted) {
+            if (chunk_start == 0 && wire_next_send != std::chrono::steady_clock::time_point {}) {
+              // Honor wire_next_send from an immediately preceding RTX burst before starting chunk 0.
+              const auto now = std::chrono::steady_clock::now();
+              if (wire_next_send > now && (wire_next_send - now) >= kWebRtcPacerMinSleepDuration) {
+                std::unique_lock lk {pacer_mutex_};
+                pacer_cv_.wait_until(lk, wire_next_send, [this]() {
+                  return !pacer_running_.load(std::memory_order_acquire) || !rtx_pacer_queue_.empty();
+                });
+                const auto wait_end = std::chrono::steady_clock::now();
+                frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
+                  0,
+                  std::chrono::duration_cast<std::chrono::microseconds>(wait_end - now).count()
+                ));
+                if (!pacer_running_.load(std::memory_order_acquire)) {
+                  break;
+                }
+                if (!rtx_pacer_queue_.empty()) {
+                  continue;
+                }
+              }
+            } else if (chunk_start > 0 && plan.paced && !next_frame_preempted) {
               const bool next_waiting = (pacer_queued_frames_.load(std::memory_order_acquire) > 0);
-              if (next_waiting && remaining_bytes <= kWebRtcPacerPreemptFlushBytes) {
+              if (next_waiting && remaining_bytes <= plan.preempt_flush_bytes) {
                 next_frame_preempted = true;
                 pacer_preempt_count_.fetch_add(1, std::memory_order_relaxed);
                 chunk_end = packets.size();
               } else {
                 const auto offset = webrtc_pacer_chunk_offset(bytes_sent, total_wire_bytes, plan);
-                const auto due = pace_anchor + offset;
+                const auto due = std::max(pace_anchor + offset, wire_next_send);
                 const auto now = std::chrono::steady_clock::now();
-                if (now > due + 500us) {
+                if (now > due + kWebRtcPacerCatchupLagThreshold) {
                   // Prevent burst catch-up dumping >1 chunk back-to-back at NIC line rate after a slow send.
                   pace_anchor += (now - due);
                 } else if (due > now && (due - now) >= kWebRtcPacerMinSleepDuration) {
                   std::unique_lock lk {pacer_mutex_};
-                  pacer_cv_.wait_until(lk, due, [this, remaining_bytes]() {
+                  pacer_cv_.wait_until(lk, due, [this, remaining_bytes, &plan]() {
                     return !pacer_running_.load(std::memory_order_acquire) ||
-                           (remaining_bytes <= kWebRtcPacerPreemptFlushBytes && !pacer_queue_.empty());
+                           !rtx_pacer_queue_.empty() ||
+                           (remaining_bytes <= plan.preempt_flush_bytes && !pacer_queue_.empty());
                   });
                   const auto wait_end = std::chrono::steady_clock::now();
                   frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
@@ -1716,7 +1819,14 @@ namespace webrtc {
                   if (!pacer_running_.load(std::memory_order_acquire)) {
                     break;
                   }
-                  if (remaining_bytes <= kWebRtcPacerPreemptFlushBytes && !pacer_queue_.empty()) {
+                  const bool rtx_arrived = !rtx_pacer_queue_.empty();
+                  const bool preempt_ready = remaining_bytes <= plan.preempt_flush_bytes && !pacer_queue_.empty();
+                  lk.unlock();
+                  if (rtx_arrived) {
+                    // Loop back to the top-of-loop paced RTX drainer to honor wire_next_send.
+                    continue;
+                  }
+                  if (preempt_ready) {
                     next_frame_preempted = true;
                     pacer_preempt_count_.fetch_add(1, std::memory_order_relaxed);
                     chunk_end = packets.size();
@@ -1728,18 +1838,12 @@ namespace webrtc {
             // Store and transmit in bounded sub-batches so rtx_mutex_ is acquired infrequently
             // and never held long enough to delay handle_nack().
             const auto send_chunk_start = std::chrono::steady_clock::now();
+            std::size_t chunk_wire_bytes = 0;
             for (std::size_t sub_start = chunk_start; sub_start < chunk_end; sub_start += kRtxStoreBatchSize) {
               if (!pacer_running_.load(std::memory_order_acquire)) {
                 break;
               }
               const std::size_t sub_end = std::min(chunk_end, sub_start + kRtxStoreBatchSize);
-
-              if (cfg_.abs_send_time_ext_id > 0) {
-                const std::uint32_t ast24 = current_abs_send_time_24bit();
-                for (std::size_t i = sub_start; i < sub_end; ++i) {
-                  stamp_abs_send_time_extension(*packets[i], cfg_.abs_send_time_ext_id, ast24);
-                }
-              }
 
               {
                 std::lock_guard lg {rtx_mutex_};
@@ -1753,6 +1857,7 @@ namespace webrtc {
                 auto &pkt = packets[i];
                 const std::size_t wire_bytes = pkt->size();
                 bytes_sent += wire_bytes;
+                chunk_wire_bytes += wire_bytes;
                 last_rtp_ts = read_be32(pkt->data() + 4);
                 try {
                   if (video_track_ && video_track_->isOpen()) {
@@ -1766,16 +1871,25 @@ namespace webrtc {
                 }
               }
             }
+            const auto send_chunk_end = std::chrono::steady_clock::now();
             frame_send_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
               0,
-              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - send_chunk_start).count()
+              std::chrono::duration_cast<std::chrono::microseconds>(send_chunk_end - send_chunk_start).count()
             ));
+            if (plan.paced && plan.rate_bps > 0) {
+              wire_next_send = send_chunk_end + webrtc_wire_budget_duration(chunk_wire_bytes, plan.rate_bps);
+            } else {
+              wire_next_send = {};
+            }
 
             chunk_start = chunk_end;
           }
 
           if (sent_any) {
             const auto frame_send_end = std::chrono::steady_clock::now();
+            const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(frame_send_end.time_since_epoch()).count();
+            std::int64_t expected_zero = 0;
+            first_video_frame_sent_ns_.compare_exchange_strong(expected_zero, end_ns, std::memory_order_relaxed);
             const auto span_us = static_cast<std::uint64_t>(std::max<std::int64_t>(
               0,
               std::chrono::duration_cast<std::chrono::microseconds>(frame_send_end - frame_send_start).count()
@@ -1788,9 +1902,9 @@ namespace webrtc {
             update_atomic_max(pacer_session_max_send_us_, frame_send_us);
             update_atomic_max(pacer_window_max_pkts_, static_cast<std::uint64_t>(packets.size()));
             update_atomic_max(pacer_session_max_pkts_, static_cast<std::uint64_t>(packets.size()));
-            if (span_us >= 4000 &&
+            if (span_us >= static_cast<std::uint64_t>(kWebRtcPacerSlowFrameLogThreshold.count()) &&
                 (last_slow_frame_log == std::chrono::steady_clock::time_point {} ||
-                 (frame_send_end - last_slow_frame_log) >= 2s)) {
+                 (frame_send_end - last_slow_frame_log) >= kWebRtcPacerSlowFrameLogInterval)) {
               last_slow_frame_log = frame_send_end;
               BOOST_LOG(info) << "WebRTC pacer slow frame ["sv << cfg_.session_id << "]: span="sv
                               << (static_cast<double>(span_us) / 1000.0) << "ms (wait="sv
@@ -2001,14 +2115,6 @@ namespace webrtc {
         resize_cv_.notify_one();
       }
 
-      void handle_remb(std::uint64_t remb_bps) {
-        if (!cfg_.remb_negotiated || remb_bps == 0 || closed_.load(std::memory_order_acquire)) {
-          return;
-        }
-        const int raw_kbps = static_cast<int>(std::clamp<std::uint64_t>(remb_bps / 1000ULL, 100ULL, 1'000'000ULL));
-        last_remb_kbps_.store(raw_kbps, std::memory_order_relaxed);
-      }
-
       std::mutex video_send_mutex_;
       std::vector<std::uint8_t> preopen_idr_;
       std::chrono::steady_clock::time_point preopen_idr_time_ {};
@@ -2021,8 +2127,6 @@ namespace webrtc {
       std::mutex startup_idr_mutex_;
       startup_idr_reinforcer_t startup_idr_;
       std::vector<task_pool_util::TaskPool::task_id_t> startup_idr_task_ids_;
-
-      std::atomic<int> last_remb_kbps_ {0};
 
       std::mutex resize_mutex_;
       std::condition_variable resize_cv_;
@@ -2056,12 +2160,15 @@ namespace webrtc {
       std::mutex pacer_mutex_;
       std::condition_variable pacer_cv_;
       std::deque<queued_video_frame_t> pacer_queue_;
+      std::deque<std::vector<std::byte>> rtx_pacer_queue_;
       std::size_t pacer_queued_approx_packets_ {0};
       std::atomic<std::size_t> pacer_queued_frames_ {0};
+      std::atomic<std::size_t> pacer_queued_rtx_ {0};
       std::atomic<bool> pacer_running_ {false};
       std::thread pacer_thread_;
 
       std::atomic<std::uint64_t> video_frames_sent_ {0};
+      std::atomic<std::int64_t> first_video_frame_sent_ns_ {0};
       std::atomic<std::uint64_t> video_idrs_sent_ {0};
       std::atomic<std::uint64_t> pli_received_count_ {0};
       std::atomic<std::uint64_t> nack_packets_received_ {0};
@@ -2275,9 +2382,6 @@ namespace webrtc {
     if (packet_count <= 1 || target_fps <= 0) {
       return plan;
     }
-    if (next_frame_waiting && wire_bytes <= kWebRtcPacerPreemptFlushBytes) {
-      return plan;
-    }
 
     const auto frame_interval = streaming::video_frame_interval(static_cast<double>(target_fps));
     if (frame_interval.count() <= 0) {
@@ -2285,14 +2389,28 @@ namespace webrtc {
     }
 
     const std::uint64_t target_bps = static_cast<std::uint64_t>(std::max(target_video_bitrate_kbps, 1000)) * 1000ULL;
+    const long double avg_frame_bytes =
+      static_cast<long double>(target_bps) * static_cast<long double>(frame_interval.count()) / 8.0e9L;
+
+    const std::size_t preempt_upper = std::max(kWebRtcPacerPreemptFlushBytes, unpaced_threshold_bytes);
+    const std::size_t preempt_flush_bytes = static_cast<std::size_t>(std::clamp(
+      avg_frame_bytes * 2.0L + 0.5L,
+      static_cast<long double>(unpaced_threshold_bytes),
+      static_cast<long double>(preempt_upper)
+    ));
+    plan.preempt_flush_bytes = preempt_flush_bytes;
+
+    if (next_frame_waiting && wire_bytes <= preempt_flush_bytes) {
+      return plan;
+    }
+
     std::size_t effective_unpaced_threshold = unpaced_threshold_bytes;
     if (loss_free_path) {
-      const long double avg_frame_bytes =
-        static_cast<long double>(target_bps) * static_cast<long double>(frame_interval.count()) / 8.0e9L;
+      const std::size_t clean_upper = std::max(kWebRtcPacerCleanPathMaxUnpacedBytes, unpaced_threshold_bytes);
       const auto scaled = static_cast<std::size_t>(std::clamp(
         avg_frame_bytes * 1.5L + 0.5L,
-        static_cast<long double>(kWebRtcPacerCleanPathMinThresholdBytes),
-        static_cast<long double>(kWebRtcPacerCleanPathMaxThresholdBytes)
+        static_cast<long double>(unpaced_threshold_bytes),
+        static_cast<long double>(clean_upper)
       ));
       effective_unpaced_threshold = std::max(unpaced_threshold_bytes, scaled);
     }
@@ -2300,56 +2418,30 @@ namespace webrtc {
       return plan;
     }
 
-    const auto share_ns = std::chrono::nanoseconds {
-      (frame_interval.count() * kWebRtcPacerFrameSharePercent) / 100
-    };
     const auto cap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(max_frame_spread);
-    const auto preferred_max_spread_ns = std::min(cap_ns, share_ns);
     const auto min_interval_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerMinChunkInterval);
+    if (cap_ns < min_interval_ns) {
+      return plan;
+    }
 
-    const std::uint64_t wire_safe_max_bps = loss_free_path ?
-      std::clamp<std::uint64_t>(
-        target_bps * 8ULL,
-        kWebRtcPacerMinWireSafeRateBps,
-        kWebRtcPacerMaxWireSafeRateBps
-      ) :
-      std::clamp<std::uint64_t>(
-        target_bps * 5ULL,
-        kWebRtcPacerLossyWireSafeRateBps,
-        kWebRtcPacerMinWireSafeRateBps
-      );
-    const std::uint64_t base_rate_bps = std::min(
-      wire_safe_max_bps,
-      std::max<std::uint64_t>(240'000'000ULL, target_bps * 6ULL)
+    const std::uint64_t burst_multiplier = loss_free_path ?
+                                             kWebRtcPacerCleanBurstMultiplier :
+                                             kWebRtcPacerLossyBurstMultiplier;
+    const std::uint64_t max_wire_rate_bps = loss_free_path ?
+                                              kWebRtcPacerCleanMaxWireRateBps :
+                                              kWebRtcPacerLossyMaxWireRateBps;
+    const std::uint64_t pacing_rate_bps = std::min<std::uint64_t>(
+      target_bps * burst_multiplier,
+      max_wire_rate_bps
     );
-    const auto natural_spread_ns = std::chrono::nanoseconds {
-      static_cast<std::int64_t>(
-        (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) / base_rate_bps
-      )
-    };
-    const auto max_wire_safe_spread_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      kWebRtcPacerMaxWireSafeSpread
-    );
-    const auto wire_safe_min_spread_ns = std::min(
-      max_wire_safe_spread_ns,
-      std::chrono::nanoseconds {
-        static_cast<std::int64_t>(
-          (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL + wire_safe_max_bps - 1ULL) / wire_safe_max_bps
-        )
-      }
-    );
-    const auto effective_spread_ns = std::max(
-      wire_safe_min_spread_ns,
-      std::min(natural_spread_ns, preferred_max_spread_ns)
-    );
+
+    const auto ideal_spread_ns = webrtc_wire_budget_duration(wire_bytes, pacing_rate_bps);
+    const auto effective_spread_ns = std::min(ideal_spread_ns, cap_ns);
     if (effective_spread_ns < min_interval_ns) {
       return plan;
     }
 
-    const std::size_t target_chunk_bytes = (wire_bytes > 256 * 1024) ?
-                                             kWebRtcPacerMaxChunkBytes :
-                                             kWebRtcPacerTargetChunkBytes;
-    const std::size_t chunks_by_size = (wire_bytes + target_chunk_bytes - 1) / target_chunk_bytes;
+    const std::size_t chunks_by_size = (wire_bytes + kWebRtcPacerTargetChunkBytes - 1) / kWebRtcPacerTargetChunkBytes;
     const std::size_t max_sleeps = static_cast<std::size_t>(effective_spread_ns.count() / min_interval_ns.count());
     const std::size_t max_chunks_by_timer = max_sleeps + 1;
     const std::size_t desired_chunks = std::clamp<std::size_t>(
@@ -2367,7 +2459,7 @@ namespace webrtc {
     }
 
     const std::uint64_t effective_rate_bps = std::max<std::uint64_t>(
-      base_rate_bps,
+      pacing_rate_bps,
       static_cast<std::uint64_t>(
         (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL) /
         static_cast<unsigned __int128>(effective_spread_ns.count())
@@ -2397,6 +2489,27 @@ namespace webrtc {
     return std::chrono::nanoseconds {std::min(ns, plan.target_spread.count())};
   }
 
+  std::uint64_t webrtc_rtx_pacing_rate_bps(int target_video_bitrate_kbps) noexcept {
+    const std::uint64_t target_bps = static_cast<std::uint64_t>(std::max(target_video_bitrate_kbps, 1000)) * 1000ULL;
+    return std::min<std::uint64_t>(
+      target_bps * kWebRtcPacerLossyBurstMultiplier,
+      kWebRtcPacerLossyMaxWireRateBps
+    );
+  }
+
+  std::chrono::nanoseconds webrtc_wire_budget_duration(
+    std::size_t wire_bytes,
+    std::uint64_t rate_bps
+  ) noexcept {
+    if (wire_bytes == 0 || rate_bps == 0) {
+      return {};
+    }
+    const auto ns = static_cast<std::int64_t>(
+      (static_cast<unsigned __int128>(wire_bytes) * 8'000'000'000ULL + rate_bps - 1ULL) / rate_bps
+    );
+    return std::chrono::nanoseconds {std::max<std::int64_t>(ns, 0)};
+  }
+
   std::uint32_t video_rtp_timestamp_clock_t::next(std::chrono::steady_clock::time_point frame_ts) noexcept {
     if (!epoch_set_) {
       epoch_ = frame_ts;
@@ -2414,10 +2527,6 @@ namespace webrtc {
     return candidate;
   }
 
-  bool should_negotiate_remb(bool enable_abr, bool offer_supports_remb) noexcept {
-    return enable_abr && offer_supports_remb;
-  }
-
   startup_idr_action_t startup_idr_reinforcer_t::on_video_open() {
     video_open_ = true;
     if (closed_ || confirmed_) {
@@ -2429,7 +2538,7 @@ namespace webrtc {
       return {
         .request_idr_now = false,
         .cancel_timers = false,
-        .schedule_delays = {pre_idr_nudge_delay_, pre_idr_nudge_delay_ * 4},
+        .schedule_delays = {pre_idr_nudge_delay_, pre_idr_nudge_delay_ * kWebRtcStartupPreIdrSecondNudgeMultiplier},
       };
     }
     return {};
@@ -2446,7 +2555,7 @@ namespace webrtc {
       if (!pre_idr_armed_) {
         pre_idr_armed_ = true;
         ++generation_;
-        action.schedule_delays = {pre_idr_nudge_delay_, pre_idr_nudge_delay_ * 4};
+        action.schedule_delays = {pre_idr_nudge_delay_, pre_idr_nudge_delay_ * kWebRtcStartupPreIdrSecondNudgeMultiplier};
       }
       return action;
     }
@@ -2875,6 +2984,9 @@ namespace webrtc {
     // Configure libdatachannel PeerConnection and start async ICE gathering BEFORE
     // stream::prepare_host_session() so server ICE gathering overlaps with encoder probing
     // and macOS virtual display creation instead of running serially after them.
+    // Sync libjuice DSCP/service-type tagging with runtime stream configuration before creating the PeerConnection.
+    juice_set_dscp_tagging_enabled(config::stream.dscp_tagging ? 1 : 0);
+
     rtc::Configuration rtc_cfg;
     const auto resolved_ice = configured_ice_servers();
     bool has_turn_relay = false;
@@ -2958,12 +3070,6 @@ namespace webrtc {
       video_info.h264_rtx_pt;
     const bool rtx_negotiated = (rtx_pt_raw >= 0);
     const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
-    const bool offer_remb =
-      selected_codec == video_codec_e::av1 ? video_info.av1_remb :
-      selected_codec == video_codec_e::hevc ? video_info.h265_remb :
-      video_info.h264_remb;
-    const bool remb_negotiated = should_negotiate_remb(req.enable_abr, offer_remb);
-    const std::uint8_t negotiated_abs_send_time_ext_id = remb_negotiated ? video_info.abs_send_time_ext_id : 0u;
 
     const bool has_opus = audio_info.present && audio_info.opus_pt >= 0;
     const bool enable_mic_track = has_opus &&
@@ -2995,9 +3101,6 @@ namespace webrtc {
           rm->addFeedback("nack");
           rm->addFeedback("nack pli");
           rm->addFeedback("ccm fir");
-          if (remb_negotiated) {
-            rm->addFeedback("goog-remb");
-          }
         }
       }
       if (rtx_negotiated) {
@@ -3010,9 +3113,6 @@ namespace webrtc {
       }
       if (video_info.playout_delay_ext_id > 0) {
         video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
-      }
-      if (negotiated_abs_send_time_ext_id > 0) {
-        video_desc.addExtMap(rtc::Description::Entry::ExtMap(negotiated_abs_send_time_ext_id, std::string(kAbsSendTimeUri)));
       }
       if (video_info.mid_ext_id > 0) {
         video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
@@ -3095,11 +3195,9 @@ namespace webrtc {
     sink_cfg.video_pt = video_pt;
     sink_cfg.video_rtx_pt = video_rtx_pt;
     sink_cfg.rtx_negotiated = rtx_negotiated;
-    sink_cfg.remb_negotiated = remb_negotiated;
     sink_cfg.video_ssrc = video_ssrc;
     sink_cfg.video_rtx_ssrc = video_rtx_ssrc;
     sink_cfg.playout_delay_ext_id = video_info.playout_delay_ext_id;
-    sink_cfg.abs_send_time_ext_id = negotiated_abs_send_time_ext_id;
     sink_cfg.mid_ext_id = video_info.mid_ext_id;
     sink_cfg.video_mid = video_info.mid;
     sink_cfg.audio_pt = has_opus ? static_cast<std::uint8_t>(audio_info.opus_pt) : 0u;
@@ -3305,7 +3403,6 @@ namespace webrtc {
       .fps = fps,
       .scale = scale,
       .packetsize = packetsize,
-      .remb = remb_negotiated,
       .force_relay = effective_force_relay,
       .audio_bitrate_kbps = audio_cfg.bitrate_kbps,
       .audio_packet_duration_ms = audio_cfg.packet_duration_ms,
@@ -3324,7 +3421,6 @@ namespace webrtc {
                     << (audio_cfg.silence_suppression ? "dtx"sv : "cont"sv)
                     << " range="sv << (req.full_range ? "full"sv : "limited"sv)
                     << " abr="sv << (req.enable_abr ? "on"sv : "off"sv)
-                    << " remb="sv << (remb_negotiated ? "on"sv : "off"sv)
                     << " rtx="sv << (rtx_negotiated ? "on"sv : "off"sv)
                     << " ice="sv << rtc_cfg.iceServers.size()
                     << (effective_force_relay ? "(relay)"sv : ""sv)

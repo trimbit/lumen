@@ -17,6 +17,9 @@
 #include <assert.h>
 #include <string.h>
 
+extern int juice_get_dscp_tagging_enabled(void);
+extern int udp_set_diffserv_family(socket_t sock, int sock_family, int ds, int *cached_service_type);
+
 #define BUFFER_SIZE 4096
 
 typedef struct registry_impl {
@@ -43,6 +46,7 @@ typedef struct conn_impl {
 	tcp_state_t tcp_state;
 	mutex_t send_mutex;
 	int send_ds;
+	int send_service_type;
 	timestamp_t next_timestamp;
 } conn_impl_t;
 
@@ -549,6 +553,11 @@ int conn_poll_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_c
 	}
 
 	conn_impl->udp_family = udp_get_family(conn_impl->udp_sock);
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+	conn_impl->send_service_type = NET_SERVICE_TYPE_BE;
+#else
+	conn_impl->send_service_type = 0;
+#endif
 	mutex_init(&conn_impl->send_mutex, 0);
 	conn_impl->registry = registry;
 	conn_impl->tcp_sock = INVALID_SOCKET;
@@ -632,9 +641,10 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
 			ret = -SEAGAIN;
 		}
 	} else {
-		if (conn_impl->send_ds >= 0 && conn_impl->send_ds != ds) {
+		if (conn_impl->send_ds >= 0 && conn_impl->send_ds != ds && juice_get_dscp_tagging_enabled()) {
 			JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-			if (udp_set_diffserv(conn_impl->udp_sock, ds) == 0)
+			if (udp_set_diffserv_family(conn_impl->udp_sock, conn_impl->udp_family, ds,
+			                            &conn_impl->send_service_type) == 0)
 				conn_impl->send_ds = ds;
 			else
 				conn_impl->send_ds = -1; // disable for next time

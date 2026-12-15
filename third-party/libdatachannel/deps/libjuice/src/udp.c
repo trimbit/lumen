@@ -254,43 +254,93 @@ int udp_sendto_self(socket_t sock, const char *data, size_t size) {
 #endif
 }
 
+static atomic(int) g_dscp_tagging_enabled = 1;
+
+void juice_set_dscp_tagging_enabled(int enabled) {
+	atomic_store(&g_dscp_tagging_enabled, enabled ? 1 : 0);
+}
+
+int juice_get_dscp_tagging_enabled(void) {
+	return atomic_load(&g_dscp_tagging_enabled);
+}
+
 #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
-static void udp_set_apple_service_type(socket_t sock, int ds) {
+int udp_diffserv_to_apple_service_type(int ds) {
 	int dscp = (ds >> 2) & 0x3F;
-	int service_type = NET_SERVICE_TYPE_BE;
 	if (dscp >= 44) {
-		service_type = NET_SERVICE_TYPE_VO;
-	} else if (dscp >= 32) {
-		service_type = NET_SERVICE_TYPE_VI;
+		return NET_SERVICE_TYPE_VO;
+	}
+	if (dscp >= 32) {
+		return NET_SERVICE_TYPE_VI;
+	}
+	return NET_SERVICE_TYPE_BE;
+}
+
+int udp_select_multiplexed_apple_service_type(int current_service_type, int ds) {
+	int desired = udp_diffserv_to_apple_service_type(ds);
+	if (current_service_type == NET_SERVICE_TYPE_VI) {
+		// Once video traffic is active on a multiplexed WebRTC UDP socket, keep WMM pinned to
+		// AC_VI so interleaved STUN (BE), SCTP (BE), and audio (VO) packets never thrash
+		// SO_NET_SERVICE_TYPE or push high-bitrate video into Wi-Fi's AC_VO voice queue.
+		return NET_SERVICE_TYPE_VI;
+	}
+	if (current_service_type == NET_SERVICE_TYPE_VO && desired == NET_SERVICE_TYPE_BE) {
+		// Keep an active audio-only socket at AC_VO across interleaved STUN/SCTP packets.
+		return NET_SERVICE_TYPE_VO;
+	}
+	return desired;
+}
+
+static void udp_set_apple_service_type_cached(socket_t sock, int ds, int *cached_service_type) {
+	int service_type = cached_service_type ?
+	                       udp_select_multiplexed_apple_service_type(*cached_service_type, ds) :
+	                       udp_diffserv_to_apple_service_type(ds);
+	if (cached_service_type && *cached_service_type == service_type) {
+		return;
 	}
 	if (setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type, sizeof(service_type)) < 0) {
 		JLOG_WARN("Setting SO_NET_SERVICE_TYPE failed, errno=%d", sockerrno);
+		return;
+	}
+	if (cached_service_type) {
+		*cached_service_type = service_type;
 	}
 }
 #endif
 
-int udp_set_diffserv(socket_t sock, int ds) {
+int udp_set_diffserv_family(socket_t sock, int sock_family, int ds, int *cached_service_type) {
 #ifdef _WIN32
 	// IP_TOS has been intentionally broken on Windows in favor of a convoluted proprietary
 	// mechanism called qWave. Thank you Microsoft!
 	// TODO: Investigate if DSCP can be still set directly without administrator flow configuration.
 	(void)sock;
+	(void)sock_family;
 	(void)ds;
+	(void)cached_service_type;
 	JLOG_INFO("IP Differentiated Services are not supported on Windows");
 	return -1;
 #else
-	addr_record_t name;
-	name.len = sizeof(name.addr);
-	name.socktype = SOCK_DGRAM;
-	if (getsockname(sock, (struct sockaddr *)&name.addr, &name.len) < 0) {
-		JLOG_WARN("getsockname failed, errno=%d", sockerrno);
-		return -1;
+	if (!juice_get_dscp_tagging_enabled()) {
+		return 0;
 	}
 
-	switch (name.addr.ss_family) {
+	if (sock_family == AF_UNSPEC) {
+		addr_record_t name;
+		name.len = sizeof(name.addr);
+		name.socktype = SOCK_DGRAM;
+		if (getsockname(sock, (struct sockaddr *)&name.addr, &name.len) < 0) {
+			JLOG_WARN("getsockname failed, errno=%d", sockerrno);
+			return -1;
+		}
+		sock_family = name.addr.ss_family;
+	}
+
+	switch (sock_family) {
 	case AF_INET:
 #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
-		udp_set_apple_service_type(sock, ds);
+		udp_set_apple_service_type_cached(sock, ds, cached_service_type);
+#else
+		(void)cached_service_type;
 #endif
 #ifdef IP_TOS
 		if (setsockopt(sock, IPPROTO_IP, IP_TOS, &ds, sizeof(ds)) < 0) {
@@ -305,7 +355,9 @@ int udp_set_diffserv(socket_t sock, int ds) {
 
 	case AF_INET6:
 #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
-		udp_set_apple_service_type(sock, ds);
+		udp_set_apple_service_type_cached(sock, ds, cached_service_type);
+#else
+		(void)cached_service_type;
 #endif
 #ifdef IPV6_TCLASS
 		if (setsockopt(sock, IPPROTO_IPV6, IPV6_TCLASS, &ds, sizeof(ds)) < 0) {
@@ -325,6 +377,10 @@ int udp_set_diffserv(socket_t sock, int ds) {
 		return -1;
 	}
 #endif
+}
+
+int udp_set_diffserv(socket_t sock, int ds) {
+	return udp_set_diffserv_family(sock, AF_UNSPEC, ds, NULL);
 }
 
 uint16_t udp_get_port(socket_t sock) {

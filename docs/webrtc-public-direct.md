@@ -116,6 +116,7 @@ your host network has a public IPv4/IPv6 address with DDNS:
 - **TCP vs. UDP Trade-Off:** Even when bridged via TURN-over-TCP/TLS, packet
   loss on TCP introduces head-of-line blocking and latency spikes. Keep direct
   UDP as the default path and reserve relay/TCP for restrictive firewalls.
-- **Congestion Control:** Lumen parses RTCP REMB passively for diagnostic
-  logging. Packet-loss-driven adaptive bitrate (ABR) and adaptive encode-resolution
-  scaling are available as opt-in toggles in the `/play` settings drawer.
+- **Congestion Control:** Packet-loss- and RTT-driven adaptive bitrate (ABR)
+  and adaptive encode-resolution scaling are driven by WebRTC DataChannel
+  telemetry stats and are available as opt-in toggles in the `/play` settings
+  drawer.
