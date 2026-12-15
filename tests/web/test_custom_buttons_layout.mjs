@@ -273,7 +273,7 @@ test('clampPanelCoords, computePanelInlineStyle, computeButtonAnchor, and comput
     top: '80px',
     right: 'auto',
     bottom: 'auto',
-    transform: 'none',
+    transform: 'translate3d(0, 0, 0)',
   });
 
   assert.deepEqual(computeButtonAnchor({ xPct: 50, yPct: 50, height: 40 }, 1000, 800), {
@@ -299,7 +299,7 @@ test('clampPanelCoords, computePanelInlineStyle, computeButtonAnchor, and comput
   });
   assert.equal(runtimeStyle.opacity, 0.3);
   assert.equal(runtimeStyle.borderRadius, '12px');
-  assert.equal(runtimeStyle.transform, 'translate(-50%, calc(-50% + -120px))');
+  assert.equal(runtimeStyle.transform, 'translate3d(-50%, calc(-50% + -120px), 0)');
 
   const editStyle = computeButtonStyle(kbBtn, {
     globalOpacity: 0.8,
@@ -552,7 +552,7 @@ test('computeButtonStyle uses Safe Area env() insets and smarter soft-keyboard a
     viewportH: 844,
   });
   assert.equal(clipLifted.opacity, 0.85);
-  assert.equal(clipLifted.transform, 'translate(-50%, calc(-50% + -180px))');
+  assert.equal(clipLifted.transform, 'translate3d(-50%, calc(-50% + -180px), 0)');
 
   // Option suppressBuriedButtons: false keeps lower button visible
   const lowerUnsuppressed = computeButtonStyle(lowerKey, {

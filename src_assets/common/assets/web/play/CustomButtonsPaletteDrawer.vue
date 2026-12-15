@@ -89,7 +89,7 @@ const currentPaletteItems = computed(() => {
   position: fixed;
   top: max(92px, calc(env(safe-area-inset-top) + 88px));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(420px, calc(100vw - 20px));
   max-height: min(320px, calc(100vh - 150px));
   display: flex;

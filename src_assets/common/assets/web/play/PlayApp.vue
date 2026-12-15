@@ -247,7 +247,7 @@
 
       <!-- Custom On-Screen Buttons Overlay & VoidLink-style Layout Editor -->
       <CustomButtonsOverlay
-        v-if="isStreaming && (customButtonsState.enabled || customButtonsEditing)"
+        v-if="isStreaming"
         ref="customOverlayRef"
         :session="activeSession"
         :state="customButtonsState"
@@ -2698,6 +2698,8 @@ onBeforeUnmount(() => {
 
 .play-viewport {
   position: relative;
+  z-index: 0;
+  isolation: isolate;
   width: 100%;
   height: 100%;
   display: flex;

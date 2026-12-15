@@ -779,47 +779,51 @@ watch(
   }
 );
 
+function initEditModeSession() {
+  releaseAllVirtualInputs();
+  props.state.collapsed = false;
+  profileManagerOpen.value = false;
+  paletteOpen.value = false;
+  multiSelectMode.value = false;
+  undoStack.value = [];
+  redoStack.value = [];
+  pendingControlUndoSnapshot = null;
+  editSessionBaseline = snapshotEditState();
+  clearInspectorSession();
+  openedViaQuickRightHold.value = false;
+
+  if (pendingInspectBtnId) {
+    const targetId = pendingInspectBtnId;
+    pendingInspectBtnId = null;
+    if (activeButtons.value.some((b) => b.id === targetId)) {
+      selectedIds.clear();
+      selectedIds.add(targetId);
+      beginInspectorSession();
+      openedViaQuickRightHold.value = true;
+      inspectorOpen.value = true;
+    } else {
+      inspectorOpen.value = false;
+    }
+  } else {
+    inspectorOpen.value = false;
+  }
+
+  if (pendingOpenAction) {
+    const act = pendingOpenAction;
+    pendingOpenAction = null;
+    if (act.kind === 'profiles') {
+      profileManagerOpen.value = true;
+    } else if (act.kind === 'transfer') {
+      openTransferModal(act.mode || 'export');
+    }
+  }
+}
+
 watch(
   () => props.editing,
   (isEdit) => {
     if (isEdit) {
-      releaseAllVirtualInputs();
-      props.state.collapsed = false;
-      profileManagerOpen.value = false;
-      paletteOpen.value = false;
-      multiSelectMode.value = false;
-      undoStack.value = [];
-      redoStack.value = [];
-      pendingControlUndoSnapshot = null;
-      editSessionBaseline = snapshotEditState();
-      clearInspectorSession();
-      openedViaQuickRightHold.value = false;
-
-      if (pendingInspectBtnId) {
-        const targetId = pendingInspectBtnId;
-        pendingInspectBtnId = null;
-        if (activeButtons.value.some((b) => b.id === targetId)) {
-          selectedIds.clear();
-          selectedIds.add(targetId);
-          beginInspectorSession();
-          openedViaQuickRightHold.value = true;
-          inspectorOpen.value = true;
-        } else {
-          inspectorOpen.value = false;
-        }
-      } else {
-        inspectorOpen.value = false;
-      }
-
-      if (pendingOpenAction) {
-        const act = pendingOpenAction;
-        pendingOpenAction = null;
-        if (act.kind === 'profiles') {
-          profileManagerOpen.value = true;
-        } else if (act.kind === 'transfer') {
-          openTransferModal(act.mode || 'export');
-        }
-      }
+      initEditModeSession();
     } else {
       editOrientationOverride.value = null;
       restoreInspectorFallbackIfUnused();
@@ -2197,6 +2201,9 @@ function onWindowPointerUp(e) {
 
 onMounted(() => {
   updateMeasuredViewport();
+  if (props.editing) {
+    initEditModeSession();
+  }
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
   window.addEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
@@ -2279,6 +2286,7 @@ defineExpose({
   position: fixed;
   inset: 0;
   z-index: var(--play-z-perf);
+  transform: translateZ(0);
   pointer-events: auto;
   touch-action: none;
   background-color: rgba(2, 6, 23, 0.22);
@@ -2313,7 +2321,7 @@ defineExpose({
 /* Individual Virtual Buttons */
 .cb-btn {
   position: fixed;
-  transform: translate(-50%, -50%);
+  transform: translate3d(-50%, -50%, 0);
   pointer-events: auto;
   touch-action: none;
   display: inline-flex;
@@ -2384,7 +2392,7 @@ defineExpose({
 
 /* Pressed / Toggled / Auto-Tap runtime feedback */
 .cb-btn-pressed {
-  transform: translate(-50%, -50%) scale(0.93);
+  transform: translate3d(-50%, -50%, 0) scale(0.93);
   background: rgba(59, 130, 246, 0.85) !important;
   border-color: rgba(191, 219, 254, 0.9) !important;
   color: #ffffff;
@@ -2514,7 +2522,7 @@ defineExpose({
 /* VoidLink-style Floating Collapse/Edit Ball */
 .cb-fab {
   position: fixed;
-  transform: translate(-50%, -50%);
+  transform: translate3d(-50%, -50%, 0);
   pointer-events: auto;
   touch-action: none;
   z-index: var(--play-z-fab);
@@ -2558,6 +2566,7 @@ defineExpose({
 /* Active Hold-Modifier Switcher Micro-Bar (Alt+Tab / ⌘Tab) */
 .cb-switcher-bar {
   position: fixed;
+  transform: translateZ(0);
   pointer-events: auto;
   touch-action: none;
   z-index: var(--play-z-floating);

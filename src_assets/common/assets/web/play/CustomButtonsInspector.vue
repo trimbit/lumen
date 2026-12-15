@@ -859,7 +859,7 @@ function quickPlace(btn, where) {
   position: fixed;
   top: 50%;
   left: 50%;
-  transform: translate(-50%, -50%);
+  transform: translate3d(-50%, -50%, 0);
   width: min(336px, calc(100vw - 20px));
   max-height: min(560px, calc(100vh - 120px));
   display: flex;

@@ -931,4 +931,42 @@ test('PlayApp and PlayHudBar isolate compositor layers over video during streami
     /\.play-hud-pill\s*\{[\s\S]*?contain:\s*layout style;/,
     '.play-hud-pill must isolate layout/style updates during stats refreshes'
   );
+  assert.match(
+    playAppSrc,
+    /\.play-viewport\s*\{[\s\S]*?z-index:\s*0;[\s\S]*?isolation:\s*isolate;/,
+    '.play-viewport must isolate hardware <video> in a bottom stacking context so WebKit cannot paint it over fixed overlays'
+  );
+  assert.match(
+    playAppSrc,
+    /<CustomButtonsOverlay\s+v-if="isStreaming"/,
+    'CustomButtonsOverlay must stay mounted while streaming so quick switcher and initial edit transitions never miss'
+  );
+
+  const cbSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsOverlay.vue'), 'utf8');
+  assert.match(
+    cbSrc,
+    /\.cb-btn\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*-50%,\s*0\);/,
+    '.cb-btn must promote its own 3D compositor layer over hardware <video> on iOS Safari'
+  );
+  assert.match(
+    cbSrc,
+    /\.cb-fab\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*-50%,\s*0\);/,
+    '.cb-fab must promote its own 3D compositor layer over hardware <video> on iOS Safari'
+  );
+  assert.match(
+    cbSrc,
+    /\.cb-edit-backdrop\s*\{[\s\S]*?transform:\s*translateZ\(0\);/,
+    '.cb-edit-backdrop must promote its own compositor layer over hardware <video> on iOS Safari'
+  );
+  assert.ok(
+    cbSrc.includes('if (props.editing) {\n    initEditModeSession();'),
+    'CustomButtonsOverlay must initialize edit session when mounted already in editing mode'
+  );
+
+  const cbToolbarSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsToolbar.vue'), 'utf8');
+  assert.match(
+    cbToolbarSrc,
+    /\.cb-edit-bar\s*\{[\s\S]*?transform:\s*translate3d\(-50%,\s*0,\s*0\);/,
+    '.cb-edit-bar must promote its own 3D compositor layer over hardware <video> on iOS Safari'
+  );
 });

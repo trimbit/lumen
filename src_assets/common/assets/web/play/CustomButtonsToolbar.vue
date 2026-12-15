@@ -655,7 +655,7 @@ function onOpacityInput(e) {
   position: fixed;
   top: max(52px, calc(env(safe-area-inset-top, 0px) + 48px));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   z-index: var(--play-z-floating);
   pointer-events: auto;
   display: flex;
@@ -733,7 +733,7 @@ function onOpacityInput(e) {
   position: absolute;
   top: calc(100% + 6px);
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(320px, calc(100vw - 20px));
   padding: 10px;
   border-radius: var(--play-radius-panel);
@@ -788,7 +788,7 @@ function onOpacityInput(e) {
   position: fixed;
   bottom: max(14px, env(safe-area-inset-bottom));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   z-index: var(--play-z-drawer);
   cursor: default !important;
   padding: 5px 12px;
@@ -809,7 +809,7 @@ function onOpacityInput(e) {
   position: fixed;
   bottom: max(14px, env(safe-area-inset-bottom));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   z-index: var(--play-z-floating);
   pointer-events: auto;
   display: flex;
