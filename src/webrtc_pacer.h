@@ -56,8 +56,8 @@ namespace webrtc {
   constexpr std::chrono::seconds kWebRtcPacerSlowFrameLogInterval {2};
   /// RTX retransmit cache capacity (covers ~260ms at 4K120 150 Mbps and >1.3s at 30 Mbps).
   constexpr std::size_t kWebRtcRtxCacheCapacity = 4096;
-  /// Bound backlog independently of history, including tiny packets.
-  constexpr std::size_t kWebRtcRtxMaxQueuedPackets = 256;
+  /// Bound backlog independently of history while allowing 4K120 150Mbps single-frame bursts (~1000 pkts within 32ms at 350Mbps).
+  constexpr std::size_t kWebRtcRtxMaxQueuedPackets = 1024;
   constexpr std::chrono::milliseconds kWebRtcRtxQueueBudget {32};
   /// RTX per-sequence cooldown (suppresses duplicate burst NACKs while allowing fast LAN retry).
   constexpr std::chrono::milliseconds kWebRtcRtxCooldown {15};

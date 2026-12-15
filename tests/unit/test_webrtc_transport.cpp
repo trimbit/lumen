@@ -1102,6 +1102,16 @@ TEST(WebRtcTransportTest, RtxBurstHasIndependentWireAndAgeBudgetsAndRetiresOnIdr
   auto next = q.take(t + 37ms, false, 0, 0, seq);
   ASSERT_TRUE(next);
   EXPECT_EQ(next->seq, 900);
+
+  // High-bitrate 4K120 (150 Mbps -> 350 Mbps RTX wire ceiling) admits a full 900-packet burst within 32ms.
+  webrtc::rtx_queue_t q_hi;
+  const auto hi_rate = webrtc::webrtc_rtx_pacing_rate_bps(150000);
+  for (int i = 0; i < 900; ++i) {
+    q_hi.store(i, data);
+    q_hi.enqueue(i, hi_rate, t);
+  }
+  EXPECT_EQ(q_hi.queued.load(), 900u);
+  EXPECT_EQ(q_hi.dropped.load(), 0u);
 }
 
 TEST(WebRtcTransportTest, RtxPacingBudgetScalesWithBitrateAndCapsAtLossyCeiling) {
