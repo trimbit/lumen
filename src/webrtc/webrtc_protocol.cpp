@@ -33,6 +33,17 @@ using namespace std::literals;
 
 namespace webrtc {
   namespace {
+    std::string join_fmtps(const std::vector<std::string> &fmtps) {
+      std::string joined;
+      for (const auto &f : fmtps) {
+        if (!joined.empty()) {
+          joined.push_back(';');
+        }
+        joined += f;
+      }
+      return joined;
+    }
+
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
     media_direction_e to_media_direction(rtc::Description::Direction dir) noexcept {
       switch (dir) {
@@ -376,6 +387,56 @@ namespace webrtc {
     return 1;
   }
 
+  int hevc_profile_rank(std::string_view lower_fmtp) {
+    std::size_t pos = 0;
+    while (pos < lower_fmtp.size()) {
+      const std::size_t semi = lower_fmtp.find(';', pos);
+      const std::size_t end = (semi == std::string_view::npos) ? lower_fmtp.size() : semi;
+      const std::string_view token = trim_ascii(lower_fmtp.substr(pos, end - pos));
+      const std::size_t eq = token.find('=');
+      if (eq != std::string_view::npos) {
+        const std::string_view key = trim_ascii(token.substr(0, eq));
+        if (iequals_ascii(key, "profile-id"sv)) {
+          const std::string_view val = trim_ascii(token.substr(eq + 1));
+          if (val == "1"sv) {
+            return 3;  // Main Profile (8-bit 4:2:0)
+          }
+          return val.empty() ? 2 : 1;
+        }
+      }
+      pos = (semi == std::string_view::npos) ? lower_fmtp.size() : (semi + 1);
+    }
+    return 2;  // Unspecified profile-id defaults to Main in RFC 7798
+  }
+
+  std::string select_hevc_answer_fmtp(int width, int height, int fps, [[maybe_unused]] std::string_view offer_fmtp) {
+    const auto w = static_cast<std::uint64_t>(std::max(width, 1));
+    const auto h = static_cast<std::uint64_t>(std::max(height, 1));
+    const auto f = static_cast<std::uint64_t>(std::max(fps, 1));
+    const std::uint64_t luma_samples = w * h;
+    const std::uint64_t samples_per_sec =
+      (luma_samples > std::numeric_limits<std::uint64_t>::max() / f) ?
+        std::numeric_limits<std::uint64_t>::max() :
+        (luma_samples * f);
+
+    int level = 153;  // Level 5.1 floor (e.g. up to 4K60)
+    if (luma_samples > 8912896ULL) {
+      if (samples_per_sec > 2139095040ULL) {
+        level = 186;  // Level 6.2
+      } else if (samples_per_sec > 1069547520ULL) {
+        level = 183;  // Level 6.1
+      } else {
+        level = 180;  // Level 6.0
+      }
+    } else if (samples_per_sec > 1069547520ULL) {
+      level = 183;  // Level 6.1 (e.g. 4K144/240)
+    } else if (samples_per_sec > 534773760ULL) {
+      level = 156;  // Level 5.2 (e.g. 4K120 / 1440p240)
+    }
+
+    return "level-id=" + std::to_string(level) + ";profile-id=1;tier-flag=0;tx-mode=SRST";
+  }
+
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
   void inspect_offer(
     const rtc::Description &desc,
@@ -399,6 +460,7 @@ namespace webrtc {
 
         std::unordered_map<int, int> apt_to_rtx;
         int best_av1_rank = -1;
+        int best_h265_rank = -1;
         int best_h264_rank = -1;
         int fallback_h264_pt = -1;
         std::string fallback_h264_fmtp;
@@ -434,13 +496,7 @@ namespace webrtc {
               apt_to_rtx[apt] = pt;
             }
           } else if (iequals_ascii(rm->format, "AV1")) {
-            std::string joined_fmtp;
-            for (const auto &f : rm->fmtps) {
-              if (!joined_fmtp.empty()) {
-                joined_fmtp.push_back(';');
-              }
-              joined_fmtp += f;
-            }
+            const std::string joined_fmtp = join_fmtps(rm->fmtps);
             const auto lower_fmtp = to_lower_ascii(joined_fmtp);
             // Prefer Main 8-bit profile=0 (or default unspecified profile) over High/Professional profiles
             // since standard SDR WebRTC streams emit 8-bit 4:2:0 AV1 Main.
@@ -457,17 +513,18 @@ namespace webrtc {
               video_info.av1_fmtp = joined_fmtp;
               video_info.av1_remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
             }
-          } else if ((iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) && video_info.h265_pt < 0) {
-            video_info.h265_pt = pt;
-            video_info.h265_remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
-          } else if (iequals_ascii(rm->format, "H264")) {
-            std::string joined_fmtp;
-            for (const auto &f : rm->fmtps) {
-              if (!joined_fmtp.empty()) {
-                joined_fmtp.push_back(';');
-              }
-              joined_fmtp += f;
+          } else if (iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) {
+            const std::string joined_fmtp = join_fmtps(rm->fmtps);
+            const auto lower_fmtp = to_lower_ascii(joined_fmtp);
+            const int rank = hevc_profile_rank(lower_fmtp);
+            if (rank > best_h265_rank) {
+              best_h265_rank = rank;
+              video_info.h265_pt = pt;
+              video_info.h265_fmtp = joined_fmtp;
+              video_info.h265_remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
             }
+          } else if (iequals_ascii(rm->format, "H264")) {
+            const std::string joined_fmtp = join_fmtps(rm->fmtps);
             const auto lower_fmtp = to_lower_ascii(joined_fmtp);
             const bool pm1 = lower_fmtp.find("packetization-mode=1") != std::string::npos;
             const bool remb = has_rtcp_fb(rm->rtcpFbs, "goog-remb"sv);
@@ -518,6 +575,8 @@ namespace webrtc {
             video_info.abs_send_time_ext_id = static_cast<std::uint8_t>(id);
           } else if (ext->uri == kMidUri) {
             video_info.mid_ext_id = static_cast<std::uint8_t>(id);
+          } else if (ext->uri == kColorSpaceUri) {
+            video_info.color_space_ext_id = static_cast<std::uint8_t>(id);
           }
         }
       } else if (media->type() == "audio" && !audio_info.present) {

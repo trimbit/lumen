@@ -28,6 +28,7 @@ namespace webrtc {
   constexpr std::string_view kPlayoutDelayUri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
   constexpr std::string_view kAbsSendTimeUri = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
   constexpr std::string_view kMidUri = "urn:ietf:params:rtp-hdrext:sdes:mid";
+  constexpr std::string_view kColorSpaceUri = "http://www.webrtc.org/experiments/rtp-hdrext/color-space";
   constexpr std::string_view kHevcFmtp = "level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST";
   constexpr std::string_view kOpusFmtp = "stereo=1;sprop-stereo=1;useinbandfec=1;minptime=10;maxaveragebitrate=510000";
 
@@ -71,6 +72,12 @@ namespace webrtc {
   int parse_apt_from_fmtps(const std::vector<std::string> &fmtps);
   bool has_rtcp_fb(const std::vector<std::string> &fbs, std::string_view token);
   int h264_profile_rank(const std::string &lower_fmtp);
+  int hevc_profile_rank(std::string_view lower_fmtp);
+
+  /**
+   * @brief Select an ITU-T H.265 Annex A level-id Answer fmtp for the target resolution and frame rate.
+   */
+  std::string select_hevc_answer_fmtp(int width, int height, int fps, std::string_view offer_fmtp = {});
 
   enum class media_direction_e {
     send_only,
@@ -88,6 +95,7 @@ namespace webrtc {
     int av1_rtx_pt = -1;
     bool av1_remb = false;
     int h265_pt = -1;
+    std::string h265_fmtp;
     int h265_rtx_pt = -1;
     bool h265_remb = false;
     int h264_pt = -1;
@@ -98,6 +106,7 @@ namespace webrtc {
     std::uint8_t playout_delay_ext_id = 0;
     std::uint8_t abs_send_time_ext_id = 0;
     std::uint8_t mid_ext_id = 0;
+    std::uint8_t color_space_ext_id = 0;
   };
 
   struct offer_audio_info_t {

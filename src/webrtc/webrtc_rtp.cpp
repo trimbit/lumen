@@ -595,12 +595,13 @@ namespace webrtc {
     return (sec_mod64 << 18) | frac18;
   }
 
-  bool stamp_abs_send_time_extension(
+  bool stamp_one_byte_rtp_extension(
     std::vector<std::byte> &rtp_packet,
     std::uint8_t ext_id,
-    std::uint32_t abs_send_time_24bit
+    const std::byte *ext_data,
+    std::size_t ext_len
   ) {
-    if (ext_id == 0 || ext_id > 14 || rtp_packet.size() < 12) {
+    if (ext_id == 0 || ext_id > 14 || !ext_data || ext_len == 0 || ext_len > 16 || rtp_packet.size() < 12) {
       return false;
     }
 
@@ -615,28 +616,26 @@ namespace webrtc {
       return false;
     }
 
-    const std::byte ast_hdr = static_cast<std::byte>((ext_id << 4) | 2u);  // len = 3 bytes -> L = 2
-    const std::byte ast_b0 = static_cast<std::byte>((abs_send_time_24bit >> 16) & 0xFFu);
-    const std::byte ast_b1 = static_cast<std::byte>((abs_send_time_24bit >> 8) & 0xFFu);
-    const std::byte ast_b2 = static_cast<std::byte>(abs_send_time_24bit & 0xFFu);
+    const std::byte elem_hdr = static_cast<std::byte>((ext_id << 4) | static_cast<std::uint8_t>(ext_len - 1u));
+    const std::size_t elem_size = 1u + ext_len;
 
     if (!has_ext) {
+      const std::size_t ext_words = (elem_size + 3u) / 4u;
+      const std::size_t ext_block_bytes = 4u + ext_words * 4u;
       rtp_packet[0] = static_cast<std::byte>(b0 | 0x10u);
-      const std::array<std::byte, 8> ext_block {
-        static_cast<std::byte>(0xBE),
-        static_cast<std::byte>(0xDE),
-        static_cast<std::byte>(0x00),
-        static_cast<std::byte>(0x01),
-        ast_hdr,
-        ast_b0,
-        ast_b1,
-        ast_b2,
-      };
-      rtp_packet.insert(rtp_packet.begin() + static_cast<std::ptrdiff_t>(fixed_hdr_len), ext_block.begin(), ext_block.end());
+      rtp_packet.insert(
+        rtp_packet.begin() + static_cast<std::ptrdiff_t>(fixed_hdr_len),
+        ext_block_bytes,
+        std::byte {0}
+      );
+      write_be16(rtp_packet.data() + fixed_hdr_len, 0xBEDEu);
+      write_be16(rtp_packet.data() + fixed_hdr_len + 2u, static_cast<std::uint16_t>(ext_words));
+      rtp_packet[fixed_hdr_len + 4u] = elem_hdr;
+      std::memcpy(rtp_packet.data() + fixed_hdr_len + 5u, ext_data, ext_len);
       return true;
     }
 
-    if (rtp_packet.size() < fixed_hdr_len + 4) {
+    if (rtp_packet.size() < fixed_hdr_len + 4u) {
       return false;
     }
 
@@ -644,9 +643,9 @@ namespace webrtc {
     if (profile != 0xBEDEu) {
       return false;
     }
-    const std::uint16_t ext_words = read_be16(rtp_packet.data() + fixed_hdr_len + 2);
-    const std::size_t ext_body_start = fixed_hdr_len + 4;
-    const std::size_t ext_body_len = static_cast<std::size_t>(ext_words) * 4;
+    const std::uint16_t ext_words = read_be16(rtp_packet.data() + fixed_hdr_len + 2u);
+    const std::size_t ext_body_start = fixed_hdr_len + 4u;
+    const std::size_t ext_body_len = static_cast<std::size_t>(ext_words) * 4u;
     if (rtp_packet.size() < ext_body_start + ext_body_len) {
       return false;
     }
@@ -664,42 +663,187 @@ namespace webrtc {
       if (id == 15) {
         break;
       }
-      const std::size_t len = static_cast<std::size_t>(elem & 0x0Fu) + 1;
-      if (cursor + 1 + len > ext_body_end) {
+      const std::size_t len = static_cast<std::size_t>(elem & 0x0Fu) + 1u;
+      if (cursor + 1u + len > ext_body_end) {
         return false;
       }
-      if (id == ext_id && len == 3) {
-        rtp_packet[cursor + 1] = ast_b0;
-        rtp_packet[cursor + 2] = ast_b1;
-        rtp_packet[cursor + 3] = ast_b2;
+      if (id == ext_id) {
+        if (len != ext_len) {
+          return false;
+        }
+        std::memcpy(rtp_packet.data() + cursor + 1u, ext_data, ext_len);
         return true;
       }
-      cursor += 1 + len;
+      cursor += 1u + len;
       used_end = cursor;
     }
 
-    if (ext_body_end - used_end >= 4) {
-      rtp_packet[used_end] = ast_hdr;
-      rtp_packet[used_end + 1] = ast_b0;
-      rtp_packet[used_end + 2] = ast_b1;
-      rtp_packet[used_end + 3] = ast_b2;
-      return true;
+    const std::size_t avail = ext_body_end - used_end;
+    std::size_t new_ext_body_end = ext_body_end;
+    if (avail < elem_size) {
+      const std::size_t needed = elem_size - avail;
+      const std::size_t grow_words = (needed + 3u) / 4u;
+      const std::size_t new_ext_words = static_cast<std::size_t>(ext_words) + grow_words;
+      if (new_ext_words > 0xFFFFu) {
+        return false;
+      }
+      write_be16(rtp_packet.data() + fixed_hdr_len + 2u, static_cast<std::uint16_t>(new_ext_words));
+      rtp_packet.insert(
+        rtp_packet.begin() + static_cast<std::ptrdiff_t>(ext_body_end),
+        grow_words * 4u,
+        std::byte {0}
+      );
+      new_ext_body_end += grow_words * 4u;
     }
 
-    // Grow extension block by 1 word (4 bytes).
-    write_be16(rtp_packet.data() + fixed_hdr_len + 2, static_cast<std::uint16_t>(ext_words + 1));
-    const std::array<std::byte, 4> zeros {
-      static_cast<std::byte>(0),
-      static_cast<std::byte>(0),
-      static_cast<std::byte>(0),
-      static_cast<std::byte>(0),
-    };
-    rtp_packet.insert(rtp_packet.begin() + static_cast<std::ptrdiff_t>(ext_body_end), zeros.begin(), zeros.end());
-    rtp_packet[used_end] = ast_hdr;
-    rtp_packet[used_end + 1] = ast_b0;
-    rtp_packet[used_end + 2] = ast_b1;
-    rtp_packet[used_end + 3] = ast_b2;
+    rtp_packet[used_end] = elem_hdr;
+    std::memcpy(rtp_packet.data() + used_end + 1u, ext_data, ext_len);
+    if (used_end + elem_size < new_ext_body_end) {
+      std::memset(rtp_packet.data() + used_end + elem_size, 0, new_ext_body_end - (used_end + elem_size));
+    }
     return true;
+  }
+
+  bool stamp_abs_send_time_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    std::uint32_t abs_send_time_24bit
+  ) {
+    const std::array<std::byte, 3> payload {
+      static_cast<std::byte>((abs_send_time_24bit >> 16) & 0xFFu),
+      static_cast<std::byte>((abs_send_time_24bit >> 8) & 0xFFu),
+      static_cast<std::byte>(abs_send_time_24bit & 0xFFu),
+    };
+    return stamp_one_byte_rtp_extension(rtp_packet, ext_id, payload.data(), payload.size());
+  }
+
+  bool stamp_color_space_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    bool full_range
+  ) {
+    const std::array<std::byte, 4> payload {
+      std::byte {1},  // BT.709 primaries
+      std::byte {1},  // BT.709 transfer
+      std::byte {1},  // BT.709 matrix
+      static_cast<std::byte>((full_range ? 2u : 1u) << 4),  // RangeID (2=Full, 1=Limited), chroma siting 0/0
+    };
+    return stamp_one_byte_rtp_extension(rtp_packet, ext_id, payload.data(), payload.size());
+  }
+
+  double fast_abr_tracker_t::rr_fraction_loss_pct(std::uint8_t fraction_lost) noexcept {
+    return (static_cast<double>(fraction_lost) * 100.0) / 256.0;
+  }
+
+  double fast_abr_tracker_t::compute_rr_rtt_ms(
+    std::uint32_t lsr,
+    std::uint32_t dlsr,
+    std::uint32_t now_compact_ntp
+  ) noexcept {
+    if (lsr == 0u || now_compact_ntp == 0u) {
+      return 0.0;
+    }
+    const std::uint32_t delta_ntp = now_compact_ntp - lsr;
+    // Reject backward clock skew (> 2^31 compact NTP units) and negative RTT after subtracting DLSR.
+    if (delta_ntp >= 0x80000000u || delta_ntp <= dlsr) {
+      return 0.0;
+    }
+    const std::uint32_t rtt_ntp = delta_ntp - dlsr;
+    const double rtt_ms = (static_cast<double>(rtt_ntp) * 1000.0) / 65536.0;
+    constexpr double kMaxPlausibleRttMs = 60000.0;
+    return (rtt_ms > kMaxPlausibleRttMs) ? 0.0 : rtt_ms;
+  }
+
+  void fast_abr_tracker_t::reset() noexcept {
+    initialized_ = false;
+    window_start_ = {};
+    last_packets_sent_ = 0;
+    last_rtx_sent_ = 0;
+    last_rtx_missed_ = 0;
+    has_last_rr_ = false;
+    last_rr_ext_seq_ = 0;
+    pending_rr_.reset();
+    pending_rr_ntp_ = 0;
+  }
+
+  fast_abr_sample_t fast_abr_tracker_t::evaluate(
+    std::chrono::steady_clock::time_point now,
+    std::uint64_t packets_sent,
+    std::uint64_t rtx_sent,
+    std::uint64_t rtx_missed,
+    const std::optional<rtcp_rr_report_t> &rr_opt,
+    std::uint64_t now_ntp_timestamp
+  ) noexcept {
+    fast_abr_sample_t out {};
+    if (!initialized_ || now < window_start_ || packets_sent < last_packets_sent_) {
+      initialized_ = true;
+      window_start_ = now;
+      last_packets_sent_ = packets_sent;
+      last_rtx_sent_ = rtx_sent;
+      last_rtx_missed_ = rtx_missed;
+      pending_rr_.reset();
+      pending_rr_ntp_ = 0;
+      if (rr_opt.has_value()) {
+        has_last_rr_ = true;
+        last_rr_ext_seq_ = rr_opt->extended_highest_seq;
+      }
+      return out;
+    }
+
+    auto is_newer_ext_seq = [](std::uint32_t candidate, std::uint32_t baseline) noexcept -> bool {
+      return static_cast<std::int32_t>(candidate - baseline) > 0;
+    };
+
+    if (rr_opt.has_value()) {
+      const bool newer_than_committed = !has_last_rr_ || is_newer_ext_seq(rr_opt->extended_highest_seq, last_rr_ext_seq_);
+      if (newer_than_committed) {
+        const bool newer_than_pending =
+          !pending_rr_.has_value() || is_newer_ext_seq(rr_opt->extended_highest_seq, pending_rr_->extended_highest_seq);
+        if (newer_than_pending) {
+          pending_rr_ = *rr_opt;
+          pending_rr_ntp_ = now_ntp_timestamp;
+        } else if (rr_opt->extended_highest_seq == pending_rr_->extended_highest_seq &&
+                   pending_rr_ntp_ == 0 && now_ntp_timestamp != 0) {
+          pending_rr_ntp_ = now_ntp_timestamp;
+        }
+      }
+    }
+
+    const std::uint64_t delta_packets = packets_sent - last_packets_sent_;
+    out.delta_packets = delta_packets;
+
+    const auto elapsed = now - window_start_;
+    if (elapsed < min_interval_ || delta_packets < min_delta_packets_) {
+      return out;
+    }
+
+    const std::uint64_t delta_rtx = (rtx_sent >= last_rtx_sent_) ? (rtx_sent - last_rtx_sent_) : 0u;
+    const std::uint64_t delta_rtx_miss = (rtx_missed >= last_rtx_missed_) ? (rtx_missed - last_rtx_missed_) : 0u;
+    const std::uint64_t rtx_events =
+      (delta_rtx >= delta_packets) ?
+        delta_packets :
+        std::min<std::uint64_t>(delta_rtx + std::min<std::uint64_t>(delta_rtx_miss, delta_packets - delta_rtx), delta_packets);
+
+    out.ready = true;
+    out.rtx_loss_pct = (static_cast<double>(rtx_events) * 100.0) / static_cast<double>(delta_packets);
+
+    if (pending_rr_.has_value()) {
+      out.rr_loss_pct = rr_fraction_loss_pct(pending_rr_->fraction_lost);
+      const std::uint64_t ntp_for_rtt = (pending_rr_ntp_ != 0u) ? pending_rr_ntp_ : now_ntp_timestamp;
+      out.rtt_ms = compute_rr_rtt_ms(pending_rr_->lsr, pending_rr_->dlsr, compact_ntp(ntp_for_rtt));
+      has_last_rr_ = true;
+      last_rr_ext_seq_ = pending_rr_->extended_highest_seq;
+      pending_rr_.reset();
+      pending_rr_ntp_ = 0;
+    }
+
+    out.effective_loss_pct = std::max(out.rr_loss_pct, out.rtx_loss_pct);
+
+    window_start_ = now;
+    last_packets_sent_ = packets_sent;
+    last_rtx_sent_ = rtx_sent;
+    last_rtx_missed_ = rtx_missed;
+    return out;
   }
 
   rtx_cache_t::rtx_cache_t(std::size_t capacity, std::chrono::milliseconds cooldown):

@@ -323,6 +323,16 @@ namespace webrtc {
   std::uint32_t current_abs_send_time_24bit();
 
   /**
+   * @brief Insert or update a 1-byte RFC 8285 RTP header extension (0xBEDE, id 1..14, length 1..16) in-place.
+   */
+  bool stamp_one_byte_rtp_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    const std::byte *ext_data,
+    std::size_t ext_len
+  );
+
+  /**
    * @brief Stamp or insert a 1-byte RTP header extension for abs-send-time (3 bytes) in-place.
    */
   bool stamp_abs_send_time_extension(
@@ -330,6 +340,73 @@ namespace webrtc {
     std::uint8_t ext_id,
     std::uint32_t abs_send_time_24bit
   );
+
+  /**
+   * @brief Stamp or insert a 1-byte RTP header extension for SDR BT.709 color-space (4 bytes) in-place.
+   */
+  bool stamp_color_space_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    bool full_range
+  );
+
+  struct fast_abr_sample_t {
+    bool ready = false;
+    double effective_loss_pct = 0.0;
+    double rr_loss_pct = 0.0;
+    double rtx_loss_pct = 0.0;
+    double rtt_ms = 0.0;
+    std::uint64_t delta_packets = 0;
+  };
+
+  /**
+   * @brief Host-independent fast ABR sampler combining RTCP RR and NACK/RTX retransmission ratios.
+   */
+  class fast_abr_tracker_t {
+  public:
+    explicit fast_abr_tracker_t(
+      std::chrono::milliseconds min_interval = std::chrono::milliseconds(200),
+      std::uint64_t min_delta_packets = 40
+    ) noexcept:
+        min_interval_(min_interval < std::chrono::milliseconds(0) ? std::chrono::milliseconds(0) : min_interval),
+        min_delta_packets_(min_delta_packets < 1u ? 1u : min_delta_packets) {}
+
+    [[nodiscard]] static constexpr std::uint32_t compact_ntp(std::uint64_t ntp_timestamp) noexcept {
+      return static_cast<std::uint32_t>((ntp_timestamp >> 16) & 0xFFFFFFFFULL);
+    }
+
+    [[nodiscard]] static double rr_fraction_loss_pct(std::uint8_t fraction_lost) noexcept;
+
+    [[nodiscard]] static double compute_rr_rtt_ms(
+      std::uint32_t lsr,
+      std::uint32_t dlsr,
+      std::uint32_t now_compact_ntp
+    ) noexcept;
+
+    [[nodiscard]] fast_abr_sample_t evaluate(
+      std::chrono::steady_clock::time_point now,
+      std::uint64_t packets_sent,
+      std::uint64_t rtx_sent,
+      std::uint64_t rtx_missed,
+      const std::optional<rtcp_rr_report_t> &rr_opt = std::nullopt,
+      std::uint64_t now_ntp_timestamp = 0
+    ) noexcept;
+
+    void reset() noexcept;
+
+  private:
+    std::chrono::milliseconds min_interval_;
+    std::uint64_t min_delta_packets_;
+    bool initialized_ = false;
+    std::chrono::steady_clock::time_point window_start_ {};
+    std::uint64_t last_packets_sent_ = 0;
+    std::uint64_t last_rtx_sent_ = 0;
+    std::uint64_t last_rtx_missed_ = 0;
+    bool has_last_rr_ = false;
+    std::uint32_t last_rr_ext_seq_ = 0;
+    std::optional<rtcp_rr_report_t> pending_rr_;
+    std::uint64_t pending_rr_ntp_ = 0;
+  };
 
   /**
    * @brief Lightweight RFC 4588 RTX retransmit cache with per-sequence cooldown.
