@@ -181,8 +181,20 @@
       </div>
 
       <!-- Host Display -->
-      <div v-if="serverConfig.displays.length > 0" class="play-drawer-section">
-        <div class="play-drawer-label">{{ $t('play.host_display') }}</div>
+      <div v-if="streaming || serverConfig.displays.length > 0" class="play-drawer-section">
+        <div class="play-drawer-label-row">
+          <div class="play-drawer-label">{{ $t('play.host_display') }}</div>
+          <button
+            type="button"
+            class="play-drawer-inline-btn"
+            :title="$t('play.refresh_displays')"
+            :aria-label="$t('play.refresh_displays')"
+            :disabled="displaysRefreshing"
+            @click="emit('refresh-host-displays')"
+          >
+            <RefreshCw :size="11" :class="{ 'play-spin': displaysRefreshing }" />
+          </button>
+        </div>
         <div class="play-drawer-chips">
           <button
             v-for="d in serverConfig.displays"
@@ -190,9 +202,18 @@
             type="button"
             class="play-chip"
             :class="{ active: activeDisplayIndex === d.index }"
+            :title="d.label && d.name && d.label !== d.name ? `#${d.index + 1} ${d.label} (${d.name})` : (d.label || d.name || `#${d.index + 1}`)"
             @click="emit('switch-host-display', d.index)"
           >
-            <Monitor :size="12" class="me-1" />#{{ d.index + 1 }}
+            <Monitor :size="12" class="me-1" />#{{ d.index + 1 }}<span v-if="d.label" class="play-chip-sub"> · {{ d.label }}</span>
+          </button>
+          <button
+            v-if="streaming && serverConfig.displays.length === 0"
+            type="button"
+            class="play-chip"
+            @click="emit('switch-host-display', 0)"
+          >
+            <Monitor :size="12" class="me-1" />#1
           </button>
         </div>
       </div>
@@ -991,7 +1012,8 @@ const props = defineProps({
   scaleUpdating: { type: Boolean, default: false },
   hasActiveMic: { type: Boolean, default: false },
   micMuted: { type: Boolean, default: false },
-  activeDisplayIndex: { type: Number, default: 0 },
+  activeDisplayIndex: { type: Number, default: -1 },
+  displaysRefreshing: { type: Boolean, default: false },
   effectiveCursorMode: { type: String, default: 'remote' },
   localCursorSupported: { type: Boolean, default: true },
   hostCursorEnabled: { type: Boolean, default: true },
@@ -1018,6 +1040,7 @@ const emit = defineEmits([
   'sharpness-change',
   'select-live-scale',
   'switch-host-display',
+  'refresh-host-displays',
   'select-cursor-mode',
   'toggle-host-cursor',
   'reset-viewport-zoom',
@@ -1290,6 +1313,64 @@ defineExpose({
   font-size: 11px;
   color: var(--play-text-muted);
   margin-bottom: 6px;
+}
+
+.play-drawer-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.play-drawer-label-row .play-drawer-label {
+  margin-bottom: 0;
+}
+
+.play-drawer-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--play-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--play-text-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.play-drawer-inline-btn:hover:not(:disabled) {
+  color: var(--play-text);
+  border-color: var(--play-border-hover, var(--play-border));
+  background: var(--play-surface-hover, rgba(255, 255, 255, 0.06));
+}
+
+.play-drawer-inline-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.play-chip-sub {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+@keyframes play-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.play-spin {
+  animation: play-spin 0.8s linear infinite;
 }
 
 .play-drawer-chips {

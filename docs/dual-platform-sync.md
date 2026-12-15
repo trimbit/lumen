@@ -86,6 +86,8 @@ compatibility):
 - `status`: `true`
 - `platform`: `"macos"` | `"windows"` | `"linux"` | `"unknown"`
 - `apps`: `Array<{ name: string, index: number, id?: number }>` (`id` is always an integer)
+- `displays`: `Array<{ index: number, name: string, label?: string, primary?: boolean }>`
+- `activeDisplayIndex`: `number` (`0..N-1` when actively capturing, `-1` when idle/unknown)
 - `capabilities`:
   - `hidpiScale`: macOS `true` / Windows `true`
   - `localCursor`: macOS `true` / Windows `false`

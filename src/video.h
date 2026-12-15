@@ -717,6 +717,11 @@ namespace video {
     void *channel_data
   );
 
+  /**
+   * @brief Return the display name currently being captured, or empty if idle.
+   */
+  std::string active_display_name();
+
   bool validate_encoder(encoder_t &encoder, bool expect_failure);
 
   /**

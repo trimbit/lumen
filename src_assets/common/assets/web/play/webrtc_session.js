@@ -672,6 +672,35 @@ export function waitForIceGathering(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS, optio
   });
 }
 
+export function normalizeHostDisplays(rawDisplays, activeIndexRaw = -1) {
+  const displays = [];
+  if (Array.isArray(rawDisplays)) {
+    for (let i = 0; i < rawDisplays.length; i += 1) {
+      const item = rawDisplays[i];
+      if (!item || typeof item !== 'object') continue;
+      const idx = Number.isInteger(item.index) && item.index >= 0 ? item.index : i;
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      const rawLabel = typeof item.label === 'string' ? item.label.trim() : '';
+      const label = rawLabel && rawLabel !== name ? rawLabel : '';
+      displays.push({
+        index: idx,
+        name,
+        label,
+        primary: Boolean(item.primary),
+      });
+    }
+  }
+  const parsedActive =
+    typeof activeIndexRaw === 'number' && Number.isInteger(activeIndexRaw) && activeIndexRaw >= 0
+      ? activeIndexRaw
+      : -1;
+  const activeIndex =
+    parsedActive >= 0 && (displays.length === 0 || displays.some((d) => d.index === parsedActive))
+      ? parsedActive
+      : -1;
+  return { displays, activeIndex };
+}
+
 export async function fetchWebRtcConfig() {
   const res = await fetch('/api/webrtc/config', {
     method: 'GET',
@@ -1182,6 +1211,8 @@ export class WebRtcStreamSession {
       this.callbacks.onAdaptiveResolutionChanged?.(msg);
     } else if (msg.type === 'display_switched') {
       this.callbacks.onDisplaySwitched?.(msg);
+    } else if (msg.type === 'displays') {
+      this.callbacks.onDisplaysChanged?.(msg);
     } else if (msg.type === 'host_cursor') {
       this.callbacks.onHostCursorChanged?.(msg);
     } else if (msg.type === 'cursor_mode') {
@@ -1291,6 +1322,10 @@ export class WebRtcStreamSession {
 
   switchDisplay(index) {
     return this.sendControlJson({ type: 'switch_display', index: Number(index) });
+  }
+
+  requestDisplays() {
+    return this.sendControlJson({ type: 'list_displays' });
   }
 
   sendHostAction(action) {

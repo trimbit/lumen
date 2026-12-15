@@ -1235,7 +1235,12 @@ namespace confighttp {
 
     nlohmann::json displays = nlohmann::json::array();
     const auto disp_names = platf::display_names(platf::mem_type_e::unknown);
+    const auto active_disp_name = video::active_display_name();
+    int active_display_index = -1;
     for (std::size_t i = 0; i < disp_names.size(); ++i) {
+      if (!active_disp_name.empty() && disp_names[i] == active_disp_name) {
+        active_display_index = static_cast<int>(i);
+      }
       displays.push_back({
         {"index", static_cast<int>(i)},
         {"name", disp_names[i]},
@@ -1329,6 +1334,7 @@ namespace confighttp {
       {"apps", std::move(apps_json)},
       {"codecs", std::move(codecs)},
       {"displays", std::move(displays)},
+      {"activeDisplayIndex", active_display_index},
       {"hostCursor", display_cursor},
       {"activeSessions", stream::total_active_session_count()},
       {"runningAppId", running_app_id},

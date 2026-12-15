@@ -1469,6 +1469,21 @@ namespace video {
     }
   }
 
+  namespace {
+    std::mutex active_display_mutex;
+    std::string active_display_name_value;
+
+    void set_active_display_name(std::string name) {
+      std::lock_guard lg {active_display_mutex};
+      active_display_name_value = std::move(name);
+    }
+  }  // namespace
+
+  std::string active_display_name() {
+    std::lock_guard lg {active_display_mutex};
+    return active_display_name_value;
+  }
+
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
@@ -1493,6 +1508,10 @@ namespace video {
     auto switch_cursor_event = mail::man->event<bool>(mail::switch_cursor);
     auto reinit_capture_event = mail::man->event<resize_t>(mail::reinit_capture);
 
+    auto clear_active_display = util::fail_guard([]() {
+      set_active_display_name({});
+    });
+
     // Wait for the initial capture context or a request to stop the queue
     auto initial_capture_ctx = capture_ctx_queue->pop();
     if (!initial_capture_ctx) {
@@ -1509,6 +1528,7 @@ namespace video {
     if (!disp) {
       return;
     }
+    set_active_display_name(display_names[display_p]);
     display_wp = disp;
 
     struct pool_slot_t {
@@ -1769,6 +1789,7 @@ namespace video {
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
+                set_active_display_name(display_names[display_p]);
                 break;
               }
             }

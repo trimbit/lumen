@@ -208,6 +208,7 @@
         :has-active-mic="hasActiveMic"
         :mic-muted="micMuted"
         :active-display-index="activeDisplayIndex"
+        :displays-refreshing="displaysRefreshing"
         :effective-cursor-mode="effectiveCursorMode"
         :local-cursor-supported="localCursorSupported"
         :host-cursor-enabled="hostCursorEnabled"
@@ -230,6 +231,7 @@
         @sharpness-change="onSharpnessChange"
         @select-live-scale="selectLiveScale"
         @switch-host-display="switchHostDisplay"
+        @refresh-host-displays="refreshHostDisplays"
         @select-cursor-mode="selectCursorMode"
         @toggle-host-cursor="toggleHostCursor"
         @reset-viewport-zoom="resetViewportZoom"
@@ -388,6 +390,7 @@ import {
   buildClipboardFileDownloadUrl,
   disconnectAllHostSessions,
   fetchWebRtcConfig,
+  normalizeHostDisplays,
   normalizeServerCapabilities,
   WebRtcStreamSession,
 } from './webrtc_session.js';
@@ -572,7 +575,12 @@ const stageCursorStyle = computed(() =>
     ? { '--play-synced-cursor': localCursorCss.value }
     : {},
 );
-const activeDisplayIndex = ref(0);
+const activeDisplayIndex = ref(-1);
+const displaysRefreshing = ref(false);
+let displayRefreshTimer = null;
+let displayRefreshFallbackTimer = null;
+let displayRefreshPending = false;
+let displayRefreshSeq = 0;
 const stickyMods = reactive({ cmd: false, ctrl: false, alt: false, shift: false });
 const isFullscreen = ref(false);
 const isPointerLocked = ref(false);
@@ -998,7 +1006,13 @@ async function loadConfig() {
     }
     serverConfig.apps = Array.isArray(cfg.apps) ? cfg.apps : [];
     serverConfig.codecs = Array.isArray(cfg.codecs) && cfg.codecs.length > 0 ? cfg.codecs : ['h264'];
-    serverConfig.displays = Array.isArray(cfg.displays) ? cfg.displays : [];
+    const displaySnap = normalizeHostDisplays(cfg.displays, cfg.activeDisplayIndex);
+    serverConfig.displays = displaySnap.displays;
+    if (displaySnap.activeIndex >= 0) {
+      activeDisplayIndex.value = displaySnap.activeIndex;
+    } else if (!isStreaming.value) {
+      activeDisplayIndex.value = -1;
+    }
     serverConfig.hostCursor = cfg.hostCursor !== false;
     hostCursorEnabled.value = serverConfig.hostCursor;
     serverConfig.activeSessions = Number(cfg.activeSessions) || 0;
@@ -1431,8 +1445,19 @@ async function startStream(opts = {}) {
     onDisplaySwitched: (msg) => {
       if (typeof msg?.index === 'number') {
         activeDisplayIndex.value = msg.index;
-        showHudToast(`Display #${msg.index + 1}`);
+        const matched = serverConfig.displays.find((d) => d.index === msg.index);
+        const suffix = matched?.label ? ` (${matched.label})` : '';
+        showHudToast(`Display #${msg.index + 1}${suffix}`);
+        scheduleDisplayRefresh(700);
       }
+    },
+    onDisplaysChanged: (msg) => {
+      if (session !== newSession) return;
+      clearTimeout(displayRefreshFallbackTimer);
+      displayRefreshFallbackTimer = null;
+      displayRefreshPending = false;
+      displaysRefreshing.value = false;
+      applyHostDisplaysSnapshot(msg?.displays, msg?.activeIndex);
     },
     onChannelReady: (label) => {
       if (session !== newSession) return;
@@ -1452,6 +1477,8 @@ async function startStream(opts = {}) {
           abrActive: isStatsAbrActive.value,
           jitterMode: form.jitterMode,
         });
+        refreshHostDisplays();
+        scheduleDisplayRefresh(1500);
       }
     },
     onHostCursorChanged: (msg) => {
@@ -1730,6 +1757,9 @@ function setActiveDrawer(next, { restoreFocus = true } = {}) {
   if (prev === next) return;
   activeDrawer.value = next;
   releaseAllSessionInputs();
+  if (next === 'settings' && isStreaming.value) {
+    refreshHostDisplays();
+  }
   if (next === null && restoreFocus) {
     restoreStageFocusAfterDrawerClose();
   }
@@ -1880,10 +1910,80 @@ function onSharpnessChange() {
   }
 }
 
+function clearDisplayRefreshTimers() {
+  clearTimeout(displayRefreshTimer);
+  displayRefreshTimer = null;
+  clearTimeout(displayRefreshFallbackTimer);
+  displayRefreshFallbackTimer = null;
+  displayRefreshPending = false;
+}
+
+function applyHostDisplaysSnapshot(rawDisplays, activeIndexRaw = -1) {
+  const snap = normalizeHostDisplays(rawDisplays, activeIndexRaw);
+  serverConfig.displays = snap.displays;
+  if (snap.activeIndex >= 0) {
+    activeDisplayIndex.value = snap.activeIndex;
+  } else if (
+    activeDisplayIndex.value >= 0 &&
+    snap.displays.length > 0 &&
+    !snap.displays.some((d) => d.index === activeDisplayIndex.value)
+  ) {
+    activeDisplayIndex.value = -1;
+  }
+}
+
+async function refreshHostDisplaysViaHttp(reqSeq) {
+  try {
+    const cfg = await fetchWebRtcConfig();
+    if (isUnmounted || reqSeq !== displayRefreshSeq) return;
+    applyHostDisplaysSnapshot(cfg?.displays, cfg?.activeDisplayIndex);
+  } catch {
+    // Keep existing display list when background refresh fails.
+  } finally {
+    if (reqSeq === displayRefreshSeq) {
+      displayRefreshPending = false;
+      displaysRefreshing.value = false;
+    }
+  }
+}
+
+function scheduleDisplayRefresh(delayMs = 1000) {
+  clearTimeout(displayRefreshTimer);
+  displayRefreshTimer = setTimeout(() => {
+    displayRefreshTimer = null;
+    if (!isUnmounted && isStreaming.value) {
+      refreshHostDisplays();
+    }
+  }, delayMs);
+}
+
+function refreshHostDisplays({ preferControl = true } = {}) {
+  if (isUnmounted) return;
+  const reqSeq = ++displayRefreshSeq;
+  clearTimeout(displayRefreshFallbackTimer);
+  displayRefreshFallbackTimer = null;
+  displaysRefreshing.value = true;
+  displayRefreshPending = true;
+
+  if (preferControl && isStreaming.value && session?.requestDisplays?.()) {
+    displayRefreshFallbackTimer = setTimeout(() => {
+      displayRefreshFallbackTimer = null;
+      if (!displayRefreshPending || reqSeq !== displayRefreshSeq || isUnmounted) return;
+      refreshHostDisplaysViaHttp(reqSeq);
+    }, 450);
+    return;
+  }
+
+  refreshHostDisplaysViaHttp(reqSeq);
+}
+
 function switchHostDisplay(idx) {
   if (session?.switchDisplay(idx)) {
     activeDisplayIndex.value = idx;
-    showHudToast(`Switching to Display #${idx + 1}...`);
+    const matched = serverConfig.displays.find((d) => d.index === idx);
+    const suffix = matched?.label ? ` (${matched.label})` : '';
+    showHudToast(`Switching to Display #${idx + 1}${suffix}...`);
+    scheduleDisplayRefresh(700);
   }
 }
 
@@ -2320,6 +2420,9 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   clearTimeout(scaleUpdateTimer);
   scaleUpdateTimer = null;
   scaleUpdating.value = false;
+  clearDisplayRefreshTimers();
+  displaysRefreshing.value = false;
+  activeDisplayIndex.value = -1;
   clipboardController.resetSessionState();
   dismissClipboardFileOffer();
   clipboardFileOffersMuted.value = false;

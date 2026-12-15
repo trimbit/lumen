@@ -9,6 +9,7 @@ import {
   buildOfferPayload,
   evaluateRuntimeDecoderStall,
   getOrCreateClientId,
+  normalizeHostDisplays,
   normalizeServerCapabilities,
   preferVideoCodec,
   resolveJitterBufferTarget,
@@ -1624,4 +1625,80 @@ test('WebRtcStreamSession watchdog handles loadeddata fallback, rvfcStalled with
     await session.disconnect({ notifyServer: false });
     performance.now = origPerfNow;
   }
+});
+
+test('normalizeHostDisplays and WebRtcStreamSession live display list control channel', () => {
+  const normalized = normalizeHostDisplays(
+    [
+      { index: 0, name: '\\\\.\\DISPLAY1', label: 'ROG PG27AQDM', primary: true },
+      { index: 1, name: '\\\\.\\DISPLAY2', label: 'ZakoHDR', primary: false },
+      { index: 2, name: '69734406', label: '69734406' },
+    ],
+    1
+  );
+  assert.equal(normalized.activeIndex, 1);
+  assert.equal(normalized.displays.length, 3);
+  assert.deepEqual(normalized.displays[0], {
+    index: 0,
+    name: '\\\\.\\DISPLAY1',
+    label: 'ROG PG27AQDM',
+    primary: true,
+  });
+  assert.deepEqual(normalized.displays[1], {
+    index: 1,
+    name: '\\\\.\\DISPLAY2',
+    label: 'ZakoHDR',
+    primary: false,
+  });
+  // Identical label and name collapses label to empty to avoid duplicate text in chips
+  assert.equal(normalized.displays[2].label, '');
+
+  // Missing or out-of-range activeIndex normalizes to -1 so UI does not falsely highlight #1
+  assert.equal(normalizeHostDisplays([{ index: 0, name: 'D1' }], undefined).activeIndex, -1);
+  assert.equal(normalizeHostDisplays([{ index: 0, name: 'D1' }], 4).activeIndex, -1);
+
+  const sent = [];
+  let receivedDisplays = null;
+  const session = new WebRtcStreamSession({
+    onDisplaysChanged: (msg) => {
+      receivedDisplays = msg;
+    },
+  });
+  session.controlChannel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    },
+  };
+  assert.equal(session.requestDisplays(), true);
+  assert.deepEqual(sent, [{ type: 'list_displays' }]);
+
+  session._handleControlMessage(
+    JSON.stringify({
+      type: 'displays',
+      displays: [
+        { index: 0, name: '\\\\.\\DISPLAY1', label: 'Primary', primary: true },
+        { index: 1, name: '\\\\.\\DISPLAY2', label: 'ZakoHDR', primary: false },
+      ],
+      activeIndex: 1,
+    })
+  );
+  assert.equal(receivedDisplays?.activeIndex, 1);
+  assert.equal(receivedDisplays?.displays?.length, 2);
+
+  // Source wiring check: PlayApp refreshes displays on drawer open / control ready and never defaults activeDisplayIndex to 0
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const playAppSrc = fs.readFileSync(
+    path.resolve(here, '../../src_assets/common/assets/web/play/PlayApp.vue'),
+    'utf8'
+  );
+  const drawerSrc = fs.readFileSync(
+    path.resolve(here, '../../src_assets/common/assets/web/play/PlayQuickSettingsDrawer.vue'),
+    'utf8'
+  );
+  assert.match(playAppSrc, /const activeDisplayIndex = ref\(-1\)/);
+  assert.match(playAppSrc, /refreshHostDisplays\(\)/);
+  assert.match(playAppSrc, /onDisplaysChanged:/);
+  assert.match(drawerSrc, /emit\('refresh-host-displays'\)/);
 });

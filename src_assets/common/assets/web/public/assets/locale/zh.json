@@ -699,6 +699,7 @@
     "mute_mic": "麦克风静音",
     "fit_window_now": "立即适配当前窗口",
     "host_display": "切换宿主机显示器",
+    "refresh_displays": "刷新显示器列表",
     "host_cursor": "显示宿主机光标",
     "trackpad_sensitivity": "触控板灵敏度",
     "keyboard_lift": "弹出软键盘时抬升画面",

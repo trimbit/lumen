@@ -699,6 +699,7 @@
     "mute_mic": "Mute Microphone",
     "fit_window_now": "Fit Window Now",
     "host_display": "Host Display",
+    "refresh_displays": "Refresh displays",
     "host_cursor": "Show Host Cursor",
     "trackpad_sensitivity": "Trackpad Speed",
     "keyboard_lift": "Lift screen for soft keyboard",
