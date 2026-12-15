@@ -147,8 +147,17 @@ wrapper:
 ### 4. Adaptive Bitrate (ABR), Dynamic/Auto FEC & Video Pacing
 
 - **Live VideoToolbox Bitrate Control:** Applies `VTSessionSetProperty` updates
-  for `AverageBitRate` and a `1.5x / 2.0s` `DataRateLimits` window mid-stream
-  without tearing down the encoder.
+  for `AverageBitRate` without tearing down the encoder. HEVC adds sustained
+  (1 second) and peak (200 ms) `DataRateLimits`, falling back to the sustained
+  window if dual limits are unsupported. H.264 uses `AverageBitRate` alone.
+- **WebRTC pacing:** A 50 ms spread target yields to the 700/350 Mbps clean/lossy
+  paced rate ceilings. The pacer serves at most one RTX turn (2 ms rounded to
+  whole packets, up to a 24 KiB burst target) per video chunk under contention.
+  History holds 4096 packets; pending repairs expire after 32 ms and are limited
+  to 32 ms of serialization or 256 packets. An IDR retires the previous chain.
+  `rtx` counts successful track handoffs; `rtx_queued`, `rtx_built`, `rtx_dedup`,
+  `rtx_dropped` and `rtx_miss` distinguish demand from actual retransmission.
+  `/play` acknowledges the first displayed frame independently of stats polling.
 - **Dynamic & Auto Video FEC (`src/video_fec.*`):** Supports Foundation FEC
   negotiation (`a=x-ss-video[0].fecControlVersion:1`, `0x5510`, `0x5506`) and
   host-side `auto_fec` fallback via a zero-allocation 10-second sliding

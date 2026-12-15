@@ -111,6 +111,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.cpp"
         "${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.h"
         "${CMAKE_SOURCE_DIR}/src/webrtc_transport.cpp"
+        "${CMAKE_SOURCE_DIR}/src/webrtc_pacer.cpp"
+        "${CMAKE_SOURCE_DIR}/src/webrtc_startup_idr.cpp"
         "${CMAKE_SOURCE_DIR}/src/webrtc_transport.h"
         "${CMAKE_SOURCE_DIR}/src/video.cpp"
         "${CMAKE_SOURCE_DIR}/src/video.h"
