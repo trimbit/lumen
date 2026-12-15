@@ -7,8 +7,10 @@ import {
   CLIENT_ID_STORAGE_KEY,
   WebRtcStreamSession,
   buildOfferPayload,
+  evaluateRuntimeDecoderStall,
   getOrCreateClientId,
   normalizeServerCapabilities,
+  preferVideoCodec,
   resolveJitterBufferTarget,
   resolveStatsPollingIntervalMs,
   setCsrfHeadersProvider,
@@ -1061,5 +1063,565 @@ test('Play overlay architecture uses a single stacking root, pointer-events pass
   ]) {
     const src = fs.readFileSync(path.join(PLAY_DIR, file), 'utf8');
     assert.equal(/translate3d\(|translateZ\(0\)/.test(src), false, `${file} should not contain scattered 3D layer band-aids`);
+  }
+});
+
+test('preferVideoCodec orders AV1/HEVC/H264 ahead of video/rtx and rest across all codec modes', () => {
+  const prevReceiver = globalThis.RTCRtpReceiver;
+  const sampleCodecs = [
+    { mimeType: 'video/VP8', clockRate: 90000 },
+    { mimeType: 'video/rtx', clockRate: 90000, sdpFmtpLine: 'apt=96' },
+    { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'profile-level-id=42e01f' },
+    { mimeType: 'video/rtx', clockRate: 90000, sdpFmtpLine: 'apt=102' },
+    { mimeType: 'video/AV1', clockRate: 90000 },
+    { mimeType: 'video/H265', clockRate: 90000 },
+    { mimeType: 'video/hevc', clockRate: 90000 },
+    { mimeType: 'video/VP9', clockRate: 90000 },
+  ];
+
+  globalThis.RTCRtpReceiver = {
+    getCapabilities(kind) {
+      assert.equal(kind, 'video');
+      return { codecs: sampleCodecs };
+    },
+  };
+
+  try {
+    const captureOrder = (requestedCodec) => {
+      let applied = null;
+      const transceiver = {
+        setCodecPreferences(list) {
+          applied = list.map((c) => c.mimeType.toLowerCase());
+        },
+      };
+      preferVideoCodec(transceiver, requestedCodec);
+      return applied;
+    };
+
+    const av1Order = captureOrder('av1');
+    assert.deepEqual(av1Order, [
+      'video/av1',
+      'video/h265',
+      'video/hevc',
+      'video/h264',
+      'video/rtx',
+      'video/rtx',
+      'video/vp8',
+      'video/vp9',
+    ]);
+    assert.ok(av1Order.indexOf('video/av1') < av1Order.indexOf('video/rtx'));
+
+    const hevcOrder = captureOrder('hevc');
+    assert.deepEqual(hevcOrder, [
+      'video/h265',
+      'video/hevc',
+      'video/h264',
+      'video/av1',
+      'video/rtx',
+      'video/rtx',
+      'video/vp8',
+      'video/vp9',
+    ]);
+    assert.ok(hevcOrder.indexOf('video/av1') < hevcOrder.indexOf('video/rtx'));
+
+    const h264Order = captureOrder('h264');
+    assert.deepEqual(h264Order, [
+      'video/h264',
+      'video/h265',
+      'video/hevc',
+      'video/av1',
+      'video/rtx',
+      'video/rtx',
+      'video/vp8',
+      'video/vp9',
+    ]);
+    assert.ok(h264Order.indexOf('video/av1') < h264Order.indexOf('video/rtx'));
+
+    for (const autoCodec of ['auto', undefined, '', 'unknown']) {
+      const autoOrder = captureOrder(autoCodec);
+      assert.deepEqual(autoOrder, [
+        'video/h265',
+        'video/hevc',
+        'video/av1',
+        'video/h264',
+        'video/rtx',
+        'video/rtx',
+        'video/vp8',
+        'video/vp9',
+      ]);
+      assert.ok(autoOrder.indexOf('video/av1') < autoOrder.indexOf('video/rtx'));
+    }
+  } finally {
+    if (prevReceiver === undefined) delete globalThis.RTCRtpReceiver;
+    else globalThis.RTCRtpReceiver = prevReceiver;
+  }
+});
+
+test('evaluateRuntimeDecoderStall enforces preconditions, static desktop safety, stall detection, and 2000ms cooldown', () => {
+  const baseSample = {
+    firstFrameReady: true,
+    visible: true,
+    paused: false,
+    healthy: true,
+    hasRvfc: true,
+    lastRvfcMs: 950,
+    packetsReceived: 100,
+    framesDecoded: 20,
+  };
+
+  // 1. Anchor baseline at t=1000
+  let evalRes = evaluateRuntimeDecoderStall(undefined, { ...baseSample, now: 1000 });
+  assert.equal(evalRes.triggerIdr, false);
+  assert.equal(evalRes.nextState.windowStartMs, 1000);
+
+  // 2. Strict preconditions reset baseline so resume after idle/hidden/paused/unhealthy never triggers
+  for (const override of [
+    { firstFrameReady: false },
+    { visible: false },
+    { paused: true },
+    { healthy: false },
+  ]) {
+    const anchored = evaluateRuntimeDecoderStall(undefined, { ...baseSample, now: 1000 });
+    const blocked = evaluateRuntimeDecoderStall(anchored.nextState, {
+      ...baseSample,
+      ...override,
+      now: 1700,
+      packetsReceived: 180,
+      framesDecoded: 20,
+    });
+    assert.equal(blocked.triggerIdr, false);
+    assert.equal(blocked.nextState.windowStartMs, null);
+    assert.equal(blocked.nextState.prevPacketsReceived, null);
+
+    // Resuming immediately after must re-anchor baseline instead of triggering on stale delta
+    const resumed = evaluateRuntimeDecoderStall(blocked.nextState, {
+      ...baseSample,
+      now: 1800,
+      packetsReceived: 220,
+      framesDecoded: 20,
+    });
+    assert.equal(resumed.triggerIdr, false);
+    assert.equal(resumed.nextState.windowStartMs, 1800);
+  }
+
+  // 3. Static desktop safety: trickle packets (< 30 per 700ms window) advance baseline and never accumulate
+  let state = evaluateRuntimeDecoderStall(undefined, {
+    ...baseSample,
+    now: 1000,
+    packetsReceived: 100,
+    framesDecoded: 20,
+  }).nextState;
+  for (let i = 1; i <= 4; i += 1) {
+    evalRes = evaluateRuntimeDecoderStall(state, {
+      ...baseSample,
+      now: 1000 + i * 700,
+      packetsReceived: 100 + i * 15, // +15 packets per window, 60 total across 2.8s
+      framesDecoded: 20,
+    });
+    assert.equal(evalRes.triggerIdr, false);
+    assert.equal(evalRes.nextState.windowStartMs, 1000 + i * 700);
+    assert.equal(evalRes.nextState.prevPacketsReceived, 100 + i * 15);
+    state = evalRes.nextState;
+  }
+
+  // 4. Healthy stream (dFrames > 0 and rVFC ticked inside window) does not trigger
+  state = evaluateRuntimeDecoderStall(undefined, {
+    ...baseSample,
+    now: 1000,
+    packetsReceived: 200,
+    framesDecoded: 30,
+  }).nextState;
+  evalRes = evaluateRuntimeDecoderStall(state, {
+    ...baseSample,
+    now: 1700,
+    lastRvfcMs: 1650,
+    packetsReceived: 260,
+    framesDecoded: 72,
+  });
+  assert.equal(evalRes.triggerIdr, false);
+  assert.equal(evalRes.nextState.windowStartMs, 1700);
+
+  // 5. Window < 600ms waits without dropping baseline; > 2500ms or decreasing counters re-anchor
+  evalRes = evaluateRuntimeDecoderStall(evalRes.nextState, {
+    ...baseSample,
+    now: 2100, // 400ms < 600ms
+    packetsReceived: 310,
+    framesDecoded: 72,
+  });
+  assert.equal(evalRes.triggerIdr, false);
+  assert.equal(evalRes.nextState.windowStartMs, 1700);
+
+  const staleGap = evaluateRuntimeDecoderStall(evalRes.nextState, {
+    ...baseSample,
+    now: 4500, // 2800ms > 2500ms
+    packetsReceived: 400,
+    framesDecoded: 72,
+  });
+  assert.equal(staleGap.triggerIdr, false);
+  assert.equal(staleGap.nextState.windowStartMs, 4500);
+
+  const counterReset = evaluateRuntimeDecoderStall(staleGap.nextState, {
+    ...baseSample,
+    now: 5200,
+    packetsReceived: 10,
+    framesDecoded: 1,
+  });
+  assert.equal(counterReset.triggerIdr, false);
+  assert.equal(counterReset.nextState.windowStartMs, 5200);
+
+  // 6. Stalled decoder (dPackets >= 30 with dFrames === 0) triggers IDR and enforces 2000ms cooldown
+  state = evaluateRuntimeDecoderStall(undefined, {
+    ...baseSample,
+    hasRvfc: false,
+    lastRvfcMs: null,
+    now: 10_000,
+    packetsReceived: 500,
+    framesDecoded: 100,
+  }).nextState;
+
+  const firstTrigger = evaluateRuntimeDecoderStall(state, {
+    ...baseSample,
+    hasRvfc: false,
+    lastRvfcMs: null,
+    now: 10_700,
+    packetsReceived: 530, // exactly 30 packets
+    framesDecoded: 100,
+  });
+  assert.equal(firstTrigger.triggerIdr, true);
+  assert.equal(firstTrigger.nextState.lastWatchdogIdrMs, 10_700);
+
+  // 700ms and 1400ms later: blocked by 2000ms cooldown
+  const cool1 = evaluateRuntimeDecoderStall(firstTrigger.nextState, {
+    ...baseSample,
+    hasRvfc: false,
+    lastRvfcMs: null,
+    now: 11_400,
+    packetsReceived: 580,
+    framesDecoded: 100,
+  });
+  assert.equal(cool1.triggerIdr, false);
+  assert.equal(cool1.reason, 'cooldown');
+
+  const cool2 = evaluateRuntimeDecoderStall(cool1.nextState, {
+    ...baseSample,
+    hasRvfc: false,
+    lastRvfcMs: null,
+    now: 12_100,
+    packetsReceived: 630,
+    framesDecoded: 100,
+  });
+  assert.equal(cool2.triggerIdr, false);
+  assert.equal(cool2.reason, 'cooldown');
+
+  // At t=12_700 (2000ms after 10_700), cooldown elapsed -> triggers again; also catches stalled rVFC even if dFrames > 0
+  const secondTrigger = evaluateRuntimeDecoderStall(cool2.nextState, {
+    ...baseSample,
+    hasRvfc: true,
+    lastRvfcMs: 12_100, // <= windowStartMs (12_100) => rvfcStalled
+    now: 12_800,
+    packetsReceived: 675,
+    framesDecoded: 110,
+  });
+  assert.equal(secondTrigger.triggerIdr, true);
+  assert.equal(secondTrigger.rvfcStalled, true);
+  assert.equal(secondTrigger.nextState.lastWatchdogIdrMs, 12_800);
+});
+
+test('WebRtcStreamSession decoder watchdog skips getStats on healthy rVFC, respects preconditions, triggers IDR with cooldown, and cleans up on disconnect', async () => {
+  const prevDoc = globalThis.document;
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+
+  const docListeners = new Map();
+  const mockDoc = {
+    visibilityState: 'visible',
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of docListeners.get(type) || []) fn();
+    },
+  };
+  globalThis.document = mockDoc;
+
+  const session = new WebRtcStreamSession();
+  let nextRvfcId = 1;
+  const pendingRvfc = new Map();
+  const cancelledRvfcIds = [];
+  const videoListeners = new Map();
+  const sentControl = [];
+  let getStatsCalls = 0;
+  let currentPackets = 100;
+  let currentFrames = 1;
+
+  try {
+    session.closed = false;
+    session.remoteStream = {};
+    session.videoEl = {
+      paused: false,
+      requestVideoFrameCallback(cb) {
+        const id = nextRvfcId++;
+        pendingRvfc.set(id, cb);
+        return id;
+      },
+      cancelVideoFrameCallback(id) {
+        cancelledRvfcIds.push(id);
+        pendingRvfc.delete(id);
+      },
+      addEventListener(type, fn) {
+        if (!videoListeners.has(type)) videoListeners.set(type, new Set());
+        videoListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        videoListeners.get(type)?.delete(fn);
+      },
+    };
+    session.pc = {
+      connectionState: 'connected',
+      iceConnectionState: 'connected',
+      async getStats() {
+        getStatsCalls += 1;
+        return new Map([
+          [
+            'inbound-video',
+            {
+              type: 'inbound-rtp',
+              kind: 'video',
+              packetsReceived: currentPackets,
+              framesDecoded: currentFrames,
+            },
+          ],
+        ]);
+      },
+    };
+    session.controlChannel = {
+      readyState: 'open',
+      close() {},
+      send(raw) {
+        sentControl.push(JSON.parse(raw));
+      },
+    };
+
+    // Before first frame ready, watchdog poll must do nothing
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 0);
+
+    // First frame completes startup and starts watchdog + continuous rVFC loop
+    session._watchFirstFrame();
+    assert.equal(pendingRvfc.size, 1);
+    const firstCb = [...pendingRvfc.values()][0];
+    pendingRvfc.clear();
+    firstCb();
+    assert.equal(session._firstFrameReady, true);
+    assert.notEqual(session._watchdogTimer, null);
+    assert.equal(docListeners.get('visibilitychange')?.size, 1);
+    assert.equal(videoListeners.get('pause')?.size, 1);
+    assert.equal(pendingRvfc.size, 1);
+    assert.deepEqual(sentControl.map((m) => m.type), ['first_frame']);
+
+    // Healthy rVFC playback within 600ms skips getStats() completely (zero overhead)
+    fakeNow += 400;
+    const frameCb = [...pendingRvfc.values()][0];
+    pendingRvfc.clear();
+    frameCb();
+    fakeNow += 300;
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 0);
+
+    // Preconditions: hidden page cancels rVFC & resets baseline; paused/unhealthy skips getStats
+    mockDoc.visibilityState = 'hidden';
+    mockDoc.emit('visibilitychange');
+    assert.equal(pendingRvfc.size, 0);
+    assert.ok(cancelledRvfcIds.length >= 1);
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 0);
+
+    mockDoc.visibilityState = 'visible';
+    mockDoc.emit('visibilitychange');
+    assert.equal(pendingRvfc.size, 1);
+
+    session.videoEl.paused = true;
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 0);
+    session.videoEl.paused = false;
+
+    session.pc.iceConnectionState = 'disconnected';
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 0);
+    session.pc.iceConnectionState = 'connected';
+
+    // Static desktop: rVFC goes quiet, but packetsReceived < 30 across 700ms windows -> no IDR
+    fakeNow += 700;
+    await session._pollDecoderWatchdog(); // anchors baseline at packets=100, frames=1
+    assert.equal(getStatsCalls, 1);
+
+    fakeNow += 700;
+    currentPackets = 112;
+    await session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, 2);
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
+
+    // Decoder silent hang: +45 packets over 700ms with dFrames === 0 -> triggers IDR
+    fakeNow += 700;
+    currentPackets = 157;
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+
+    // Within 2000ms cooldown: does NOT spam IDR
+    fakeNow += 700;
+    currentPackets = 210;
+    await session._pollDecoderWatchdog();
+    fakeNow += 700;
+    currentPackets = 260;
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+
+    // After 2000ms cooldown: triggers second IDR
+    fakeNow += 700; // +2100ms since first IDR
+    currentPackets = 310;
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
+
+    // disconnect() tears down timer, rVFC, and listeners cleanly
+    await session.disconnect({ notifyServer: false });
+    assert.equal(session._watchdogTimer, null);
+    assert.equal(pendingRvfc.size, 0);
+    assert.equal(docListeners.get('visibilitychange')?.size || 0, 0);
+    assert.equal(videoListeners.get('pause')?.size || 0, 0);
+  } finally {
+    await session.disconnect({ notifyServer: false });
+    performance.now = origPerfNow;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test('WebRtcStreamSession watchdog handles loadeddata fallback, rvfcStalled with advancing dFrames, and in-flight disconnect guards', async () => {
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 5000;
+  performance.now = () => fakeNow;
+
+  const session = new WebRtcStreamSession();
+  const sentControl = [];
+  const videoListeners = new Map();
+  let resolveStats = null;
+  let getStatsCalls = 0;
+  let packets = 200;
+  let frames = 20;
+  let deferNextStats = false;
+
+  try {
+    session.closed = false;
+    session.remoteStream = {};
+    // No requestVideoFrameCallback -> uses loadeddata fallback
+    session.videoEl = {
+      paused: false,
+      addEventListener(type, fn) {
+        if (!videoListeners.has(type)) videoListeners.set(type, new Set());
+        videoListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        videoListeners.get(type)?.delete(fn);
+      },
+    };
+    session.pc = {
+      connectionState: 'connected',
+      iceConnectionState: 'connected',
+      getStats() {
+        getStatsCalls += 1;
+        if (deferNextStats) {
+          return new Promise((resolve) => {
+            resolveStats = () =>
+              resolve(
+                new Map([
+                  [
+                    'v',
+                    {
+                      type: 'inbound-rtp',
+                      kind: 'video',
+                      packetsReceived: packets,
+                      framesDecoded: frames,
+                    },
+                  ],
+                ])
+              );
+          });
+        }
+        return Promise.resolve(
+          new Map([
+            [
+              'v',
+              {
+                type: 'inbound-rtp',
+                kind: 'video',
+                packetsReceived: packets,
+                framesDecoded: frames,
+              },
+            ],
+          ])
+        );
+      },
+    };
+    session.controlChannel = {
+      readyState: 'open',
+      close() {},
+      send(raw) {
+        sentControl.push(JSON.parse(raw));
+      },
+    };
+
+    session._watchFirstFrame();
+    assert.equal(videoListeners.get('loadeddata')?.size, 1);
+    for (const fn of videoListeners.get('loadeddata') || []) fn();
+    assert.equal(session._firstFrameReady, true);
+    assert.notEqual(session._watchdogTimer, null);
+
+    // Anchor baseline, then healthy decode (dFrames > 0, no rVFC) -> no IDR
+    await session._pollDecoderWatchdog();
+    fakeNow += 700;
+    packets += 40;
+    frames += 20;
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
+
+    // Stalled decode (dFrames === 0, no rVFC) -> triggers IDR
+    fakeNow += 700;
+    packets += 40;
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+
+    // When rVFC exists and stopped before windowStartMs, even advancing framesDecoded triggers IDR
+    session.videoEl.requestVideoFrameCallback = () => 1;
+    session._lastRvfcMs = fakeNow - 1000;
+    fakeNow += 2000;
+    await session._pollDecoderWatchdog(); // >2500ms gap re-anchors baseline at fakeNow
+    fakeNow += 700;
+    packets += 40;
+    frames += 15; // framesDecoded advances, yet rVFC stayed stalled
+    await session._pollDecoderWatchdog();
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
+
+    // Concurrent getStats guard and disconnect while getStats() is in-flight
+    fakeNow += 2100;
+    await session._pollDecoderWatchdog(); // re-anchor
+    deferNextStats = true;
+    const callsBefore = getStatsCalls;
+    fakeNow += 700;
+    packets += 50;
+    const p1 = session._pollDecoderWatchdog();
+    const p2 = session._pollDecoderWatchdog();
+    assert.equal(getStatsCalls, callsBefore + 1);
+    await session.disconnect({ notifyServer: false });
+    resolveStats();
+    await Promise.all([p1, p2]);
+    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
+  } finally {
+    await session.disconnect({ notifyServer: false });
+    performance.now = origPerfNow;
   }
 });

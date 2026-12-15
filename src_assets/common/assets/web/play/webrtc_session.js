@@ -19,6 +19,12 @@ const STATS_INTERVAL_IDLE_MS = 5000;
 const STATS_TELEMETRY_IDLE_MS = 5000;
 const STATS_TELEMETRY_JITTER_TOLERANCE_MS = 250;
 const JITTER_CLEAN_HOLD_MS = 3000;
+const DECODER_WATCHDOG_INTERVAL_MS = 700;
+const DECODER_WATCHDOG_MIN_WINDOW_MS = 600;
+const DECODER_WATCHDOG_MAX_WINDOW_MS = 2500;
+const DECODER_WATCHDOG_MIN_PACKETS = 30;
+const DECODER_WATCHDOG_IDR_COOLDOWN_MS = 2000;
+const DECODER_WATCHDOG_RVFC_RECENT_MS = 600;
 
 export function resolveStatsPollingIntervalMs({
   uiVisible = true,
@@ -344,8 +350,9 @@ function round1(v) {
   return Math.round((Number(v) || 0) * 10) / 10;
 }
 
-function preferVideoCodec(transceiver, requestedCodec) {
+export function preferVideoCodec(transceiver, requestedCodec) {
   if (
+    !transceiver ||
     typeof RTCRtpReceiver === 'undefined' ||
     typeof RTCRtpReceiver.getCapabilities !== 'function' ||
     typeof transceiver.setCodecPreferences !== 'function'
@@ -356,16 +363,20 @@ function preferVideoCodec(transceiver, requestedCodec) {
   const caps = RTCRtpReceiver.getCapabilities('video');
   if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
 
-  const codecKey = requestedCodec || 'auto';
+  const rawCodec = typeof requestedCodec === 'string' ? requestedCodec.trim().toLowerCase() : '';
+  const codecKey = rawCodec || 'auto';
 
+  const av1Codecs = [];
   const hevcCodecs = [];
   const h264Codecs = [];
   const rtx = [];
   const rest = [];
 
   for (const codec of caps.codecs) {
-    const mime = (codec.mimeType || '').toLowerCase();
-    if (mime === 'video/h265' || mime === 'video/hevc') {
+    const mime = (codec?.mimeType || '').toLowerCase();
+    if (mime === 'video/av1') {
+      av1Codecs.push(codec);
+    } else if (mime === 'video/h265' || mime === 'video/hevc') {
       hevcCodecs.push(codec);
     } else if (mime === 'video/h264') {
       h264Codecs.push(codec);
@@ -376,15 +387,13 @@ function preferVideoCodec(transceiver, requestedCodec) {
     }
   }
 
-  let preferred = [];
-  if (codecKey === 'hevc') {
-    preferred = [...hevcCodecs, ...h264Codecs];
-  } else if (codecKey === 'h264') {
-    preferred = [...h264Codecs, ...hevcCodecs];
-  } else {
-    // Auto: prefer HEVC first when browser supports it, then H.264
-    preferred = [...hevcCodecs, ...h264Codecs];
-  }
+  const codecOrderMap = {
+    av1: [av1Codecs, hevcCodecs, h264Codecs],
+    hevc: [hevcCodecs, h264Codecs, av1Codecs],
+    h264: [h264Codecs, hevcCodecs, av1Codecs],
+    auto: [hevcCodecs, av1Codecs, h264Codecs],
+  };
+  const preferred = (codecOrderMap[codecKey] || codecOrderMap.auto).flat();
 
   if (preferred.length === 0) return;
 
@@ -393,6 +402,184 @@ function preferVideoCodec(transceiver, requestedCodec) {
   } catch (err) {
     console.warn('[play] Failed to set video codec preferences:', err);
   }
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function createInitialDecoderWatchdogState(lastWatchdogIdrMs = null) {
+  return {
+    windowStartMs: null,
+    prevPacketsReceived: null,
+    prevFramesDecoded: null,
+    lastWatchdogIdrMs,
+  };
+}
+
+function findVideoInboundStat(report) {
+  let videoInbound = null;
+  if (!report || typeof report.forEach !== 'function') {
+    return null;
+  }
+  report.forEach((stat) => {
+    if (
+      stat &&
+      stat.type === 'inbound-rtp' &&
+      (stat.kind === 'video' || (!stat.kind && stat.mediaType === 'video'))
+    ) {
+      videoInbound = stat;
+    }
+  });
+  return videoInbound;
+}
+
+/**
+ * Pure state-machine evaluator for the runtime "packets arriving / decoder silent hang"
+ * watchdog. Checks strict preconditions, enforces a 600..2500ms measurement window,
+ * avoids false triggers on static desktops (<30 packets), and rate-limits IDR requests.
+ */
+export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
+  const prev = state && typeof state === 'object' ? state : {};
+  const lastWatchdogIdrMs = isFiniteNumber(prev.lastWatchdogIdrMs) ? prev.lastWatchdogIdrMs : null;
+
+  const now = sample?.now;
+  const firstFrameReady = Boolean(sample?.firstFrameReady);
+  const visible = sample?.visible === undefined ? true : Boolean(sample.visible);
+  const paused = Boolean(sample?.paused);
+  const healthy = Boolean(sample?.healthy);
+
+  if (!isFiniteNumber(now) || !firstFrameReady || !visible || paused || !healthy) {
+    return {
+      triggerIdr: false,
+      reason: 'precondition_failed',
+      nextState: createInitialDecoderWatchdogState(lastWatchdogIdrMs),
+    };
+  }
+
+  const rawPackets = sample?.packetsReceived;
+  const rawFrames = sample?.framesDecoded;
+  const packetsReceived = rawPackets == null ? NaN : Number(rawPackets);
+  const framesDecoded = rawFrames == null ? NaN : Number(rawFrames);
+  if (
+    !Number.isFinite(packetsReceived) ||
+    !Number.isFinite(framesDecoded) ||
+    packetsReceived < 0 ||
+    framesDecoded < 0
+  ) {
+    return {
+      triggerIdr: false,
+      reason: 'missing_stats',
+      nextState: createInitialDecoderWatchdogState(lastWatchdogIdrMs),
+    };
+  }
+
+  const hasBaseline =
+    isFiniteNumber(prev.windowStartMs) &&
+    isFiniteNumber(prev.prevPacketsReceived) &&
+    isFiniteNumber(prev.prevFramesDecoded);
+
+  if (!hasBaseline) {
+    return {
+      triggerIdr: false,
+      reason: 'baseline_anchored',
+      nextState: {
+        windowStartMs: now,
+        prevPacketsReceived: packetsReceived,
+        prevFramesDecoded: framesDecoded,
+        lastWatchdogIdrMs,
+      },
+    };
+  }
+
+  const elapsedMs = now - prev.windowStartMs;
+  const dPackets = packetsReceived - prev.prevPacketsReceived;
+  const dFrames = framesDecoded - prev.prevFramesDecoded;
+
+  if (elapsedMs < 0 || elapsedMs > DECODER_WATCHDOG_MAX_WINDOW_MS || dPackets < 0 || dFrames < 0) {
+    return {
+      triggerIdr: false,
+      reason: 'baseline_reanchored',
+      nextState: {
+        windowStartMs: now,
+        prevPacketsReceived: packetsReceived,
+        prevFramesDecoded: framesDecoded,
+        lastWatchdogIdrMs,
+      },
+    };
+  }
+
+  if (elapsedMs < DECODER_WATCHDOG_MIN_WINDOW_MS) {
+    return {
+      triggerIdr: false,
+      reason: 'window_too_short',
+      nextState: {
+        windowStartMs: prev.windowStartMs,
+        prevPacketsReceived: prev.prevPacketsReceived,
+        prevFramesDecoded: prev.prevFramesDecoded,
+        lastWatchdogIdrMs,
+      },
+    };
+  }
+
+  const hasRvfc = Boolean(sample?.hasRvfc);
+  const lastRvfcMs = isFiniteNumber(sample?.lastRvfcMs) ? sample.lastRvfcMs : null;
+  const rvfcStalled = hasRvfc && (lastRvfcMs === null || lastRvfcMs <= prev.windowStartMs);
+  const advancedBaseline = {
+    windowStartMs: now,
+    prevPacketsReceived: packetsReceived,
+    prevFramesDecoded: framesDecoded,
+    lastWatchdogIdrMs,
+  };
+
+  if (dPackets < DECODER_WATCHDOG_MIN_PACKETS) {
+    return {
+      triggerIdr: false,
+      reason: 'low_packet_rate',
+      dPackets,
+      dFrames,
+      elapsedMs,
+      rvfcStalled,
+      nextState: advancedBaseline,
+    };
+  }
+
+  if (dFrames !== 0 && !rvfcStalled) {
+    return {
+      triggerIdr: false,
+      reason: 'healthy',
+      dPackets,
+      dFrames,
+      elapsedMs,
+      rvfcStalled,
+      nextState: advancedBaseline,
+    };
+  }
+
+  if (lastWatchdogIdrMs !== null && now - lastWatchdogIdrMs < DECODER_WATCHDOG_IDR_COOLDOWN_MS) {
+    return {
+      triggerIdr: false,
+      reason: 'cooldown',
+      dPackets,
+      dFrames,
+      elapsedMs,
+      rvfcStalled,
+      nextState: advancedBaseline,
+    };
+  }
+
+  return {
+    triggerIdr: true,
+    reason: dFrames === 0 ? 'frames_stalled' : 'rvfc_stalled',
+    dPackets,
+    dFrames,
+    elapsedMs,
+    rvfcStalled,
+    nextState: {
+      ...advancedBaseline,
+      lastWatchdogIdrMs: now,
+    },
+  };
 }
 
 function classifyIceCandidate(candidate) {
@@ -552,6 +739,19 @@ export class WebRtcStreamSession {
     this.lastAppliedJitterTargetMs = null;
     this.closed = false;
     this._videoPlaybackHandler = null;
+    this._firstFrameReady = false;
+    this._cancelFirstFrame = null;
+    this._lastRvfcMs = null;
+    this._rvfcId = null;
+    this._rvfcVideoEl = null;
+    this._rvfcCallback = null;
+    this._watchdogTimer = null;
+    this._watchdogInFlight = false;
+    this._watchdogToken = 0;
+    this._watchdogState = createInitialDecoderWatchdogState();
+    this._visibilityChangeHandler = null;
+    this._videoPauseHandler = null;
+    this._watchdogVideoEl = null;
   }
 
   _detachVideoPlaybackListeners() {
@@ -657,6 +857,10 @@ export class WebRtcStreamSession {
   }
 
   async connect(options, videoEl) {
+    this._stopDecoderWatchdog();
+    this._cancelFirstFrame?.();
+    this._cancelFirstFrame = null;
+    this._firstFrameReady = false;
     this.closed = false;
     this.clipboardBlobSupported = Boolean(options?.clipboardBlob);
     this.videoEl = videoEl;
@@ -1383,13 +1587,16 @@ export class WebRtcStreamSession {
     const video = this.videoEl;
     const stream = this.remoteStream;
     if (!video || this._cancelFirstFrame || this._firstFrameReady) return;
+    const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
     const ready = () => {
       if (this.closed || stream !== this.remoteStream) return;
       this._cancelFirstFrame = null;
       this._firstFrameReady = true;
+      this._lastRvfcMs = hasRvfc ? performance.now() : null;
       this._confirmFirstFrame();
+      this._startDecoderWatchdog();
     };
-    if (typeof video.requestVideoFrameCallback === 'function') {
+    if (hasRvfc) {
       const id = video.requestVideoFrameCallback(ready);
       this._cancelFirstFrame = () => video.cancelVideoFrameCallback?.(id);
     } else {
@@ -1401,6 +1608,233 @@ export class WebRtcStreamSession {
   _confirmFirstFrame() {
     if (this._firstFrameReady && !this.closed && this.controlChannel?.readyState === 'open') {
       this.sendControlJson({ type: 'first_frame' });
+    }
+  }
+
+  _resetDecoderWatchdogBaseline() {
+    const lastWatchdogIdrMs = this._watchdogState?.lastWatchdogIdrMs ?? null;
+    this._watchdogState = createInitialDecoderWatchdogState(lastWatchdogIdrMs);
+  }
+
+  _cancelRvfc() {
+    if (this._rvfcId !== null) {
+      const id = this._rvfcId;
+      const video = this._rvfcVideoEl || this.videoEl;
+      this._rvfcId = null;
+      this._rvfcVideoEl = null;
+      try {
+        video?.cancelVideoFrameCallback?.(id);
+      } catch (_) {}
+    }
+  }
+
+  _scheduleRvfc() {
+    const video = this.videoEl;
+    if (
+      this.closed ||
+      !this._firstFrameReady ||
+      !video ||
+      typeof video.requestVideoFrameCallback !== 'function'
+    ) {
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      return;
+    }
+    if (this._rvfcId !== null || !this._rvfcCallback) {
+      return;
+    }
+    this._rvfcVideoEl = video;
+    this._rvfcId = video.requestVideoFrameCallback(this._rvfcCallback);
+  }
+
+  _startDecoderWatchdog() {
+    if (this.closed || !this._firstFrameReady) return;
+    const preservedRvfcMs = this._lastRvfcMs;
+    this._stopDecoderWatchdog();
+    this._lastRvfcMs = preservedRvfcMs;
+
+    const token = this._watchdogToken;
+    const video = this.videoEl;
+    const stream = this.remoteStream;
+
+    this._rvfcCallback = () => {
+      this._rvfcId = null;
+      this._rvfcVideoEl = null;
+      if (
+        this.closed ||
+        this._watchdogToken !== token ||
+        this.videoEl !== video ||
+        this.remoteStream !== stream
+      ) {
+        return;
+      }
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        this._lastRvfcMs = null;
+        this._resetDecoderWatchdogBaseline();
+        return;
+      }
+      this._lastRvfcMs = performance.now();
+      this._scheduleRvfc();
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._visibilityChangeHandler = () => {
+        if (this.closed || this._watchdogToken !== token) return;
+        if (document.visibilityState !== 'visible') {
+          this._cancelRvfc();
+          this._lastRvfcMs = null;
+          this._resetDecoderWatchdogBaseline();
+        } else if (this._firstFrameReady) {
+          this._scheduleRvfc();
+        }
+      };
+      document.addEventListener('visibilitychange', this._visibilityChangeHandler);
+    }
+
+    if (video && typeof video.addEventListener === 'function') {
+      this._watchdogVideoEl = video;
+      this._videoPauseHandler = () => {
+        if (this.closed || this._watchdogToken !== token) return;
+        this._resetDecoderWatchdogBaseline();
+      };
+      video.addEventListener('pause', this._videoPauseHandler);
+    }
+
+    this._scheduleRvfc();
+    this._watchdogTimer = setInterval(() => {
+      void this._pollDecoderWatchdog();
+    }, DECODER_WATCHDOG_INTERVAL_MS);
+  }
+
+  _stopDecoderWatchdog() {
+    this._watchdogToken += 1;
+    this._watchdogInFlight = false;
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
+    this._cancelRvfc();
+    this._rvfcCallback = null;
+    this._lastRvfcMs = null;
+    if (
+      this._visibilityChangeHandler &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      try {
+        document.removeEventListener('visibilitychange', this._visibilityChangeHandler);
+      } catch (_) {}
+    }
+    this._visibilityChangeHandler = null;
+    if (
+      this._watchdogVideoEl &&
+      this._videoPauseHandler &&
+      typeof this._watchdogVideoEl.removeEventListener === 'function'
+    ) {
+      try {
+        this._watchdogVideoEl.removeEventListener('pause', this._videoPauseHandler);
+      } catch (_) {}
+    }
+    this._watchdogVideoEl = null;
+    this._videoPauseHandler = null;
+    this._watchdogState = createInitialDecoderWatchdogState();
+  }
+
+  _checkDecoderWatchdogPreconditions() {
+    const firstFrameReady = Boolean(this._firstFrameReady);
+    const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const videoEl = this.videoEl;
+    const paused = !videoEl || Boolean(videoEl.paused);
+    const healthy = this.getConnectionHealth() === 'healthy';
+    return {
+      ok: firstFrameReady && visible && !paused && healthy,
+      firstFrameReady,
+      visible,
+      paused,
+      healthy,
+    };
+  }
+
+  _handleWatchdogPreconditionFailure(pre) {
+    if (!pre.visible || pre.paused || !pre.healthy) {
+      this._lastRvfcMs = null;
+    }
+    this._resetDecoderWatchdogBaseline();
+  }
+
+  async _pollDecoderWatchdog() {
+    if (this.closed || this._watchdogInFlight) return;
+    const pre = this._checkDecoderWatchdogPreconditions();
+    if (!pre.ok) {
+      this._handleWatchdogPreconditionFailure(pre);
+      return;
+    }
+
+    const videoEl = this.videoEl;
+    const hasRvfc = typeof videoEl?.requestVideoFrameCallback === 'function';
+    const now = performance.now();
+    if (
+      hasRvfc &&
+      isFiniteNumber(this._lastRvfcMs) &&
+      now - this._lastRvfcMs < DECODER_WATCHDOG_RVFC_RECENT_MS
+    ) {
+      // Steady-state playback: rVFC ticked within the last 600ms, skip getStats()
+      this._resetDecoderWatchdogBaseline();
+      return;
+    }
+
+    const pc = this.pc;
+    if (!pc || typeof pc.getStats !== 'function') {
+      this._resetDecoderWatchdogBaseline();
+      return;
+    }
+
+    const token = this._watchdogToken;
+    this._watchdogInFlight = true;
+    let report;
+    try {
+      report = await pc.getStats();
+    } catch (_) {
+      return;
+    } finally {
+      if (this._watchdogToken === token) {
+        this._watchdogInFlight = false;
+      }
+    }
+
+    if (this.closed || this._watchdogToken !== token || this.pc !== pc || this.videoEl !== videoEl) {
+      return;
+    }
+    const postPre = this._checkDecoderWatchdogPreconditions();
+    if (!postPre.ok) {
+      this._handleWatchdogPreconditionFailure(postPre);
+      return;
+    }
+
+    const videoInbound = findVideoInboundStat(report);
+    const prevLastIdrMs = this._watchdogState?.lastWatchdogIdrMs ?? null;
+    const result = evaluateRuntimeDecoderStall(this._watchdogState, {
+      now: performance.now(),
+      firstFrameReady: postPre.firstFrameReady,
+      visible: postPre.visible,
+      paused: postPre.paused,
+      healthy: postPre.healthy,
+      hasRvfc,
+      lastRvfcMs: this._lastRvfcMs,
+      packetsReceived: videoInbound?.packetsReceived ?? null,
+      framesDecoded: videoInbound?.framesDecoded ?? null,
+    });
+    this._watchdogState = result.nextState;
+
+    if (result.triggerIdr) {
+      const sent = this.requestIdr();
+      if (sent === false) {
+        this._watchdogState = {
+          ...result.nextState,
+          lastWatchdogIdrMs: prevLastIdrMs,
+        };
+      }
     }
   }
 
@@ -1674,6 +2108,7 @@ export class WebRtcStreamSession {
     this._cancelFirstFrame = null;
     this._firstFrameReady = false;
     this._stopStatsLoop();
+    this._stopDecoderWatchdog();
 
     const sid = this.sessionId;
     this.sessionId = null;

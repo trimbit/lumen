@@ -192,7 +192,7 @@ export class StreamInputHandler {
     this.activePenPointerId = null;
     this.penInProximity = false;
 
-    // Gamepad tracking: browser index -> { slot, lastSig }
+    // Gamepad tracking: browser index -> { slot, lastSig, lastButtonFlags }
     this.gamepadSlots = new Map();
     this.gamepadRafId = null;
 
@@ -684,18 +684,21 @@ export class StreamInputHandler {
         pressure = Math.max(0.01, Math.min(1, rawPressure));
       }
     }
-    this.session.sendControlBinary(
-      encodePenPacket({
-        eventType,
-        toolType,
-        penButtons,
-        x: norm.normX,
-        y: norm.normY,
-        pressure,
-        rotation,
-        tilt,
-      })
-    );
+    const pkt = encodePenPacket({
+      eventType,
+      toolType,
+      penButtons,
+      x: norm.normX,
+      y: norm.normY,
+      pressure,
+      rotation,
+      tilt,
+    });
+    if (eventType === TOUCH_EVENT.MOVE || eventType === TOUCH_EVENT.HOVER) {
+      this.session.sendMotionBinary(pkt);
+    } else {
+      this.session.sendControlBinary(pkt);
+    }
   }
 
   _handlePenPointerDown(e) {
@@ -906,15 +909,18 @@ export class StreamInputHandler {
   _sendHostTouch(eventType, touch) {
     const norm = this._clientToNormalized(touch.clientX, touch.clientY);
     if (!norm) return;
-    this.session.sendControlBinary(
-      encodeTouchPacket({
-        eventType,
-        pointerId: touch.identifier >>> 0,
-        x: norm.normX,
-        y: norm.normY,
-        pressure: Number.isFinite(touch.force) && touch.force > 0 ? touch.force : 0.5,
-      })
-    );
+    const pkt = encodeTouchPacket({
+      eventType,
+      pointerId: touch.identifier >>> 0,
+      x: norm.normX,
+      y: norm.normY,
+      pressure: Number.isFinite(touch.force) && touch.force > 0 ? touch.force : 0.5,
+    });
+    if (eventType === TOUCH_EVENT.MOVE) {
+      this.session.sendMotionBinary(pkt);
+    } else {
+      this.session.sendControlBinary(pkt);
+    }
   }
 
   _getStageTouches(e) {
@@ -1466,7 +1472,7 @@ export class StreamInputHandler {
     const slot = this._allocateGamepadSlot();
     if (slot < 0) return;
 
-    this.gamepadSlots.set(gp.index, { slot, lastSig: '' });
+    this.gamepadSlots.set(gp.index, { slot, lastSig: '', lastButtonFlags: null });
     const type = detectControllerType(gp.id);
     const caps = CONTROLLER_CAP.ANALOG_TRIGGERS | (type === CONTROLLER_TYPE.PS ? CONTROLLER_CAP.TOUCHPAD : 0);
     const supportedButtons = type === CONTROLLER_TYPE.PS ? 0x10f7ff : 0x00f7ff;
@@ -1515,6 +1521,7 @@ export class StreamInputHandler {
     const mask = this._activeGamepadMask();
     for (const info of this.gamepadSlots.values()) {
       info.lastSig = '';
+      info.lastButtonFlags = 0;
       this.session.sendControlBinary(
         encodeMultiControllerPacket({
           controllerNumber: info.slot,
@@ -1567,8 +1574,15 @@ export class StreamInputHandler {
         }
         const sig = `${state.buttonFlags}|${state.leftTrigger}|${state.rightTrigger}|${state.leftStickX}|${state.leftStickY}|${state.rightStickX}|${state.rightStickY}`;
         if (sig !== info.lastSig) {
+          const buttonsChanged = info.lastButtonFlags === null || state.buttonFlags !== info.lastButtonFlags;
           info.lastSig = sig;
-          this.session.sendControlBinary(encodeMultiControllerPacket(state));
+          info.lastButtonFlags = state.buttonFlags;
+          const pkt = encodeMultiControllerPacket(state);
+          if (buttonsChanged) {
+            this.session.sendControlBinary(pkt);
+          } else {
+            this.session.sendMotionBinary(pkt);
+          }
         }
       }
       this.gamepadRafId = requestAnimationFrame(poll);

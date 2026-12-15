@@ -31,6 +31,7 @@ import {
   encodeMultiControllerPacket,
   mapBrowserGamepadState,
 } from '../../src_assets/common/assets/web/play/moonlight_input.js';
+import { StreamInputHandler } from '../../src_assets/common/assets/web/play/input_handler.js';
 
 /**
  * Mirrors src/input.cpp validate_input_packet() so every generated packet is
@@ -341,4 +342,367 @@ test('SS_PEN_PACKET layout matches Input.h and src/input.cpp', () => {
   const pd = simulateValidateInputPacket(defaults);
   assert.equal(pd.view.getUint16(24, true), LI_ROT_UNKNOWN);
   assert.equal(pd.view.getUint8(26), LI_TILT_UNKNOWN);
+});
+
+function createInputTestHarness(options = {}) {
+  const controlPackets = [];
+  const motionPackets = [];
+  const handler = new StreamInputHandler({
+    targetEl: {
+      focus() {},
+      setPointerCapture() {},
+      hasPointerCapture: () => false,
+      releasePointerCapture() {},
+    },
+    videoEl: {
+      videoWidth: 1920,
+      videoHeight: 1080,
+      style: { objectFit: 'contain' },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    },
+    session: {
+      sendControlBinary(pkt) {
+        controlPackets.push(pkt);
+        return true;
+      },
+      sendMotionBinary(pkt) {
+        motionPackets.push(pkt);
+        return true;
+      },
+    },
+    options,
+  });
+  return { handler, controlPackets, motionPackets };
+}
+
+function withMockGamepadEnvironment(getPads, fn) {
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+  const prevCafDesc = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  const cancelledRafIds = [];
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: { getGamepads: getPads },
+  });
+  Object.defineProperty(globalThis, 'requestAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+  });
+  Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: (id) => {
+      cancelledRafIds.push(id);
+      rafQueue.delete(id);
+    },
+  });
+
+  const stepFrame = () => {
+    const first = rafQueue.entries().next();
+    assert.ok(!first.done, 'expected a scheduled requestAnimationFrame callback');
+    const [id, cb] = first.value;
+    rafQueue.delete(id);
+    cb();
+  };
+
+  try {
+    return fn({ stepFrame, rafQueue, cancelledRafIds });
+  } finally {
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    else delete globalThis.navigator;
+    if (prevRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', prevRafDesc);
+    else delete globalThis.requestAnimationFrame;
+    if (prevCafDesc) Object.defineProperty(globalThis, 'cancelAnimationFrame', prevCafDesc);
+    else delete globalThis.cancelAnimationFrame;
+  }
+}
+
+function makeFakeGamepad({ index = 0, id = 'Xbox Wireless Controller', connected = true } = {}) {
+  return {
+    index,
+    id,
+    connected,
+    buttons: Array.from({ length: 18 }, () => ({ pressed: false, value: 0 })),
+    axes: [0, 0, 0, 0],
+  };
+}
+
+test('StreamInputHandler routes gamepad stick/trigger updates to motion and button/lifecycle updates to control', () => {
+  const gp = makeFakeGamepad({ index: 0 });
+  const { handler, controlPackets, motionPackets } = createInputTestHarness();
+  handler.attached = true;
+
+  withMockGamepadEnvironment(() => [gp], ({ stepFrame, cancelledRafIds }) => {
+    handler._registerGamepad(gp);
+    assert.equal(controlPackets.length, 2);
+    assert.equal(motionPackets.length, 0);
+    assert.equal(simulateValidateInputPacket(controlPackets[0]).magic, MAGIC.SS_CONTROLLER_ARRIVAL);
+    assert.equal(simulateValidateInputPacket(controlPackets[1]).magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(handler.gamepadSlots.get(0).lastButtonFlags, null);
+
+    // First poll: lastButtonFlags === null ensures initial report uses control channel
+    stepFrame();
+    assert.equal(controlPackets.length, 3);
+    assert.equal(motionPackets.length, 0);
+    assert.equal(simulateValidateInputPacket(controlPackets[2]).magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(handler.gamepadSlots.get(0).lastButtonFlags, 0);
+
+    // Stick-only movement routes to motion channel
+    gp.axes[0] = 0.5;
+    stepFrame();
+    assert.equal(controlPackets.length, 3);
+    assert.equal(motionPackets.length, 1);
+    const stickPkt = simulateValidateInputPacket(motionPackets[0]);
+    assert.equal(stickPkt.magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(stickPkt.view.getInt16(20, true), 16384);
+
+    // Analog trigger-only movement routes to motion channel
+    gp.buttons[6] = { pressed: false, value: 0.5 };
+    stepFrame();
+    assert.equal(controlPackets.length, 3);
+    assert.equal(motionPackets.length, 2);
+    const trigPkt = simulateValidateInputPacket(motionPackets[1]);
+    assert.equal(trigPkt.magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(trigPkt.view.getUint8(18), 128);
+
+    // Button press (even alongside stick motion) routes to control channel
+    gp.buttons[0] = { pressed: true, value: 1 };
+    gp.axes[2] = -0.5;
+    stepFrame();
+    assert.equal(controlPackets.length, 4);
+    assert.equal(motionPackets.length, 2);
+    const btnDownPkt = simulateValidateInputPacket(controlPackets[3]);
+    assert.equal(btnDownPkt.magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(btnDownPkt.view.getUint16(16, true), GAMEPAD_BUTTON.A);
+    assert.equal(btnDownPkt.view.getInt16(24, true), -16384);
+
+    // Stick movement while button stays held routes to motion channel
+    gp.axes[3] = 0.25;
+    stepFrame();
+    assert.equal(controlPackets.length, 4);
+    assert.equal(motionPackets.length, 3);
+    const heldStickPkt = simulateValidateInputPacket(motionPackets[2]);
+    assert.equal(heldStickPkt.magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(heldStickPkt.view.getUint16(16, true), GAMEPAD_BUTTON.A);
+
+    // Button release routes to control channel
+    gp.buttons[0] = { pressed: false, value: 0 };
+    stepFrame();
+    assert.equal(controlPackets.length, 5);
+    assert.equal(motionPackets.length, 3);
+    const btnUpPkt = simulateValidateInputPacket(controlPackets[4]);
+    assert.equal(btnUpPkt.view.getUint16(16, true), 0);
+
+    // _releaseAllGamepadInputs routes to control and resets lastButtonFlags=0 so pure stick move next goes to motion
+    gp.buttons[0] = { pressed: true, value: 1 };
+    stepFrame();
+    assert.equal(controlPackets.length, 6);
+    handler._releaseAllGamepadInputs();
+    assert.equal(controlPackets.length, 7);
+    const relPkt = simulateValidateInputPacket(controlPackets[6]);
+    assert.equal(relPkt.magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(relPkt.view.getUint16(16, true), 0);
+    assert.equal(handler.gamepadSlots.get(0).lastSig, '');
+    assert.equal(handler.gamepadSlots.get(0).lastButtonFlags, 0);
+
+    gp.buttons[0] = { pressed: false, value: 0 };
+    gp.axes[0] = -0.5;
+    stepFrame();
+    assert.equal(controlPackets.length, 7);
+    assert.equal(motionPackets.length, 4);
+    assert.equal(simulateValidateInputPacket(motionPackets[3]).view.getInt16(20, true), -16384);
+
+    // Subsequent button press after release routes to control channel
+    gp.buttons[1] = { pressed: true, value: 1 };
+    stepFrame();
+    assert.equal(controlPackets.length, 8);
+    assert.equal(simulateValidateInputPacket(controlPackets[7]).view.getUint16(16, true), GAMEPAD_BUTTON.B);
+
+    // Disconnect routes to control channel and stops loop
+    handler._handleGamepadDisconnected({ gamepad: gp });
+    assert.equal(controlPackets.length, 9);
+    assert.equal(simulateValidateInputPacket(controlPackets[8]).magic, MAGIC.MULTI_CONTROLLER_GEN5);
+    assert.equal(handler.gamepadRafId, null);
+    assert.ok(cancelledRafIds.length >= 1);
+  });
+});
+
+test('StreamInputHandler routes native iOS touch MOVE to motion and DOWN/UP/CANCEL/CANCEL_ALL to control', () => {
+  const { handler, controlPackets, motionPackets } = createInputTestHarness({ touchMode: 'ios' });
+  const makeTouchEvent = (type, changedTouches, touches = changedTouches) => ({
+    type,
+    target: {},
+    preventDefault() {},
+    touches,
+    changedTouches,
+  });
+
+  // DOWN -> control
+  handler._handleTouchStart(
+    makeTouchEvent('touchstart', [{ identifier: 7, clientX: 480, clientY: 270, force: 0.7, target: {} }])
+  );
+  assert.equal(controlPackets.length, 1);
+  assert.equal(motionPackets.length, 0);
+  const downPkt = simulateValidateInputPacket(controlPackets[0]);
+  assert.equal(downPkt.magic, MAGIC.SS_TOUCH);
+  assert.equal(downPkt.view.getUint8(8), TOUCH_EVENT.DOWN);
+
+  // MOVE -> motion
+  handler._handleTouchMove(
+    makeTouchEvent('touchmove', [{ identifier: 7, clientX: 960, clientY: 540, force: 0.8, target: {} }])
+  );
+  assert.equal(controlPackets.length, 1);
+  assert.equal(motionPackets.length, 1);
+  const movePkt = simulateValidateInputPacket(motionPackets[0]);
+  assert.equal(movePkt.magic, MAGIC.SS_TOUCH);
+  assert.equal(movePkt.view.getUint8(8), TOUCH_EVENT.MOVE);
+
+  // UP -> control
+  handler._handleTouchEnd(
+    makeTouchEvent('touchend', [{ identifier: 7, clientX: 960, clientY: 540, force: 0.5, target: {} }], [])
+  );
+  assert.equal(controlPackets.length, 2);
+  assert.equal(motionPackets.length, 1);
+  const upPkt = simulateValidateInputPacket(controlPackets[1]);
+  assert.equal(upPkt.magic, MAGIC.SS_TOUCH);
+  assert.equal(upPkt.view.getUint8(8), TOUCH_EVENT.UP);
+
+  // CANCEL -> control
+  handler._handleTouchStart(
+    makeTouchEvent('touchstart', [{ identifier: 8, clientX: 100, clientY: 100, force: 0.5, target: {} }])
+  );
+  handler._handleTouchEnd(
+    makeTouchEvent('touchcancel', [{ identifier: 8, clientX: 100, clientY: 100, force: 0.5, target: {} }], [])
+  );
+  assert.equal(controlPackets.length, 4);
+  assert.equal(motionPackets.length, 1);
+  assert.equal(simulateValidateInputPacket(controlPackets[2]).view.getUint8(8), TOUCH_EVENT.DOWN);
+  assert.equal(simulateValidateInputPacket(controlPackets[3]).view.getUint8(8), TOUCH_EVENT.CANCEL);
+
+  // CANCEL_ALL -> control
+  handler._handleTouchStart(
+    makeTouchEvent('touchstart', [{ identifier: 9, clientX: 200, clientY: 200, force: 0.5, target: {} }])
+  );
+  handler._cancelAllHostTouches();
+  assert.equal(controlPackets.length, 6);
+  assert.equal(motionPackets.length, 1);
+  assert.equal(simulateValidateInputPacket(controlPackets[5]).view.getUint8(8), TOUCH_EVENT.CANCEL_ALL);
+  handler.releaseAllInputs();
+});
+
+test('StreamInputHandler routes Apple Pencil MOVE/HOVER to motion and DOWN/UP/CANCEL/HOVER_LEAVE/CANCEL_ALL plus wheel scroll to control', () => {
+  const { handler, controlPackets, motionPackets } = createInputTestHarness({ touchMode: 'trackpad' });
+  const makePenEvent = (type, extra = {}) => ({
+    type,
+    pointerType: 'pen',
+    pointerId: 11,
+    clientX: 480,
+    clientY: 270,
+    buttons: 0,
+    pressure: 0,
+    tiltX: 15,
+    tiltY: 10,
+    target: {},
+    preventDefault() {},
+    ...extra,
+  });
+
+  // HOVER -> motion
+  handler._handlePenPointerMove(makePenEvent('pointermove'));
+  assert.equal(controlPackets.length, 0);
+  assert.equal(motionPackets.length, 1);
+  const hoverPkt = simulateValidateInputPacket(motionPackets[0]);
+  assert.equal(hoverPkt.magic, MAGIC.SS_PEN);
+  assert.equal(hoverPkt.view.getUint8(8), TOUCH_EVENT.HOVER);
+
+  // HOVER_LEAVE -> control
+  handler._handlePenPointerLeave(makePenEvent('pointerleave'));
+  assert.equal(controlPackets.length, 1);
+  assert.equal(motionPackets.length, 1);
+  const hoverLeavePkt = simulateValidateInputPacket(controlPackets[0]);
+  assert.equal(hoverLeavePkt.magic, MAGIC.SS_PEN);
+  assert.equal(hoverLeavePkt.view.getUint8(8), TOUCH_EVENT.HOVER_LEAVE);
+
+  // DOWN -> control
+  handler._handlePenPointerDown(makePenEvent('pointerdown', { buttons: 1, pressure: 0.4 }));
+  assert.equal(controlPackets.length, 2);
+  assert.equal(motionPackets.length, 1);
+  assert.equal(simulateValidateInputPacket(controlPackets[1]).view.getUint8(8), TOUCH_EVENT.DOWN);
+
+  // MOVE -> motion
+  handler._handlePenPointerMove(makePenEvent('pointermove', { buttons: 1, pressure: 0.75, clientX: 600, clientY: 320 }));
+  assert.equal(controlPackets.length, 2);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(motionPackets[1]).view.getUint8(8), TOUCH_EVENT.MOVE);
+
+  // UP -> control
+  handler._handlePenPointerUp(makePenEvent('pointerup'));
+  assert.equal(controlPackets.length, 3);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(controlPackets[2]).view.getUint8(8), TOUCH_EVENT.UP);
+
+  // CANCEL -> control
+  handler._handlePenPointerDown(makePenEvent('pointerdown', { buttons: 1, pressure: 0.5 }));
+  handler._handlePenPointerUp(makePenEvent('pointercancel'));
+  assert.equal(controlPackets.length, 5);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(controlPackets[3]).view.getUint8(8), TOUCH_EVENT.DOWN);
+  assert.equal(simulateValidateInputPacket(controlPackets[4]).view.getUint8(8), TOUCH_EVENT.CANCEL);
+
+  // _cancelActivePen (CANCEL_ALL) -> control
+  handler._handlePenPointerDown(makePenEvent('pointerdown', { buttons: 1, pressure: 0.5 }));
+  handler._cancelActivePen();
+  assert.equal(controlPackets.length, 7);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(controlPackets[6]).view.getUint8(8), TOUCH_EVENT.CANCEL_ALL);
+
+  // Wheel vertical & horizontal scroll -> control
+  handler._handleWheel({
+    target: {},
+    deltaMode: 0,
+    deltaY: 100,
+    deltaX: 100,
+    preventDefault() {},
+  });
+  assert.equal(controlPackets.length, 9);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(controlPackets[7]).magic, MAGIC.SCROLL_GEN5);
+  assert.equal(simulateValidateInputPacket(controlPackets[8]).magic, MAGIC.SS_HSCROLL);
+
+  // Two-finger scroll -> control
+  handler._handleTouchStart({
+    type: 'touchstart',
+    target: {},
+    preventDefault() {},
+    touches: [
+      { identifier: 1, clientX: 200, clientY: 200, target: {} },
+      { identifier: 2, clientX: 260, clientY: 200, target: {} },
+    ],
+    changedTouches: [],
+  });
+  handler._handleTouchMove({
+    type: 'touchmove',
+    target: {},
+    preventDefault() {},
+    touches: [
+      { identifier: 1, clientX: 220, clientY: 240, target: {} },
+      { identifier: 2, clientX: 280, clientY: 240, target: {} },
+    ],
+    changedTouches: [],
+  });
+  assert.equal(controlPackets.length, 11);
+  assert.equal(motionPackets.length, 2);
+  assert.equal(simulateValidateInputPacket(controlPackets[9]).magic, MAGIC.SCROLL_GEN5);
+  assert.equal(simulateValidateInputPacket(controlPackets[10]).magic, MAGIC.SS_HSCROLL);
+  handler.releaseAllInputs();
 });

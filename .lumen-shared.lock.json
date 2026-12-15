@@ -28,28 +28,28 @@
       "mode": "exact",
       "mac_path": "src/webrtc/webrtc_protocol.h",
       "win_path": "src/webrtc/webrtc_protocol.h",
-      "sha256": "24db472f8418509d1d2062f8f83e0ce96d5ddf223654afb00404f17176542c3c"
+      "sha256": "d0a855b8b64d613040ebed987709437f3f5cef3676b88fa477e7ecd4782ad3e4"
     },
     {
       "group": "cpp",
       "mode": "exact",
       "mac_path": "src/webrtc/webrtc_protocol.cpp",
       "win_path": "src/webrtc/webrtc_protocol.cpp",
-      "sha256": "f1b4c6930036f8ba66552fe2ed120441b0c4671d2874eb1bd2b03b4cd7c7c08c"
+      "sha256": "8240c02e5014bc12713b00d489ffa22edd539967a5b4343a2874ebae1ae5a11e"
     },
     {
       "group": "cpp",
       "mode": "exact",
       "mac_path": "src/webrtc/webrtc_rtp.h",
       "win_path": "src/webrtc/webrtc_rtp.h",
-      "sha256": "3c85eddf719746920111cfe509bd48d615fdfee7328c436c57382da910d048c2"
+      "sha256": "1bd5ffc3374bcf7cbb171748a81aaa55cee407e7dba605cb7cec8c234b5d0ebd"
     },
     {
       "group": "cpp",
       "mode": "exact",
       "mac_path": "src/webrtc/webrtc_rtp.cpp",
       "win_path": "src/webrtc/webrtc_rtp.cpp",
-      "sha256": "eefa1d74fd23697da33d71eb00dc95b0dd1499c46a5f3db3eef172f5c1c922c9"
+      "sha256": "baa8811d176fd7ba0c703f22d7096ea2b56408f8d99124556ade4767555bf0e2"
     },
     {
       "group": "cpp",
@@ -63,7 +63,7 @@
       "mode": "exact",
       "mac_path": "tests/unit/test_webrtc_protocol.cpp",
       "win_path": "tests/unit/test_webrtc_protocol.cpp",
-      "sha256": "3c300d8c8bd2e15c072a628074b6df0fc9b0c031641677d5052581b7144a4f20"
+      "sha256": "f4f88a090cebdad16a0c9d57949acd1fa9c0c845fb25461e6d9b86785f22ad2d"
     },
     {
       "group": "web_play",
@@ -217,7 +217,7 @@
       "mode": "exact",
       "mac_path": "src_assets/common/assets/web/play/input_handler.js",
       "win_path": "src_assets/common/play/src/input_handler.js",
-      "sha256": "c9bffc5a2c66ee64785b9ca8a6edd6b4944ee977611edbb2827b5a268d787bc5"
+      "sha256": "aced4776e8e2b3d9d257c3842d2501e8a09c1618f05345d180acc8d09cf63153"
     },
     {
       "group": "web_play",
@@ -266,7 +266,7 @@
       "mode": "exact",
       "mac_path": "src_assets/common/assets/web/play/webrtc_session.js",
       "win_path": "src_assets/common/play/src/webrtc_session.js",
-      "sha256": "028457251113b32767d60aade08836a5e0a8bf2c4427082d8099e6261038ca4b"
+      "sha256": "5e3983043b66078b38156139a7c40a9f6c3a12b4a8fd58d18eed2a5ed1d19f18"
     },
     {
       "group": "web_tests",
@@ -357,8 +357,8 @@
       "mode": "rewrite",
       "mac_path": "tests/web/test_moonlight_input.mjs",
       "win_path": "tests/web/test_moonlight_input.mjs",
-      "mac_sha256": "026682b075f3b3d8174aece86298b33dba1499953f5e91ce08d50cbf25cf056d",
-      "win_sha256": "47ce5fab7de2b86a4d1f77aa917c625aed786cfe2ae21e7a9380d3dc265850cb",
+      "mac_sha256": "4e497433f128239bfcdbd15e3552e224b6f9fb1677a69cd3e67642b843283a6c",
+      "win_sha256": "3a2bfca6462bd9447e9c2e4f3c0f49f0041f14eb8102ecf24852d737e947dbe5",
       "replacements": [
         [
           "../../src_assets/common/assets/web/play/",
@@ -413,8 +413,8 @@
       "mode": "rewrite",
       "mac_path": "tests/web/test_runtime_regressions.mjs",
       "win_path": "tests/web/test_runtime_regressions.mjs",
-      "mac_sha256": "9b7c5c405b98a0ccff59defbfa60b51d352d47bdcaa346d382b1b5cd628418aa",
-      "win_sha256": "b760cd75017238b964be640cdccb3d542e2bd5d4aae78fb2674210573c885ba2",
+      "mac_sha256": "113b2289b150ccccb7028c953796f18ac499685c22b6c6d663c573b1cc0091c0",
+      "win_sha256": "31206390a50194d9c8d74f70dbbcab08bbca44a3293bfe4793fd34a611d3a975",
       "replacements": [
         [
           "../../src_assets/common/assets/web/play/",
