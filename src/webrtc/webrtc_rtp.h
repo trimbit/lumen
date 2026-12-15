@@ -115,6 +115,104 @@ namespace webrtc {
     std::size_t size
   );
 
+  enum class video_codec_e {
+    h264 = 0,
+    hevc = 1,
+    av1 = 2,
+  };
+
+  /// Universal browser libwebrtc PacketBuffer / H26xPacketBuffer hard ceiling is 2048 RTP packets
+  /// (Chrome, Edge, Safari/WebKit, iOS/Android mobile browsers, Firefox). Keeping every single
+  /// frame at or below 1800 RTP packets leaves 248 slots of headroom for reordering and RTX.
+  constexpr std::size_t kWebRtcMaxReceiverFramePackets = 1800;
+  /// Minimum bitrate floor (Kbps) for temporary oversized-IDR recovery backoff.
+  constexpr int kWebRtcOversizedIdrMinBitrateKbps = 2000;
+  /// Maximum consecutive halving steps before saturating at the floor bitrate.
+  constexpr int kWebRtcOversizedIdrMaxBackoffSteps = 3;
+  /// Maximum duration a temporary oversized-IDR bitrate backoff may stay active before auto-restore.
+  constexpr std::chrono::milliseconds kWebRtcOversizedIdrBackoffTimeout {3000};
+
+  /**
+   * @brief Compute the exact number of RTP packets `create_video_rtp_packetizer` will emit
+   *        for a single video frame (`data`, `size`) without heap allocation.
+   *
+   * Matches libdatachannel's H264RtpPacketizer / H265RtpPacketizer (Annex-B NALU split +
+   * balanced FU fragmentation) and AV1RtpPacketizer (TemporalUnit OBU + SequenceHeader caching).
+   */
+  [[nodiscard]] std::size_t count_video_rtp_packets(
+    video_codec_e codec,
+    const std::uint8_t *data,
+    std::size_t size,
+    int packetsize
+  ) noexcept;
+
+  struct oversized_idr_action_t {
+    bool drop_oversized_idr = false;
+    bool request_idr = false;
+    int apply_bitrate_kbps = 0;
+    bool restoring_bitrate = false;
+  };
+
+  /**
+   * @brief Guards WebRTC receivers against oversized IDRs (> kWebRtcMaxReceiverFramePackets).
+   *
+   * If an IDR itself exceeds the receiver packet-buffer ceiling, drops it before packetization,
+   * temporarily halves the active encoder bitrate (down to kWebRtcOversizedIdrMinBitrateKbps),
+   * and requests a smaller IDR. Restores the original bitrate immediately once a compliant IDR
+   * is admitted (or after kWebRtcOversizedIdrBackoffTimeout if no IDR arrives).
+   */
+  class oversized_idr_guard_t {
+  public:
+    explicit oversized_idr_guard_t(
+      std::size_t max_frame_packets = kWebRtcMaxReceiverFramePackets,
+      int min_bitrate_kbps = kWebRtcOversizedIdrMinBitrateKbps,
+      int max_backoff_steps = kWebRtcOversizedIdrMaxBackoffSteps,
+      std::chrono::milliseconds backoff_timeout = kWebRtcOversizedIdrBackoffTimeout
+    ) noexcept:
+        max_frame_packets_(max_frame_packets),
+        min_bitrate_kbps_(min_bitrate_kbps),
+        max_backoff_steps_(max_backoff_steps),
+        backoff_timeout_(backoff_timeout) {}
+
+    [[nodiscard]] oversized_idr_action_t on_frame(
+      bool is_idr,
+      std::size_t exact_packets,
+      int current_total_bitrate_kbps,
+      std::chrono::steady_clock::time_point now
+    ) noexcept;
+
+    [[nodiscard]] bool backoff_active() const noexcept {
+      return backoff_active_;
+    }
+
+    [[nodiscard]] int saved_bitrate_kbps() const noexcept {
+      return saved_bitrate_kbps_;
+    }
+
+    void cancel() noexcept {
+      reset();
+    }
+
+    void reset() noexcept {
+      backoff_active_ = false;
+      saved_bitrate_kbps_ = 0;
+      backoff_bitrate_kbps_ = 0;
+      backoff_steps_ = 0;
+      backoff_started_at_ = {};
+    }
+
+  private:
+    std::size_t max_frame_packets_;
+    int min_bitrate_kbps_;
+    int max_backoff_steps_;
+    std::chrono::milliseconds backoff_timeout_;
+    bool backoff_active_ = false;
+    int saved_bitrate_kbps_ = 0;
+    int backoff_bitrate_kbps_ = 0;
+    int backoff_steps_ = 0;
+    std::chrono::steady_clock::time_point backoff_started_at_ {};
+  };
+
   /**
    * @brief Pre-sequence frame admission decision.
    */
@@ -285,12 +383,6 @@ namespace webrtc {
   using rtx_packet_cache_t = rtx_cache_t;
 
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
-  enum class video_codec_e {
-    h264 = 0,
-    hevc = 1,
-    av1 = 2,
-  };
-
   struct video_rtp_packetizer_config_t {
     bool use_hevc = false;
     video_codec_e codec = video_codec_e::h264;

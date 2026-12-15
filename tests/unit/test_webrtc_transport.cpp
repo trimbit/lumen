@@ -1289,8 +1289,9 @@ TEST(WebRtcTransportTest, StartupIdrReinforcerHandlesColdStartRacesAndBoundsDisp
 }
 
 TEST(WebRtcTransportUnit, OversizedDeltaFrameLimitStaysBelowChromeH26xPacketBuffer) {
-  // Chrome's H26xPacketBuffer::kBufferSize is 2048 RTP packets; keep safe headroom for FU/header overhead.
-  static_assert(webrtc::kWebRtcMaxReceiverFramePackets < 2048);
+  // Browser libwebrtc PacketBuffer / H26xPacketBuffer::kBufferSize is 2048 RTP packets across
+  // Chrome, Edge, Safari/WebKit, iOS/Android mobile browsers, and Firefox; keep >=248-slot headroom.
+  static_assert(webrtc::kWebRtcMaxReceiverFramePackets <= 1850);
   static_assert(webrtc::kWebRtcMaxReceiverFramePackets >= 1600);
 
   webrtc::idr_recovery_gate_t gate {150ms};
@@ -1314,6 +1315,128 @@ TEST(WebRtcTransportUnit, OversizedDeltaFrameLimitStaysBelowChromeH26xPacketBuff
   const auto idr = gate.evaluate(true, false, t0 + 33ms);
   EXPECT_TRUE(idr.admit);
   EXPECT_FALSE(idr.dispatch_idr);
+}
+
+TEST(WebRtcTransportUnit, ExactVideoRtpPacketCountMatchesLibDataChannelPacketizer) {
+  auto make_annexb = [](const std::vector<std::vector<std::uint8_t>> &nalus) {
+    std::vector<std::uint8_t> out;
+    for (std::size_t i = 0; i < nalus.size(); ++i) {
+      if (i % 2 == 0) {
+        out.insert(out.end(), {0x00, 0x00, 0x00, 0x01});
+      } else {
+        out.insert(out.end(), {0x00, 0x00, 0x01});
+      }
+      out.insert(out.end(), nalus[i].begin(), nalus[i].end());
+    }
+    return out;
+  };
+
+  for (const int mtu : {1120, 1200}) {
+    for (const auto codec : {webrtc::video_codec_e::h264, webrtc::video_codec_e::hevc}) {
+      auto built = webrtc::create_video_rtp_packetizer(webrtc::video_rtp_packetizer_config_t {
+        .use_hevc = (codec == webrtc::video_codec_e::hevc),
+        .codec = codec,
+        .ssrc = 0x12345678u,
+        .cname = "test",
+        .payload_type = 96,
+        .packetsize = mtu,
+      });
+      ASSERT_TRUE(built.packetizer);
+
+      for (const std::size_t slice_size : {std::size_t {64}, std::size_t {1119}, std::size_t {1120}, std::size_t {1121}, std::size_t {1199}, std::size_t {1200}, std::size_t {1201}, std::size_t {2399}, std::size_t {2400}, std::size_t {2401}, std::size_t {35000}}) {
+        std::vector<std::uint8_t> param_set(24, 0x42);
+        std::vector<std::uint8_t> slice(slice_size, 0x55);
+        if (codec == webrtc::video_codec_e::hevc) {
+          param_set[0] = 0x42;
+          param_set[1] = 0x01;
+          slice[0] = 0x26;
+          slice[1] = 0x01;
+        } else {
+          param_set[0] = 0x67;
+          slice[0] = 0x65;
+        }
+        const auto frame = make_annexb({param_set, slice});
+        const auto exact = webrtc::count_video_rtp_packets(codec, frame.data(), frame.size(), mtu);
+        const auto actual = webrtc::packetize_video_frame(*built.packetizer, 96, 90000, frame.data(), frame.size());
+        EXPECT_EQ(exact, actual.size()) << "codec=" << static_cast<int>(codec)
+                                        << " mtu=" << mtu << " slice_size=" << slice_size;
+      }
+    }
+
+    // AV1 TemporalUnit with SequenceHeader OBU + Frame OBU
+    auto av1_built = webrtc::create_video_rtp_packetizer(webrtc::video_rtp_packetizer_config_t {
+      .use_hevc = false,
+      .codec = webrtc::video_codec_e::av1,
+      .ssrc = 0x87654321u,
+      .cname = "test-av1",
+      .payload_type = 98,
+      .packetsize = mtu,
+    });
+    ASSERT_TRUE(av1_built.packetizer);
+    std::vector<std::uint8_t> av1_tu = {0x12, 0x00};  // TD OBU
+    // Sequence Header OBU (type=1, has_size=1 => 0x0A), len=8
+    av1_tu.push_back(0x0A);
+    av1_tu.push_back(8);
+    av1_tu.insert(av1_tu.end(), 8, 0x11);
+    // Frame OBU (type=6, has_size=1 => 0x32), len=3000 (2-byte LEB128: 0xB8 0x17)
+    av1_tu.push_back(0x32);
+    av1_tu.push_back(0xB8);
+    av1_tu.push_back(0x17);
+    av1_tu.insert(av1_tu.end(), 3000, 0x22);
+    const auto av1_exact = webrtc::count_video_rtp_packets(webrtc::video_codec_e::av1, av1_tu.data(), av1_tu.size(), mtu);
+    const auto av1_actual = webrtc::packetize_video_frame(*av1_built.packetizer, 98, 90000, av1_tu.data(), av1_tu.size());
+    EXPECT_EQ(av1_exact, av1_actual.size()) << "av1 mtu=" << mtu;
+  }
+}
+
+TEST(WebRtcTransportUnit, OversizedIdrGuardStepsDownBitrateAndRestoresOnCompliantIdr) {
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+  webrtc::oversized_idr_guard_t guard {1800, 2000, 3, 3000ms};
+
+  // Normal IDR passes untouched.
+  const auto ok0 = guard.on_frame(true, 1500, 80000, t0);
+  EXPECT_FALSE(ok0.drop_oversized_idr);
+  EXPECT_EQ(ok0.apply_bitrate_kbps, 0);
+  EXPECT_FALSE(guard.backoff_active());
+
+  // 1st oversized IDR: drop + halve 80M -> 40M.
+  const auto b1 = guard.on_frame(true, 2100, 80000, t0 + 16ms);
+  EXPECT_TRUE(b1.drop_oversized_idr);
+  EXPECT_TRUE(b1.request_idr);
+  EXPECT_EQ(b1.apply_bitrate_kbps, 40000);
+  EXPECT_FALSE(b1.restoring_bitrate);
+  EXPECT_TRUE(guard.backoff_active());
+  EXPECT_EQ(guard.saved_bitrate_kbps(), 80000);
+
+  // 2nd consecutive oversized IDR: drop + halve 40M -> 20M.
+  const auto b2 = guard.on_frame(true, 1950, 40000, t0 + 180ms);
+  EXPECT_TRUE(b2.drop_oversized_idr);
+  EXPECT_EQ(b2.apply_bitrate_kbps, 20000);
+
+  // Compliant IDR arrives: admit + restore original 80M immediately.
+  const auto rec = guard.on_frame(true, 950, 20000, t0 + 340ms);
+  EXPECT_FALSE(rec.drop_oversized_idr);
+  EXPECT_TRUE(rec.restoring_bitrate);
+  EXPECT_EQ(rec.apply_bitrate_kbps, 80000);
+  EXPECT_FALSE(guard.backoff_active());
+
+  // Timeout auto-restore when no compliant IDR arrives within 3s.
+  const auto b_timeout = guard.on_frame(true, 2200, 60000, t0 + 1000ms);
+  EXPECT_EQ(b_timeout.apply_bitrate_kbps, 30000);
+  EXPECT_EQ(guard.on_frame(false, 100, 30000, t0 + 2500ms).apply_bitrate_kbps, 0);
+  const auto restored = guard.on_frame(false, 100, 30000, t0 + 4000ms);
+  EXPECT_TRUE(restored.restoring_bitrate);
+  EXPECT_EQ(restored.apply_bitrate_kbps, 60000);
+  EXPECT_FALSE(guard.backoff_active());
+
+  // Explicit user set_bitrate cancels saved restore so stale bitrate never clobbers user choice.
+  (void) guard.on_frame(true, 2200, 60000, t0 + 5000ms);
+  EXPECT_TRUE(guard.backoff_active());
+  guard.cancel();
+  EXPECT_FALSE(guard.backoff_active());
+  const auto after_cancel = guard.on_frame(true, 800, 25000, t0 + 5200ms);
+  EXPECT_FALSE(after_cancel.restoring_bitrate);
+  EXPECT_EQ(after_cancel.apply_bitrate_kbps, 0);
 }
 
 

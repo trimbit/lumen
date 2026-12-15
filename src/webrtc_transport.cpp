@@ -368,7 +368,8 @@ namespace webrtc {
         bool is_idr,
         bool backlog_exceeded,
         std::chrono::steady_clock::time_point frame_ts,
-        std::chrono::steady_clock::time_point enqueue_now
+        std::chrono::steady_clock::time_point enqueue_now,
+        std::size_t exact_packets = 0
       ) {
         if (!data || size == 0) {
           return false;
@@ -383,8 +384,9 @@ namespace webrtc {
           video_epoch_ready_.store(true, std::memory_order_release);
         }
 
-        const std::size_t eff_mtu = static_cast<std::size_t>(std::clamp(cfg_.packetsize, 512, 1200));
-        const std::size_t approx_packets = std::max<std::size_t>(1, (size + eff_mtu - 1) / eff_mtu);
+        const std::size_t approx_packets = exact_packets > 0 ?
+                                             exact_packets :
+                                             count_video_rtp_packets(cfg_.video_codec, data, size, cfg_.packetsize);
 
         queued_video_frame_t frame {};
         frame.data.assign(data, data + size);
@@ -421,13 +423,25 @@ namespace webrtc {
 
         const auto enqueue_now = std::chrono::steady_clock::now();
         const auto frame_ts = frame_timestamp.value_or(enqueue_now);
+        const std::size_t incoming_exact_packets = count_video_rtp_packets(cfg_.video_codec, data, size, cfg_.packetsize);
+        const bool oversized_idr_candidate = is_idr && incoming_exact_packets > kWebRtcMaxReceiverFramePackets;
+        int current_total_kbps = 0;
+        if (oversized_idr_candidate) {
+          if (auto ss = lock_stream_session()) {
+            current_total_kbps = stream::session::current_total_bitrate_kbps(*ss);
+          }
+          if (current_total_kbps <= 0) {
+            current_total_kbps = configured_total_bitrate_kbps_.load(std::memory_order_relaxed);
+          }
+        }
+
         bool should_notify_pacer = false;
         idr_gate_action_t action {};
+        oversized_idr_action_t idr_guard_action {};
         std::chrono::milliseconds head_age {0};
         std::size_t queued_packets = 0;
-        std::size_t incoming_approx_packets = 0;
         bool backlog_exceeded = false;
-        bool oversized_delta = false;
+        const bool oversized_delta = !is_idr && incoming_exact_packets > kWebRtcMaxReceiverFramePackets;
 
         {
           std::lock_guard vlock {video_send_mutex_};
@@ -435,10 +449,10 @@ namespace webrtc {
             return;
           }
           if (!video_open_.load(std::memory_order_acquire)) {
-            // Cache the most recent IDR encoded while DTLS/SRTP is still finishing so onOpen()
-            // can deliver an immediately decodable first frame without waiting for a new encode.
+            // Cache the most recent compliant IDR encoded while DTLS/SRTP is still finishing so
+            // onOpen() can deliver an immediately decodable first frame without overflowing receiver buffers.
             constexpr std::size_t kMaxPreopenIdrBytes = 4 * 1024 * 1024;
-            if (is_idr && size <= kMaxPreopenIdrBytes) {
+            if (is_idr && size <= kMaxPreopenIdrBytes && incoming_exact_packets <= kWebRtcMaxReceiverFramePackets) {
               preopen_idr_.assign(data, data + size);
               preopen_idr_time_ = enqueue_now;
               preopen_idr_frame_ts_ = frame_ts;
@@ -451,12 +465,9 @@ namespace webrtc {
 
           // Check pacing queue backlog and receiver single-frame packet ceiling BEFORE admitting.
           // Measure head-of-line frame age so freshly-enqueued 2K/4K IDR or scene-cut bursts
-          // drain smoothly without tripping self-inflicted drops, while an oversized non-IDR
-          // scene-cut frame that would overflow Chrome's 2048-slot H26xPacketBuffer is swapped
-          // cleanly for an immediate IDR before packetization (zero RTP seq hole, ~16ms recovery).
-          const std::size_t eff_mtu = static_cast<std::size_t>(std::clamp(cfg_.packetsize, 512, 1200));
-          incoming_approx_packets = std::max<std::size_t>(1, (size + eff_mtu - 1) / eff_mtu);
-          oversized_delta = !is_idr && incoming_approx_packets > kWebRtcMaxReceiverFramePackets;
+          // drain smoothly without tripping self-inflicted drops, while any frame exceeding
+          // kWebRtcMaxReceiverFramePackets (below browser libwebrtc's 2048-slot PacketBuffer
+          // hard limit across Chrome/Edge/Safari/mobile) is intercepted before packetization.
           {
             std::lock_guard qlock {pacer_mutex_};
             queued_packets = pacer_queued_approx_packets_;
@@ -471,7 +482,18 @@ namespace webrtc {
 
           {
             std::lock_guard glock {gate_mutex_};
-            action = idr_gate_.evaluate(is_idr, backlog_exceeded || oversized_delta, enqueue_now);
+            idr_guard_action = oversized_idr_guard_.on_frame(
+              is_idr,
+              incoming_exact_packets,
+              current_total_kbps,
+              enqueue_now
+            );
+            if (idr_guard_action.drop_oversized_idr) {
+              idr_gate_.require_idr(false, enqueue_now);
+              action = {false, true, true};
+            } else {
+              action = idr_gate_.evaluate(is_idr, backlog_exceeded || oversized_delta, enqueue_now);
+            }
           }
 
           if (action.log_backlog_drop) {
@@ -482,15 +504,36 @@ namespace webrtc {
             rtx_.reset(false);  // Ignore late NACKs until the recovery IDR starts.
           }
           if (action.admit) {
-            should_notify_pacer = enqueue_video_frame_locked(data, size, is_idr, backlog_exceeded, frame_ts, enqueue_now);
+            should_notify_pacer = enqueue_video_frame_locked(
+              data,
+              size,
+              is_idr,
+              backlog_exceeded,
+              frame_ts,
+              enqueue_now,
+              incoming_exact_packets
+            );
+          }
+        }
+
+        if (idr_guard_action.drop_oversized_idr && idr_guard_action.apply_bitrate_kbps > 0) {
+          if (auto ss = lock_stream_session()) {
+            const auto key = stream::session::client_key(*ss);
+            stream::session::set_session_bitrate(key, idr_guard_action.apply_bitrate_kbps, false, false);
           }
         }
 
         if (action.log_backlog_drop) {
           backlog_drop_count_.fetch_add(1, std::memory_order_relaxed);
-          if (oversized_delta && !backlog_exceeded) {
+          if (idr_guard_action.drop_oversized_idr) {
             BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
-                               << "]: oversized P-frame drop (approx_pkts="sv << incoming_approx_packets
+                               << "]: oversized IDR drop (pkts="sv << incoming_exact_packets
+                               << ", bytes="sv << size
+                               << ", backoff_kbps="sv << idr_guard_action.apply_bitrate_kbps
+                               << ") -> requesting smaller IDR"sv;
+          } else if (oversized_delta && !backlog_exceeded) {
+            BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
+                               << "]: oversized P-frame drop (pkts="sv << incoming_exact_packets
                                << ", bytes="sv << size
                                << ") -> requesting IDR"sv;
           } else {
@@ -500,6 +543,17 @@ namespace webrtc {
                                << ") -> requesting IDR"sv;
           }
         }
+
+        if (idr_guard_action.restoring_bitrate && idr_guard_action.apply_bitrate_kbps > 0) {
+          if (auto ss = lock_stream_session()) {
+            const auto key = stream::session::client_key(*ss);
+            stream::session::set_session_bitrate(key, idr_guard_action.apply_bitrate_kbps, false, false);
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id
+                            << "]: oversized-IDR recovery complete -> restored bitrate to "sv
+                            << idr_guard_action.apply_bitrate_kbps << " Kbps"sv;
+          }
+        }
+
         if (action.dispatch_idr) {
           const bool sent = request_idr_throttled();
           std::lock_guard glock {gate_mutex_};
@@ -1090,6 +1144,10 @@ namespace webrtc {
             }
           } else if (type == "set_bitrate") {
             const int req_kbps = std::clamp(json_int_or(msg, "bitrateKbps", 0), 1000, 500000);
+            {
+              std::lock_guard glock {gate_mutex_};
+              oversized_idr_guard_.cancel();
+            }
             if (auto ss = lock_stream_session()) {
               const auto key = stream::session::client_key(*ss);
               const bool ok = stream::session::set_session_bitrate(key, req_kbps, false);
@@ -1305,7 +1363,12 @@ namespace webrtc {
                               << " ren="sv << stats.render_width << 'x' << stats.render_height << '@' << stats.dpr << 'x';
             }
             int effective_bitrate_kbps = stream::session::current_total_bitrate_kbps(*ss);
-            if (enable_abr_.load(std::memory_order_acquire)) {
+            bool idr_backoff_active = false;
+            {
+              std::lock_guard glock {gate_mutex_};
+              idr_backoff_active = oversized_idr_guard_.backoff_active();
+            }
+            if (enable_abr_.load(std::memory_order_acquire) && !idr_backoff_active) {
               const auto key = stream::session::client_key(*ss);
               const auto action = abr::process_feedback(
                 key,
@@ -2031,6 +2094,7 @@ namespace webrtc {
 
       std::mutex gate_mutex_;
       idr_recovery_gate_t idr_gate_;
+      oversized_idr_guard_t oversized_idr_guard_;
 
       std::mutex startup_idr_mutex_;
       startup_idr_reinforcer_t startup_idr_;

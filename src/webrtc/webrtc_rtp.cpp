@@ -315,6 +315,220 @@ namespace webrtc {
     return units;
   }
 
+  namespace {
+    [[nodiscard]] std::size_t count_annexb_nal_rtp_packets(
+      std::size_t nal_size,
+      std::size_t max_frag,
+      std::size_t nal_hdr_bytes,
+      std::size_t fu_hdr_bytes
+    ) noexcept {
+      if (nal_size == 0) {
+        return 0;
+      }
+      if (nal_size <= max_frag) {
+        return 1;
+      }
+      const double fragments_count = std::ceil(static_cast<double>(nal_size) / static_cast<double>(max_frag));
+      const auto frag_max = static_cast<std::size_t>(
+        static_cast<std::uint16_t>(static_cast<int>(std::ceil(static_cast<double>(nal_size) / fragments_count)))
+      );
+      const std::size_t frag_payload_max = (frag_max > fu_hdr_bytes) ? (frag_max - fu_hdr_bytes) : 1;
+      const std::size_t payload_size = (nal_size > nal_hdr_bytes) ? (nal_size - nal_hdr_bytes) : 0;
+      if (payload_size == 0) {
+        return 1;
+      }
+      return (payload_size + frag_payload_max - 1) / frag_payload_max;
+    }
+
+    [[nodiscard]] std::size_t count_av1_rtp_packets(
+      const std::uint8_t *data,
+      std::size_t size,
+      std::size_t max_frag
+    ) noexcept {
+      constexpr std::size_t kPayloadHeaderSize = 1;
+      constexpr std::size_t kObuHeaderSize = 1;
+      constexpr std::size_t kOneByteLeb128Size = 1;
+      constexpr std::uint8_t kObuHasExtensionMask = 0x04u;
+      constexpr std::uint8_t kObuHasSizeMask = 0x02u;
+      constexpr std::uint8_t kObuTypeMask = 0x78u;
+      constexpr std::uint8_t kObuTypeSequenceHeader = 1u;
+
+      std::size_t index = 0;
+      if (size > 2 && data[0] == 0x12u && data[1] == 0x00u) {
+        index = 2;
+      }
+
+      std::size_t total_packets = 0;
+      std::size_t cached_seq_hdr_size = 0;
+      bool parsed_any_obu = false;
+
+      while (index < size) {
+        const std::uint8_t header0 = data[index];
+        if ((header0 & kObuHasSizeMask) == 0) {
+          break;
+        }
+        const bool has_ext = (header0 & kObuHasExtensionMask) != 0;
+        const std::size_t hdr_size = kObuHeaderSize + (has_ext ? 1u : 0u);
+        if (index + hdr_size > size) {
+          break;
+        }
+        const std::size_t leb_start = index + hdr_size;
+        std::uint64_t obu_len = 0;
+        std::size_t leb_size = 0;
+        bool leb_ok = false;
+        while (leb_size < 8 && (leb_start + leb_size) < size) {
+          const std::uint8_t b = data[leb_start + leb_size];
+          obu_len |= static_cast<std::uint64_t>(b & 0x7Fu) << (leb_size * 7u);
+          ++leb_size;
+          if ((b & 0x80u) == 0) {
+            leb_ok = true;
+            break;
+          }
+        }
+        if (!leb_ok) {
+          break;
+        }
+        const std::size_t payload_start = leb_start + leb_size;
+        const std::size_t avail_payload = (payload_start <= size) ? (size - payload_start) : 0;
+        const std::size_t clipped_payload = (obu_len <= avail_payload) ? static_cast<std::size_t>(obu_len) : 0;
+        const std::size_t obu_size = hdr_size + clipped_payload;
+        parsed_any_obu = true;
+
+        const std::uint8_t obu_type = static_cast<std::uint8_t>((header0 & kObuTypeMask) >> 3u);
+        if (obu_type == kObuTypeSequenceHeader &&
+            obu_size + kPayloadHeaderSize + kOneByteLeb128Size < max_frag) {
+          cached_seq_hdr_size = obu_size;
+        } else {
+          if (obu_type == kObuTypeSequenceHeader) {
+            cached_seq_hdr_size = 0;
+          }
+          std::size_t remaining = obu_size;
+          while (remaining > 0) {
+            std::size_t metadata_size = kPayloadHeaderSize;
+            if (cached_seq_hdr_size > 0) {
+              metadata_size += kOneByteLeb128Size + cached_seq_hdr_size;
+              cached_seq_hdr_size = 0;
+            }
+            const std::size_t payload_cap = (max_frag > metadata_size) ? (max_frag - metadata_size) : 1;
+            const std::size_t take = std::min(remaining, payload_cap);
+            remaining -= take;
+            ++total_packets;
+          }
+        }
+
+        if (obu_len > size - payload_start) {
+          break;
+        }
+        index = payload_start + static_cast<std::size_t>(obu_len);
+      }
+
+      if (!parsed_any_obu || total_packets == 0) {
+        const std::size_t eff = (max_frag > kPayloadHeaderSize) ? (max_frag - kPayloadHeaderSize) : 1;
+        return std::max<std::size_t>(1, (size + eff - 1) / eff);
+      }
+      return total_packets;
+    }
+  }  // namespace
+
+  std::size_t count_video_rtp_packets(
+    video_codec_e codec,
+    const std::uint8_t *data,
+    std::size_t size,
+    int packetsize
+  ) noexcept {
+    if (!data || size == 0) {
+      return 0;
+    }
+    const std::size_t max_frag = static_cast<std::size_t>(std::clamp(packetsize, 512, 1200));
+
+    if (codec == video_codec_e::av1) {
+      return count_av1_rtp_packets(data, size, max_frag);
+    }
+
+    const std::size_t nal_hdr_bytes = (codec == video_codec_e::hevc) ? 2u : 1u;
+    const std::size_t fu_hdr_bytes = (codec == video_codec_e::hevc) ? 3u : 2u;
+
+    auto find_start_code = [&](std::size_t from, std::size_t &code_len) noexcept -> std::size_t {
+      for (std::size_t i = from; i + 2 < size; ++i) {
+        if (data[i] == 0x00 && data[i + 1] == 0x00) {
+          if (data[i + 2] == 0x01) {
+            code_len = 3u;
+            return i;
+          }
+          if (i + 3 < size && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+            code_len = 4u;
+            return i;
+          }
+        }
+      }
+      code_len = 0u;
+      return size;
+    };
+
+    std::size_t total_packets = 0;
+    std::size_t cur_code_len = 0u;
+    std::size_t pos = find_start_code(0u, cur_code_len);
+    if (pos >= size) {
+      // Fallback for raw single-NAL buffers without Annex-B start codes.
+      return count_annexb_nal_rtp_packets(size, max_frag, nal_hdr_bytes, fu_hdr_bytes);
+    }
+    while (pos < size) {
+      const std::size_t nal_start = pos + cur_code_len;
+      std::size_t next_code_len = 0u;
+      const std::size_t next_pos = find_start_code(nal_start, next_code_len);
+      if (next_pos > nal_start) {
+        total_packets += count_annexb_nal_rtp_packets(next_pos - nal_start, max_frag, nal_hdr_bytes, fu_hdr_bytes);
+      }
+      pos = next_pos;
+      cur_code_len = next_code_len;
+    }
+    return std::max<std::size_t>(1, total_packets);
+  }
+
+  oversized_idr_action_t oversized_idr_guard_t::on_frame(
+    bool is_idr,
+    std::size_t exact_packets,
+    int current_total_bitrate_kbps,
+    std::chrono::steady_clock::time_point now
+  ) noexcept {
+    oversized_idr_action_t action {};
+    if (is_idr) {
+      if (exact_packets > max_frame_packets_) {
+        action.drop_oversized_idr = true;
+        action.request_idr = true;
+        if (!backoff_active_) {
+          if (current_total_bitrate_kbps > min_bitrate_kbps_) {
+            saved_bitrate_kbps_ = current_total_bitrate_kbps;
+            backoff_active_ = true;
+            backoff_started_at_ = now;
+            backoff_steps_ = 1;
+            backoff_bitrate_kbps_ = std::max(min_bitrate_kbps_, current_total_bitrate_kbps / 2);
+            action.apply_bitrate_kbps = backoff_bitrate_kbps_;
+          }
+        } else if (backoff_steps_ < max_backoff_steps_ && backoff_bitrate_kbps_ > min_bitrate_kbps_) {
+          ++backoff_steps_;
+          backoff_bitrate_kbps_ = std::max(min_bitrate_kbps_, backoff_bitrate_kbps_ / 2);
+          action.apply_bitrate_kbps = backoff_bitrate_kbps_;
+        }
+        return action;
+      }
+
+      if (backoff_active_) {
+        action.apply_bitrate_kbps = saved_bitrate_kbps_;
+        action.restoring_bitrate = true;
+        reset();
+      }
+      return action;
+    }
+
+    if (backoff_active_ && now >= backoff_started_at_ && (now - backoff_started_at_) >= backoff_timeout_) {
+      action.apply_bitrate_kbps = saved_bitrate_kbps_;
+      action.restoring_bitrate = true;
+      reset();
+    }
+    return action;
+  }
+
   frame_gate_decision_t frame_gate_t::evaluate(bool is_idr, bool backlog_exceeded) noexcept {
     if (is_idr) {
       dropping_until_idr_ = false;
