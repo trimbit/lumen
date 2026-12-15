@@ -301,6 +301,11 @@ namespace video::vt {
 
     constexpr double kSustainedWindowSec = 1.0;
     constexpr double kShortBurstWindowSec = 0.20;
+    // Cap short-window burst well below Chrome WebRTC's hardcoded H26xPacketBuffer::kBufferSize
+    // (2048 RTP packets ≈ 2.4 MB at 1200B MTU) so Apple VT's ~25-40% soft-limit overshoot on 4K
+    // hard cuts cannot overflow the receiver packet buffer (0% loss, 3-6s PLI freeze).
+    // Preserves the exact sustained peak rate by shrinking short_window_sec proportionally.
+    constexpr std::int64_t kMaxShortBurstBytes = 1'200'000;
     constexpr int kLowBitrateKbps = 15000;
     constexpr int kHighBitrateKbps = 30000;
     constexpr double kLowMultiplier = 1.25;
@@ -332,11 +337,16 @@ namespace video::vt {
       65536,
       static_cast<std::int64_t>(bytes_per_sec * kSustainedWindowSec)
     );
-    const std::int64_t short_burst_bytes = std::max<std::int64_t>(
+    std::int64_t short_burst_bytes = std::max<std::int64_t>(
       16384,
       static_cast<std::int64_t>(bytes_per_sec * kShortBurstWindowSec)
     );
-    return {{sustained_bytes, kSustainedWindowSec}, {short_burst_bytes, kShortBurstWindowSec}};
+    double short_window_sec = kShortBurstWindowSec;
+    if (short_burst_bytes > kMaxShortBurstBytes) {
+      short_burst_bytes = kMaxShortBurstBytes;
+      short_window_sec = static_cast<double>(short_burst_bytes) / bytes_per_sec;
+    }
+    return {{sustained_bytes, kSustainedWindowSec}, {short_burst_bytes, short_window_sec}};
   }
 
   bool should_use_vt_realtime(

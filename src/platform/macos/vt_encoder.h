@@ -59,7 +59,9 @@ namespace video::vt {
    *   on H.264 triggers a firmware leaky-bucket latch bug on the first scene cut that permanently
    *   explodes bitrate 4-14x.
    * - HEVC (`is_hevc == true`): uses a 1.0s window with an adaptive multiplier (1.25x at <=15 Mbps,
-   *   smoothly interpolated to 1.40x at >=30 Mbps) paired with a 0.20s short-window peak cap.
+   *   smoothly interpolated to 1.40x at >=30 Mbps) paired with a short-window peak cap (0.20s up to
+   *   1.20 MB, then proportionally shortened at high bitrates to keep single hard-cut frames well
+   *   under Chrome WebRTC's 2048-packet H26xPacketBuffer ceiling without throttling sustained rate).
    * - When `allow_sub_mbps == true` and `bitrate_kbps < 1000`, clamps down to 50 Kbps and returns
    *   only the 1.0s sustained limit (with a 4 KB floor) for ultra-low-bitrate streams.
    */

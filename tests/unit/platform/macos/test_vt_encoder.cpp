@@ -1628,11 +1628,17 @@ TEST(VtEncoderUnit, ComputeDataRateLimitAdaptsByCodecAndBitrate) {
   EXPECT_EQ(dual30m.short_burst.bytes, 1050000);  // 30,000,000 / 8 * 1.40 * 0.20
   EXPECT_DOUBLE_EQ(dual30m.short_burst.window_sec, 0.20);
 
+  const auto dual60m = video::vt::compute_data_rate_limits(60000, true);
+  EXPECT_EQ(dual60m.sustained.bytes, 10500000);
+  EXPECT_DOUBLE_EQ(dual60m.sustained.window_sec, 1.0);
+  EXPECT_EQ(dual60m.short_burst.bytes, 1200000);  // capped at 1.20 MB for Chrome 2048-pkt H26xPacketBuffer safety
+  EXPECT_NEAR(dual60m.short_burst.window_sec, 1200000.0 / 10500000.0, 1e-9);
+
   const auto dual150m = video::vt::compute_data_rate_limits(150000, true);
   EXPECT_EQ(dual150m.sustained.bytes, 26250000);
   EXPECT_DOUBLE_EQ(dual150m.sustained.window_sec, 1.0);
-  EXPECT_EQ(dual150m.short_burst.bytes, 5250000);  // 150,000,000 / 8 * 1.40 * 0.20
-  EXPECT_DOUBLE_EQ(dual150m.short_burst.window_sec, 0.20);
+  EXPECT_EQ(dual150m.short_burst.bytes, 1200000);  // preserves 1.40x sustained rate via proportionally shorter window
+  EXPECT_NEAR(dual150m.short_burst.window_sec, 1200000.0 / 26250000.0, 1e-9);
 
   // Without allow_sub_mbps, sub-1Mbps clamps to 1000 kbps with dual-tuple limits.
   const auto dual_min = video::vt::compute_data_rate_limits(100, true, false);

@@ -1288,5 +1288,33 @@ TEST(WebRtcTransportTest, StartupIdrReinforcerHandlesColdStartRacesAndBoundsDisp
   }
 }
 
+TEST(WebRtcTransportUnit, OversizedDeltaFrameLimitStaysBelowChromeH26xPacketBuffer) {
+  // Chrome's H26xPacketBuffer::kBufferSize is 2048 RTP packets; keep safe headroom for FU/header overhead.
+  static_assert(webrtc::kWebRtcMaxReceiverFramePackets < 2048);
+  static_assert(webrtc::kWebRtcMaxReceiverFramePackets >= 1600);
+
+  webrtc::idr_recovery_gate_t gate {150ms};
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Normal delta frame within limit is admitted.
+  const auto ok = gate.evaluate(false, false, t0);
+  EXPECT_TRUE(ok.admit);
+  EXPECT_FALSE(ok.dispatch_idr);
+
+  // Oversized delta frame (> kWebRtcMaxReceiverFramePackets) is dropped pre-packetization and triggers IDR.
+  const auto drop = gate.evaluate(false, true, t0 + 16ms);
+  EXPECT_FALSE(drop.admit);
+  EXPECT_TRUE(drop.log_backlog_drop);
+  EXPECT_TRUE(drop.dispatch_idr);
+  gate.on_idr_dispatch_result(true, t0 + 16ms);
+
+  // Subsequent delta frames stay gated until recovery IDR arrives; recovery IDR is admitted immediately.
+  const auto gated = gate.evaluate(false, false, t0 + 32ms);
+  EXPECT_FALSE(gated.admit);
+  const auto idr = gate.evaluate(true, false, t0 + 33ms);
+  EXPECT_TRUE(idr.admit);
+  EXPECT_FALSE(idr.dispatch_idr);
+}
+
 
 

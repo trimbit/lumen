@@ -13,6 +13,11 @@ namespace webrtc {
   constexpr std::chrono::milliseconds kWebRtcPacerMaxHeadAge {120};
   /// OOM-guard upper bound on approximate queued video packets in the pacer queue.
   constexpr std::size_t kWebRtcPacerMaxQueuedPackets = 8192;
+  /// Receiver-buffer safety ceiling for a single non-IDR frame. Chrome's H26xPacketBuffer uses a
+  /// fixed 2048-slot ring buffer; any frame exceeding 2048 RTP packets silently fails assembly
+  /// (0% loss, 0 NACK) and freezes playback for 3-6s waiting on PLI. Dropping an oversized P-frame
+  /// before packetization and immediately requesting an IDR recovers in ~1 frame with no seq hole.
+  constexpr std::size_t kWebRtcMaxReceiverFramePackets = 1900;
 
   /**
    * @brief Determine whether the WebRTC video pacer queue has accumulated sustained backlog.

@@ -425,6 +425,9 @@ namespace webrtc {
         idr_gate_action_t action {};
         std::chrono::milliseconds head_age {0};
         std::size_t queued_packets = 0;
+        std::size_t incoming_approx_packets = 0;
+        bool backlog_exceeded = false;
+        bool oversized_delta = false;
 
         {
           std::lock_guard vlock {video_send_mutex_};
@@ -446,10 +449,14 @@ namespace webrtc {
             return;
           }
 
-          // Check pacing queue backlog BEFORE admitting the frame.
+          // Check pacing queue backlog and receiver single-frame packet ceiling BEFORE admitting.
           // Measure head-of-line frame age so freshly-enqueued 2K/4K IDR or scene-cut bursts
-          // drain smoothly without tripping self-inflicted drops.
-          bool backlog_exceeded = false;
+          // drain smoothly without tripping self-inflicted drops, while an oversized non-IDR
+          // scene-cut frame that would overflow Chrome's 2048-slot H26xPacketBuffer is swapped
+          // cleanly for an immediate IDR before packetization (zero RTP seq hole, ~16ms recovery).
+          const std::size_t eff_mtu = static_cast<std::size_t>(std::clamp(cfg_.packetsize, 512, 1200));
+          incoming_approx_packets = std::max<std::size_t>(1, (size + eff_mtu - 1) / eff_mtu);
+          oversized_delta = !is_idr && incoming_approx_packets > kWebRtcMaxReceiverFramePackets;
           {
             std::lock_guard qlock {pacer_mutex_};
             queued_packets = pacer_queued_approx_packets_;
@@ -464,7 +471,7 @@ namespace webrtc {
 
           {
             std::lock_guard glock {gate_mutex_};
-            action = idr_gate_.evaluate(is_idr, backlog_exceeded, enqueue_now);
+            action = idr_gate_.evaluate(is_idr, backlog_exceeded || oversized_delta, enqueue_now);
           }
 
           if (action.log_backlog_drop) {
@@ -481,10 +488,17 @@ namespace webrtc {
 
         if (action.log_backlog_drop) {
           backlog_drop_count_.fetch_add(1, std::memory_order_relaxed);
-          BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
-                             << "]: pacing backlog drop (head_age="sv << head_age.count()
-                             << "ms, queued_pkts="sv << queued_packets
-                             << ") -> requesting IDR"sv;
+          if (oversized_delta && !backlog_exceeded) {
+            BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
+                               << "]: oversized P-frame drop (approx_pkts="sv << incoming_approx_packets
+                               << ", bytes="sv << size
+                               << ") -> requesting IDR"sv;
+          } else {
+            BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
+                               << "]: pacing backlog drop (head_age="sv << head_age.count()
+                               << "ms, queued_pkts="sv << queued_packets
+                               << ") -> requesting IDR"sv;
+          }
         }
         if (action.dispatch_idr) {
           const bool sent = request_idr_throttled();
