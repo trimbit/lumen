@@ -113,6 +113,8 @@ namespace webrtc {
         std::uint32_t video_rtx_ssrc = 0;
         std::uint8_t playout_delay_ext_id = 0;
         std::uint8_t mid_ext_id = 0;
+        std::uint8_t color_space_ext_id = 0;
+        bool full_range = false;
         std::string video_mid;
         std::uint8_t audio_pt = 111;
         std::uint32_t audio_ssrc = 0;
@@ -194,6 +196,15 @@ namespace webrtc {
         auto self_weak = weak_from_this();
 
         if (video_track_) {
+          {
+            std::lock_guard flg {fast_abr_mutex_};
+            (void) fast_abr_tracker_.evaluate(
+              std::chrono::steady_clock::now(),
+              video_packets_sent_.load(std::memory_order_relaxed),
+              rtx_sent_count_.load(std::memory_order_relaxed),
+              rtx_miss_count_.load(std::memory_order_relaxed)
+            );
+          }
           auto rtcp_handler = std::make_shared<video_rtcp_handler_t>(
             cfg_.video_ssrc,
             [self_weak](const std::vector<std::uint16_t> &seqs, const rtc::message_callback &) {
@@ -208,6 +219,12 @@ namespace webrtc {
                 BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id
                                 << "]: RTCP PLI/FIR received (total="sv << total
                                 << ", idr_dispatched="sv << (dispatched ? "yes"sv : "throttled"sv) << ")"sv;
+              }
+            },
+            video_rtcp_handler_t::remb_callback_t {},
+            [self_weak](const rtcp_rr_report_t &rr) {
+              if (auto self = self_weak.lock()) {
+                self->handle_rr(rr);
               }
             }
           );
@@ -1326,6 +1343,12 @@ namespace webrtc {
               return;
             }
             const auto stats = parse_control_stats_object(msg);
+            if (stats.fps > 0.0) {
+              last_stats_fps_.store(stats.fps, std::memory_order_relaxed);
+            }
+            if (stats.rtt_ms > 0.0) {
+              last_stats_rtt_ms_.store(stats.rtt_ms, std::memory_order_relaxed);
+            }
             if (stats.fps > 0.0 || (stats.video_width > 0 && stats.video_height > 0)) {
               on_startup_client_confirmed();
             }
@@ -1363,12 +1386,7 @@ namespace webrtc {
                               << " ren="sv << stats.render_width << 'x' << stats.render_height << '@' << stats.dpr << 'x';
             }
             int effective_bitrate_kbps = stream::session::current_total_bitrate_kbps(*ss);
-            bool idr_backoff_active = false;
-            {
-              std::lock_guard glock {gate_mutex_};
-              idr_backoff_active = oversized_idr_guard_.backoff_active();
-            }
-            if (enable_abr_.load(std::memory_order_acquire) && !idr_backoff_active) {
+            if (is_abr_active()) {
               const auto key = stream::session::client_key(*ss);
               const auto action = abr::process_feedback(
                 key,
@@ -1385,13 +1403,7 @@ namespace webrtc {
                 effective_bitrate_kbps = action.new_bitrate_kbps;
                 BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << action.reason
                                 << ") -> "sv << action.new_bitrate_kbps << " Kbps"sv;
-                stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false, false);
-                send_control_json({
-                  {"type", "bitrate"},
-                  {"ok", true},
-                  {"bitrateKbps", action.new_bitrate_kbps},
-                  {"reason", action.reason},
-                });
+                apply_abr_bitrate_update(key, action);
               }
             }
             if (enable_adaptive_resolution_.load(std::memory_order_acquire)) {
@@ -1544,6 +1556,88 @@ namespace webrtc {
         if (misses) {
           rtx_miss_count_.fetch_add(misses, std::memory_order_relaxed);
           request_idr_throttled();
+        }
+        evaluate_fast_abr(now, nullptr);
+      }
+
+      void handle_rr(const rtcp_rr_report_t &rr) {
+        if (closed_.load(std::memory_order_acquire)) {
+          return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (rr.fraction_lost > 0) {
+          mark_loss_event(now);
+        }
+        evaluate_fast_abr(now, &rr);
+      }
+
+      [[nodiscard]] bool is_abr_active() {
+        if (!enable_abr_.load(std::memory_order_acquire)) {
+          return false;
+        }
+        std::lock_guard glock {gate_mutex_};
+        return !oversized_idr_guard_.backoff_active();
+      }
+
+      void apply_abr_bitrate_update(const std::string &key, const abr::action_t &action) {
+        stream::session::set_session_bitrate(key, action.new_bitrate_kbps, false, false);
+        send_control_json({
+          {"type", "bitrate"},
+          {"ok", true},
+          {"bitrateKbps", action.new_bitrate_kbps},
+          {"reason", action.reason},
+        });
+      }
+
+      void evaluate_fast_abr(
+        std::chrono::steady_clock::time_point now,
+        const rtcp_rr_report_t *rr_opt
+      ) {
+        if (closed_.load(std::memory_order_acquire)) {
+          return;
+        }
+        fast_abr_sample_t res {};
+        {
+          std::optional<rtcp_rr_report_t> rr_copy;
+          if (rr_opt) {
+            rr_copy = *rr_opt;
+          }
+          std::lock_guard lg {fast_abr_mutex_};
+          res = fast_abr_tracker_.evaluate(
+            now,
+            video_packets_sent_.load(std::memory_order_relaxed),
+            rtx_sent_count_.load(std::memory_order_relaxed),
+            rtx_miss_count_.load(std::memory_order_relaxed),
+            rr_copy,
+            rr_opt ? current_ntp_timestamp() : 0ULL
+          );
+        }
+        if (!res.ready || res.effective_loss_pct <= 2.0 || !is_abr_active()) {
+          return;
+        }
+        auto ss = lock_stream_session();
+        if (!ss) {
+          return;
+        }
+        const auto key = stream::session::client_key(*ss);
+        const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
+        const auto dispatch = evaluate_fast_abr_sample(
+          res,
+          true,
+          false,
+          key,
+          cur_bitrate,
+          last_stats_rtt_ms_.load(std::memory_order_relaxed),
+          last_stats_fps_.load(std::memory_order_relaxed),
+          now
+        );
+        if (dispatch.action.new_bitrate_kbps > 0) {
+          BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] [fast RTCP/RTX] ("sv << dispatch.action.reason
+                          << ", loss="sv << res.effective_loss_pct
+                          << "%, rr="sv << res.rr_loss_pct
+                          << "%, rtx="sv << res.rtx_loss_pct
+                          << "%, rtt="sv << dispatch.rtt_ms << "ms) -> "sv << dispatch.action.new_bitrate_kbps << " Kbps"sv;
+          apply_abr_bitrate_update(key, dispatch.action);
         }
       }
 
@@ -1753,16 +1847,26 @@ namespace webrtc {
 
           std::vector<rtc::message_ptr> packets;
           packets.reserve(raw_packets.size());
-          std::size_t total_wire_bytes = 0;
           for (auto &pkt : raw_packets) {
             if (!pkt || pkt->size() < 12) {
               continue;
             }
-            total_wire_bytes += pkt->size();
             packets.push_back(std::move(pkt));
           }
           if (packets.empty()) {
             continue;
+          }
+          if (frame.is_idr && cfg_.color_space_ext_id > 0) {
+            (void) stamp_idr_color_space_packet(
+              *packets.back(),
+              true,
+              cfg_.color_space_ext_id,
+              cfg_.full_range
+            );
+          }
+          std::size_t total_wire_bytes = 0;
+          for (const auto &pkt : packets) {
+            total_wire_bytes += pkt->size();
           }
 
           const auto frame_send_start = std::chrono::steady_clock::now();
@@ -1832,8 +1936,9 @@ namespace webrtc {
                 last_rtp_ts = read_be32(pkt->data() + 4);
                 try {
                   if (video_track_ && video_track_->isOpen()) {
-                    video_track_->send(*pkt);
+                    video_track_->send(static_cast<rtc::binary &&>(*pkt));
                     ++sr_packet_count_;
+                    video_packets_sent_.fetch_add(1, std::memory_order_relaxed);
                     sr_octet_count_ += static_cast<std::uint32_t>(wire_bytes > 12 ? wire_bytes - 12 : 0);
                     sent_any = true;
                   }
@@ -2137,6 +2242,7 @@ namespace webrtc {
       std::thread pacer_thread_;
 
       std::atomic<std::uint64_t> video_frames_sent_ {0};
+      std::atomic<std::uint64_t> video_packets_sent_ {0};
       std::atomic<std::int64_t> first_video_frame_sent_ns_ {0};
       std::atomic<std::uint64_t> video_idrs_sent_ {0};
       std::atomic<std::uint64_t> pli_received_count_ {0};
@@ -2167,6 +2273,10 @@ namespace webrtc {
       std::chrono::steady_clock::time_point last_stats_log_ {};
 
       std::atomic<bool> enable_abr_ {false};
+      std::mutex fast_abr_mutex_;
+      fast_abr_tracker_t fast_abr_tracker_;
+      std::atomic<double> last_stats_fps_ {0.0};
+      std::atomic<double> last_stats_rtt_ms_ {0.0};
       std::atomic<bool> enable_adaptive_resolution_ {false};
       std::mutex adaptive_res_mutex_;
       adaptive_resolution_controller_t adaptive_res_;
@@ -2276,7 +2386,123 @@ namespace webrtc {
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
       audio_rtp_clock_t audio_rtp_clock_ {random_u32()};
     };
+    std::optional<rtc::Description::Video> build_video_answer_description(
+      const offer_video_info_t &video_info,
+      const video_answer_sdp_options_t &opts
+    ) {
+      const int pt_raw =
+        opts.codec == video_codec_e::av1 ? video_info.av1_pt :
+        opts.codec == video_codec_e::hevc ? video_info.h265_pt :
+        video_info.h264_pt;
+      if (pt_raw < 0) {
+        return std::nullopt;
+      }
+      const int rtx_pt_raw =
+        opts.codec == video_codec_e::av1 ? video_info.av1_rtx_pt :
+        opts.codec == video_codec_e::hevc ? video_info.h265_rtx_pt :
+        video_info.h264_rtx_pt;
+      const std::uint8_t video_pt = static_cast<std::uint8_t>(pt_raw);
+      const bool rtx_negotiated = (rtx_pt_raw >= 0);
+      const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
+
+      rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
+      if (opts.codec == video_codec_e::av1) {
+        if (video_info.av1_fmtp.empty()) {
+          video_desc.addAV1Codec(video_pt);
+        } else {
+          video_desc.addAV1Codec(video_pt, video_info.av1_fmtp);
+        }
+      } else if (opts.codec == video_codec_e::hevc) {
+        video_desc.addH265Codec(video_pt, select_hevc_answer_fmtp(opts.width, opts.height, opts.fps, video_info.h265_fmtp));
+      } else {
+        const std::string fmtp = video_info.h264_fmtp.empty() ?
+                                   rtc::DEFAULT_H264_VIDEO_PROFILE :
+                                   video_info.h264_fmtp;
+        video_desc.addH264Codec(video_pt, fmtp);
+      }
+      if (video_desc.hasPayloadType(video_pt)) {
+        if (auto *rm = video_desc.rtpMap(video_pt)) {
+          rm->addFeedback("nack");
+          rm->addFeedback("nack pli");
+          rm->addFeedback("ccm fir");
+        }
+      }
+      if (rtx_negotiated) {
+        video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
+      }
+      video_desc.addSSRC(opts.video_ssrc, opts.cname, opts.msid, "lumen-video");
+      if (rtx_negotiated) {
+        video_desc.addSSRC(opts.video_rtx_ssrc, opts.cname, opts.msid, "lumen-video");
+        video_desc.addAttribute("ssrc-group:FID " + std::to_string(opts.video_ssrc) + " " + std::to_string(opts.video_rtx_ssrc));
+      }
+      if (video_info.playout_delay_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
+      }
+      if (video_info.mid_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
+      }
+      if (video_info.color_space_ext_id > 0) {
+        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.color_space_ext_id, std::string(kColorSpaceUri)));
+      }
+      return video_desc;
+    }
   }  // namespace
+
+  fast_abr_dispatch_result_t evaluate_fast_abr_sample(
+    const fast_abr_sample_t &sample,
+    bool abr_enabled,
+    bool idr_backoff_active,
+    const std::string &client_key,
+    int current_bitrate_kbps,
+    double fallback_rtt_ms,
+    double decode_fps,
+    std::chrono::steady_clock::time_point now
+  ) {
+    fast_abr_dispatch_result_t out {};
+    out.rtt_ms = (sample.rtt_ms > 0.0) ? sample.rtt_ms : fallback_rtt_ms;
+    if (!sample.ready || sample.effective_loss_pct <= 2.0) {
+      return out;
+    }
+    if (!abr_enabled || idr_backoff_active || client_key.empty()) {
+      return out;
+    }
+    out.fed_to_abr = true;
+    out.action = abr::process_feedback(
+      client_key,
+      abr::network_feedback_t {
+        .packet_loss = sample.effective_loss_pct,
+        .rtt_ms = out.rtt_ms,
+        .decode_fps = decode_fps,
+        .dropped_frames = 0,
+        .current_bitrate_kbps = current_bitrate_kbps,
+      },
+      now
+    );
+    return out;
+  }
+
+  std::string build_video_answer_media_sdp(
+    const offer_video_info_t &video_info,
+    const video_answer_sdp_options_t &opts
+  ) {
+    const auto desc = build_video_answer_description(video_info, opts);
+    return desc ? desc->generateSdp("\r\n") : std::string {};
+  }
+
+  bool stamp_idr_color_space_packet(
+    std::vector<std::byte> &packet,
+    bool is_idr,
+    std::uint8_t color_space_ext_id,
+    bool full_range
+  ) {
+    if (!is_idr || color_space_ext_id == 0 || packet.size() < 12) {
+      return false;
+    }
+    if ((std::to_integer<std::uint8_t>(packet[1]) & 0x80u) == 0u) {
+      return false;
+    }
+    return stamp_color_space_extension(packet, color_space_ext_id, full_range);
+  }
 
   std::vector<resolution_step_t> build_resolution_ladder(int base_width, int base_height) {
     const int bw = std::clamp(base_width, 640, 7680) & ~1;
@@ -2814,44 +3040,24 @@ namespace webrtc {
     try {
       pc = std::make_shared<rtc::PeerConnection>(rtc_cfg);
 
-      rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
-      if (selected_codec == video_codec_e::av1) {
-        if (video_info.av1_fmtp.empty()) {
-          video_desc.addAV1Codec(video_pt);
-        } else {
-          video_desc.addAV1Codec(video_pt, video_info.av1_fmtp);
+      auto video_desc = build_video_answer_description(
+        video_info,
+        video_answer_sdp_options_t {
+          .codec = selected_codec,
+          .width = width,
+          .height = height,
+          .fps = fps,
+          .video_ssrc = video_ssrc,
+          .video_rtx_ssrc = video_rtx_ssrc,
+          .cname = video_cname,
+          .msid = video_msid,
         }
-      } else if (selected_codec == video_codec_e::hevc) {
-        video_desc.addH265Codec(video_pt, std::string(kHevcFmtp));
-      } else {
-        const std::string fmtp = video_info.h264_fmtp.empty() ?
-                                   rtc::DEFAULT_H264_VIDEO_PROFILE :
-                                   video_info.h264_fmtp;
-        video_desc.addH264Codec(video_pt, fmtp);
-      }
-      if (video_desc.hasPayloadType(video_pt)) {
-        if (auto *rm = video_desc.rtpMap(video_pt)) {
-          rm->addFeedback("nack");
-          rm->addFeedback("nack pli");
-          rm->addFeedback("ccm fir");
-        }
-      }
-      if (rtx_negotiated) {
-        video_desc.addRtxCodec(video_rtx_pt, video_pt, 90000);
-      }
-      video_desc.addSSRC(video_ssrc, video_cname, video_msid, "lumen-video");
-      if (rtx_negotiated) {
-        video_desc.addSSRC(video_rtx_ssrc, video_cname, video_msid, "lumen-video");
-        video_desc.addAttribute("ssrc-group:FID " + std::to_string(video_ssrc) + " " + std::to_string(video_rtx_ssrc));
-      }
-      if (video_info.playout_delay_ext_id > 0) {
-        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.playout_delay_ext_id, std::string(kPlayoutDelayUri)));
-      }
-      if (video_info.mid_ext_id > 0) {
-        video_desc.addExtMap(rtc::Description::Entry::ExtMap(video_info.mid_ext_id, std::string(kMidUri)));
-      }
+      );
 
-      video_track = pc->addTrack(video_desc);
+      if (!video_desc) {
+        throw std::runtime_error("Missing video payload type for selected codec");
+      }
+      video_track = pc->addTrack(*video_desc);
 
       if (has_opus) {
         const auto audio_dir = enable_mic_track ?
@@ -2932,6 +3138,8 @@ namespace webrtc {
     sink_cfg.video_rtx_ssrc = video_rtx_ssrc;
     sink_cfg.playout_delay_ext_id = video_info.playout_delay_ext_id;
     sink_cfg.mid_ext_id = video_info.mid_ext_id;
+    sink_cfg.color_space_ext_id = video_info.color_space_ext_id;
+    sink_cfg.full_range = req.full_range;
     sink_cfg.video_mid = video_info.mid;
     sink_cfg.audio_pt = has_opus ? static_cast<std::uint8_t>(audio_info.opus_pt) : 0u;
     sink_cfg.audio_ssrc = audio_ssrc;

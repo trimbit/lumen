@@ -13,8 +13,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <thread>
 #include <vector>
+
+#if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
+  #include <rtc/rtc.hpp>
+#endif
 
 #ifdef __APPLE__
   #include <sys/socket.h>
@@ -1438,6 +1443,380 @@ TEST(WebRtcTransportUnit, OversizedIdrGuardStepsDownBitrateAndRestoresOnComplian
   EXPECT_FALSE(after_cancel.restoring_bitrate);
   EXPECT_EQ(after_cancel.apply_bitrate_kbps, 0);
 }
+
+#if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
+namespace {
+  std::vector<std::byte> make_rtcp_rr_packet(
+    std::uint32_t sender_ssrc,
+    std::uint32_t media_ssrc,
+    std::uint8_t fraction_lost,
+    std::uint32_t ext_highest_seq,
+    std::uint32_t lsr,
+    std::uint32_t dlsr
+  ) {
+    std::vector<std::byte> rr(32, std::byte {0});
+    rr[0] = static_cast<std::byte>(0x81);  // V=2, RC=1
+    rr[1] = static_cast<std::byte>(201);   // PT=RR
+    webrtc::write_be16(rr.data() + 2, 7);
+    webrtc::write_be32(rr.data() + 4, sender_ssrc);
+    webrtc::write_be32(rr.data() + 8, media_ssrc);
+    rr[12] = static_cast<std::byte>(fraction_lost);
+    webrtc::write_be32(rr.data() + 16, ext_highest_seq);
+    webrtc::write_be32(rr.data() + 24, lsr);
+    webrtc::write_be32(rr.data() + 28, dlsr);
+    return rr;
+  }
+
+  std::vector<std::byte> make_rtcp_nack_packet(
+    std::uint32_t sender_ssrc,
+    std::uint32_t media_ssrc,
+    std::uint16_t pid,
+    std::uint16_t blp
+  ) {
+    std::vector<std::byte> nack(16, std::byte {0});
+    nack[0] = static_cast<std::byte>(0x81);  // V=2, FMT=1
+    nack[1] = static_cast<std::byte>(205);   // PT=RTPFB
+    webrtc::write_be16(nack.data() + 2, 3);
+    webrtc::write_be32(nack.data() + 4, sender_ssrc);
+    webrtc::write_be32(nack.data() + 8, media_ssrc);
+    webrtc::write_be16(nack.data() + 12, pid);
+    webrtc::write_be16(nack.data() + 14, blp);
+    return nack;
+  }
+
+  std::map<std::uint8_t, std::vector<std::uint8_t>> parse_one_byte_rtp_extensions(
+    const std::vector<std::byte> &pkt
+  ) {
+    std::map<std::uint8_t, std::vector<std::uint8_t>> out;
+    if (pkt.size() < 16) {
+      return out;
+    }
+    const auto b0 = std::to_integer<std::uint8_t>(pkt[0]);
+    if ((b0 & 0x10u) == 0u) {
+      return out;
+    }
+    const std::size_t cc = b0 & 0x0Fu;
+    const std::size_t ext_hdr = 12u + cc * 4u;
+    if (ext_hdr + 4u > pkt.size() || read_u16_be(pkt, ext_hdr) != 0xBEDEu) {
+      return out;
+    }
+    const std::size_t ext_words = read_u16_be(pkt, ext_hdr + 2u);
+    const std::size_t body_start = ext_hdr + 4u;
+    const std::size_t body_end = body_start + ext_words * 4u;
+    if (body_end > pkt.size()) {
+      return out;
+    }
+    std::size_t cursor = body_start;
+    while (cursor < body_end) {
+      const auto elem = std::to_integer<std::uint8_t>(pkt[cursor]);
+      if (elem == 0x00u) {
+        ++cursor;
+        continue;
+      }
+      const std::uint8_t id = elem >> 4;
+      if (id == 15u) {
+        break;
+      }
+      const std::size_t len = static_cast<std::size_t>(elem & 0x0Fu) + 1u;
+      if (cursor + 1u + len > body_end) {
+        break;
+      }
+      std::vector<std::uint8_t> val(len);
+      for (std::size_t i = 0; i < len; ++i) {
+        val[i] = std::to_integer<std::uint8_t>(pkt[cursor + 1u + i]);
+      }
+      out[id] = std::move(val);
+      cursor += 1u + len;
+    }
+    return out;
+  }
+}  // namespace
+
+TEST(WebRtcTransportTest, VideoRtcpHandlerDispatchesReceiverReportAndNackToFastAbr) {
+  constexpr std::uint32_t kVideoSsrc = 0x12345678u;
+  constexpr std::uint32_t kPeerSsrc = 0x87654321u;
+
+  std::vector<std::uint16_t> got_nacks;
+  std::vector<webrtc::rtcp_rr_report_t> got_rrs;
+  int pli_count = 0;
+
+  webrtc::video_rtcp_handler_t handler(
+    kVideoSsrc,
+    [&](const std::vector<std::uint16_t> &seqs, const rtc::message_callback &) {
+      got_nacks.insert(got_nacks.end(), seqs.begin(), seqs.end());
+    },
+    [&]() {
+      ++pli_count;
+    },
+    webrtc::video_rtcp_handler_t::remb_callback_t {},
+    [&](const webrtc::rtcp_rr_report_t &rr) {
+      got_rrs.push_back(rr);
+    }
+  );
+
+  // Build compact NTP timestamps where RTT ~= 25 ms (1638 compact NTP ticks = 25 ms).
+  const std::uint64_t now_ntp = (0x10000000ULL << 32) | (3000ULL << 16);
+  const std::uint32_t now_compact = webrtc::fast_abr_tracker_t::compact_ntp(now_ntp);
+  const std::uint32_t dlsr = 655u;  // ~10 ms
+  const std::uint32_t lsr = now_compact - (1638u + dlsr);
+
+  // Fraction lost 26/256 ~= 10.16% (> 5% emergency threshold).
+  auto rr_bytes = make_rtcp_rr_packet(kPeerSsrc, kVideoSsrc, 26u, 500u, lsr, dlsr);
+  auto other_rr_bytes = make_rtcp_rr_packet(kPeerSsrc, 0xCAFEBABEu, 50u, 999u, lsr, dlsr);
+  auto nack_bytes = make_rtcp_nack_packet(kPeerSsrc, kVideoSsrc, 480u, 0x0005u);  // 480, 481, 483
+
+  rtc::message_vector incoming_msgs;
+  auto msg_rr = rtc::make_message(rr_bytes.size(), rtc::Message::Control);
+  std::memcpy(msg_rr->data(), rr_bytes.data(), rr_bytes.size());
+  auto msg_other = rtc::make_message(other_rr_bytes.size(), rtc::Message::Control);
+  std::memcpy(msg_other->data(), other_rr_bytes.data(), other_rr_bytes.size());
+  auto msg_nack = rtc::make_message(nack_bytes.size(), rtc::Message::Control);
+  std::memcpy(msg_nack->data(), nack_bytes.data(), nack_bytes.size());
+  incoming_msgs.push_back(std::move(msg_rr));
+  incoming_msgs.push_back(std::move(msg_other));
+  incoming_msgs.push_back(std::move(msg_nack));
+
+  handler.incoming(incoming_msgs, [](rtc::message_ptr) {});
+
+  ASSERT_EQ(got_rrs.size(), 1u);
+  EXPECT_EQ(got_rrs[0].media_ssrc, kVideoSsrc);
+  EXPECT_EQ(got_rrs[0].fraction_lost, 26u);
+  EXPECT_EQ(got_rrs[0].extended_highest_seq, 500u);
+  EXPECT_EQ(got_rrs[0].lsr, lsr);
+  EXPECT_EQ(got_rrs[0].dlsr, dlsr);
+  EXPECT_EQ(got_nacks, (std::vector<std::uint16_t> {480u, 481u, 483u}));
+  EXPECT_EQ(pli_count, 0);
+
+  const std::string client = "test-webrtc-fast-abr-rr";
+  abr::cleanup(client);
+  abr::config_t cfg;
+  cfg.enabled = true;
+  cfg.min_bitrate_kbps = 2000;
+  cfg.max_bitrate_kbps = 60000;
+  cfg.mode = abr::mode_e::balanced;
+  abr::enable(client, cfg, 50000, 100000);
+
+  webrtc::fast_abr_tracker_t tracker(std::chrono::milliseconds(200), 40);
+  const auto t0 = std::chrono::steady_clock::time_point {} + 10s;
+  EXPECT_FALSE(tracker.evaluate(t0, 0, 0, 0).ready);
+
+  const auto sample = tracker.evaluate(t0 + 250ms, 120, 0, 0, got_rrs[0], now_ntp);
+  ASSERT_TRUE(sample.ready);
+  EXPECT_GT(sample.effective_loss_pct, 10.0);
+  EXPECT_NEAR(sample.rtt_ms, 25.0, 0.5);
+
+  const auto res = webrtc::evaluate_fast_abr_sample(
+    sample,
+    true,
+    false,
+    client,
+    50000,
+    80.0,
+    60.0,
+    t0 + 250ms
+  );
+  EXPECT_TRUE(res.fed_to_abr);
+  EXPECT_NEAR(res.rtt_ms, 25.0, 0.5);
+  EXPECT_EQ(res.action.new_bitrate_kbps, 35000);  // 50000 * 0.7
+  EXPECT_EQ(res.action.reason, "fallback: emergency_drop");
+
+  abr::cleanup(client);
+}
+
+TEST(WebRtcTransportTest, FastAbrThresholdProtectsStaticDesktopAndProbeUpCadence) {
+  const std::string client = "test-webrtc-fast-abr-nack";
+  abr::cleanup(client);
+  abr::config_t cfg;
+  cfg.enabled = true;
+  cfg.min_bitrate_kbps = 2000;
+  cfg.max_bitrate_kbps = 60000;
+  cfg.mode = abr::mode_e::balanced;
+  abr::enable(client, cfg, 40000, 100000);
+
+  webrtc::fast_abr_tracker_t tracker(std::chrono::milliseconds(200), 40);
+  const auto t0 = std::chrono::steady_clock::time_point {} + 20s;
+  EXPECT_FALSE(tracker.evaluate(t0, 0, 0, 0).ready);
+
+  // Static desktop (< 40 delta packets) must not trigger even after >200ms with RTX activity.
+  const auto idle = tracker.evaluate(t0 + 500ms, 20, 4, 1);
+  EXPECT_FALSE(idle.ready);
+  EXPECT_FALSE(webrtc::evaluate_fast_abr_sample(idle, true, false, client, 40000, 15.0, 60.0, t0 + 500ms).fed_to_abr);
+
+  // <= 2.0% loss (e.g., 1/100 = 1.0% or 0%) must NOT feed abr::process_feedback so 1Hz probe-up cadence stays intact.
+  const auto low_loss = tracker.evaluate(t0 + 800ms, 100, 1, 0);
+  ASSERT_TRUE(low_loss.ready);
+  EXPECT_DOUBLE_EQ(low_loss.effective_loss_pct, 1.0);
+  EXPECT_FALSE(webrtc::evaluate_fast_abr_sample(low_loss, true, false, client, 40000, 15.0, 60.0, t0 + 800ms).fed_to_abr);
+
+  // Repeated 0% fast evaluations must not advance ABR stable_ticks into a premature probe-up.
+  for (int i = 1; i <= 5; ++i) {
+    const auto clean = tracker.evaluate(
+      t0 + 800ms + std::chrono::milliseconds(250 * i),
+      static_cast<std::uint64_t>(100 + 60 * i),
+      1,
+      0
+    );
+    ASSERT_TRUE(clean.ready);
+    EXPECT_DOUBLE_EQ(clean.effective_loss_pct, 0.0);
+    EXPECT_FALSE(webrtc::evaluate_fast_abr_sample(clean, true, false, client, 40000, 15.0, 60.0, t0 + 800ms + std::chrono::milliseconds(250 * i)).fed_to_abr);
+  }
+  EXPECT_EQ(abr::process_feedback(client, {.packet_loss = 0.0, .rtt_ms = 15.0, .decode_fps = 60.0, .current_bitrate_kbps = 40000}, t0 + 3s).new_bitrate_kbps, 0);
+
+  // NACK/RTX ratio > 2.0% (4/100 = 4.0%) with 0% RR triggers moderate drop (10%) and uses fallback_rtt_ms.
+  webrtc::rtcp_rr_report_t clean_rr {};
+  clean_rr.fraction_lost = 0;
+  clean_rr.extended_highest_seq = 900;
+  const auto rtx_spike = tracker.evaluate(t0 + 8500ms, 500, 4, 1, clean_rr, 0);
+  ASSERT_TRUE(rtx_spike.ready);
+  EXPECT_DOUBLE_EQ(rtx_spike.rr_loss_pct, 0.0);
+  EXPECT_DOUBLE_EQ(rtx_spike.rtx_loss_pct, 4.0);
+  EXPECT_DOUBLE_EQ(rtx_spike.effective_loss_pct, 4.0);
+
+  // Guardrails: disabled ABR or active oversized-IDR backoff suppresses fast ABR dispatch.
+  EXPECT_FALSE(webrtc::evaluate_fast_abr_sample(rtx_spike, false, false, client, 40000, 18.0, 60.0, t0 + 8500ms).fed_to_abr);
+  EXPECT_FALSE(webrtc::evaluate_fast_abr_sample(rtx_spike, true, true, client, 40000, 18.0, 60.0, t0 + 8500ms).fed_to_abr);
+
+  const auto mod = webrtc::evaluate_fast_abr_sample(rtx_spike, true, false, client, 40000, 18.0, 60.0, t0 + 8500ms);
+  EXPECT_TRUE(mod.fed_to_abr);
+  EXPECT_DOUBLE_EQ(mod.rtt_ms, 18.0);
+  EXPECT_EQ(mod.action.new_bitrate_kbps, 36000);  // 40000 * 0.9
+  EXPECT_EQ(mod.action.reason, "fallback: moderate_drop");
+
+  abr::cleanup(client);
+}
+
+TEST(WebRtcTransportTest, Hevc4k120AndColorSpaceSdpAnswerNegotiation) {
+  const std::string offer_sdp =
+    "v=0\r\n"
+    "o=- 123456 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "m=video 9 UDP/TLS/RTP/SAVPF 98 99 100 101\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=mid:0\r\n"
+    "a=recvonly\r\n"
+    "a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+    "a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
+    "a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/color-space\r\n"
+    "a=rtpmap:98 H265/90000\r\n"
+    "a=fmtp:98 profile-id=2;level-id=153\r\n"
+    "a=rtpmap:99 rtx/90000\r\n"
+    "a=fmtp:99 apt=98\r\n"
+    "a=rtpmap:100 H265/90000\r\n"
+    "a=fmtp:100 profile-id=1;tier-flag=0;level-id=153\r\n"
+    "a=rtpmap:101 rtx/90000\r\n"
+    "a=fmtp:101 apt=100\r\n";
+
+  const rtc::Description offer(offer_sdp, rtc::Description::Type::Offer);
+  webrtc::offer_video_info_t video_info {};
+  webrtc::offer_audio_info_t audio_info {};
+  webrtc::inspect_offer(offer, video_info, audio_info);
+
+  EXPECT_TRUE(video_info.present);
+  EXPECT_EQ(video_info.h265_pt, 100);
+  EXPECT_EQ(video_info.h265_rtx_pt, 101);
+  EXPECT_EQ(video_info.color_space_ext_id, 7u);
+
+  const std::string answer_4k120 = webrtc::build_video_answer_media_sdp(
+    video_info,
+    webrtc::video_answer_sdp_options_t {
+      .codec = webrtc::video_codec_e::hevc,
+      .width = 3840,
+      .height = 2160,
+      .fps = 120,
+      .video_ssrc = 0x11111111u,
+      .video_rtx_ssrc = 0x22222222u,
+      .cname = "test-v",
+      .msid = "lumen-video-stream",
+    }
+  );
+  EXPECT_NE(answer_4k120.find("a=fmtp:100 level-id=156;profile-id=1;tier-flag=0;tx-mode=SRST"), std::string::npos);
+  EXPECT_NE(answer_4k120.find("a=fmtp:101 apt=100"), std::string::npos);
+  EXPECT_NE(answer_4k120.find("a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/color-space"), std::string::npos);
+
+  auto no_cs_info = video_info;
+  no_cs_info.color_space_ext_id = 0;
+  const std::string answer_1080p60 = webrtc::build_video_answer_media_sdp(
+    no_cs_info,
+    webrtc::video_answer_sdp_options_t {
+      .codec = webrtc::video_codec_e::hevc,
+      .width = 1920,
+      .height = 1080,
+      .fps = 60,
+    }
+  );
+  EXPECT_NE(answer_1080p60.find("a=fmtp:100 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST"), std::string::npos);
+  EXPECT_EQ(answer_1080p60.find("color-space"), std::string::npos);
+}
+
+TEST(WebRtcTransportTest, IdrColorSpacePacketStampsOnlyMarkerIdrPacketsWithExistingExtensions) {
+  auto built = webrtc::create_video_rtp_packetizer(webrtc::video_rtp_packetizer_config_t {
+    .use_hevc = true,
+    .codec = webrtc::video_codec_e::hevc,
+    .ssrc = 0x12345678u,
+    .cname = "test",
+    .payload_type = 100,
+    .packetsize = 1200,
+    .playout_delay_ext_id = 5,
+    .mid_ext_id = 3,
+    .mid = "0",
+  });
+  ASSERT_TRUE(built.packetizer);
+
+  // Build an Annex-B IDR larger than 1200B so multiple RTP packets are emitted (non-marker + marker).
+  std::vector<std::uint8_t> idr_frame = {0x00, 0x00, 0x00, 0x01, 0x26, 0x01};
+  idr_frame.insert(idr_frame.end(), 2800, 0xAB);
+  auto idr_packets = webrtc::packetize_video_frame(*built.packetizer, 100, 90000, idr_frame.data(), idr_frame.size());
+  ASSERT_GE(idr_packets.size(), 3u);
+
+  const auto orig_first_size = idr_packets.front()->size();
+  const auto orig_last_parsed = webrtc::parse_rtp_packet(idr_packets.back()->data(), idr_packets.back()->size());
+  ASSERT_TRUE(orig_last_parsed.has_value());
+  ASSERT_TRUE(orig_last_parsed->marker);
+  const std::vector<std::byte> orig_last_payload(
+    idr_packets.back()->begin() + static_cast<std::ptrdiff_t>(orig_last_parsed->payload_offset),
+    idr_packets.back()->begin() + static_cast<std::ptrdiff_t>(orig_last_parsed->payload_offset + orig_last_parsed->payload_size)
+  );
+
+  // Non-marker packet, ext_id=0, and P-frame must never be stamped.
+  EXPECT_FALSE(webrtc::stamp_idr_color_space_packet(*idr_packets.front(), true, 7, true));
+  EXPECT_EQ(idr_packets.front()->size(), orig_first_size);
+  EXPECT_FALSE(webrtc::stamp_idr_color_space_packet(*idr_packets.back(), false, 7, true));
+  EXPECT_FALSE(webrtc::stamp_idr_color_space_packet(*idr_packets.back(), true, 0, true));
+
+  // Marker-bearing IDR packet gets color-space stamped while preserving playout-delay, mid, and payload.
+  ASSERT_TRUE(webrtc::stamp_idr_color_space_packet(*idr_packets.back(), true, 7, true));
+  const auto stamped_parsed = webrtc::parse_rtp_packet(idr_packets.back()->data(), idr_packets.back()->size());
+  ASSERT_TRUE(stamped_parsed.has_value());
+  EXPECT_EQ(stamped_parsed->payload_size, orig_last_payload.size());
+  EXPECT_TRUE(std::equal(
+    orig_last_payload.begin(),
+    orig_last_payload.end(),
+    idr_packets.back()->begin() + static_cast<std::ptrdiff_t>(stamped_parsed->payload_offset)
+  ));
+
+  const auto exts = parse_one_byte_rtp_extensions(*idr_packets.back());
+  ASSERT_TRUE(exts.contains(5));
+  ASSERT_TRUE(exts.contains(3));
+  ASSERT_TRUE(exts.contains(7));
+  EXPECT_EQ(exts.at(3), (std::vector<std::uint8_t> {'0'}));
+  EXPECT_EQ(exts.at(7), (std::vector<std::uint8_t> {0x01u, 0x01u, 0x01u, 0x20u}));
+
+  // Updating in place for Limited Range flips RangeID from 2 (0x20) to 1 (0x10).
+  ASSERT_TRUE(webrtc::stamp_idr_color_space_packet(*idr_packets.back(), true, 7, false));
+  const auto exts_limited = parse_one_byte_rtp_extensions(*idr_packets.back());
+  ASSERT_TRUE(exts_limited.contains(7));
+  EXPECT_EQ(exts_limited.at(7), (std::vector<std::uint8_t> {0x01u, 0x01u, 0x01u, 0x10u}));
+
+  // Verify zero-copy move cast pattern used by pacer_loop transfers buffer ownership cleanly.
+  const auto *orig_ptr = idr_packets.back()->data();
+  const auto orig_size = idr_packets.back()->size();
+  rtc::binary moved = static_cast<rtc::binary &&>(*idr_packets.back());
+  EXPECT_EQ(moved.data(), orig_ptr);
+  EXPECT_EQ(moved.size(), orig_size);
+  EXPECT_TRUE(idr_packets.back()->empty());
+}
+#endif
 
 
 

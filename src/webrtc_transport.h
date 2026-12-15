@@ -15,6 +15,7 @@
 #include <vector>
 
 // local includes
+#include "abr.h"
 #include "clipboard.h"
 #include "webrtc/webrtc_host.h"
 #include "webrtc/webrtc_protocol.h"
@@ -269,6 +270,55 @@ namespace webrtc {
 
     virtual void close() = 0;
   };
+
+  struct fast_abr_dispatch_result_t {
+    bool fed_to_abr = false;
+    double rtt_ms = 0.0;
+    abr::action_t action {};
+  };
+
+  /**
+   * @brief Forward >2% fast RTCP/RTX loss samples to `abr::process_feedback` while preserving 1Hz stats probe-up pacing.
+   */
+  fast_abr_dispatch_result_t evaluate_fast_abr_sample(
+    const fast_abr_sample_t &sample,
+    bool abr_enabled,
+    bool idr_backoff_active,
+    const std::string &client_key,
+    int current_bitrate_kbps,
+    double fallback_rtt_ms,
+    double decode_fps,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+  );
+
+  struct video_answer_sdp_options_t {
+    video_codec_e codec = video_codec_e::h264;
+    int width = 1920;
+    int height = 1080;
+    int fps = 60;
+    std::uint32_t video_ssrc = 1;
+    std::uint32_t video_rtx_ssrc = 2;
+    std::string cname = "lumen-v";
+    std::string msid = "lumen-video-stream";
+  };
+
+  /**
+   * @brief Build the SDP video media description string matching an offer for answer negotiation.
+   */
+  std::string build_video_answer_media_sdp(
+    const offer_video_info_t &video_info,
+    const video_answer_sdp_options_t &opts
+  );
+
+  /**
+   * @brief Stamp the RTP color-space header extension onto the marker-bearing packet of an IDR frame.
+   */
+  bool stamp_idr_color_space_packet(
+    std::vector<std::byte> &packet,
+    bool is_idr,
+    std::uint8_t color_space_ext_id,
+    bool full_range
+  );
 
   /**
    * @brief Number of currently active WebRTC sessions.
