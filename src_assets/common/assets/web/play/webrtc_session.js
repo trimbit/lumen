@@ -1497,6 +1497,7 @@ export class WebRtcStreamSession {
       headers: {
         'Content-Type': 'application/octet-stream',
         'X-Clipboard-Mime': mime,
+        ...getCsrfHeaders(),
       },
       body,
     });

@@ -1546,6 +1546,16 @@ namespace confighttp {
       return;
     }
 
+    auto make_json_headers = []() {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      headers.emplace("X-Content-Type-Options", "nosniff");
+      headers.emplace("X-Frame-Options", "DENY");
+      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+      return headers;
+    };
+
     const auto content_length_it = request->header.find("Content-Length");
     const auto mime_it = request->header.find("X-Clipboard-Mime");
     const auto validation = clipboard::validate_blob_upload_headers(
@@ -1575,10 +1585,7 @@ namespace confighttp {
         case clipboard::blob_upload_error_e::none:
           break;
       }
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/json");
-      headers.emplace("Cache-Control", "no-store");
-      response->write(status, nlohmann::json({{"error", error}}).dump(), headers);
+      response->write(status, nlohmann::json({{"error", error}}).dump(), make_json_headers());
       return;
     }
 
@@ -1586,27 +1593,18 @@ namespace confighttp {
     stream << request->content.rdbuf();
     auto body = stream.str();
     if (body.empty()) {
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/json");
-      headers.emplace("Cache-Control", "no-store");
-      response->write(SimpleWeb::StatusCode::client_error_bad_request, R"({"error":"empty_body"})", headers);
+      response->write(SimpleWeb::StatusCode::client_error_bad_request, R"({"error":"empty_body"})", make_json_headers());
       return;
     }
     if (body.size() > clipboard::max_blob_bytes) {
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/json");
-      headers.emplace("Cache-Control", "no-store");
-      response->write(SimpleWeb::StatusCode::client_error_payload_too_large, R"({"error":"payload_too_large"})", headers);
+      response->write(SimpleWeb::StatusCode::client_error_payload_too_large, R"({"error":"payload_too_large"})", make_json_headers());
       return;
     }
 
     clipboard::payload_t bytes(body.begin(), body.end());
     auto result = clipboard::put_blob(std::move(bytes), mime_it->second);
     if (!result.ok) {
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/json");
-      headers.emplace("Cache-Control", "no-store");
-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error, R"({"error":"blob_store_failed"})", headers);
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error, R"({"error":"blob_store_failed"})", make_json_headers());
       return;
     }
 
@@ -1615,10 +1613,7 @@ namespace confighttp {
       {"size", body.size()},
       {"expires_in", clipboard::blob_ttl_seconds},
     };
-    SimpleWeb::CaseInsensitiveMultimap headers;
-    headers.emplace("Content-Type", "application/json");
-    headers.emplace("Cache-Control", "no-store");
-    response->write(SimpleWeb::StatusCode::success_ok, reply.dump(), headers);
+    response->write(SimpleWeb::StatusCode::success_ok, reply.dump(), make_json_headers());
   }
 
   void getWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
@@ -3530,14 +3525,17 @@ namespace confighttp {
     auto &svc = web_files::default_service();
     const bool allow_home = config::sunshine.web_files_allow_home;
     const auto desired_root = web_files::default_root_dir(allow_home);
-    if (svc.root_dir() != desired_root) {
-      svc.set_root_dir(
-        desired_root,
-        allow_home ? std::string(web_files::DEFAULT_SUBDIR) : std::string {}
-      );
-    }
-    if (!svc.has_extra_blocked_paths_provider()) {
-      svc.set_extra_blocked_paths_provider(host_web_files_blocked_paths);
+    if (svc.root_dir() != desired_root || !svc.has_extra_blocked_paths_provider()) {
+      std::lock_guard<std::mutex> lock(g_web_files_init_mutex);
+      if (svc.root_dir() != desired_root) {
+        svc.set_root_dir(
+          desired_root,
+          allow_home ? std::string(web_files::DEFAULT_SUBDIR) : std::string {}
+        );
+      }
+      if (!svc.has_extra_blocked_paths_provider()) {
+        svc.set_extra_blocked_paths_provider(host_web_files_blocked_paths);
+      }
     }
     // Lazily seed default dir and prune orphaned .part files on first /api/files/* access
     // rather than during confighttp::start(), because touching ~/Downloads on macOS can
@@ -3766,6 +3764,8 @@ namespace confighttp {
         if (state->remaining == 0) {
           return;
         }
+
+        resp->reset_timeout();
 
         const auto to_read = static_cast<std::size_t>(
           std::min<std::uint64_t>(state->remaining, state->buffer.size())

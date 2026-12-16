@@ -26,7 +26,9 @@
 #include "logging.h"
 
 #ifndef _WIN32
+  #include <cerrno>
   #include <fcntl.h>
+  #include <sys/stat.h>
   #include <unistd.h>
 #else
   #include <fstream>
@@ -590,11 +592,39 @@ namespace clipboard_file_pull {
 #endif
   }
 
+  namespace {
+    bool is_staging_root_safe(const fs::path &staging_root, bool require_exists) {
+#ifndef _WIN32
+      struct stat st {};
+      if (::lstat(staging_root.c_str(), &st) != 0) {
+        return !require_exists && errno == ENOENT;
+      }
+      if (!S_ISDIR(st.st_mode)) {
+        return false;
+      }
+      if (st.st_uid != ::geteuid()) {
+        return false;
+      }
+      return true;
+#else
+      std::error_code ec;
+      const auto status = fs::symlink_status(staging_root, ec);
+      if (ec) {
+        return !require_exists && !fs::exists(staging_root, ec);
+      }
+      if (!fs::exists(status)) {
+        return !require_exists;
+      }
+      return fs::is_directory(status) && !fs::is_symlink(status);
+#endif
+    }
+  }  // namespace
+
   void sweep_staged_offers(const fs::path &staging_root, std::chrono::seconds ttl, std::size_t max_keep) {
-    std::error_code ec;
-    if (!fs::exists(staging_root, ec) || !fs::is_directory(staging_root, ec)) {
+    if (!is_staging_root_safe(staging_root, true)) {
       return;
     }
+    std::error_code ec;
     const auto now = fs::file_time_type::clock::now();
     std::vector<std::pair<fs::file_time_type, fs::path>> valid_dirs;
     for (const auto &entry : fs::directory_iterator(staging_root, ec)) {
@@ -637,10 +667,18 @@ namespace clipboard_file_pull {
       return result;
     }
 
+    if (!is_staging_root_safe(staging_root, false)) {
+      result.error = "staging_root_unsafe";
+      return result;
+    }
     std::error_code ec;
     fs::create_directories(staging_root, ec);
     if (ec) {
       result.error = "staging_root_failed";
+      return result;
+    }
+    if (!is_staging_root_safe(staging_root, true)) {
+      result.error = "staging_root_unsafe";
       return result;
     }
     fs::permissions(staging_root, fs::perms::owner_all, fs::perm_options::replace, ec);

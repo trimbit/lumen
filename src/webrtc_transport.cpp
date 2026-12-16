@@ -1256,31 +1256,36 @@ namespace webrtc {
               });
             }
           } else if (type == "list_displays") {
-            auto self_weak = weak_from_this();
-            std::thread([self_weak]() {
-              auto self = self_weak.lock();
-              if (!self) {
-                return;
-              }
-              nlohmann::json displays_json = nlohmann::json::array();
-              const auto disp_names = platf::display_names(platf::mem_type_e::unknown);
-              const auto active_disp_name = video::active_display_name();
-              int active_idx = -1;
-              for (std::size_t i = 0; i < disp_names.size(); ++i) {
-                if (!active_disp_name.empty() && disp_names[i] == active_disp_name) {
-                  active_idx = static_cast<int>(i);
+            if (!list_displays_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+              auto self_weak = weak_from_this();
+              std::thread([self_weak]() {
+                auto self = self_weak.lock();
+                if (!self) {
+                  return;
                 }
-                displays_json.push_back({
-                  {"index", static_cast<int>(i)},
-                  {"name", disp_names[i]},
+                auto reset_guard = util::fail_guard([&self]() {
+                  self->list_displays_in_flight_.store(false, std::memory_order_release);
                 });
-              }
-              self->send_control_json({
-                {"type", "displays"},
-                {"displays", std::move(displays_json)},
-                {"activeIndex", active_idx},
-              });
-            }).detach();
+                nlohmann::json displays_json = nlohmann::json::array();
+                const auto disp_names = platf::display_names(platf::mem_type_e::unknown);
+                const auto active_disp_name = video::active_display_name();
+                int active_idx = -1;
+                for (std::size_t i = 0; i < disp_names.size(); ++i) {
+                  if (!active_disp_name.empty() && disp_names[i] == active_disp_name) {
+                    active_idx = static_cast<int>(i);
+                  }
+                  displays_json.push_back({
+                    {"index", static_cast<int>(i)},
+                    {"name", disp_names[i]},
+                  });
+                }
+                self->send_control_json({
+                  {"type", "displays"},
+                  {"displays", std::move(displays_json)},
+                  {"activeIndex", active_idx},
+                });
+              }).detach();
+            }
           } else if (type == "switch_display") {
             const int idx = json_int_or(msg, "index", -1);
             if (idx >= 0) {
@@ -1299,17 +1304,33 @@ namespace webrtc {
               ok = true;
             } else if (action == "sleep_display") {
 #ifdef __APPLE__
-              std::thread([]() {
-                (void) std::system("/usr/bin/pmset displaysleepnow");
-              }).detach();
-              ok = true;
+              if (!host_action_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+                auto self_weak = weak_from_this();
+                std::thread([self_weak]() {
+                  auto reset_guard = util::fail_guard([self_weak]() {
+                    if (auto self = self_weak.lock()) {
+                      self->host_action_in_flight_.store(false, std::memory_order_release);
+                    }
+                  });
+                  (void) std::system("/usr/bin/pmset displaysleepnow");
+                }).detach();
+                ok = true;
+              }
 #endif
             } else if (action == "sleep") {
 #ifdef __APPLE__
-              std::thread([]() {
-                (void) std::system("/usr/bin/pmset sleepnow");
-              }).detach();
-              ok = true;
+              if (!host_action_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+                auto self_weak = weak_from_this();
+                std::thread([self_weak]() {
+                  auto reset_guard = util::fail_guard([self_weak]() {
+                    if (auto self = self_weak.lock()) {
+                      self->host_action_in_flight_.store(false, std::memory_order_release);
+                    }
+                  });
+                  (void) std::system("/usr/bin/pmset sleepnow");
+                }).detach();
+                ok = true;
+              }
 #endif
             }
             BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host_action="sv << action << " ok="sv << (ok ? "yes"sv : "no"sv);
@@ -2313,6 +2334,8 @@ namespace webrtc {
       std::atomic<std::uint64_t> pacer_session_max_send_us_ {0};
       std::atomic<std::uint64_t> pacer_window_max_pkts_ {0};
       std::atomic<std::uint64_t> pacer_session_max_pkts_ {0};
+      std::atomic<bool> list_displays_in_flight_ {false};
+      std::atomic<bool> host_action_in_flight_ {false};
       mutable std::mutex pacer_path_mutex_;
       pacer_path_state_t pacer_path_state_;
       std::atomic<std::uint64_t> startup_reinforce_count_ {0};

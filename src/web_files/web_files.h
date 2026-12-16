@@ -125,10 +125,8 @@ namespace web_files {
 
     using extra_blocked_paths_provider_t = std::function<std::vector<std::filesystem::path>()>;
 
-    const std::filesystem::path &
-    root_dir() const noexcept {
-      return root_dir_;
-    }
+    std::filesystem::path
+    root_dir() const;
 
     /**
      * @brief Update the sandbox root directory and built-in default subdirectory.
@@ -218,6 +216,11 @@ namespace web_files {
       bool finalized = false;
     };
 
+    struct root_config_snapshot_t {
+      std::filesystem::path root_dir;
+      std::string default_subdir;
+    };
+
     struct resolved_path_t {
       bool ok = false;
       int http_status = 400;
@@ -225,6 +228,9 @@ namespace web_files {
       std::filesystem::path full_path;
       std::filesystem::path rel_path;
     };
+
+    root_config_snapshot_t
+    snapshot_root_config() const;
 
     resolved_path_t
     resolve_existing_path(std::string_view raw_path) const;
